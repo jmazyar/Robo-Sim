@@ -1,0 +1,69 @@
+name = "Crazyflie 2"
+maker = "Bitcraze"
+notes = "For the real robot, use the ROS 2 package crazyswarm2. It has no laser scanner, so it only avoids what is in the scene file."
+
+[source]
+files = [
+  "LICENSE",
+  "bitcraze_crazyflie_2/LICENSE",
+  "bitcraze_crazyflie_2/assets/cf2_0.obj",
+  "bitcraze_crazyflie_2/assets/cf2_1.obj",
+  "bitcraze_crazyflie_2/assets/cf2_2.obj",
+  "bitcraze_crazyflie_2/assets/cf2_3.obj",
+  "bitcraze_crazyflie_2/assets/cf2_4.obj",
+  "bitcraze_crazyflie_2/assets/cf2_5.obj",
+  "bitcraze_crazyflie_2/assets/cf2_6.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_0.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_1.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_10.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_11.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_12.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_13.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_14.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_15.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_16.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_17.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_18.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_19.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_2.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_20.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_21.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_22.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_23.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_24.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_25.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_26.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_27.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_28.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_29.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_3.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_30.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_31.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_4.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_5.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_6.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_7.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_8.obj",
+  "bitcraze_crazyflie_2/assets/cf2_collision_9.obj",
+  "bitcraze_crazyflie_2/cf2.xml",
+  "bitcraze_crazyflie_2/scene.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "bitcraze_crazyflie_2/cf2.xml"
+license = "MIT"
+
+[type.drone]
+mass = 0.03
+arm_length = 0.046   # centre to rotor
+rotor_radius = 0.0235
+max_thrust = 0.6
+motor_lag = 0.04
+max_speed = 1.0
+max_climb = 0.8
+max_accel = 2.0
+cruise_height = 1.0
+
+[type.drone.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.0]

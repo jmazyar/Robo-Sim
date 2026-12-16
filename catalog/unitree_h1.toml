@@ -1,0 +1,76 @@
+name = "H1"
+maker = "Unitree"
+notes = "Humanoid. Its 3D scanner must be turned into a flat scan, for example with pointcloud_to_laserscan."
+connection = "unitree_h1"
+
+[source]
+files = [
+  "LICENSE",
+  "unitree_h1/LICENSE",
+  "unitree_h1/assets/left_ankle_link.stl",
+  "unitree_h1/assets/left_elbow_link.stl",
+  "unitree_h1/assets/left_hip_pitch_link.stl",
+  "unitree_h1/assets/left_hip_roll_link.stl",
+  "unitree_h1/assets/left_hip_yaw_link.stl",
+  "unitree_h1/assets/left_knee_link.stl",
+  "unitree_h1/assets/left_shoulder_pitch_link.stl",
+  "unitree_h1/assets/left_shoulder_roll_link.stl",
+  "unitree_h1/assets/left_shoulder_yaw_link.stl",
+  "unitree_h1/assets/logo_link.stl",
+  "unitree_h1/assets/pelvis.stl",
+  "unitree_h1/assets/right_ankle_link.stl",
+  "unitree_h1/assets/right_elbow_link.stl",
+  "unitree_h1/assets/right_hip_pitch_link.stl",
+  "unitree_h1/assets/right_hip_roll_link.stl",
+  "unitree_h1/assets/right_hip_yaw_link.stl",
+  "unitree_h1/assets/right_knee_link.stl",
+  "unitree_h1/assets/right_shoulder_pitch_link.stl",
+  "unitree_h1/assets/right_shoulder_roll_link.stl",
+  "unitree_h1/assets/right_shoulder_yaw_link.stl",
+  "unitree_h1/assets/torso_link.stl",
+  "unitree_h1/h1.xml",
+  "unitree_h1/scene.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "unitree_h1/h1.xml"
+license = "BSD-3-Clause"
+
+[type.legged]
+size = [0.5, 0.6, 1.8]   # length, width, height when standing
+mass = 47.0
+max_speed = 1.0
+max_accel = 1.0
+max_turn = 1.0
+
+[type.legged.lidar]
+position = [0.05, 0.0, 0.5]
+rays = 360
+min_range = 0.1
+range = 12.0
+noise = 0.01
+
+[type.legged.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.98]
+
+[type.legged.skin.pose]
+left_hip_pitch = -0.4
+left_knee = 0.8
+left_ankle = -0.4
+right_hip_pitch = -0.4
+right_knee = 0.8
+right_ankle = -0.4
+
+[type.legged.gait]
+period = 0.9
+joints = [
+  { name = "left_hip_pitch", swing = -0.35, lift = -0.25, phase = 0.0 },
+  { name = "left_knee", swing = 0.0, lift = 0.7, phase = 0.0 },
+  { name = "left_ankle", swing = 0.1, lift = -0.3, phase = 0.0 },
+  { name = "left_shoulder_pitch", swing = 0.3, lift = 0.0, phase = 0.0 },
+  { name = "right_hip_pitch", swing = -0.35, lift = -0.25, phase = 0.5 },
+  { name = "right_knee", swing = 0.0, lift = 0.7, phase = 0.5 },
+  { name = "right_ankle", swing = 0.1, lift = -0.3, phase = 0.5 },
+  { name = "right_shoulder_pitch", swing = 0.3, lift = 0.0, phase = 0.5 },
+]

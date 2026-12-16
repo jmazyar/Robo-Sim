@@ -2,11 +2,25 @@
 
 The brain can run in the app on your computer, or on the robot itself. Either way it reads the robot's sensors and sends it commands over the network.
 
-## What the robot must provide
+## Connections
+
+The robot file says how to connect. The library's robots have the right setting already.
+
+| `connection` | For | Address in the app |
+| --- | --- | --- |
+| `"ros2"` (default) | Robots with ROS 2, or with a ROS 2 driver: ABB, KUKA, Franka, FANUC, UFACTORY, MiR, TurtleBot, Spot | `tcp/192.168.1.20:7447` |
+| `"mavlink"` | Drones with PX4 | `udpin:0.0.0.0:14540` waits for the drone, `udpout:192.168.1.20:14540` calls it |
+| `"ur"` | Universal Robots | `192.168.1.20` |
+| `"unitree"`, `"unitree_g1"`, `"unitree_h1"` | Unitree Go2 and B2, G1, H1 | `tcp/192.168.1.20:7447` |
+| `"json"` | Everything else, through a small program | `192.168.1.20:9000` |
+
+A robot without a laser scanner avoids only what is in the scene file. Measure the real place, write it as a scene, and tick **The real place looks like ...** before connecting. For arms, positions in the scene count from the scene's `start`, where the arm stands.
+
+## ROS 2 robots
 
 | Robot | Sends | Receives |
 | --- | --- | --- |
-| Wheeled | `odom` (nav_msgs/Odometry), `scan` (sensor_msgs/LaserScan) | `cmd_vel` (geometry_msgs/Twist or TwistStamped) |
+| Wheeled or walking | `odom` (nav_msgs/Odometry), `scan` (sensor_msgs/LaserScan) | `cmd_vel` (geometry_msgs/Twist or TwistStamped) |
 | Drone | the same, with height and full orientation in `odom` | `cmd_vel`, in the drone's own frame |
 | Arm | `joint_states` (sensor_msgs/JointState) | `joint_trajectory_controller/joint_trajectory` (trajectory_msgs/JointTrajectory) |
 
@@ -19,9 +33,9 @@ cmd_vel = "diff_drive_controller/cmd_vel"
 cmd_vel_stamped = true   # the default of ros2_control since ROS 2 Jazzy
 ```
 
-The robot's own controller keeps the fast loops: wheel speed, attitude, and joint position. A PX4 drone needs a node on its side that turns `cmd_vel` into offboard setpoints.
+The robot's own controller keeps the fast loops: wheel speed, attitude, and joint position.
 
-## Connect a ROS 2 robot
+To connect:
 
 1. On the robot, start the [Zenoh bridge](https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds), with the robot's ROS distribution:
 
@@ -39,11 +53,33 @@ The robot's own controller keeps the fast loops: wheel speed, attitude, and join
 
    Give it goals with `--goal x,y`, or publish them on `goal_pose`, for example from RViz.
 
-Never connect two brains to one robot. The bridge port has no password, so keep it inside a trusted network.
+Never connect two brains to one robot. None of these connections has a password, so keep them inside a trusted network.
 
-## Connect a robot without ROS
+ABB and KUKA arms go through their ROS 2 drivers, [abb_ros2](https://github.com/PickNikRobotics/abb_ros2) and [kuka_drivers](https://github.com/kroshu/kuka_drivers). Their controllers expect a new position every few milliseconds, which needs a real-time program next to the robot. The drivers are that program. Check that the driver's joint names match the model's.
 
-Write a small Rust program with the `robo-link` crate: `ToBrain::send` takes the measurements and `ToBrain::command` returns the latest command. [robo-sim-node](../crates/robo-link/src/bin/robo-sim-node.rs) is a complete example. Your program must stop the motors when no command arrived for half a second.
+## PX4 drones
+
+The first goal starts the motors: the drone arms, takes off, climbs to its flight height, and only then flies to the goal. **STOP** makes it hover, and **Land** lands it where it is.
+
+- The pilot always wins. When the remote control selects another mode, the app lets go and does not take over again until you reconnect.
+- When the connection breaks, PX4 follows its own setting for lost offboard control, `COM_OBL_RC_ACT`. Set it before you fly.
+- Positions count from where the drone was switched on, with x to the east and y to the north.
+- Radios on a serial port need [mavlink-router](https://github.com/mavlink-router/mavlink-router) to turn them into UDP.
+- ArduPilot is not supported yet.
+
+## Universal Robots
+
+Switch the robot on and release the brakes on the teach pendant, and select **Remote Control**. The app sends motions as small programs to port 30002 and reads the joint angles from port 30004. Protective and emergency stops show up in the app but must be released on the pendant.
+
+If you mounted a gripper, set the distance from the flange to its tip in the robot file, for example `tool_offset = [0.0, 0.0, 0.12]`. The gripper itself is not part of the collision check, so leave room for it.
+
+## Unitree
+
+Start the same Zenoh bridge on a computer in the robot's network. The robot must stand, in its normal walking mode. Its 3D scanner must be turned into a flat `scan`, for example with [pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan). Only the EDU versions accept commands from programs.
+
+## Any other robot
+
+Write a small program that talks to your robot on one side and JSON on the other. [examples/adapter.py](../examples/adapter.py) is a complete example without any dependencies and explains every message. Your program must stop the robot when no command arrived for half a second.
 
 ## Before the first run
 

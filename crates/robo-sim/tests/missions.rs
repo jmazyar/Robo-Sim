@@ -101,7 +101,7 @@ fn arm_reaches_poses_with_its_real_joints() {
     let RobotKind::Arm(arm) = &cfg.kind else {
         panic!()
     };
-    let chain = Chain::load(&arm.urdf, &arm.tool_link).unwrap();
+    let chain = Chain::of(arm).unwrap();
     let mut run = Runner::new(&cfg, &scene).unwrap();
     let down = [0.0, 1.0, 0.0, 0.0];
     for goal in [[0.55, 0.2, 0.25], [0.45, -0.3, 0.4], [-0.4, 0.4, 0.3]] {
@@ -142,8 +142,7 @@ fn brain_and_physics_agree_about_the_arm() {
     let chain = Chain::load(&arm.urdf, "flange").unwrap();
     let sim = Simulation::new(&cfg, &scene).unwrap();
     let want = chain.tool(&arm.home) * nalgebra::Point3::new(0.0, 0.0, 0.0475);
-    let last = sim.visuals().last().unwrap().id;
-    let got = sim.pose(last).0.map(f64::from);
+    let got = sim.poses().last().unwrap().0.map(f64::from);
     assert!(distance(got, want.into()) < 1e-3, "{got:?} {want:?}");
 }
 
@@ -182,11 +181,84 @@ fn a_digital_twin_shows_the_arm_as_measured() {
     let mut twin = Simulation::new(&cfg, &scene).unwrap();
     run.run_to(Pose::at([0.3, 0.4, 0.4]), 20.0).unwrap();
     while run.step().unwrap().map(|s| twin.mirror(&s)).is_none() {}
-    for v in twin.visuals() {
-        let (a, b) = (twin.pose(v.id).0, run.sim.pose(v.id).0);
+    for ((a, _), (b, _)) in twin.poses().into_iter().zip(run.sim.poses()) {
         assert!(
             distance(a.map(f64::from), b.map(f64::from)) < 1e-3,
             "{a:?} {b:?}"
+        );
+    }
+}
+
+#[test]
+fn arm_reaches_around_an_obstacle() {
+    let (cfg, _) = load("arm6", "empty");
+    let wall = "name = \"Wall\"\nfloor = [6.0, 6.0]\n\
+                [[box]]\npos = [0.5, 0.3, 0.2]\nsize = [0.3, 0.04, 0.4]\n";
+    let goal = |y| Pose {
+        position: [0.45, y, 0.25],
+        orientation: [0.0, 1.0, 0.0, 0.0],
+    };
+    let mut run = Runner::new(&cfg, &Scene::parse(wall).unwrap()).unwrap();
+    for y in [0.1, 0.5, 0.1] {
+        let (state, hit) = run.run_to(goal(y), 40.0).unwrap();
+        assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+        assert!(!hit, "touched the wall");
+    }
+    // Inside the wall.
+    assert_eq!(run.run_to(goal(0.3), 2.0).unwrap().0, State::Blocked);
+    assert!(run.brain.reason().unwrap().contains("obstacle"));
+}
+
+#[test]
+fn walking_robots_and_blind_robots_cross_the_warehouse() {
+    let (_, scene) = load("amr", "warehouse");
+    let dog = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+               max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n";
+    let laser = "[type.legged.lidar]\nposition = [0.2, 0.0, 0.3]\nrays = 360\n\
+                 min_range = 0.1\nrange = 12.0\n";
+    // Without a laser scanner it cannot see the person in the aisle, so it
+    // goes where nobody walks.
+    for (text, goal) in [
+        (format!("{dog}{laser}"), [10.0, 6.0]),
+        (dog.into(), [9.0, -6.5]),
+    ] {
+        let cfg = RobotConfig::parse(&text).unwrap();
+        let mut run = Runner::new(&cfg, &scene).unwrap();
+        let (state, hit) = run
+            .run_to(Pose::at([goal[0], goal[1], 0.0]), 120.0)
+            .unwrap();
+        assert_eq!(state, State::Reached);
+        assert!(!hit, "touched an obstacle");
+    }
+}
+
+/// The physics leaves out links without shapes and mass.
+#[test]
+fn empty_links_do_not_shift_the_3d_model() {
+    let (mut cfg, scene) = load("arm6", "empty");
+    let shown = |cfg: &RobotConfig| Simulation::new(cfg, &scene).unwrap().poses();
+    let want = shown(&cfg);
+    let RobotKind::Arm(arm) = &mut cfg.kind else {
+        panic!("not an arm")
+    };
+    let text = std::fs::read_to_string(&arm.urdf).unwrap();
+    let start = text.find("<link").unwrap();
+    let root = text[start..].split('"').nth(1).unwrap().to_owned();
+    let (head, tail) = text.split_at(start);
+    let text = format!(
+        "{head}<link name=\"empty\"/><joint name=\"empty_joint\" type=\"fixed\">\
+         <parent link=\"empty\"/><child link=\"{root}\"/></joint>{tail}"
+    );
+    let file = std::env::temp_dir().join(format!("robo-sim-empty-{}.urdf", std::process::id()));
+    std::fs::write(&file, text).unwrap();
+    arm.urdf = file.clone();
+    let got = shown(&cfg);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(got.len(), want.len());
+    for ((a, _), (b, _)) in got.iter().zip(&want) {
+        assert!(
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4),
+            "{a:?} is not {b:?}"
         );
     }
 }

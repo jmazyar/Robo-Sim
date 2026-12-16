@@ -7,6 +7,8 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+mesh-loader.workspace = true
+nalgebra.workspace = true
 rapier3d.workspace = true
 rapier3d-urdf.workspace = true
 rapier3d-meshloader.workspace = true
@@ -14,6 +16,4 @@ robo-brain.workspace = true
 robo-msgs.workspace = true
 serde.workspace = true
 toml.workspace = true
-
-[dev-dependencies]
-nalgebra.workspace = true
+urdf-rs.workspace = true

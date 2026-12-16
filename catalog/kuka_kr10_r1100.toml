@@ -1,0 +1,50 @@
+name = "KR 10 R1100 sixx"
+maker = "KUKA"
+notes = "The masses are placeholders. For the real robot, use KUKA's ROS 2 driver kuka_drivers."
+
+[source]
+files = [
+  "LICENSE",
+  "kuka_kr10_support/config/joint_names_kr10r1100sixx.yaml",
+  "kuka_kr10_support/config/joint_names_kr10r1420.yaml",
+  "kuka_kr10_support/config/joint_names_kr10r900_2.yaml",
+  "kuka_kr10_support/config/opw_parameters_kr10r1420.yaml",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/base_link.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/link_1.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/link_2.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/link_3.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/link_4.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/link_5.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/collision/link_6.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/base_link.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/link_1.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/link_2.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/link_3.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/link_4.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/link_5.stl",
+  "kuka_kr10_support/meshes/kr10r1100sixx/visual/link_6.stl",
+  "kuka_kr10_support/package.xml",
+  "kuka_kr10_support/test/roslaunch_test_kr10r1100sixx.xml",
+  "kuka_kr10_support/test/roslaunch_test_kr10r1420.xml",
+  "kuka_kr10_support/test/roslaunch_test_kr10r900_2.xml",
+  "kuka_kr10_support/urdf/kr10r1100sixx.xacro",
+  "kuka_kr10_support/urdf/kr10r1100sixx_macro.xacro",
+  "kuka_kr10_support/urdf/kr10r1420.xacro",
+  "kuka_kr10_support/urdf/kr10r1420_macro.xacro",
+  "kuka_kr10_support/urdf/kr10r900_2.xacro",
+  "kuka_kr10_support/urdf/kr10r900_2_macro.xacro",
+  "kuka_resources/package.xml",
+  "kuka_resources/urdf/common_colours.xacro",
+  "kuka_resources/urdf/common_constants.xacro",
+  "kuka_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/kuka_experimental"
+commit = "8d9292b04a22628b1b78d989e2ddd3abb913bf92"
+file = "kuka_kr10_support/urdf/kr10r1100sixx.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, -1.571, 1.571, 0.0, 0.785, 0.0]
+speed = 0.5

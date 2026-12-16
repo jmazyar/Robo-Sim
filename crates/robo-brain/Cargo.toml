@@ -7,5 +7,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 nalgebra.workspace = true
+mesh-loader.workspace = true
+parry3d.workspace = true
 robo-msgs.workspace = true
 urdf-rs.workspace = true

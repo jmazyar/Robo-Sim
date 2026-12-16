@@ -4,6 +4,7 @@
 
 mod robots;
 mod scene;
+mod skin;
 
 pub use scene::Scene;
 
@@ -13,7 +14,8 @@ use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
     Command, Header, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Twist,
 };
-use robots::{ArmSim, DroneSim, MobileSim, ROBOT, Robot};
+use robots::{ArmSim, DroneSim, LeggedSim, MobileSim, ROBOT, Robot};
+use skin::Skin;
 use std::f32::consts::{PI, TAU};
 
 /// Physics steps per second.
@@ -26,14 +28,19 @@ pub struct Simulation {
     world: PhysicsWorld,
     robot: Robot,
     walkers: Vec<scene::Walker>,
-    colors: Vec<(ColliderHandle, [f32; 3])>,
+    /// Of the robot.
+    radius: f32,
+    colors: robots::Colors,
+    /// The robot's 3D model, when it differs from the shape used for physics.
+    skin: Option<Skin>,
+    /// The scene's entries in `colors` come first.
+    scenery: usize,
     steps: u64,
     noise: Noise,
 }
 
 /// Something to draw: a triangle mesh attached to a moving frame.
 pub struct Visual {
-    pub id: ColliderHandle,
     pub vertices: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
     pub color: [f32; 3],
@@ -45,6 +52,7 @@ impl Simulation {
         world.gravity = Vector::new(0.0, 0.0, -9.81);
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
         let (walkers, mut colors) = scene.build(&mut world)?;
+        let scenery = colors.len();
         let robot = match &cfg.kind {
             RobotKind::Mobile(m) => {
                 Robot::Mobile(MobileSim::new(m, &mut world, scene.start, &mut colors))
@@ -52,8 +60,18 @@ impl Simulation {
             RobotKind::Drone(d) => {
                 Robot::Drone(DroneSim::new(d, &mut world, scene.start, &mut colors))
             }
-            RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, &mut world, scene.start, &mut colors)?),
+            RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, &mut world, scene.start)?),
+            RobotKind::Legged(l) => {
+                Robot::Legged(LeggedSim::new(l, &mut world, scene.start, &mut colors))
+            }
         };
+        let radius = match &cfg.kind {
+            RobotKind::Mobile(m) => m.radius(),
+            RobotKind::Drone(d) => d.radius(),
+            RobotKind::Legged(l) => l.radius(),
+            RobotKind::Arm(_) => 0.5,
+        };
+        let skin = Skin::of(cfg)?;
         world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut world.colliders);
@@ -61,7 +79,10 @@ impl Simulation {
             world,
             robot,
             walkers,
+            radius: radius as f32,
             colors,
+            skin,
+            scenery,
             steps: 0,
             noise: Noise(1),
         })
@@ -81,11 +102,14 @@ impl Simulation {
     pub fn step(&mut self) -> Option<Sensors> {
         let now = self.time();
         self.robot.actuate(&mut self.world, now);
-        for w in &self.walkers {
-            w.step(&mut self.world.bodies, now as f32);
+        let robot = self.world.bodies[self.robot.base().0].translation();
+        let dt = 1.0 / STEPS_PER_SECOND as f32;
+        for w in &mut self.walkers {
+            w.step(&mut self.world.bodies, dt, (robot, self.radius));
         }
         self.world.step();
         self.steps += 1;
+        self.animate(1.0 / STEPS_PER_SECOND as f32);
         if !self.steps.is_multiple_of(STATE_EVERY) {
             return None;
         }
@@ -203,31 +227,65 @@ impl Simulation {
         })
     }
 
-    /// The shapes of everything in the world. They never change; see `pose`.
+    /// Moves the legs. `step` does this by itself; call it after `mirror`.
+    pub fn animate(&mut self, dt: f32) {
+        let (body, _) = self.robot.base();
+        if let Some(skin) = &mut self.skin {
+            skin.animate(self.world.bodies[body].position(), dt);
+        }
+    }
+
+    /// The physical shapes that are drawn as they are.
+    fn plain(&self) -> &[(ColliderHandle, [f32; 3])] {
+        let shown = if self.skin.is_some() {
+            self.scenery
+        } else {
+            self.colors.len()
+        };
+        &self.colors[..shown]
+    }
+
+    /// The shapes of everything in the world. They never change; see `poses`.
     pub fn visuals(&self) -> Vec<Visual> {
         let mut out = Vec::new();
-        for &(id, color) in &self.colors {
-            let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
-            triangulate(
-                self.world.colliders[id].shape(),
-                Pose::IDENTITY,
-                &mut vertices,
-                &mut triangles,
-            );
-            out.push(Visual {
-                id,
-                vertices,
-                triangles,
+        for &(id, color) in self.plain() {
+            let mut v = Visual {
+                vertices: Vec::new(),
+                triangles: Vec::new(),
                 color,
-            });
+            };
+            let shape = self.world.colliders[id].shape();
+            triangulate(shape, Pose::IDENTITY, &mut v.vertices, &mut v.triangles);
+            out.push(v);
         }
+        out.extend(self.skin.iter().flat_map(Skin::visuals));
         out
     }
 
-    /// Position and rotation (x, y, z, w) of a visual. z is up.
-    pub fn pose(&self, id: ColliderHandle) -> ([f32; 3], [f32; 4]) {
-        let p = self.world.colliders[id].position();
-        (p.translation.to_array(), p.rotation.to_array())
+    /// Position and rotation (x, y, z, w) of every visual, in the same order.
+    /// z is up.
+    pub fn poses(&self) -> Vec<([f32; 3], [f32; 4])> {
+        let plain = self
+            .plain()
+            .iter()
+            .map(|(id, _)| *self.world.colliders[*id].position());
+        let skin = self.skin.as_ref().map_or(Vec::new(), |skin| {
+            let bodies = &self.world.bodies;
+            if let Robot::Arm(arm) = &self.robot {
+                // Links without a body have nothing to show.
+                let links: Vec<Pose> = (arm.links.iter())
+                    .map(|b| b.map_or(Pose::IDENTITY, |b| *bodies[b].position()))
+                    .collect();
+                skin.place(&links)
+            } else {
+                let (body, height) = self.robot.base();
+                skin.pose(bodies[body].position(), height)
+            }
+        });
+        plain
+            .chain(skin)
+            .map(|p| (p.translation.to_array(), p.rotation.to_array()))
+            .collect()
     }
 }
 
@@ -286,9 +344,11 @@ const THINK_EVERY: u64 = 12;
 
 impl Runner {
     pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
+        let mut brain = make_brain(cfg)?;
+        brain.set_obstacles(&scene.obstacles(cfg)?);
         Ok(Self {
             sim: Simulation::new(cfg, scene)?,
-            brain: make_brain(cfg)?,
+            brain,
         })
     }
 

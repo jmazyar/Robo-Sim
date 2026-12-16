@@ -1,0 +1,11 @@
+name = "Robot behind an adapter"
+connection = "json"
+[type.mobile]
+drive = "omni"
+size = [0.5, 0.4, 0.3]
+mass = 20.0
+wheel_radius = 0.08
+track = 0.35
+max_speed = 1.0
+max_accel = 1.0
+max_turn = 1.5

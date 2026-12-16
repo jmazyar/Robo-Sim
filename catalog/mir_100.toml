@@ -1,0 +1,50 @@
+name = "MiR100"
+maker = "Mobile Industrial Robots"
+notes = "For the real robot, the community driver mir_robot offers the same topics."
+
+[source]
+files = [
+  "LICENSE",
+  "mir_description/config/diffdrive_controller.yaml",
+  "mir_description/config/joint_state_controller.yaml",
+  "mir_description/meshes/collision/caster_wheel_base.stl",
+  "mir_description/meshes/collision/mir_100_base.stl",
+  "mir_description/meshes/visual/caster_wheel_base.stl",
+  "mir_description/meshes/visual/mir_100_base.stl",
+  "mir_description/meshes/visual/sick_lms-100.stl",
+  "mir_description/package.xml",
+  "mir_description/urdf/include/common.gazebo.xacro",
+  "mir_description/urdf/include/common_properties.urdf.xacro",
+  "mir_description/urdf/include/imu.gazebo.urdf.xacro",
+  "mir_description/urdf/include/mir.gazebo.xacro",
+  "mir_description/urdf/include/mir.transmission.xacro",
+  "mir_description/urdf/include/mir_100_v1.urdf.xacro",
+  "mir_description/urdf/include/mir_v1.urdf.xacro",
+  "mir_description/urdf/include/sick_s300.urdf.xacro",
+  "mir_description/urdf/mir.urdf.xacro",
+]
+repository = "DFKI-NI/mir_robot"
+commit = "0f32785392019e19dc8919e573f63ab3c85b5c0c"
+file = "mir_description/urdf/mir.urdf.xacro"
+license = "BSD-3-Clause"
+
+[type.mobile]
+drive = "differential"
+size = [0.89, 0.58, 0.33]   # length, width, height
+mass = 77.0
+wheel_radius = 0.0625
+track = 0.445
+max_speed = 1.2
+max_accel = 1.0
+max_turn = 1.2
+
+[type.mobile.lidar]
+position = [0.0, 0.0, 0.2]
+rays = 360
+min_range = 0.1
+range = 20.0
+noise = 0.01
+
+[type.mobile.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.0]

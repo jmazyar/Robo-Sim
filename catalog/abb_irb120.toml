@@ -1,0 +1,45 @@
+name = "IRB 120"
+maker = "ABB"
+notes = "For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb120_support/LICENSE",
+  "abb_irb120_support/config/joint_names_irb120_3_58.yaml",
+  "abb_irb120_support/config/joint_names_irb120t_3_58.yaml",
+  "abb_irb120_support/meshes/irb120_3_58/collision/base_link.stl",
+  "abb_irb120_support/meshes/irb120_3_58/collision/link_1.stl",
+  "abb_irb120_support/meshes/irb120_3_58/collision/link_2.stl",
+  "abb_irb120_support/meshes/irb120_3_58/collision/link_3.stl",
+  "abb_irb120_support/meshes/irb120_3_58/collision/link_4.stl",
+  "abb_irb120_support/meshes/irb120_3_58/collision/link_5.stl",
+  "abb_irb120_support/meshes/irb120_3_58/collision/link_6.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/base_link.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/link_1.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/link_2.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/link_3.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/link_4.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/link_5.stl",
+  "abb_irb120_support/meshes/irb120_3_58/visual/link_6.stl",
+  "abb_irb120_support/package.xml",
+  "abb_irb120_support/tests/roslaunch_test_irb120_3_58.xml",
+  "abb_irb120_support/tests/roslaunch_test_irb120t_3_58.xml",
+  "abb_irb120_support/urdf/irb120_3_58.xacro",
+  "abb_irb120_support/urdf/irb120_3_58_macro.xacro",
+  "abb_irb120_support/urdf/irb120t_3_58.xacro",
+  "abb_irb120_support/urdf/irb120t_3_58_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb120_support/urdf/irb120_3_58.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

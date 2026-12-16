@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Renders the README pictures on a virtual screen, without a graphics card.
 set -euo pipefail
-cargo build --release --locked -p robo-app
+cargo build --release --locked -p robo-app -p robo-models
+target/release/robo-check install --to /tmp/data/robots unitree_go2 abb_irb120
 mkdir -p docs/screenshots
 shot() {
   local file=$1
@@ -15,3 +16,6 @@ shot() {
 shot amr --robot amr --scene warehouse --goal 10,6,0 --skip 14
 shot drone --robot quadcopter --scene warehouse --goal 10,6,1.5 --skip 12
 shot arm --robot arm6 --scene workcell --goal 0.5,-0.3,0.25 --skip 1.1
+shot walking --robot unitree_go2 --scene warehouse --goal 10,6,0 --skip 4.2 --close-up
+shot market-arm --robot abb_irb120 --scene empty --goal 0.35,-0.25,0.35 --skip 1.1
+shot library --library

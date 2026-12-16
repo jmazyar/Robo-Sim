@@ -1,0 +1,45 @@
+name = "UR10e"
+maker = "Universal Robots"
+support = "protocol"
+connection = "ur"
+
+[source]
+files = [
+  "LICENSE",
+  "universal_robots_ur10e/LICENSE",
+  "universal_robots_ur10e/assets/base_0.obj",
+  "universal_robots_ur10e/assets/base_1.obj",
+  "universal_robots_ur10e/assets/forearm_0.obj",
+  "universal_robots_ur10e/assets/forearm_1.obj",
+  "universal_robots_ur10e/assets/forearm_2.obj",
+  "universal_robots_ur10e/assets/forearm_3.obj",
+  "universal_robots_ur10e/assets/shoulder_0.obj",
+  "universal_robots_ur10e/assets/shoulder_1.obj",
+  "universal_robots_ur10e/assets/shoulder_2.obj",
+  "universal_robots_ur10e/assets/upperarm_0.obj",
+  "universal_robots_ur10e/assets/upperarm_1.obj",
+  "universal_robots_ur10e/assets/upperarm_2.obj",
+  "universal_robots_ur10e/assets/upperarm_3.obj",
+  "universal_robots_ur10e/assets/wrist1_0.obj",
+  "universal_robots_ur10e/assets/wrist1_1.obj",
+  "universal_robots_ur10e/assets/wrist1_2.obj",
+  "universal_robots_ur10e/assets/wrist2_0.obj",
+  "universal_robots_ur10e/assets/wrist2_1.obj",
+  "universal_robots_ur10e/assets/wrist2_2.obj",
+  "universal_robots_ur10e/assets/wrist3.obj",
+  "universal_robots_ur10e/scene.xml",
+  "universal_robots_ur10e/ur10e.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "universal_robots_ur10e/ur10e.xml"
+license = "BSD-3-Clause"
+# The model file gives no joint speeds. This is the slowest joint's, in rad/s.
+joint_speed = 2.09
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "attachment_site"
+tool_offset = [0.0, 0.0, 0.01655]   # the model's flange is too short
+home = [0.0, -1.571, 1.571, -1.571, -1.571, 0.0]
+speed = 0.5

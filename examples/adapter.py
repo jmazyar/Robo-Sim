@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Connects any robot to Robo-Sim. Start here when nothing else fits.
+
+Robo-Sim connects to this program over TCP. Both sides send JSON, one message
+per line. In the robot's file, write: connection = "json"
+
+To Robo-Sim, about 20 times per second or more:
+  {"odom": {"position": [x, y, z], "yaw": a, "velocity": [vx, vy, vz]}}
+      Metres and radians. x and y on the floor, z up. Instead of "yaw" you can
+      send "orientation": [x, y, z, w].
+  {"scan": {"angle_min": a, "angle_increment": b, "range_min": c,
+            "range_max": d, "ranges": [1.2, null, ...]}}
+      One turn of a laser scanner. null: nothing was hit.
+  {"joints": {"names": ["joint1", ...], "positions": [0.1, ...]}}
+      For arms, with the names from the URDF file.
+  {"status": "Battery low"}
+      Shown to the user. "" clears it.
+
+From Robo-Sim:
+  {"velocity": {"x": 0.5, "y": 0.0, "z": 0.0, "turn": 0.1}}
+      20 times per second, in the robot's own frame: x forward, y left, z up.
+  {"trajectory": {"joints": [...], "points": [{"time": 0.05, "positions": [...]}]}}
+      Replaces the one that is running. A single point means: stop.
+  {"land": true}
+
+IMPORTANT: the robot must stop by itself when no velocity came for half a
+second, or when the connection is lost. This example shows how.
+
+This example moves an imaginary robot. Replace the class `Robot`.
+"""
+import json
+import math
+import select
+import socket
+import sys
+import time
+
+
+class Robot:
+    """Replace these methods with calls to your robot."""
+
+    def __init__(self):
+        self.x = self.y = self.yaw = 0.0
+        self.v = (0.0, 0.0, 0.0)
+
+    def drive(self, x, y, turn):
+        self.v = (x, y, turn)
+
+    def update(self, dt):
+        x, y, turn = self.v
+        self.yaw += turn * dt
+        self.x += (x * math.cos(self.yaw) - y * math.sin(self.yaw)) * dt
+        self.y += (x * math.sin(self.yaw) + y * math.cos(self.yaw)) * dt
+
+    def position(self):
+        return {"position": [self.x, self.y, 0.0], "yaw": self.yaw, "velocity": [*self.v[:2], 0.0]}
+
+
+def serve(connection, robot):
+    connection.setblocking(False)
+    received = b""
+    last_command = last_time = time.monotonic()
+    while True:
+        select.select([connection], [], [], 0.02)
+        try:
+            data = connection.recv(65536)
+            if not data:
+                return
+            received += data
+        except BlockingIOError:
+            pass
+        *lines, received = received.split(b"\n")
+        for line in lines:
+            message = json.loads(line)
+            if "velocity" in message:
+                v = message["velocity"]
+                robot.drive(v["x"], v["y"], v["turn"])
+                last_command = time.monotonic()
+        now = time.monotonic()
+        if now - last_command > 0.5:
+            robot.drive(0.0, 0.0, 0.0)
+        robot.update(now - last_time)
+        last_time = now
+        connection.sendall(json.dumps({"odom": robot.position()}).encode() + b"\n")
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 9000
+    robot = Robot()
+    server = socket.create_server(("0.0.0.0", port))
+    print(f"Waiting for Robo-Sim on port {port}", flush=True)
+    while True:
+        connection, address = server.accept()
+        print(f"Connected to {address[0]}", flush=True)
+        try:
+            serve(connection, robot)
+        except OSError as error:
+            print(error, flush=True)
+        finally:
+            robot.drive(0.0, 0.0, 0.0)
+            connection.close()
+
+
+if __name__ == "__main__":
+    main()

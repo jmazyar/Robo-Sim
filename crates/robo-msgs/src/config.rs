@@ -3,6 +3,7 @@
 
 use anyhow::Context;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize)]
@@ -10,9 +11,90 @@ use std::path::{Path, PathBuf};
 pub struct RobotConfig {
     pub name: String,
     #[serde(default)]
+    pub maker: String,
+    /// What a user should know before choosing this robot.
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub support: Support,
+    /// Where the 3D model comes from, for robots of the library.
+    pub source: Option<Source>,
+    #[serde(default)]
+    pub connection: Connection,
+    #[serde(default)]
     pub topics: Topics,
     #[serde(rename = "type")]
     pub kind: RobotKind,
+}
+
+/// How far a robot has been tested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Support {
+    /// Only in this simulator.
+    #[default]
+    Simulated,
+    /// The connection works with the maker's own simulator.
+    Protocol,
+    /// Someone has run it on the real machine.
+    Hardware,
+}
+
+/// A file in a public GitHub repository, pinned to one commit.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    /// Such as `unitreerobotics/unitree_ros`
+    pub repository: String,
+    pub commit: String,
+    /// The URDF, xacro or MJCF file.
+    pub file: String,
+    /// Everything that `file` needs, and the license. `robo-check pin` writes
+    /// this list.
+    #[serde(default)]
+    pub files: Vec<String>,
+    pub license: String,
+    /// For models that do not give joint speeds, in rad/s or m/s.
+    #[serde(default)]
+    pub joint_speed: Option<f64>,
+}
+
+/// How the app talks to the real robot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Connection {
+    /// ROS 2 messages through the Zenoh bridge.
+    #[default]
+    Ros2,
+    /// MAVLink, for drones with PX4.
+    Mavlink,
+    /// Universal Robots controllers.
+    Ur,
+    /// Unitree's walking commands, for Go2 and B2.
+    Unitree,
+    /// The same for the humanoid G1, which numbers them differently.
+    #[serde(rename = "unitree_g1")]
+    UnitreeG1,
+    /// The same for the humanoid H1.
+    #[serde(rename = "unitree_h1")]
+    UnitreeH1,
+    /// JSON lines over TCP, for a small adapter program in any language.
+    Json,
+}
+
+impl Connection {
+    /// An example address for this kind of connection.
+    pub fn example(self) -> &'static str {
+        match self {
+            Connection::Ros2
+            | Connection::Unitree
+            | Connection::UnitreeG1
+            | Connection::UnitreeH1 => "tcp/192.168.1.20:7447",
+            Connection::Mavlink => "udpin:0.0.0.0:14540",
+            Connection::Ur => "192.168.1.20",
+            Connection::Json => "192.168.1.20:9000",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -22,6 +104,9 @@ pub enum RobotKind {
     Mobile(Mobile),
     Drone(Drone),
     Arm(Arm),
+    /// Robot dogs and humanoids, steered like a wheeled robot. Their own
+    /// controller does the walking.
+    Legged(Legged),
 }
 
 /// Topic names. Change them to match the real robot's.
@@ -76,7 +161,10 @@ pub struct Mobile {
     pub max_accel: f64,
     /// rad/s
     pub max_turn: f64,
-    pub lidar: Lidar,
+    /// Without one, only obstacles from the scene file are avoided.
+    pub lidar: Option<Lidar>,
+    #[serde(default)]
+    pub skin: Skin,
 }
 
 impl Mobile {
@@ -102,7 +190,10 @@ pub struct Drone {
     pub max_accel: f64,
     /// Flight height for goals that do not give one.
     pub cruise_height: f64,
-    pub lidar: Lidar,
+    /// Without one, only obstacles from the scene file are avoided.
+    pub lidar: Option<Lidar>,
+    #[serde(default)]
+    pub skin: Skin,
 }
 
 impl Drone {
@@ -113,11 +204,74 @@ impl Drone {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Legged {
+    /// Length, width and height of the space it takes up when standing.
+    pub size: [f64; 3],
+    pub mass: f64,
+    pub max_speed: f64,
+    pub max_accel: f64,
+    pub max_turn: f64,
+    pub lidar: Option<Lidar>,
+    #[serde(default)]
+    pub skin: Skin,
+    #[serde(default)]
+    pub gait: Gait,
+}
+
+impl Legged {
+    pub fn radius(&self) -> f64 {
+        self.size[0].hypot(self.size[1]) / 2.0
+    }
+}
+
+/// The 3D model of a robot whose physics is a simple shape.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Skin {
+    /// A URDF file, relative to the robot file.
+    pub model: Option<PathBuf>,
+    /// Where the model's origin is: above the floor for robots on the ground,
+    /// from the centre for drones.
+    pub origin: [f64; 3],
+    /// Joint angles, by name. All others are 0.
+    pub pose: BTreeMap<String, f64>,
+}
+
+/// How the legs swing in the 3D view. It has no effect on the motion.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Gait {
+    /// Seconds per step cycle.
+    pub period: f64,
+    pub joints: Vec<GaitJoint>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GaitJoint {
+    pub name: String,
+    /// Back and forth, in rad at full speed.
+    #[serde(default)]
+    pub swing: f64,
+    /// Bend while the leg moves forward, in rad at full speed.
+    #[serde(default)]
+    pub lift: f64,
+    /// 0 to 1: when in the cycle this leg moves.
+    #[serde(default)]
+    pub phase: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Arm {
     /// Relative to the robot file.
     pub urdf: PathBuf,
     /// The URDF link that goals are for.
     pub tool_link: String,
+    /// From that link to the point that goals are for, such as the tip of a
+    /// gripper: x, y, z in metres in the link's frame.
+    #[serde(default)]
+    pub tool_offset: [f64; 3],
     /// Joint angles at start-up, in the order of the URDF.
     pub home: Vec<f64>,
     /// Fraction of the URDF's joint speed limits to use.
@@ -140,17 +294,44 @@ pub struct Lidar {
 }
 
 impl RobotConfig {
+    pub fn skin_mut(&mut self) -> Option<&mut Skin> {
+        match &mut self.kind {
+            RobotKind::Mobile(m) => Some(&mut m.skin),
+            RobotKind::Drone(d) => Some(&mut d.skin),
+            RobotKind::Legged(l) => Some(&mut l.skin),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    pub fn lidar(&self) -> Option<&Lidar> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.lidar.as_ref(),
+            RobotKind::Drone(d) => d.lidar.as_ref(),
+            RobotKind::Legged(l) => l.lidar.as_ref(),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read robot file {}", path.display()))?;
-        let mut cfg: Self =
-            toml::from_str(&text).with_context(|| format!("in robot file {}", path.display()))?;
+        let mut cfg =
+            Self::parse(&text).with_context(|| format!("in robot file {}", path.display()))?;
+        let folder = path.parent().unwrap_or(Path::new("."));
         if let RobotKind::Arm(arm) = &mut cfg.kind {
-            arm.urdf = path.parent().unwrap_or(Path::new(".")).join(&arm.urdf);
+            arm.urdf = folder.join(&arm.urdf);
         }
-        cfg.validate()
-            .with_context(|| format!("in robot file {}", path.display()))?;
+        if let Some(model) = cfg.skin_mut().and_then(|s| s.model.as_mut()) {
+            *model = folder.join(&*model);
+        }
+        Ok(cfg)
+    }
+
+    /// Reads a robot file's text. Paths in it stay as they are.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let cfg: Self = toml::from_str(text)?;
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -159,7 +340,8 @@ impl RobotConfig {
             anyhow::ensure!(v.is_finite() && v > 0.0, "{what} must be greater than 0");
             Ok(())
         };
-        let lidar = |l: &Lidar| {
+        let lidar = |l: &Option<Lidar>| {
+            let Some(l) = l else { return Ok(()) };
             anyhow::ensure!(l.rays >= 8, "lidar.rays must be at least 8");
             anyhow::ensure!(l.noise >= 0.0, "lidar.noise must not be negative");
             positive("lidar.range", l.range - l.min_range.max(0.0))
@@ -191,6 +373,16 @@ impl RobotConfig {
                 );
                 lidar(&d.lidar)
             }
+            RobotKind::Legged(l) => {
+                for s in l.size {
+                    positive("size", s)?;
+                }
+                positive("mass", l.mass)?;
+                positive("max_speed", l.max_speed)?;
+                positive("max_accel", l.max_accel)?;
+                positive("max_turn", l.max_turn)?;
+                lidar(&l.lidar)
+            }
             RobotKind::Arm(a) => {
                 anyhow::ensure!(a.speed > 0.0 && a.speed <= 1.0, "speed must be in (0, 1]");
                 Ok(())
@@ -206,6 +398,10 @@ impl RobotConfig {
                 m.max_speed *= f;
                 m.max_turn *= f;
             }
+            RobotKind::Legged(l) => {
+                l.max_speed *= f;
+                l.max_turn *= f;
+            }
             RobotKind::Drone(d) => {
                 d.max_speed *= f;
                 d.max_climb *= f;
@@ -213,4 +409,28 @@ impl RobotConfig {
             RobotKind::Arm(a) => a.speed *= f,
         }
     }
+}
+
+/// Something solid that the brain should know about before it sees it.
+#[derive(Clone, Debug)]
+pub struct Obstacle {
+    /// The centre.
+    pub position: [f64; 3],
+    pub yaw: f64,
+    pub shape: ObstacleShape,
+}
+
+#[derive(Clone, Debug)]
+pub enum ObstacleShape {
+    /// Length, width and height.
+    Box([f64; 3]),
+    Cylinder {
+        radius: f64,
+        height: f64,
+    },
+    /// Points relative to `position`, already turned.
+    Mesh {
+        vertices: Vec<[f32; 3]>,
+        triangles: Vec<[u32; 3]>,
+    },
 }

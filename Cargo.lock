@@ -307,6 +307,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2093,6 +2099,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc-any"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46db9f663dfb869b80fcf59e32d7a80fc6c464a4f6328f3f06a00f5e36d05f8c"
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2979,6 +2991,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "granit-parser"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
+dependencies = [
+ "arraydeque",
+ "smallvec",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3746,6 +3768,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "mavlink"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc217df9ea6cf11b5b6a6e8bef71d367b44d3dae5cd464d0eb7947a48849977b"
+dependencies = [
+ "bitflags 2.13.2",
+ "mavlink-bindgen",
+ "mavlink-core",
+ "num-derive",
+ "num-traits",
+]
+
+[[package]]
+name = "mavlink-bindgen"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "695fe1dff0efebde67fde50fb800f4703e8188e0447ab6332f48cb3066bcf982"
+dependencies = [
+ "crc-any",
+ "proc-macro2",
+ "quick-xml 0.41.0",
+ "quote",
+ "regex",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mavlink-core"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff9827ded6087bf5adbb2f4d4450c167096888c1a1619b16834fe9bfb9759d0b"
+dependencies = [
+ "crc-any",
+ "memchr",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3804,6 +3863,18 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mjcf-rs"
+version = "0.36.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "191eaada834e27f8866efdbcdb441d65a91017e51714498080c6bb3edbe26082"
+dependencies = [
+ "glamx",
+ "log",
+ "roxmltree",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5349,6 +5420,7 @@ dependencies = [
  "clap",
  "robo-brain",
  "robo-link",
+ "robo-models",
  "robo-msgs",
  "robo-sim",
  "serde",
@@ -5363,7 +5435,9 @@ name = "robo-brain"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "mesh-loader",
  "nalgebra",
+ "parry3d",
  "robo-msgs",
  "urdf-rs",
 ]
@@ -5374,11 +5448,31 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "mavlink",
+ "nalgebra",
  "robo-brain",
  "robo-msgs",
  "robo-sim",
  "serde",
+ "serde_json",
  "zenoh",
+]
+
+[[package]]
+name = "robo-models"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "mesh-loader",
+ "mjcf-rs",
+ "nalgebra",
+ "robo-brain",
+ "robo-msgs",
+ "robo-sim",
+ "toml",
+ "urdf-rs",
+ "xacro",
 ]
 
 [[package]]
@@ -5398,6 +5492,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "mesh-loader",
  "nalgebra",
  "rapier3d",
  "rapier3d-meshloader",
@@ -5406,6 +5501,7 @@ dependencies = [
  "robo-msgs",
  "serde",
  "toml",
+ "urdf-rs",
 ]
 
 [[package]]
@@ -7715,6 +7811,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "xacro"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3abee4e47822abf5ae1ee3d6135aedfa4bd46dd0756313e5ff5c195c6dc94be0"
+dependencies = [
+ "granit-parser",
+ "libm",
+ "thiserror 2.0.21",
+ "xml",
+]
+
+[[package]]
 name = "xcursor"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7738,6 +7846,12 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+
+[[package]]
+name = "xml"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
 
 [[package]]
 name = "xml-rs"

@@ -1,0 +1,80 @@
+name = "Spot"
+maker = "Boston Dynamics"
+notes = "For the real robot, the community ROS 2 driver spot_ros2 takes the same commands."
+
+[source]
+files = [
+  "LICENSE",
+  "boston_dynamics_spot/LICENSE",
+  "boston_dynamics_spot/assets/body_0.obj",
+  "boston_dynamics_spot/assets/body_1.obj",
+  "boston_dynamics_spot/assets/body_collision.obj",
+  "boston_dynamics_spot/assets/front_left_hip.obj",
+  "boston_dynamics_spot/assets/front_left_lower_leg.obj",
+  "boston_dynamics_spot/assets/front_left_upper_leg_0.obj",
+  "boston_dynamics_spot/assets/front_left_upper_leg_1.obj",
+  "boston_dynamics_spot/assets/front_right_hip.obj",
+  "boston_dynamics_spot/assets/front_right_lower_leg.obj",
+  "boston_dynamics_spot/assets/front_right_upper_leg_0.obj",
+  "boston_dynamics_spot/assets/front_right_upper_leg_1.obj",
+  "boston_dynamics_spot/assets/left_lower_leg_collision.obj",
+  "boston_dynamics_spot/assets/left_upper_leg_collision.obj",
+  "boston_dynamics_spot/assets/rear_left_hip.obj",
+  "boston_dynamics_spot/assets/rear_left_lower_leg.obj",
+  "boston_dynamics_spot/assets/rear_left_upper_leg_0.obj",
+  "boston_dynamics_spot/assets/rear_left_upper_leg_1.obj",
+  "boston_dynamics_spot/assets/rear_right_hip.obj",
+  "boston_dynamics_spot/assets/rear_right_upper_leg_0.obj",
+  "boston_dynamics_spot/assets/rear_right_upper_leg_1.obj",
+  "boston_dynamics_spot/assets/right_lower_leg_collision.obj",
+  "boston_dynamics_spot/assets/right_upper_leg_collision.obj",
+  "boston_dynamics_spot/scene.xml",
+  "boston_dynamics_spot/scene_arm.xml",
+  "boston_dynamics_spot/spot.xml",
+  "boston_dynamics_spot/spot_arm.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "boston_dynamics_spot/spot.xml"
+license = "BSD-3-Clause"
+
+[type.legged]
+size = [1.1, 0.5, 0.61]   # length, width, height when standing
+mass = 32.7
+max_speed = 1.5
+max_accel = 1.0
+max_turn = 1.5
+
+[type.legged.lidar]
+position = [0.0, 0.0, 0.4]
+rays = 360
+min_range = 0.1
+range = 12.0
+noise = 0.01
+
+[type.legged.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.46]
+
+[type.legged.skin.pose]
+fl_hy = 1.04
+fl_kn = -1.8
+fr_hy = 1.04
+fr_kn = -1.8
+hl_hy = 1.04
+hl_kn = -1.8
+hr_hy = 1.04
+hr_kn = -1.8
+
+[type.legged.gait]
+period = 0.6
+joints = [
+  { name = "fl_hy", swing = -0.22, lift = 0.25, phase = 0.0 },
+  { name = "fl_kn", swing = 0.0, lift = -0.5, phase = 0.0 },
+  { name = "fr_hy", swing = -0.22, lift = 0.25, phase = 0.5 },
+  { name = "fr_kn", swing = 0.0, lift = -0.5, phase = 0.5 },
+  { name = "hl_hy", swing = -0.22, lift = 0.25, phase = 0.5 },
+  { name = "hl_kn", swing = 0.0, lift = -0.5, phase = 0.5 },
+  { name = "hr_hy", swing = -0.22, lift = 0.25, phase = 0.0 },
+  { name = "hr_kn", swing = 0.0, lift = -0.5, phase = 0.0 },
+]

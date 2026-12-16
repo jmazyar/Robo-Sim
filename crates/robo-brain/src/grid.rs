@@ -13,6 +13,12 @@ const LIMIT: i8 = 100;
 const OCCUPIED: i8 = 25;
 /// Extra distance to walls that paths prefer, beyond the robot's radius.
 const COMFORT: f64 = 0.3;
+/// The same for things that move, such as people.
+const MOVING_COMFORT: f64 = 1.2;
+/// For how many scans something that moved is kept at that distance.
+const MOVING_SCANS: u32 = 10;
+/// Evidence of a cell that is certainly free.
+const FREE: i8 = -90;
 
 type Cell = (usize, usize);
 
@@ -20,6 +26,9 @@ pub struct GridMap {
     origin: [f64; 2],
     /// Evidence per cell: above `OCCUPIED` is a wall, 0 is unknown.
     cells: Vec<i8>,
+    scans: u32,
+    /// Cells where something appeared in free space, and in which scan.
+    moving: Vec<(Cell, u32)>,
 }
 
 impl GridMap {
@@ -28,7 +37,16 @@ impl GridMap {
         Self {
             origin: [center[0] - half, center[1] - half],
             cells: vec![0; N * N],
+            scans: 0,
+            moving: Vec::new(),
         }
+    }
+
+    /// Call this before adding the rays of a scan.
+    pub fn begin_scan(&mut self) {
+        self.scans += 1;
+        let now = self.scans;
+        self.moving.retain(|(_, seen)| now - seen < MOVING_SCANS);
     }
 
     pub fn cell(&self, p: [f64; 2]) -> Option<Cell> {
@@ -68,7 +86,21 @@ impl GridMap {
             last = c;
         }
         if let (true, Some(c)) = (hit, end) {
+            let before = self.cells[c.1 * N + c.0];
+            if before <= FREE {
+                self.moving.push((c, self.scans));
+            }
             self.add(c, HIT);
+            // Whatever is there now counts at once.
+            let cell = &mut self.cells[c.1 * N + c.0];
+            *cell = (*cell).max(OCCUPIED);
+        }
+    }
+
+    /// Marks a place as occupied for good.
+    pub fn block(&mut self, p: [f64; 2]) {
+        if let Some((x, y)) = self.cell(p) {
+            self.cells[y * N + x] = LIMIT;
         }
     }
 
@@ -145,32 +177,40 @@ impl GridMap {
 
     /// 255 is forbidden; lower values make cells close to walls less attractive.
     fn cost_map(&self, radius: f64, start: Cell) -> Vec<u8> {
-        let reach = ((radius + COMFORT) / CELL).ceil() as i32;
-        let mut stamp = Vec::new();
-        for dy in -reach..=reach {
-            for dx in -reach..=reach {
-                let d = (dx as f64).hypot(dy as f64) * CELL;
-                if d <= radius {
-                    stamp.push((dx, dy, u8::MAX));
-                } else if d < radius + COMFORT {
-                    stamp.push((dx, dy, (30.0 * (1.0 - (d - radius) / COMFORT)) as u8));
+        let stamp = |comfort: f64, top: f64| {
+            let reach = ((radius + comfort) / CELL).ceil() as i32;
+            let mut stamp = Vec::new();
+            for dy in -reach..=reach {
+                for dx in -reach..=reach {
+                    let d = (dx as f64).hypot(dy as f64) * CELL;
+                    if d <= radius {
+                        stamp.push((dx, dy, u8::MAX));
+                    } else if d < radius + comfort {
+                        let v = top * (1.0 - (d - radius) / comfort);
+                        stamp.push((dx, dy, v as u8));
+                    }
                 }
             }
-        }
+            stamp
+        };
         let mut cost = vec![0u8; N * N];
-        for (i, _) in self
-            .cells
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c >= OCCUPIED)
-        {
-            let (cx, cy) = ((i % N) as i32, (i / N) as i32);
-            for &(dx, dy, v) in &stamp {
-                let (x, y) = (cx + dx, cy + dy);
+        let mut apply = |(cx, cy): Cell, stamp: &[(i32, i32, u8)]| {
+            for &(dx, dy, v) in stamp {
+                let (x, y) = (cx as i32 + dx, cy as i32 + dy);
                 if x >= 0 && y >= 0 && x < N as i32 && y < N as i32 {
                     let c = &mut cost[y as usize * N + x as usize];
                     *c = (*c).max(v);
                 }
+            }
+        };
+        let walls = stamp(COMFORT, 30.0);
+        for (i, _) in (self.cells.iter().enumerate()).filter(|(_, c)| **c >= OCCUPIED) {
+            apply((i % N, i / N), &walls);
+        }
+        let people = stamp(MOVING_COMFORT, 60.0);
+        for (c, _) in &self.moving {
+            if self.cells[c.1 * N + c.0] >= OCCUPIED {
+                apply(*c, &people);
             }
         }
         // A robot that is already too close to a wall must be able to leave.

@@ -1,0 +1,190 @@
+//! Unitree's walking robots. They run ROS 2 compatible messages of their own:
+//! commands are JSON inside `unitree_api/Request`, and the robot reports its
+//! position as `unitree_go/SportModeState`. Both pass through the Zenoh bridge.
+
+use crate::ros::{Latest, Link};
+use crate::{Address, RobotLink};
+use robo_msgs::{
+    Command, Header, LaserScan, Odometry, Pose, PoseStamped, RobotConfig, Sensors, Time, Twist,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Model {
+    /// And B2.
+    Go2,
+    G1,
+    H1,
+}
+
+impl Model {
+    fn requests(self) -> &'static str {
+        match self {
+            Model::Go2 | Model::G1 => "api/sport/request",
+            Model::H1 => "api/loco/request",
+        }
+    }
+
+    fn state(self) -> &'static str {
+        match self {
+            Model::Go2 => "sportmodestate",
+            Model::G1 | Model::H1 => "odommodestate",
+        }
+    }
+}
+
+/// `unitree_api/Request`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Request {
+    id: i64,
+    api_id: i64,
+    lease_id: i64,
+    priority: i32,
+    noreply: bool,
+    parameter: String,
+    binary: Vec<u8>,
+}
+
+/// `unitree_go/SportModeState`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct SportModeState {
+    stamp: Time,
+    error_code: u32,
+    /// w, x, y, z
+    quaternion: [f32; 4],
+    gyroscope: [f32; 3],
+    accelerometer: [f32; 3],
+    rpy: [f32; 3],
+    temperature: i8,
+    mode: u8,
+    progress: f32,
+    gait_type: u8,
+    foot_raise_height: f32,
+    position: [f32; 3],
+    body_height: f32,
+    velocity: [f32; 3],
+    yaw_speed: f32,
+    range_obstacle: [f32; 4],
+    foot_force: [i16; 4],
+    foot_position_body: [f32; 12],
+    foot_speed_body: [f32; 12],
+}
+
+pub(crate) struct Unitree {
+    link: Link,
+    model: Model,
+    state: Latest<SportModeState>,
+    scan: Latest<LaserScan>,
+    goal: Latest<PoseStamped>,
+    sent: i64,
+}
+
+impl Unitree {
+    pub fn connect(cfg: &RobotConfig, address: &Address, model: Model) -> anyhow::Result<Self> {
+        let link = Link::open(address)?;
+        Ok(Self {
+            state: link.latest(model.state())?,
+            scan: link.latest(&cfg.topics.scan)?,
+            goal: link.latest(&cfg.topics.goal)?,
+            link,
+            model,
+            sent: 0,
+        })
+    }
+}
+
+fn odometry(s: &SportModeState) -> Odometry {
+    let [w, x, y, z] = s.quaternion.map(f64::from);
+    let [px, py, pz] = s.position.map(f64::from);
+    Odometry {
+        header: Header {
+            stamp: s.stamp,
+            frame_id: "odom".into(),
+        },
+        child_frame_id: "base_link".into(),
+        pose: Pose {
+            // It reports its body, and the brain wants the floor below.
+            position: [px, py, pz - f64::from(s.body_height)],
+            orientation: [x, y, z, w],
+        },
+        twist: Twist {
+            linear: s.velocity.map(f64::from),
+            angular: [0.0, 0.0, f64::from(s.yaw_speed)],
+        },
+        ..Default::default()
+    }
+}
+
+/// The robot's own names for a velocity.
+fn request(model: Model, id: i64, t: &Twist) -> Request {
+    let [x, y, _] = t.linear;
+    let turn = t.angular[2];
+    let still = x == 0.0 && y == 0.0 && turn == 0.0;
+    let (api_id, parameter) = match model {
+        // Standing still by a walking command would step on the spot.
+        Model::Go2 if still => (1003, String::new()),
+        Model::Go2 => (1008, json!({"x": x, "y": y, "z": turn}).to_string()),
+        // The robot stops by itself when the duration is over.
+        Model::G1 | Model::H1 => (
+            if model == Model::G1 { 7105 } else { 8105 },
+            json!({"velocity": [x, y, turn], "duration": 0.5}).to_string(),
+        ),
+    };
+    Request {
+        id,
+        api_id,
+        parameter,
+        ..Default::default()
+    }
+}
+
+impl RobotLink for Unitree {
+    fn sensors(&mut self) -> Sensors {
+        Sensors {
+            odom: self.state.take().map(|s| odometry(&s)),
+            scan: self.scan.take(),
+            joints: None,
+        }
+    }
+
+    fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {
+        let Command::Velocity(t) = cmd else {
+            anyhow::bail!("a walking robot only understands velocities");
+        };
+        self.sent += 1;
+        let msg = request(self.model, self.sent, t);
+        self.link.publish(self.model.requests(), &msg, false)
+    }
+
+    fn goal(&mut self) -> Option<PoseStamped> {
+        self.goal.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robo_msgs::{decode, encode};
+
+    #[test]
+    fn requests_have_unitrees_layout() {
+        let t = Twist {
+            linear: [0.5, 0.0, 0.0],
+            angular: [0.0, 0.0, -0.25],
+        };
+        let r = request(Model::Go2, 7, &t);
+        assert_eq!(r.api_id, 1008);
+        let bytes = encode(&r).unwrap();
+        // After the CDR header: three int64, one int32, one bool, padding, and
+        // the length of the string.
+        assert_eq!(bytes[4..12], 7i64.to_le_bytes());
+        assert_eq!(bytes[12..20], 1008i64.to_le_bytes());
+        let length = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+        let text = std::str::from_utf8(&bytes[40..40 + length - 1]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v, json!({"x": 0.5, "y": 0.0, "z": -0.25}));
+        assert_eq!(request(Model::Go2, 8, &Twist::default()).api_id, 1003);
+        assert_eq!(decode::<Request>(&bytes).unwrap(), r);
+    }
+}

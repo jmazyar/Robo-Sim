@@ -1,0 +1,39 @@
+name = "Lite 6"
+maker = "UFACTORY"
+notes = "For the real robot, use the ROS 2 driver xarm_ros2."
+
+[source]
+files = [
+  "LICENSE",
+  "ufactory_lite6/LICENSE",
+  "ufactory_lite6/assets/collision/link1.stl",
+  "ufactory_lite6/assets/collision/link2.stl",
+  "ufactory_lite6/assets/collision/link3.stl",
+  "ufactory_lite6/assets/collision/link4.stl",
+  "ufactory_lite6/assets/collision/link5.stl",
+  "ufactory_lite6/assets/collision/link6.stl",
+  "ufactory_lite6/assets/collision/link_base.stl",
+  "ufactory_lite6/assets/visual/link1.stl",
+  "ufactory_lite6/assets/visual/link2.stl",
+  "ufactory_lite6/assets/visual/link3.stl",
+  "ufactory_lite6/assets/visual/link4.stl",
+  "ufactory_lite6/assets/visual/link5.stl",
+  "ufactory_lite6/assets/visual/link6.stl",
+  "ufactory_lite6/assets/visual/link_base.stl",
+  "ufactory_lite6/lite6.xml",
+  "ufactory_lite6/lite6_gripper_narrow.xml",
+  "ufactory_lite6/lite6_gripper_wide.xml",
+  "ufactory_lite6/scene.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "ufactory_lite6/lite6.xml"
+license = "BSD-3-Clause"
+# The model file gives no joint speeds. This is the slowest joint's, in rad/s.
+joint_speed = 3.14
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "attachment_site"
+home = [0.0, 0.0, 1.571, 0.0, 1.571, 0.0]
+speed = 0.5

@@ -3,13 +3,15 @@
 //! the simulation and on the real robot.
 
 mod arm;
+mod collision;
 mod grid;
 pub mod kinematics;
 mod navigator;
+mod planner;
 
 pub use grid::GridMap;
 
-use robo_msgs::{Command, Pose, RobotConfig, RobotKind, Sensors};
+use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors};
 
 /// Without fresh sensor data for this long, the robot is told to stop.
 pub const SENSOR_TIMEOUT: f64 = 0.5;
@@ -30,10 +32,17 @@ pub trait Brain: Send + Sync {
     fn sense(&mut self, sensors: &Sensors, now: f64);
     /// For wheeled robots and drones a point on the map, for arms a tool pose.
     fn set_goal(&mut self, goal: Pose);
+    /// Fixed objects around the robot. Arms keep clear of them, and so do
+    /// robots without a laser scanner. For arms, relative to the arm's base.
+    fn set_obstacles(&mut self, obstacles: &[Obstacle]);
     fn cancel(&mut self);
     /// Call this about 20 times per second and send the result to the robot.
     fn think(&mut self, now: f64) -> Option<Command>;
     fn state(&self) -> State;
+    /// Why the state is `Blocked`, if more is known.
+    fn reason(&self) -> Option<&str> {
+        None
+    }
     /// The planned path, for display.
     fn path(&self) -> Vec<[f64; 3]>;
     fn map(&self) -> Option<&GridMap> {
@@ -45,6 +54,7 @@ pub fn make_brain(cfg: &RobotConfig) -> anyhow::Result<Box<dyn Brain>> {
     Ok(match &cfg.kind {
         RobotKind::Mobile(m) => Box::new(navigator::Navigator::for_mobile(m)),
         RobotKind::Drone(d) => Box::new(navigator::Navigator::for_drone(d)),
+        RobotKind::Legged(l) => Box::new(navigator::Navigator::for_legged(l)),
         RobotKind::Arm(a) => Box::new(arm::ArmBrain::new(a)?),
     })
 }

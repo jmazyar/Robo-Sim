@@ -1,0 +1,82 @@
+name = "T1"
+maker = "Booster Robotics"
+notes = "Humanoid."
+
+[source]
+files = [
+  "LICENSE",
+  "booster_t1/LICENSE",
+  "booster_t1/assets/AL1.stl",
+  "booster_t1/assets/AL2.stl",
+  "booster_t1/assets/AL3.stl",
+  "booster_t1/assets/AR1.stl",
+  "booster_t1/assets/AR2.stl",
+  "booster_t1/assets/AR3.stl",
+  "booster_t1/assets/Ankle_Cross_Left.stl",
+  "booster_t1/assets/Ankle_Cross_Right.stl",
+  "booster_t1/assets/H1.stl",
+  "booster_t1/assets/H2.stl",
+  "booster_t1/assets/Hip_Pitch_Left.stl",
+  "booster_t1/assets/Hip_Pitch_Right.stl",
+  "booster_t1/assets/Hip_Roll_Left.stl",
+  "booster_t1/assets/Hip_Roll_Right.stl",
+  "booster_t1/assets/Hip_Yaw_Left.stl",
+  "booster_t1/assets/Hip_Yaw_Right.stl",
+  "booster_t1/assets/Shank_Left.stl",
+  "booster_t1/assets/Shank_Right.stl",
+  "booster_t1/assets/Trunk.stl",
+  "booster_t1/assets/Waist.stl",
+  "booster_t1/assets/left_foot_link.stl",
+  "booster_t1/assets/left_hand_link.stl",
+  "booster_t1/assets/right_foot_link.stl",
+  "booster_t1/assets/right_hand_link.stl",
+  "booster_t1/scene.xml",
+  "booster_t1/t1.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "booster_t1/t1.xml"
+license = "Apache-2.0"
+
+[type.legged]
+size = [0.4, 0.5, 1.2]   # length, width, height when standing
+mass = 31.6
+max_speed = 0.8
+max_accel = 1.0
+max_turn = 1.0
+
+[type.legged.lidar]
+position = [0.05, 0.0, 0.4]
+rays = 360
+min_range = 0.1
+range = 12.0
+noise = 0.01
+
+[type.legged.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.665]
+
+[type.legged.skin.pose]
+Left_Shoulder_Roll = -1.4
+Left_Elbow_Yaw = -0.4
+Right_Shoulder_Roll = 1.4
+Right_Elbow_Yaw = 0.4
+Left_Hip_Pitch = -0.2
+Left_Knee_Pitch = 0.4
+Left_Ankle_Pitch = -0.2
+Right_Hip_Pitch = -0.2
+Right_Knee_Pitch = 0.4
+Right_Ankle_Pitch = -0.2
+
+[type.legged.gait]
+period = 0.8
+joints = [
+  { name = "Left_Hip_Pitch", swing = -0.35, lift = -0.25, phase = 0.0 },
+  { name = "Left_Knee_Pitch", swing = 0.0, lift = 0.7, phase = 0.0 },
+  { name = "Left_Ankle_Pitch", swing = 0.1, lift = -0.3, phase = 0.0 },
+  { name = "Left_Shoulder_Pitch", swing = 0.3, lift = 0.0, phase = 0.0 },
+  { name = "Right_Hip_Pitch", swing = -0.35, lift = -0.25, phase = 0.5 },
+  { name = "Right_Knee_Pitch", swing = 0.0, lift = 0.7, phase = 0.5 },
+  { name = "Right_Ankle_Pitch", swing = 0.1, lift = -0.3, phase = 0.5 },
+  { name = "Right_Shoulder_Pitch", swing = 0.3, lift = 0.0, phase = 0.5 },
+]

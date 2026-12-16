@@ -1,9 +1,10 @@
 //! The brain on its own, for a robot's onboard computer.
 
 use clap::Parser;
-use robo_brain::make_brain;
-use robo_link::{Address, ToRobot};
-use robo_msgs::{Pose, RobotConfig};
+use robo_brain::{State, make_brain};
+use robo_link::Address;
+use robo_msgs::{Pose, RobotConfig, RobotKind};
+use robo_sim::Scene;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,10 +24,18 @@ struct Args {
         num_args = 1
     )]
     goal: Vec<f64>,
+    /// A scene file with the fixed obstacles around the robot. Arms and robots
+    /// without a laser scanner need it to avoid them.
+    #[arg(long)]
+    scene: Option<PathBuf>,
+    /// Quit when the goal is reached. Drones land first.
+    #[arg(long)]
+    once: bool,
     /// Fraction of the robot's speed limits to use. Start low on real hardware.
     #[arg(long, default_value_t = 1.0)]
     speed: f64,
-    /// Address of the robot or its Zenoh bridge, such as tcp/192.168.1.20:7447
+    /// Address of the robot or its Zenoh bridge, such as tcp/192.168.1.20:7447.
+    /// Robots that do not use ROS 2 have other addresses; see the documentation.
     #[arg(long)]
     connect: Option<String>,
     /// Wait for the robot on this address instead, such as tcp/0.0.0.0:7447
@@ -46,7 +55,10 @@ fn main() -> anyhow::Result<()> {
     let mut cfg = RobotConfig::load(&args.robot)?;
     cfg.slow_down(args.speed);
     let mut brain = make_brain(&cfg)?;
-    let robot = ToRobot::connect(
+    if let Some(scene) = &args.scene {
+        brain.set_obstacles(&Scene::load(scene)?.obstacles(&cfg)?);
+    }
+    let mut robot = robo_link::connect(
         &cfg,
         &Address {
             connect: args.connect,
@@ -54,20 +66,41 @@ fn main() -> anyhow::Result<()> {
             namespace: args.namespace,
         },
     )?;
-    match args.goal[..] {
-        [] => {}
-        [x, y] => brain.set_goal(Pose::at([x, y, 0.0])),
-        [x, y, z] => brain.set_goal(Pose::at([x, y, z])),
+    let goal = match args.goal[..] {
+        [] => None,
+        [x, y] => Some([x, y, 0.0]),
+        [x, y, z] => Some([x, y, z]),
         _ => anyhow::bail!("--goal needs two or three numbers"),
+    };
+    if let Some(at) = goal {
+        let mut goal = Pose::at(at);
+        if matches!(cfg.kind, RobotKind::Arm(_)) {
+            // The tool points straight down.
+            goal.orientation = [0.0, 1.0, 0.0, 0.0];
+        }
+        brain.set_goal(goal);
     }
     println!("{}: waiting for sensor data", cfg.name);
 
     let start = Instant::now();
-    let mut state = None;
+    let (mut state, mut status) = (None, None);
+    let (mut landing, mut reported) = (false, 0.0);
     let mut next = start;
     for tick in 0u64.. {
         let now = start.elapsed().as_secs_f64();
-        brain.sense(&robot.sensors(), now);
+        let sensors = robot.sensors();
+        if let Some(odom) = &sensors.odom
+            && now - reported >= 1.0
+        {
+            reported = now;
+            let [x, y, z] = odom.pose.position;
+            println!("{now:8.1} s  x {x:6.2}  y {y:6.2}  z {z:5.2}");
+            if landing && z < 0.15 {
+                println!("{now:8.1} s  Landed");
+                return Ok(());
+            }
+        }
+        brain.sense(&sensors, now);
         if let Some(goal) = robot.goal() {
             println!("New goal: {:?}", goal.pose.position);
             brain.set_goal(goal.pose);
@@ -79,7 +112,20 @@ fn main() -> anyhow::Result<()> {
             }
             if state != Some(brain.state()) {
                 state = Some(brain.state());
-                println!("{now:8.1} s  {:?}", brain.state());
+                let why = brain.reason().unwrap_or_default();
+                println!("{now:8.1} s  {:?} {why}", brain.state());
+                if args.once && brain.state() == State::Reached && !landing {
+                    landing = matches!(cfg.kind, RobotKind::Drone(_)) && robot.can_land();
+                    if !landing {
+                        return Ok(());
+                    }
+                    robot.land()?;
+                    brain.cancel();
+                }
+            }
+            if status != robot.status() {
+                status = robot.status();
+                println!("{now:8.1} s  {}", status.as_deref().unwrap_or("All clear"));
             }
         }
         next += Duration::from_millis(10);

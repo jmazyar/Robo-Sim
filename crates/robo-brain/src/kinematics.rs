@@ -1,11 +1,11 @@
-//! Forward and inverse kinematics for any serial arm described by a URDF.
+//! Forward and inverse kinematics for robots described by a URDF.
 
 use anyhow::{Context, bail, ensure};
 use nalgebra::{
     DVector, Dyn, Isometry3, Matrix6, OMatrix, Translation3, U6, Unit, UnitQuaternion, Vector3,
     Vector6,
 };
-use robo_msgs::Pose;
+use robo_msgs::{Arm, Pose};
 use std::path::Path;
 use urdf_rs::JointType;
 
@@ -37,6 +37,15 @@ pub struct Chain {
 type Jacobian = OMatrix<f64, U6, Dyn>;
 
 impl Chain {
+    pub fn of(arm: &Arm) -> anyhow::Result<Self> {
+        let mut chain = Self::load(&arm.urdf, &arm.tool_link)?;
+        chain.joints.push(Joint {
+            origin: Translation3::from(Vector3::from(arm.tool_offset)).into(),
+            drive: None,
+        });
+        Ok(chain)
+    }
+
     pub fn load(urdf: &Path, tool_link: &str) -> anyhow::Result<Self> {
         let robot = urdf_rs::read_file(urdf)
             .with_context(|| format!("cannot read URDF file {}", urdf.display()))?;
@@ -130,6 +139,14 @@ impl Chain {
             frames.push(at);
         }
         frames
+    }
+
+    /// No goal farther away than this can be reached.
+    pub fn reach(&self) -> f64 {
+        self.joints
+            .iter()
+            .map(|j| j.origin.translation.vector.norm())
+            .sum()
     }
 
     pub fn tool(&self, q: &[f64]) -> Isometry3<f64> {
@@ -237,5 +254,95 @@ impl Chain {
             }
         }
         None
+    }
+}
+
+/// Every link of a robot, side branches such as gripper fingers included.
+pub struct Skeleton {
+    /// The URDF's links and where they are when all joints are at 0.
+    steps: Vec<Step>,
+    links: usize,
+}
+
+struct Step {
+    parent: usize,
+    child: usize,
+    origin: Isometry3<f64>,
+    drive: Option<Drive>,
+    name: String,
+}
+
+impl Skeleton {
+    pub fn new(robot: &urdf_rs::Robot) -> anyhow::Result<Self> {
+        let index = |name: &str| {
+            let i = robot.links.iter().position(|l| l.name == name);
+            i.with_context(|| format!("the URDF has no link '{name}'"))
+        };
+        let mut open: Vec<Step> = Vec::new();
+        for j in &robot.joints {
+            let [r, p, y] = j.origin.rpy.0;
+            let slides = match j.joint_type {
+                JointType::Revolute | JointType::Continuous => Some(false),
+                JointType::Prismatic => Some(true),
+                _ => None,
+            };
+            let axis = Unit::try_new(Vector3::from(j.axis.xyz.0), 1e-9);
+            open.push(Step {
+                parent: index(&j.parent.link)?,
+                child: index(&j.child.link)?,
+                origin: Isometry3::from_parts(
+                    Vector3::from(j.origin.xyz.0).into(),
+                    UnitQuaternion::from_euler_angles(r, p, y),
+                ),
+                drive: slides
+                    .zip(axis)
+                    .map(|(slides, axis)| Drive { axis, slides }),
+                name: j.name.clone(),
+            });
+        }
+        // Parents first.
+        let children: Vec<usize> = open.iter().map(|s| s.child).collect();
+        let mut known: Vec<bool> = (0..robot.links.len())
+            .map(|l| !children.contains(&l))
+            .collect();
+        let mut steps = Vec::new();
+        while !open.is_empty() {
+            let (ready, rest): (Vec<_>, Vec<_>) = open.into_iter().partition(|s| known[s.parent]);
+            ensure!(!ready.is_empty(), "the URDF's joints form a loop");
+            ready.iter().for_each(|s| known[s.child] = true);
+            steps.extend(ready);
+            open = rest;
+        }
+        Ok(Self {
+            steps,
+            links: robot.links.len(),
+        })
+    }
+
+    /// The pose of every link, in the order of the URDF.
+    pub fn poses(&self, value: impl Fn(&str) -> f64) -> Vec<Isometry3<f64>> {
+        let mut out = vec![Isometry3::identity(); self.links];
+        for s in &self.steps {
+            let motion = match &s.drive {
+                None => Isometry3::identity(),
+                Some(d) if d.slides => Isometry3::from_parts(
+                    (d.axis.into_inner() * value(&s.name)).into(),
+                    Default::default(),
+                ),
+                Some(d) => Isometry3::from_parts(
+                    Default::default(),
+                    UnitQuaternion::from_axis_angle(&d.axis, value(&s.name)),
+                ),
+            };
+            out[s.child] = out[s.parent] * s.origin * motion;
+        }
+        out
+    }
+
+    /// Parent and child link of every joint, and whether it moves.
+    pub fn joints(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+        self.steps
+            .iter()
+            .map(|s| (s.parent, s.child, s.drive.is_some()))
     }
 }

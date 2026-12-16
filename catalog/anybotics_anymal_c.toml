@@ -1,0 +1,81 @@
+name = "ANYmal C"
+maker = "ANYbotics"
+
+[source]
+files = [
+  "LICENSE",
+  "anybotics_anymal_c/LICENSE",
+  "anybotics_anymal_c/anymal_c.xml",
+  "anybotics_anymal_c/anymal_c_mjx.xml",
+  "anybotics_anymal_c/assets/base_0.obj",
+  "anybotics_anymal_c/assets/base_1.obj",
+  "anybotics_anymal_c/assets/base_2.obj",
+  "anybotics_anymal_c/assets/base_3.obj",
+  "anybotics_anymal_c/assets/base_4.obj",
+  "anybotics_anymal_c/assets/base_5.obj",
+  "anybotics_anymal_c/assets/battery.obj",
+  "anybotics_anymal_c/assets/bottom_shell.obj",
+  "anybotics_anymal_c/assets/depth_camera.obj",
+  "anybotics_anymal_c/assets/drive.obj",
+  "anybotics_anymal_c/assets/face.obj",
+  "anybotics_anymal_c/assets/foot.obj",
+  "anybotics_anymal_c/assets/handle.obj",
+  "anybotics_anymal_c/assets/hatch.obj",
+  "anybotics_anymal_c/assets/hip_l.obj",
+  "anybotics_anymal_c/assets/hip_r.obj",
+  "anybotics_anymal_c/assets/lidar.obj",
+  "anybotics_anymal_c/assets/lidar_cage.obj",
+  "anybotics_anymal_c/assets/remote.obj",
+  "anybotics_anymal_c/assets/shank_l.obj",
+  "anybotics_anymal_c/assets/shank_r.obj",
+  "anybotics_anymal_c/assets/thigh.obj",
+  "anybotics_anymal_c/assets/top_shell.obj",
+  "anybotics_anymal_c/assets/wide_angle_camera.obj",
+  "anybotics_anymal_c/scene.xml",
+  "anybotics_anymal_c/scene_mjx.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "anybotics_anymal_c/anymal_c.xml"
+license = "BSD-3-Clause"
+
+[type.legged]
+size = [1.05, 0.6, 0.85]   # length, width, height when standing
+mass = 50.0
+max_speed = 1.0
+max_accel = 1.0
+max_turn = 1.0
+
+[type.legged.lidar]
+position = [0.0, 0.0, 0.5]
+rays = 360
+min_range = 0.1
+range = 12.0
+noise = 0.01
+
+[type.legged.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.56]
+
+[type.legged.skin.pose]
+LF_HFE = 0.52
+LF_KFE = -0.79
+RF_HFE = 0.52
+RF_KFE = -0.79
+LH_HFE = -0.52
+LH_KFE = 0.79
+RH_HFE = -0.52
+RH_KFE = 0.79
+
+[type.legged.gait]
+period = 0.7
+joints = [
+  { name = "LF_HFE", swing = -0.22, lift = 0.25, phase = 0.0 },
+  { name = "LF_KFE", swing = 0.0, lift = -0.5, phase = 0.0 },
+  { name = "RF_HFE", swing = -0.22, lift = 0.25, phase = 0.5 },
+  { name = "RF_KFE", swing = 0.0, lift = -0.5, phase = 0.5 },
+  { name = "LH_HFE", swing = -0.22, lift = -0.25, phase = 0.5 },
+  { name = "LH_KFE", swing = 0.0, lift = 0.5, phase = 0.5 },
+  { name = "RH_HFE", swing = -0.22, lift = -0.25, phase = 0.0 },
+  { name = "RH_KFE", swing = 0.0, lift = 0.5, phase = 0.0 },
+]

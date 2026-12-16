@@ -1,0 +1,40 @@
+name = "xArm 7"
+maker = "UFACTORY"
+notes = "With gripper, which does not move yet. For the real robot, use the ROS 2 driver xarm_ros2."
+
+[source]
+files = [
+  "LICENSE",
+  "ufactory_xarm7/LICENSE",
+  "ufactory_xarm7/assets/base_link.stl",
+  "ufactory_xarm7/assets/end_tool.stl",
+  "ufactory_xarm7/assets/left_finger.stl",
+  "ufactory_xarm7/assets/left_inner_knuckle.stl",
+  "ufactory_xarm7/assets/left_outer_knuckle.stl",
+  "ufactory_xarm7/assets/link1.stl",
+  "ufactory_xarm7/assets/link2.stl",
+  "ufactory_xarm7/assets/link3.stl",
+  "ufactory_xarm7/assets/link4.stl",
+  "ufactory_xarm7/assets/link5.stl",
+  "ufactory_xarm7/assets/link6.stl",
+  "ufactory_xarm7/assets/link_base.stl",
+  "ufactory_xarm7/assets/right_finger.stl",
+  "ufactory_xarm7/assets/right_inner_knuckle.stl",
+  "ufactory_xarm7/assets/right_outer_knuckle.stl",
+  "ufactory_xarm7/hand.xml",
+  "ufactory_xarm7/scene.xml",
+  "ufactory_xarm7/xarm7.xml",
+  "ufactory_xarm7/xarm7_nohand.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "ufactory_xarm7/xarm7.xml"
+license = "BSD-3-Clause"
+# The model file gives no joint speeds. This is the slowest joint's, in rad/s.
+joint_speed = 3.14
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "link_tcp"
+home = [0.0, -0.247, 0.0, 0.909, 0.0, 1.156, 0.0]
+speed = 0.5

@@ -1,0 +1,288 @@
+//! Knows where an arm's links are, and whether they touch anything.
+
+use crate::kinematics::{Chain, Skeleton};
+use anyhow::Context;
+use nalgebra::Isometry3;
+use parry3d::math::{Pose, Rotation, Vector};
+use parry3d::query;
+use parry3d::shape::SharedShape;
+use robo_msgs::{Obstacle, ObstacleShape};
+use std::path::Path;
+
+/// Distance to keep from obstacles, in metres.
+const MARGIN: f32 = 0.02;
+/// Distance to keep from the plane the arm stands on.
+const FLOOR_MARGIN: f32 = 0.01;
+
+struct Part {
+    link: usize,
+    at: Pose,
+    shape: SharedShape,
+    /// A sphere around the shape, in the link's frame.
+    center: Vector,
+    radius: f32,
+}
+
+struct Wall {
+    at: Pose,
+    shape: SharedShape,
+    center: Vector,
+    radius: f32,
+    margin: f32,
+}
+
+pub struct ArmBody {
+    skeleton: Skeleton,
+    joints: Vec<String>,
+    /// Of the links.
+    names: Vec<String>,
+    parts: Vec<Part>,
+    /// Parts that could touch each other.
+    pairs: Vec<(usize, usize)>,
+    /// Parts so close to the floor in the home position that they belong there.
+    mounted: Vec<bool>,
+    /// Parts that can move at all.
+    moving: Vec<bool>,
+    walls: Vec<Wall>,
+}
+
+impl ArmBody {
+    pub fn load(urdf: &Path, chain: &Chain, home: &[f64]) -> anyhow::Result<Self> {
+        let robot = urdf_rs::read_file(urdf)?;
+        let skeleton = Skeleton::new(&robot)?;
+        let folder = urdf.parent().unwrap_or(Path::new("."));
+
+        let mut parts = Vec::new();
+        for (link, l) in robot.links.iter().enumerate() {
+            let collisions = l.collision.iter().map(|c| (&c.origin, &c.geometry));
+            let visuals = l.visual.iter().map(|v| (&v.origin, &v.geometry));
+            let shapes: Vec<_> = if l.collision.is_empty() {
+                visuals.collect()
+            } else {
+                collisions.collect()
+            };
+            for (origin, geometry) in shapes {
+                let [r, p, y] = origin.rpy.0;
+                let at = Isometry3::from_parts(
+                    nalgebra::Vector3::from(origin.xyz.0).into(),
+                    nalgebra::UnitQuaternion::from_euler_angles(r, p, y),
+                );
+                let Some((shape, turn)) = shape(geometry, folder)? else {
+                    continue;
+                };
+                let at = pose(&at) * turn;
+                let sphere = shape.compute_local_bounding_sphere();
+                parts.push(Part {
+                    link,
+                    at,
+                    center: at * sphere.center,
+                    radius: sphere.radius,
+                    shape,
+                });
+            }
+        }
+
+        // Links joined by fixed joints act as one.
+        let n = robot.links.len();
+        let mut group: Vec<usize> = (0..n).collect();
+        let mut next: Vec<(usize, usize)> = Vec::new();
+        for (parent, child, moves) in skeleton.joints() {
+            if moves {
+                next.push((parent, child));
+            } else {
+                group[child] = group[parent];
+            }
+        }
+        let neighbours = |a: usize, b: usize| {
+            next.iter()
+                .any(|&(p, c)| (group[p], group[c]) == (a, b) || (group[p], group[c]) == (b, a))
+        };
+        let moving = parts
+            .iter()
+            .map(|p| next.iter().any(|&(_, c)| group[c] == group[p.link]))
+            .collect();
+
+        let mut body = Self {
+            skeleton,
+            joints: chain.limits.iter().map(|l| l.name.clone()).collect(),
+            names: robot.links.iter().map(|l| l.name.clone()).collect(),
+            mounted: vec![false; parts.len()],
+            parts,
+            pairs: Vec::new(),
+            moving,
+            walls: Vec::new(),
+        };
+        // Neighbours overlap at their joint by design. Parts that touch in the
+        // home position are modelled too thick to be judged.
+        let at = body.place(home);
+        for a in 0..body.parts.len() {
+            for b in a + 1..body.parts.len() {
+                let (ga, gb) = (group[body.parts[a].link], group[body.parts[b].link]);
+                if ga != gb && !neighbours(ga, gb) && !body.touch(&at, a, b) {
+                    body.pairs.push((a, b));
+                }
+            }
+        }
+        body.set_obstacles(&[]);
+        let floor = body.walls.last().expect("the floor was just added");
+        body.mounted = (body.parts.iter().zip(&at))
+            .map(|(p, at)| {
+                query::distance(&(*at * p.at), &*p.shape, &floor.at, &*floor.shape)
+                    .is_ok_and(|d| d.distance < floor.margin)
+            })
+            .collect();
+        Ok(body)
+    }
+
+    pub fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
+        self.walls = obstacles
+            .iter()
+            .filter_map(|o| {
+                let p = o.position.map(|v| v as f32);
+                let mut at = Pose::from_parts(p.into(), Rotation::from_rotation_z(o.yaw as f32));
+                let shape = match &o.shape {
+                    ObstacleShape::Box(s) => {
+                        let [x, y, z] = s.map(|s| s as f32 / 2.0);
+                        SharedShape::cuboid(x, y, z)
+                    }
+                    ObstacleShape::Cylinder { radius, height } => {
+                        at *= upright();
+                        SharedShape::cylinder(*height as f32 / 2.0, *radius as f32)
+                    }
+                    ObstacleShape::Mesh {
+                        vertices,
+                        triangles,
+                    } => {
+                        at.rotation = Rotation::IDENTITY;
+                        let points = vertices.iter().map(|v| (*v).into()).collect();
+                        SharedShape::trimesh(points, triangles.clone()).ok()?
+                    }
+                };
+                Some(wall(at, shape, MARGIN))
+            })
+            .collect();
+        // The plane that the arm stands on.
+        let floor = Pose::from_translation(Vector::new(0.0, 0.0, -0.5));
+        self.walls.push(wall(
+            floor,
+            SharedShape::cuboid(5.0, 5.0, 0.5),
+            FLOOR_MARGIN,
+        ));
+    }
+
+    /// Where every part is, for the joints of the arm's chain.
+    fn place(&self, q: &[f64]) -> Vec<Pose> {
+        let value = |name: &str| {
+            self.joints
+                .iter()
+                .position(|j| j == name)
+                .map_or(0.0, |i| q[i])
+        };
+        let links: Vec<Pose> = self.skeleton.poses(value).iter().map(pose).collect();
+        self.parts.iter().map(|p| links[p.link]).collect()
+    }
+
+    fn touch(&self, at: &[Pose], a: usize, b: usize) -> bool {
+        let (pa, pb) = (&self.parts[a], &self.parts[b]);
+        let apart = (at[a] * pa.center - at[b] * pb.center).length();
+        apart < pa.radius + pb.radius
+            && query::intersection_test(&(at[a] * pa.at), &*pa.shape, &(at[b] * pb.at), &*pb.shape)
+                .is_ok_and(|hit| hit.intersecting)
+    }
+
+    /// What the arm would touch with its joints at `q`. `margin` is the part
+    /// of the usual distance to keep, from 0 to 1.
+    pub fn contact(&self, q: &[f64], margin: f32) -> Option<String> {
+        let at = self.place(q);
+        let name = |part: usize| &self.names[self.parts[part].link];
+        for (i, p) in self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.moving[*i])
+        {
+            for (n, w) in self.walls.iter().enumerate() {
+                let is_floor = n + 1 == self.walls.len();
+                if is_floor && self.mounted[i] {
+                    continue;
+                }
+                let margin = w.margin * margin;
+                let apart = (at[i] * p.center - w.center).length();
+                if apart < p.radius + w.radius + margin
+                    && query::distance(&(at[i] * p.at), &*p.shape, &w.at, &*w.shape)
+                        .is_ok_and(|d| d.distance < margin)
+                {
+                    let what = if is_floor { "the floor" } else { "an obstacle" };
+                    return Some(format!("{} and {what}", name(i)));
+                }
+            }
+        }
+        let (a, b) = *self.pairs.iter().find(|(a, b)| self.touch(&at, *a, *b))?;
+        Some(format!("{} and {}", name(a), name(b)))
+    }
+
+    pub fn is_free(&self, q: &[f64]) -> bool {
+        self.contact(q, 1.0).is_none()
+    }
+}
+
+fn wall(at: Pose, shape: SharedShape, margin: f32) -> Wall {
+    let sphere = shape.compute_local_bounding_sphere();
+    Wall {
+        center: at * sphere.center,
+        radius: sphere.radius,
+        at,
+        shape,
+        margin,
+    }
+}
+
+/// Cylinders lie along y in this library, and along z in URDF files.
+fn upright() -> Pose {
+    Pose::from_rotation(Rotation::from_rotation_x(std::f32::consts::FRAC_PI_2))
+}
+
+fn shape(g: &urdf_rs::Geometry, folder: &Path) -> anyhow::Result<Option<(SharedShape, Pose)>> {
+    let f = |v: f64| v as f32;
+    Ok(Some(match g {
+        urdf_rs::Geometry::Box { size } => {
+            let [x, y, z] = size.0.map(|s| s as f32 / 2.0);
+            (SharedShape::cuboid(x, y, z), Pose::IDENTITY)
+        }
+        urdf_rs::Geometry::Cylinder { radius, length } => (
+            SharedShape::cylinder(f(*length) / 2.0, f(*radius)),
+            upright(),
+        ),
+        urdf_rs::Geometry::Capsule { radius, length } => (
+            SharedShape::capsule_z(f(*length) / 2.0, f(*radius)),
+            Pose::IDENTITY,
+        ),
+        urdf_rs::Geometry::Sphere { radius } => (SharedShape::ball(f(*radius)), Pose::IDENTITY),
+        urdf_rs::Geometry::Mesh { filename, scale } => {
+            let file = folder.join(filename);
+            let scene = mesh_loader::Loader::default()
+                .load(&file)
+                .with_context(|| format!("cannot read the mesh {}", file.display()))?;
+            let s = scale.map_or([1.0; 3], |s| s.0.map(|v| v as f32));
+            let points: Vec<Vector> = scene
+                .meshes
+                .iter()
+                .flat_map(|m| &m.vertices)
+                .map(|v| Vector::new(v[0] * s[0], v[1] * s[1], v[2] * s[2]))
+                .collect();
+            match SharedShape::convex_hull(&points) {
+                Some(hull) => (hull, Pose::IDENTITY),
+                None => return Ok(None),
+            }
+        }
+    }))
+}
+
+fn pose(p: &Isometry3<f64>) -> Pose {
+    let t = p.translation.vector.cast::<f32>();
+    let q = p.rotation.coords.cast::<f32>();
+    Pose::from_parts(
+        Vector::new(t.x, t.y, t.z),
+        Rotation::from_xyzw(q.x, q.y, q.z, q.w),
+    )
+}

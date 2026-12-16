@@ -2,8 +2,10 @@
 
 use crate::robots::Colors;
 use anyhow::{Context, ensure};
+use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use rapier3d_meshloader::load_from_path;
+use robo_msgs::{Obstacle, ObstacleShape, RobotConfig, RobotKind};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -69,6 +71,23 @@ struct MeshItem {
     color: Option<[f32; 3]>,
 }
 
+impl MeshItem {
+    fn load(&self) -> anyhow::Result<Vec<(Pose, SharedShape)>> {
+        let name = self.file.display();
+        let parts = load_from_path(
+            &self.file,
+            &MeshConverter::TriMesh,
+            Vector::splat(self.scale),
+        )
+        .map_err(|e| anyhow::anyhow!("cannot load {name}: {e}"))?;
+        parts
+            .into_iter()
+            .map(|p| p.map(|p| (p.pose, p.shape)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| anyhow::anyhow!("in {name}: {e}"))
+    }
+}
+
 fn walking_speed() -> f32 {
     1.0
 }
@@ -79,23 +98,38 @@ fn one() -> f32 {
 
 const GREY: [f32; 3] = [0.62, 0.64, 0.68];
 
+/// Something that walks back and forth. People stop instead of walking into a
+/// robot, and so does this.
 pub(crate) struct Walker {
     body: RigidBodyHandle,
     from: Vector,
     to: Vector,
     speed: f32,
+    radius: f32,
+    /// Distance walked so far.
+    walked: f32,
 }
 
 impl Walker {
-    pub fn step(&self, bodies: &mut RigidBodySet, t: f32) {
-        let length = (self.to - self.from).length();
+    /// `robot` is the robot's position and radius.
+    pub fn step(&mut self, bodies: &mut RigidBodySet, dt: f32, robot: (Vector, f32)) {
+        let way = self.to - self.from;
+        let length = way.length();
         if length < 1e-3 {
             return;
         }
-        let s = (t * self.speed).rem_euclid(2.0 * length);
+        let back = self.walked.rem_euclid(2.0 * length) > length;
+        let forward = way / length * if back { -1.0 } else { 1.0 };
+        let mut to_robot = robot.0 - bodies[self.body].translation();
+        to_robot.z = 0.0;
+        let close = to_robot.length() < self.radius + robot.1 + 0.4;
+        if close && to_robot.dot(forward) > 0.0 {
+            return;
+        }
+        self.walked += self.speed * dt;
+        let s = self.walked.rem_euclid(2.0 * length);
         let s = if s > length { 2.0 * length - s } else { s };
-        bodies[self.body]
-            .set_next_kinematic_translation(self.from + (self.to - self.from) * (s / length));
+        bodies[self.body].set_next_kinematic_translation(self.from + way * (s / length));
     }
 }
 
@@ -104,12 +138,83 @@ impl Scene {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read scene file {}", path.display()))?;
-        let mut scene: Self =
-            toml::from_str(&text).with_context(|| format!("in scene file {}", path.display()))?;
+        let mut scene =
+            Self::parse(&text).with_context(|| format!("in scene file {}", path.display()))?;
         for m in &mut scene.meshes {
             m.file = path.parent().unwrap_or(Path::new(".")).join(&m.file);
         }
         Ok(scene)
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// What the robot's brain may know in advance. That leaves out walking
+    /// people. Arms get positions relative to their base, and are not kept away
+    /// from loose objects, which they may have to pick up.
+    pub fn obstacles(&self, robot: &RobotConfig) -> anyhow::Result<Vec<Obstacle>> {
+        let arm = matches!(robot.kind, RobotKind::Arm(_));
+        let known = |mass: Option<f32>, walks: bool| !walks && !(arm && mass.is_some());
+        let mut out = Vec::new();
+        for b in &self.boxes {
+            if known(b.mass, b.walk_to.is_some()) {
+                out.push(Obstacle {
+                    position: b.pos.map(f64::from),
+                    yaw: b.yaw.into(),
+                    shape: ObstacleShape::Box(b.size.map(f64::from)),
+                });
+            }
+        }
+        for c in &self.cylinders {
+            if known(c.mass, c.walk_to.is_some()) {
+                out.push(Obstacle {
+                    position: c.pos.map(f64::from),
+                    yaw: 0.0,
+                    shape: ObstacleShape::Cylinder {
+                        radius: c.radius.into(),
+                        height: c.height.into(),
+                    },
+                });
+            }
+        }
+        let [x, y, heading] = self.start;
+        let base = if arm {
+            Pose::from_parts(Vector::new(x, y, 0.0), Rotation::from_rotation_z(heading))
+        } else {
+            Pose::IDENTITY
+        };
+        for m in &self.meshes {
+            let at = Pose::from_parts(m.pos.into(), Rotation::from_rotation_z(m.yaw));
+            let turn = base.rotation.inverse() * at.rotation;
+            let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+            for part in m.load()? {
+                let TypedShape::TriMesh(mesh) = part.1.as_typed_shape() else {
+                    continue;
+                };
+                let first = vertices.len() as u32;
+                vertices.extend(
+                    mesh.vertices()
+                        .iter()
+                        .map(|v| (turn * (part.0 * *v)).to_array()),
+                );
+                triangles.extend(mesh.indices().iter().map(|t| t.map(|i| i + first)));
+            }
+            out.push(Obstacle {
+                position: m.pos.map(f64::from),
+                yaw: m.yaw.into(),
+                shape: ObstacleShape::Mesh {
+                    vertices,
+                    triangles,
+                },
+            });
+        }
+        for o in &mut out {
+            let p = base.inverse() * Vector::from(o.position.map(|v| v as f32));
+            o.position = p.to_array().map(f64::from);
+            o.yaw -= f64::from(if arm { heading } else { 0.0 });
+        }
+        Ok(out)
     }
 
     /// Returns the walkers, and the colour of every object.
@@ -146,6 +251,14 @@ impl Scene {
         for (pos, yaw, shape, mass, color, walk_to, speed) in boxes.chain(cylinders) {
             ensure!(mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
             let pos = Vector::from(pos);
+            let radius = shape.compute_local_bounding_sphere().radius;
+            let radius = radius.min(
+                shape
+                    .compute_local_aabb()
+                    .half_extents()
+                    .with_z(0.0)
+                    .length(),
+            );
             let body = match (walk_to, mass) {
                 (Some(_), _) => RigidBodyBuilder::kinematic_position_based(),
                 (None, Some(_)) => RigidBodyBuilder::dynamic(),
@@ -164,23 +277,20 @@ impl Scene {
                     from: pos,
                     to: Vector::new(x, y, pos.z),
                     speed,
+                    radius,
+                    walked: 0.0,
                 });
             }
         }
 
         for m in &self.meshes {
-            let parts = load_from_path(&m.file, &MeshConverter::TriMesh, Vector::splat(m.scale))
-                .map_err(|e| anyhow::anyhow!("cannot load {}: {e}", m.file.display()))?;
             let body = world.insert_body(
                 RigidBodyBuilder::fixed()
                     .translation(m.pos.into())
                     .rotation(Vector::Z * m.yaw),
             );
-            for part in parts {
-                let part = part.map_err(|e| anyhow::anyhow!("in {}: {e}", m.file.display()))?;
-                let c = ColliderBuilder::new(part.shape)
-                    .position(part.pose)
-                    .friction(0.6);
+            for (pose, shape) in m.load()? {
+                let c = ColliderBuilder::new(shape).position(pose).friction(0.6);
                 let handle = world
                     .colliders
                     .insert_with_parent(c, body, &mut world.bodies);

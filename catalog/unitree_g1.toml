@@ -1,0 +1,95 @@
+name = "G1"
+maker = "Unitree"
+notes = "Humanoid. The EDU version can be controlled by programs. Its 3D scanner must be turned into a flat scan, for example with pointcloud_to_laserscan."
+connection = "unitree_g1"
+
+[source]
+files = [
+  "LICENSE",
+  "unitree_g1/LICENSE",
+  "unitree_g1/assets/head_link.STL",
+  "unitree_g1/assets/left_ankle_pitch_link.STL",
+  "unitree_g1/assets/left_ankle_roll_link.STL",
+  "unitree_g1/assets/left_elbow_link.STL",
+  "unitree_g1/assets/left_hip_pitch_link.STL",
+  "unitree_g1/assets/left_hip_roll_link.STL",
+  "unitree_g1/assets/left_hip_yaw_link.STL",
+  "unitree_g1/assets/left_knee_link.STL",
+  "unitree_g1/assets/left_rubber_hand.STL",
+  "unitree_g1/assets/left_shoulder_pitch_link.STL",
+  "unitree_g1/assets/left_shoulder_roll_link.STL",
+  "unitree_g1/assets/left_shoulder_yaw_link.STL",
+  "unitree_g1/assets/left_wrist_pitch_link.STL",
+  "unitree_g1/assets/left_wrist_roll_link.STL",
+  "unitree_g1/assets/left_wrist_yaw_link.STL",
+  "unitree_g1/assets/logo_link.STL",
+  "unitree_g1/assets/pelvis.STL",
+  "unitree_g1/assets/pelvis_contour_link.STL",
+  "unitree_g1/assets/right_ankle_pitch_link.STL",
+  "unitree_g1/assets/right_ankle_roll_link.STL",
+  "unitree_g1/assets/right_elbow_link.STL",
+  "unitree_g1/assets/right_hip_pitch_link.STL",
+  "unitree_g1/assets/right_hip_roll_link.STL",
+  "unitree_g1/assets/right_hip_yaw_link.STL",
+  "unitree_g1/assets/right_knee_link.STL",
+  "unitree_g1/assets/right_rubber_hand.STL",
+  "unitree_g1/assets/right_shoulder_pitch_link.STL",
+  "unitree_g1/assets/right_shoulder_roll_link.STL",
+  "unitree_g1/assets/right_shoulder_yaw_link.STL",
+  "unitree_g1/assets/right_wrist_pitch_link.STL",
+  "unitree_g1/assets/right_wrist_roll_link.STL",
+  "unitree_g1/assets/right_wrist_yaw_link.STL",
+  "unitree_g1/assets/torso_link_rev_1_0.STL",
+  "unitree_g1/assets/waist_roll_link_rev_1_0.STL",
+  "unitree_g1/assets/waist_yaw_link_rev_1_0.STL",
+  "unitree_g1/g1.xml",
+  "unitree_g1/g1_mjlab.xml",
+  "unitree_g1/g1_mjx.xml",
+  "unitree_g1/g1_with_hands.xml",
+  "unitree_g1/scene.xml",
+  "unitree_g1/scene_mjx.xml",
+  "unitree_g1/scene_with_hands.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "unitree_g1/g1.xml"
+license = "BSD-3-Clause"
+
+[type.legged]
+size = [0.45, 0.5, 1.32]   # length, width, height when standing
+mass = 35.0
+max_speed = 1.0
+max_accel = 1.0
+max_turn = 1.0
+
+[type.legged.lidar]
+position = [0.05, 0.0, 0.4]
+rays = 360
+min_range = 0.1
+range = 12.0
+noise = 0.01
+
+[type.legged.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.79]
+
+[type.legged.skin.pose]
+left_shoulder_pitch_joint = 0.2
+left_shoulder_roll_joint = 0.2
+left_elbow_joint = 1.28
+right_shoulder_pitch_joint = 0.2
+right_shoulder_roll_joint = -0.2
+right_elbow_joint = 1.28
+
+[type.legged.gait]
+period = 0.8
+joints = [
+  { name = "left_hip_pitch_joint", swing = -0.35, lift = -0.25, phase = 0.0 },
+  { name = "left_knee_joint", swing = 0.0, lift = 0.7, phase = 0.0 },
+  { name = "left_ankle_pitch_joint", swing = 0.1, lift = -0.3, phase = 0.0 },
+  { name = "left_shoulder_pitch_joint", swing = 0.3, lift = 0.0, phase = 0.0 },
+  { name = "right_hip_pitch_joint", swing = -0.35, lift = -0.25, phase = 0.5 },
+  { name = "right_knee_joint", swing = 0.0, lift = 0.7, phase = 0.5 },
+  { name = "right_ankle_pitch_joint", swing = 0.1, lift = -0.3, phase = 0.5 },
+  { name = "right_shoulder_pitch_joint", swing = 0.3, lift = 0.0, phase = 0.5 },
+]

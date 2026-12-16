@@ -1,7 +1,8 @@
 //! The control panel on the left.
 
-use crate::library::{Library, Settings, label};
+use crate::library::{Library, Settings, id, label};
 use crate::session::Session;
+use crate::shop::Shop;
 use crate::update::{self, Updater};
 use crate::{Options, Show};
 use bevy::prelude::*;
@@ -9,8 +10,8 @@ use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::State;
 use robo_link::Address;
-use robo_msgs::RobotKind;
-use std::path::PathBuf;
+use robo_msgs::{Connection, RobotKind};
+use std::path::{Path, PathBuf};
 
 pub const PANEL_WIDTH: f32 = 310.0;
 
@@ -28,6 +29,7 @@ pub fn style(mut contexts: EguiContexts) -> Result {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // one for each thing the panel changes
 pub fn panel(
     mut contexts: EguiContexts,
     mut session: ResMut<Session>,
@@ -35,6 +37,7 @@ pub fn panel(
     mut show: ResMut<Show>,
     mut files: ResMut<Files>,
     mut updater: ResMut<Updater>,
+    mut shop: ResMut<Shop>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -53,6 +56,11 @@ pub fn panel(
                 ui.add_space(6.0);
                 update_banner(ui, &mut updater, &files.0, &mut exit);
                 what(ui, &mut session, &mut options, &mut files);
+                let library = egui::Button::new("Get or import robots")
+                    .min_size(egui::vec2(ui.available_width(), 0.0));
+                if ui.add(library).clicked() {
+                    shop.open = !shop.open;
+                }
                 ui.separator();
                 controls(ui, &mut session);
                 goal(ui, &mut session, &mut options);
@@ -65,6 +73,9 @@ pub fn panel(
                     ui.checkbox(&mut show.map, "Map");
                     ui.checkbox(&mut show.path, "Path");
                 });
+                if ui.button("Zoom to robot").clicked() {
+                    options.look = true;
+                }
                 ui.separator();
                 real_robot(ui, &mut session, &mut options, &mut files);
                 ui.separator();
@@ -75,30 +86,66 @@ pub fn panel(
 }
 
 fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
-    let mut changed = false;
-    let mut choose = |ui: &mut egui::Ui, name: &str, all: &[PathBuf], chosen: &mut PathBuf| {
+    let (mut robot, mut scene) = (None, None);
+    let choose = |ui: &mut egui::Ui, name: &str, all: &[PathBuf], chosen: &Path| {
+        let mut new = None;
         ui.label(name);
         egui::ComboBox::from_id_salt(name)
             .width(200.0)
             .selected_text(label(chosen))
             .show_ui(ui, |ui| {
                 for file in all {
-                    changed |= ui
-                        .selectable_value(chosen, file.clone(), label(file))
-                        .changed();
+                    if ui.selectable_label(file == chosen, label(file)).clicked() {
+                        new = Some(file.clone());
+                    }
                 }
             });
         ui.end_row();
+        new
     };
     ui.add_enabled_ui(!session.is_real(), |ui| {
         egui::Grid::new("what").show(ui, |ui| {
-            choose(ui, "Robot", &files.0.robots, &mut options.robot);
-            choose(ui, "Scene", &files.0.scenes, &mut options.scene);
+            robot = choose(ui, "Robot", &files.0.robots, &options.robot);
+            scene = choose(ui, "Scene", &files.0.scenes, &options.scene);
         });
     });
-    if changed {
+    if let Some(robot) = robot {
+        use_robot(robot, session, options, &files.0);
+    }
+    if let Some(scene) = scene {
+        options.scene = scene;
         restart(session, options);
     }
+}
+
+/// Simulates another robot, in a scene that suits it.
+pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, library: &Library) {
+    let new = match Session::simulate(&robot, &library.folder().join("scenes/empty.toml")) {
+        Ok(new) => new,
+        Err(e) => {
+            session.error = Some(format!("{e:#}"));
+            return;
+        }
+    };
+    options.robot = robot;
+    let scene = match (new.arm, id(&options.scene).as_str()) {
+        // Large arms have no room between the tables.
+        (Some(arm), "warehouse" | "workcell" | "empty") if arm.reach > 1.7 => Some("empty"),
+        (Some(_), "warehouse" | "empty") => Some("workcell"),
+        (None, "workcell") => Some("warehouse"),
+        _ => None,
+    };
+    let found = library
+        .scenes
+        .iter()
+        .find(|s| scene.is_some_and(|name| id(s) == name));
+    if let Some(scene) = found {
+        options.scene = scene.clone();
+    }
+    if let Some(arm) = new.arm {
+        options.tool = arm.tool;
+    }
+    restart(session, options);
 }
 
 /// Starts the chosen simulation from the beginning.
@@ -120,6 +167,9 @@ fn controls(ui: &mut egui::Ui, session: &mut Session) {
     .min_size(egui::vec2(ui.available_width(), 38.0));
     if ui.add(stop).on_hover_text("Space").clicked() {
         session.stop();
+    }
+    if session.can_land() && ui.button("Land").clicked() {
+        session.land();
     }
     if !session.is_real() {
         ui.horizontal(|ui| {
@@ -144,12 +194,12 @@ fn controls(ui: &mut egui::Ui, session: &mut Session) {
 }
 
 fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
-    if session.is_arm() {
+    if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
         let [x, y, z] = &mut options.tool;
-        ui.add(egui::Slider::new(x, -0.8..=0.8).text("x  m"));
-        ui.add(egui::Slider::new(y, -0.8..=0.8).text("y  m"));
-        ui.add(egui::Slider::new(z, 0.05..=1.0).text("z  m"));
+        ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
+        ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
+        ui.add(egui::Slider::new(z, 0.02..=arm.reach).text("z  m"));
         if ui.button("Go").clicked() {
             session.go(options.tool);
         }
@@ -172,6 +222,12 @@ fn status(ui: &mut egui::Ui, session: &Session) {
         State::NoSensors => ("No sensor data", orange),
     };
     ui.label(RichText::new(text).strong().size(17.0).color(color));
+    if let Some(reason) = session.brain().reason() {
+        ui.colored_label(orange, reason);
+    }
+    if let Some(status) = session.robot_status() {
+        ui.colored_label(orange, status);
+    }
     egui::Grid::new("status")
         .num_columns(2)
         .spacing([24.0, 4.0])
@@ -196,7 +252,7 @@ fn status(ui: &mut egui::Ui, session: &Session) {
                     format!("{:6.2} m/s", (vx * vx + vy * vy + vz * vz).sqrt()),
                 );
             }
-            for (name, angle) in &session.joints {
+            for (name, angle) in session.joints.iter().take(8) {
                 row(name, format!("{:7.1} deg", angle.to_degrees()));
             }
             if !session.is_real() {
@@ -221,26 +277,54 @@ fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, f
         }
         return;
     }
+    let connection = session.cfg.connection;
+    ui.label(match connection {
+        Connection::Ros2 => "By ROS 2, through the Zenoh bridge",
+        Connection::Mavlink => "By MAVLink, for PX4",
+        Connection::Ur => "Directly to the robot's controller",
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => {
+            "By Unitree's messages, through the Zenoh bridge"
+        }
+        Connection::Json => "Through an adapter program",
+    });
     let settings = &mut files.1;
+    let address = settings.addresses.entry(id(&options.robot)).or_default();
+    let zenoh = !matches!(
+        connection,
+        Connection::Mavlink | Connection::Ur | Connection::Json
+    );
     let mut changed = false;
     egui::Grid::new("real").show(ui, |ui| {
         ui.label("Address");
-        let hint = "tcp/192.168.1.20:7447";
         changed |= ui
-            .add(egui::TextEdit::singleline(&mut settings.address).hint_text(hint))
+            .add(egui::TextEdit::singleline(address).hint_text(connection.example()))
             .lost_focus();
         ui.end_row();
-        ui.label("Namespace");
-        changed |= ui
-            .add(egui::TextEdit::singleline(&mut settings.namespace).hint_text("none"))
-            .lost_focus();
-        ui.end_row();
+        if zenoh {
+            ui.label("Namespace");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut settings.namespace).hint_text("none"))
+                .lost_focus();
+            ui.end_row();
+        }
         ui.label("Max. speed");
         ui.add(egui::Slider::new(&mut options.real_speed, 5..=100).suffix(" %"));
         ui.end_row();
     });
+    let address = address.trim().to_owned();
     if changed {
+        settings.addresses.retain(|_, a| !a.trim().is_empty());
         files.0.save_settings(&files.1);
+    }
+    ui.checkbox(
+        &mut options.real_scene,
+        format!("The real place looks like '{}'", session.scene_name),
+    )
+    .on_hover_text("The robot then keeps clear of the obstacles in this scene.");
+    if session.cfg.lidar().is_none() {
+        let text =
+            "This robot has no laser scanner. It only avoids obstacles that are in the scene.";
+        ui.colored_label(Color32::from_rgb(255, 180, 90), text);
     }
     ui.checkbox(
         &mut options.real_ok,
@@ -251,14 +335,16 @@ fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, f
         .clicked()
     {
         options.real_ok = false;
-        let text = files.1.address.trim();
         let address = Address {
-            connect: (!text.is_empty()).then(|| text.to_owned()),
+            connect: (!address.is_empty()).then_some(address),
             listen: None,
             namespace: files.1.namespace.clone(),
         };
-        // The scene of a simulation has nothing to do with the real room.
-        let scene = files.0.folder().join("scenes/empty.toml");
+        let scene = if options.real_scene {
+            options.scene.clone()
+        } else {
+            files.0.folder().join("scenes/empty.toml")
+        };
         match Session::connect(
             &options.robot,
             &scene,

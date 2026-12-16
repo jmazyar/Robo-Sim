@@ -1,0 +1,18 @@
+[package]
+name = "robo-models"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+mesh-loader.workspace = true
+mjcf-rs.workspace = true
+nalgebra.workspace = true
+robo-brain.workspace = true
+robo-msgs.workspace = true
+robo-sim.workspace = true
+toml.workspace = true
+urdf-rs.workspace = true
+xacro.workspace = true

@@ -3,11 +3,14 @@
 
 use crate::{Brain, GridMap, SENSOR_TIMEOUT, State};
 use nalgebra::{Quaternion, UnitQuaternion, Vector2, Vector3};
-use robo_msgs::{Command, Drive, Drone, LaserScan, Lidar, Mobile, Odometry, Pose, Sensors, Twist};
+use robo_msgs::{
+    Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
+    Pose, Sensors, Twist,
+};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
-const REPLAN_EVERY: f64 = 0.5;
+const REPLAN_EVERY: f64 = 0.3;
 const GOAL_TOLERANCE: f64 = 0.08;
 const YAW_TOLERANCE: f64 = 0.04;
 /// Distance kept to obstacles beyond the robot's own radius when braking.
@@ -31,7 +34,11 @@ pub struct Navigator {
     max_turn: f64,
     max_climb: f64,
     cruise_height: f64,
-    lidar: Lidar,
+    lidar: Option<Lidar>,
+    /// How tall the robot is, to know what it can hit.
+    height: f64,
+    /// Only used without a laser scanner.
+    obstacles: Vec<Obstacle>,
 
     /// Recent poses, to know where the robot was when a scan was taken.
     odoms: VecDeque<Odometry>,
@@ -55,14 +62,31 @@ impl Navigator {
             Drive::Differential => Motion::Differential,
             Drive::Omni => Motion::Omni,
         };
-        Self::new(
-            motion,
-            m.radius(),
-            m.max_speed,
-            m.max_accel,
-            m.max_turn,
-            &m.lidar,
-        )
+        Self {
+            height: m.size[2] + 0.4 * m.wheel_radius,
+            ..Self::new(
+                motion,
+                m.radius(),
+                m.max_speed,
+                m.max_accel,
+                m.max_turn,
+                &m.lidar,
+            )
+        }
+    }
+
+    pub fn for_legged(l: &Legged) -> Self {
+        Self {
+            height: l.size[2],
+            ..Self::new(
+                Motion::Omni,
+                l.radius(),
+                l.max_speed,
+                l.max_accel,
+                l.max_turn,
+                &l.lidar,
+            )
+        }
     }
 
     pub fn for_drone(d: &Drone) -> Self {
@@ -80,7 +104,14 @@ impl Navigator {
         }
     }
 
-    fn new(motion: Motion, radius: f64, speed: f64, accel: f64, turn: f64, lidar: &Lidar) -> Self {
+    fn new(
+        motion: Motion,
+        radius: f64,
+        speed: f64,
+        accel: f64,
+        turn: f64,
+        lidar: &Option<Lidar>,
+    ) -> Self {
         Self {
             motion,
             radius,
@@ -90,6 +121,8 @@ impl Navigator {
             max_climb: 0.0,
             cruise_height: 0.0,
             lidar: lidar.clone(),
+            height: 0.3,
+            obstacles: Vec::new(),
             odoms: VecDeque::new(),
             scan: None,
             odom_at: f64::NEG_INFINITY,
@@ -105,16 +138,20 @@ impl Navigator {
     }
 
     fn add_scan_to_map(&mut self, scan: &LaserScan) {
+        let Some(lidar) = self.lidar.clone() else {
+            return;
+        };
         let t = scan.header.stamp.secs();
         let off = |o: &Odometry| (o.header.stamp.secs() - t).abs();
         let Some(odom) = self.odoms.iter().min_by(|a, b| off(a).total_cmp(&off(b))) else {
             return;
         };
         let rot = rotation(&odom.pose);
-        let sensor = Vector3::from(odom.pose.position) + rot * Vector3::from(self.lidar.position);
+        let sensor = Vector3::from(odom.pose.position) + rot * Vector3::from(lidar.position);
         let map = self
             .map
             .get_or_insert_with(|| GridMap::around([odom.pose.position[0], odom.pose.position[1]]));
+        map.begin_scan();
         for (angle, range, hit) in scan.rays() {
             let end = sensor + rot * Vector3::new(angle.cos(), angle.sin(), 0.0) * range;
             // A tilted drone sees the floor or looks over obstacles. Those rays
@@ -128,11 +165,14 @@ impl Navigator {
     /// The fastest safe speed in direction `dir` (robot frame), judged from the
     /// latest scan alone. Works even if the map or the plan is wrong.
     fn speed_limit(&self, dir: Vector2<f64>, tilt: &UnitQuaternion<f64>) -> f64 {
+        let Some(lidar) = &self.lidar else {
+            return f64::INFINITY;
+        };
         let Some(scan) = &self.scan else { return 0.0 };
         let mut free = f64::INFINITY;
         for [x, y] in scan.hits() {
-            let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(self.lidar.position));
-            if self.motion == Motion::Flying && (p.z - self.lidar.position[2]).abs() > 0.4 {
+            let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
+            if self.motion == Motion::Flying && (p.z - lidar.position[2]).abs() > 0.4 {
                 continue;
             }
             let p = p.xy();
@@ -144,6 +184,37 @@ impl Navigator {
             }
         }
         (2.0 * self.max_accel * (free - BRAKE_MARGIN).max(0.0)).sqrt()
+    }
+
+    /// Without a laser scanner, the map holds the obstacles that were given.
+    fn draw_known_map(&mut self, at: [f64; 2], height: f64) {
+        let mut map = GridMap::around(at);
+        let (low, high) = match self.motion {
+            Motion::Flying => (height - 0.4, height + 0.4),
+            _ => (0.05, self.height),
+        };
+        for o in &self.obstacles {
+            let [x, y, z] = o.position;
+            let ([l, w], h) = match &o.shape {
+                ObstacleShape::Box([l, w, h]) => ([*l, *w], *h),
+                ObstacleShape::Cylinder { radius, height } => ([2.0 * radius; 2], *height),
+                // Too detailed to flatten; needs a laser scanner.
+                ObstacleShape::Mesh { .. } => continue,
+            };
+            if z + h / 2.0 < low || z - h / 2.0 > high {
+                continue;
+            }
+            let (sin, cos) = o.yaw.sin_cos();
+            let steps = |size: f64| (size / 0.05).ceil().max(1.0) as i32;
+            for i in 0..=steps(l) {
+                for j in 0..=steps(w) {
+                    let u = l * (i as f64 / steps(l) as f64 - 0.5);
+                    let v = w * (j as f64 / steps(w) as f64 - 0.5);
+                    map.block([x + u * cos - v * sin, y + u * sin + v * cos]);
+                }
+            }
+        }
+        self.map = Some(map);
     }
 
     /// The point on the path to steer for.
@@ -161,12 +232,32 @@ impl Navigator {
         ahead.map_or(at, |p| Vector2::from(*p))
     }
 
+    /// How fast it can go now and still slow down for the next bend.
+    fn corner_speed(&self, at: Vector2<f64>) -> f64 {
+        // Speed at which a bend of about the lookahead's size is safe.
+        let in_bend = (0.5 * self.max_accel * LOOKAHEAD).sqrt();
+        let mut last = at;
+        let mut first: Option<Vector2<f64>> = None;
+        let mut straight = 0.0;
+        for p in &self.path {
+            let p = Vector2::from(*p);
+            let Some(dir) = (p - last).try_normalize(0.02) else {
+                continue;
+            };
+            if first.is_some_and(|f| f.dot(&dir) < 0.94) {
+                return (in_bend * in_bend + self.max_accel * straight).sqrt();
+            }
+            first.get_or_insert(dir);
+            straight += (p - last).norm();
+            last = p;
+        }
+        f64::INFINITY
+    }
+
     fn decide(&mut self, now: f64, dt: f64) -> Twist {
-        let Some(odom) = self
-            .odoms
-            .back()
-            .filter(|_| now - self.odom_at < SENSOR_TIMEOUT && now - self.scan_at < SENSOR_TIMEOUT)
-        else {
+        let blind = self.lidar.is_some() && now - self.scan_at >= SENSOR_TIMEOUT;
+        let lost = blind || now - self.odom_at >= SENSOR_TIMEOUT;
+        let Some(odom) = self.odoms.back().filter(|_| !lost) else {
             self.state = State::NoSensors;
             self.velocity = Vector2::zeros();
             return Twist::default();
@@ -189,12 +280,15 @@ impl Navigator {
 
         // Flying: hold the height, and climb before flying anywhere.
         let mut level = true;
+        let height = if goal.position[2] > 0.05 {
+            goal.position[2]
+        } else {
+            self.cruise_height
+        };
+        if self.lidar.is_none() && self.map.is_none() {
+            self.draw_known_map(at.into(), height);
+        }
         if self.motion == Motion::Flying {
-            let height = if goal.position[2] > 0.05 {
-                goal.position[2]
-            } else {
-                self.cruise_height
-            };
             let dz = height - pose.position[2];
             out.linear[2] = (1.5 * dz).clamp(-self.max_climb, self.max_climb);
             level = dz.abs() < 0.3;
@@ -207,7 +301,12 @@ impl Navigator {
             0.0
         };
         // Once there, small drifts must not start the whole approach again.
-        let tolerance = if self.path.is_empty() { 2.0 } else { 1.0 } * GOAL_TOLERANCE;
+        let close = match self.motion {
+            // Wind never lets a drone stand quite still.
+            Motion::Flying => 2.0 * GOAL_TOLERANCE,
+            _ => GOAL_TOLERANCE,
+        };
+        let tolerance = if self.path.is_empty() { 2.0 } else { 1.0 } * close;
         if level && remaining < tolerance {
             self.path.clear();
             self.velocity = Vector2::zeros();
@@ -248,7 +347,7 @@ impl Navigator {
         let arrive = (2.0 * 0.5 * self.max_accel * remaining)
             .sqrt()
             .min(1.5 * remaining + 0.02);
-        let mut speed = self.max_speed.min(arrive);
+        let mut speed = self.max_speed.min(arrive).min(self.corner_speed(at));
 
         let want = if self.motion == Motion::Differential {
             let turn = dir.y.atan2(dir.x);
@@ -295,8 +394,15 @@ impl Brain for Navigator {
     fn set_goal(&mut self, goal: Pose) {
         self.goal = Some(goal);
         self.path.clear();
+        if self.lidar.is_none() {
+            self.map = None;
+        }
         self.planned_at = f64::NEG_INFINITY;
         self.state = State::Moving;
+    }
+
+    fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
+        self.obstacles = obstacles.to_vec();
     }
 
     fn cancel(&mut self) {
@@ -352,13 +458,14 @@ mod tests {
             max_speed: 1.0,
             max_accel: 1.0,
             max_turn: 1.5,
-            lidar: Lidar {
+            skin: Default::default(),
+            lidar: Some(Lidar {
                 position: [0.0, 0.0, 0.2],
                 rays: 360,
                 min_range: 0.1,
                 range: 8.0,
                 noise: 0.0,
-            },
+            }),
         })
     }
 

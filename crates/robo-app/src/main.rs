@@ -4,6 +4,7 @@
 mod library;
 mod panel;
 mod session;
+mod shop;
 mod update;
 mod view;
 
@@ -15,6 +16,7 @@ use clap::Parser;
 use library::Library;
 use panel::Files;
 use session::Session;
+use shop::Shop;
 use std::path::PathBuf;
 use update::Updater;
 
@@ -41,6 +43,12 @@ struct Args {
     /// Simulate this many seconds before the window shows anything
     #[arg(long, default_value_t = 0.0)]
     skip: f64,
+    /// Look at the robot from close by
+    #[arg(long)]
+    close_up: bool,
+    /// Open the robot library
+    #[arg(long)]
+    library: bool,
     /// Save a picture of the window to this PNG file and quit
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -58,6 +66,10 @@ pub struct Options {
     /// Percent of the speed limits to use on a real robot.
     real_speed: u32,
     real_ok: bool,
+    /// Tell the brain of a real robot about the obstacles in the scene file.
+    real_scene: bool,
+    /// Move the camera to the robot.
+    look: bool,
 }
 
 /// What the 3D view shows on top of the scene.
@@ -77,21 +89,24 @@ fn main() -> anyhow::Result<()> {
     let settings = library.settings();
     update::clean_up(&library.update_dir());
     let find = |files: &[PathBuf], name: &str| {
-        let chosen = files
-            .iter()
-            .find(|f| f.file_stem().is_some_and(|s| s == name));
+        let chosen = files.iter().find(|f| library::id(f) == name);
         let found = chosen.or(files.first()).cloned();
         found.ok_or_else(|| anyhow::anyhow!("No robot or scene files found"))
     };
-    let options = Options {
+    let mut options = Options {
         robot: find(&library.robots, &args.robot)?,
         scene: find(&library.scenes, &args.scene)?,
         height: 1.2,
         tool: [0.5, 0.2, 0.3],
+        real_scene: false,
+        look: args.close_up,
         real_speed: 20,
         real_ok: false,
     };
     let mut session = Session::simulate(&options.robot, &options.scene)?;
+    if let Some(arm) = session.arm {
+        options.tool = arm.tool;
+    }
     if let [x, y, z] = args.goal[..] {
         // The robot must have seen something before it can plan.
         (0..10).for_each(|_| session.advance(0.05));
@@ -122,6 +137,7 @@ fn main() -> anyhow::Result<()> {
         ..default()
     })
     .insert_resource(Files(library, settings))
+    .insert_resource(Shop::new(args.library)?)
     .insert_resource(options)
     .insert_resource(session)
     .insert_resource(updater)
@@ -140,11 +156,13 @@ fn main() -> anyhow::Result<()> {
         Update,
         (
             keys,
+            shop::drop_file,
             view::click_goal,
             advance,
             view::rebuild,
             ApplyDeferred,
             view::move_shapes,
+            view::look_at_robot,
             view::move_camera,
             view::draw_overlays,
         )
@@ -152,7 +170,7 @@ fn main() -> anyhow::Result<()> {
     )
     .add_systems(
         EguiPrimaryContextPass,
-        (panel::style.run_if(run_once), panel::panel).chain(),
+        (panel::style.run_if(run_once), panel::panel, shop::window).chain(),
     );
     if let Some(path) = args.screenshot {
         app.insert_resource(Picture(path))
@@ -190,14 +208,14 @@ fn take_picture(
     *frames += 1;
     // Slow computers need the frames, fast ones the time: shaders are compiled
     // in the background.
-    if !*taken && *frames >= 40 && time.elapsed_secs() > 6.0 {
+    if !*taken && *frames >= 15 && time.elapsed_secs() > 8.0 {
         *taken = true;
         *frames = 0;
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(picture.0.clone()));
     }
-    if *taken && *frames > 20 && picture.0.exists() {
+    if *taken && *frames > 3 && picture.0.exists() {
         exit.write(AppExit::Success);
     }
 }

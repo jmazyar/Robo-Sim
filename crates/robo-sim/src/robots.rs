@@ -5,8 +5,9 @@ use crate::scene::upright_cylinder;
 use anyhow::{Context, bail};
 use rapier3d::prelude::*;
 use rapier3d_urdf::{UrdfLoaderOptions, UrdfMultibodyOptions, UrdfRobot};
+use robo_brain::kinematics::Chain;
 use robo_msgs::{
-    Arm, Command, Drive, Drone, Header, JointState, JointTrajectory, Lidar, Mobile, Twist,
+    Arm, Command, Drive, Drone, Header, JointState, JointTrajectory, Legged, Lidar, Mobile, Twist,
 };
 use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -26,12 +27,14 @@ pub(crate) enum Robot {
     Mobile(MobileSim),
     Drone(DroneSim),
     Arm(ArmSim),
+    Legged(LeggedSim),
 }
 
 impl Robot {
     pub fn command(&mut self, cmd: &Command, now: f64) -> anyhow::Result<()> {
         match (self, cmd) {
             (Robot::Mobile(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
+            (Robot::Legged(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
             (Robot::Drone(r), Command::Velocity(t)) => r.cmd = Some((finite(t)?, now)),
             (Robot::Arm(r), Command::Trajectory(t)) => r.follow(t, now)?,
             _ => bail!("this robot does not understand that kind of command"),
@@ -45,6 +48,7 @@ impl Robot {
             Robot::Mobile(r) => r.actuate(world, now),
             Robot::Drone(r) => r.actuate(world, now),
             Robot::Arm(r) => r.actuate(world, now),
+            Robot::Legged(r) => r.actuate(world, now),
         }
     }
 
@@ -55,6 +59,7 @@ impl Robot {
             Robot::Mobile(r) => (r.body, r.height),
             Robot::Drone(r) => (r.body, 0.0),
             Robot::Arm(r) => (r.base, 0.0),
+            Robot::Legged(r) => (r.body, r.height),
         }
     }
 
@@ -66,6 +71,7 @@ impl Robot {
                 wheels.map(|j| j.body2()).chain([r.body]).collect()
             }
             Robot::Drone(r) => vec![r.body],
+            Robot::Legged(r) => vec![r.body],
             // Arms are bolted down.
             Robot::Arm(_) => Vec::new(),
         }
@@ -73,8 +79,9 @@ impl Robot {
 
     pub fn lidar(&self) -> Option<&Lidar> {
         match self {
-            Robot::Mobile(r) => Some(&r.cfg.lidar),
-            Robot::Drone(r) => Some(&r.cfg.lidar),
+            Robot::Mobile(r) => r.cfg.lidar.as_ref(),
+            Robot::Drone(r) => r.cfg.lidar.as_ref(),
+            Robot::Legged(r) => r.cfg.lidar.as_ref(),
             Robot::Arm(_) => None,
         }
     }
@@ -133,14 +140,16 @@ impl MobileSim {
             BODY,
         );
         // The laser scanner, which also shows where the front is.
-        let p = cfg.lidar.position.map(|v| v as f32);
-        let scanner = ColliderBuilder::new(upright_cylinder(0.05, 0.06)).mass(0.0);
-        add(
-            world,
-            body,
-            scanner.translation(Vector::new(p[0], p[1], p[2] - height)),
-            DARK,
-        );
+        if let Some(lidar) = &cfg.lidar {
+            let p = lidar.position.map(|v| v as f32);
+            let scanner = ColliderBuilder::new(upright_cylinder(0.05, 0.06)).mass(0.0);
+            add(
+                world,
+                body,
+                scanner.translation(Vector::new(p[0], p[1], p[2] - height)),
+                DARK,
+            );
+        }
         let nose = ColliderBuilder::cuboid(0.01, w * 0.35, h * 0.12).mass(0.0);
         add(
             world,
@@ -199,26 +208,11 @@ impl MobileSim {
     }
 
     fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
-        let cmd = if now - self.cmd.1 < COMMAND_TIMEOUT {
-            self.cmd.0
-        } else {
-            Twist::default()
-        };
+        let cmd = fresh(&self.cmd, now);
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
         let turn = cmd.angular[2] as f32;
         if self.wheels.is_empty() {
-            let body = &mut world.bodies[self.body];
-            let mass = body.mass();
-            let inertia = body.mass_properties().local_mprops.principal_inertia().z;
-            let want = *body.rotation() * Vector::new(vx, vy, 0.0);
-            let mut push = (want - body.linvel()) * 12.0;
-            push.z = 0.0;
-            let grip = push.clamp_length_max(4.0);
-            let twist = ((turn - body.angvel().z) * 12.0).clamp(-8.0, 8.0);
-            body.reset_forces(true);
-            body.reset_torques(true);
-            body.add_force(grip * mass, true);
-            body.add_torque(Vector::Z * twist * inertia, true);
+            push(&mut world.bodies[self.body], vx, vy, turn);
         } else {
             let (r, half) = (self.cfg.wheel_radius as f32, self.cfg.track as f32 / 2.0);
             let gain = motor_gain(&self.cfg);
@@ -229,6 +223,78 @@ impl MobileSim {
                 }
             }
         }
+    }
+}
+
+/// Without fresh commands, robots on the ground stop.
+fn fresh(cmd: &(Twist, f64), now: f64) -> Twist {
+    if now - cmd.1 < COMMAND_TIMEOUT {
+        cmd.0
+    } else {
+        Twist::default()
+    }
+}
+
+/// Moves a body over the floor in any direction, as fast as its grip allows.
+fn push(body: &mut RigidBody, vx: f32, vy: f32, turn: f32) {
+    let mass = body.mass();
+    let inertia = body.mass_properties().local_mprops.principal_inertia().z;
+    let want = *body.rotation() * Vector::new(vx, vy, 0.0);
+    let mut force = (want - body.linvel()) * 12.0;
+    force.z = 0.0;
+    let grip = force.clamp_length_max(4.0);
+    let twist = ((turn - body.angvel().z) * 12.0).clamp(-8.0, 8.0);
+    body.reset_forces(true);
+    body.reset_torques(true);
+    body.add_force(grip * mass, true);
+    body.add_torque(Vector::Z * twist * inertia, true);
+}
+
+// ---------------------------------------------------------------- legs
+
+/// A walking robot with its own balance controller, which takes velocity
+/// commands. Only the motion of the body is simulated, not the steps.
+pub(crate) struct LeggedSim {
+    cfg: Legged,
+    body: RigidBodyHandle,
+    height: f32,
+    cmd: (Twist, f64),
+}
+
+impl LeggedSim {
+    pub fn new(
+        cfg: &Legged,
+        world: &mut PhysicsWorld,
+        start: [f32; 3],
+        colors: &mut Colors,
+    ) -> Self {
+        let [l, w, h] = cfg.size.map(|s| s as f32);
+        let height = h / 2.0;
+        let (body, shape) = world.insert(
+            RigidBodyBuilder::dynamic()
+                .translation(Vector::new(start[0], start[1], height))
+                .rotation(Vector::Z * start[2])
+                .enabled_rotations(false, false, true)
+                .can_sleep(false),
+            ColliderBuilder::cuboid(l / 2.0, w / 2.0, height)
+                .mass(cfg.mass as f32)
+                .friction(0.0)
+                .friction_combine_rule(CoefficientCombineRule::Min)
+                .user_data(ROBOT),
+        );
+        colors.push((shape, BODY));
+        Self {
+            cfg: cfg.clone(),
+            body,
+            height,
+            cmd: (Twist::default(), f64::NEG_INFINITY),
+        }
+    }
+
+    fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
+        let cmd = fresh(&self.cmd, now);
+        let [vx, vy, _] = cmd.linear.map(|v| v as f32);
+        push(&mut world.bodies[self.body], vx, vy, cmd.angular[2] as f32);
     }
 }
 
@@ -394,6 +460,8 @@ type TimedJoints = (f64, Vec<f64>);
 
 pub(crate) struct ArmSim {
     base: RigidBodyHandle,
+    /// The body of every link, in the order of the URDF. Empty links have none.
+    pub links: Vec<Option<RigidBodyHandle>>,
     joints: Vec<ArmJoint>,
     /// The running trajectory: when it started, where from, and its points with
     /// one position per joint of the arm.
@@ -404,14 +472,12 @@ pub(crate) struct ArmSim {
 const STIFFNESS: f32 = 60000.0;
 
 impl ArmSim {
-    pub fn new(
-        cfg: &Arm,
-        world: &mut PhysicsWorld,
-        start: [f32; 3],
-        colors: &mut Colors,
-    ) -> anyhow::Result<Self> {
+    pub fn new(cfg: &Arm, world: &mut PhysicsWorld, start: [f32; 3]) -> anyhow::Result<Self> {
+        let chain = Chain::of(cfg)?;
         let options = UrdfLoaderOptions {
             make_roots_fixed: true,
+            // Solid, and much faster than the full meshes.
+            mesh_converter: Some(MeshConverter::ConvexHull),
             shift: Pose::from_parts(
                 Vector::new(start[0], start[1], 0.0),
                 Rotation::from_rotation_z(start[2]),
@@ -427,21 +493,22 @@ impl ArmSim {
             .iter()
             .map(|j| j.source_urdf_joint_index())
             .collect();
+        let numbers: Vec<usize> = (robot.links.iter()).map(|l| l.urdf_link_index).collect();
         let handles = robot.insert_using_multibody_joints(
             &mut world.bodies,
             &mut world.colliders,
             &mut world.multibody_joints,
             UrdfMultibodyOptions::DISABLE_SELF_CONTACTS,
         );
-        for (i, link) in handles.links.iter().enumerate() {
-            let color = if i % 2 == 0 { LIGHT } else { BODY };
-            colors.extend(link.colliders.iter().map(|c| (c.handle, color)));
+        let mut links = vec![None; urdf.links.len()];
+        for (number, link) in numbers.iter().zip(&handles.links) {
+            links[*number] = Some(link.body);
         }
-        let base = handles
-            .links
-            .first()
-            .context("the URDF has no links with a shape")?
-            .body;
+        // Only the root is fixed to the floor.
+        let base = (handles.links.iter())
+            .map(|l| l.body)
+            .find(|b| world.bodies[*b].is_fixed())
+            .context("the URDF has no root link")?;
 
         let mut joints = Vec::new();
         for (source, joint) in sources.iter().zip(&handles.joints) {
@@ -455,9 +522,14 @@ impl ArmSim {
             let max_force = if j.limit.effort > 0.0 {
                 j.limit.effort as f32
             } else {
-                1000.0
+                1e5
             };
-            let target = cfg.home.get(joints.len()).copied().unwrap_or(0.0);
+            // Joints that do not move the tool, such as a gripper's, stay put.
+            let target = match chain.limits.iter().position(|l| l.name == j.name) {
+                Some(i) => cfg.home.get(i).copied().unwrap_or(0.0),
+                None if j.joint_type == urdf_type::Continuous => 0.0,
+                None => 0f64.max(j.limit.lower).min(j.limit.upper),
+            };
             joints.push(ArmJoint {
                 name: j.name.clone(),
                 handle,
@@ -470,6 +542,7 @@ impl ArmSim {
         // Start in the home position instead of at all zeros.
         let mut arm = Self {
             base,
+            links,
             joints,
             run: None,
         };

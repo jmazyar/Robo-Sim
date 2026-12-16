@@ -1,0 +1,36 @@
+name = "LBR iiwa 14"
+maker = "KUKA"
+notes = "For the real robot, use a ROS 2 driver such as lbr_fri_ros2_stack."
+
+[source]
+files = [
+  "LICENSE",
+  "kuka_iiwa_14/LICENSE",
+  "kuka_iiwa_14/assets/band.obj",
+  "kuka_iiwa_14/assets/kuka.obj",
+  "kuka_iiwa_14/assets/link_0.obj",
+  "kuka_iiwa_14/assets/link_1.obj",
+  "kuka_iiwa_14/assets/link_2_grey.obj",
+  "kuka_iiwa_14/assets/link_2_orange.obj",
+  "kuka_iiwa_14/assets/link_3.obj",
+  "kuka_iiwa_14/assets/link_4_grey.obj",
+  "kuka_iiwa_14/assets/link_4_orange.obj",
+  "kuka_iiwa_14/assets/link_5.obj",
+  "kuka_iiwa_14/assets/link_6_grey.obj",
+  "kuka_iiwa_14/assets/link_6_orange.obj",
+  "kuka_iiwa_14/assets/link_7.obj",
+  "kuka_iiwa_14/iiwa14.xml",
+  "kuka_iiwa_14/scene.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "kuka_iiwa_14/iiwa14.xml"
+license = "BSD-3-Clause"
+# The model file gives no joint speeds. This is the slowest joint's, in rad/s.
+joint_speed = 1.48
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "attachment_site"
+home = [0.0, 0.785, 0.0, -1.571, 0.0, 0.785, 0.0]
+speed = 0.5

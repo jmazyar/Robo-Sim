@@ -1,6 +1,6 @@
 # Robo-Sim
 
-A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robots, drones, and robot arms, and drives real ones with the same control program. It ships as a single file with no installer. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
+A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robots, robot dogs, humanoids, drones, and robot arms from many makers, and drives real ones with the same control program. It ships as a single file with no installer. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
 
 **[Download the latest release](#download)**
 
@@ -10,11 +10,20 @@ A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robo
 | --- | --- |
 | ![A quadcopter flies between the shelves of the same warehouse](docs/screenshots/drone.png) | ![A six-axis arm moves its tool over a table, with its joint angles in the panel](docs/screenshots/arm.png) |
 
+| Unitree Go2, from the library | ABB IRB 120, from the library |
+| --- | --- |
+| ![A Unitree Go2 walks through the warehouse](docs/screenshots/walking.png) | ![An ABB IRB 120 arm on an empty floor](docs/screenshots/market-arm.png) |
+
+![The robot library, with a search box and a button for every robot](docs/screenshots/library.png)
+
+- **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
+- **Import your own** from a URDF, xacro, or MJCF file.
 - **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, plan a path, and go around obstacles, moving ones included.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
-- **Robot arms** from any URDF file, with inverse kinematics and smooth joint motions.
+- **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
+- **Robot arms** that plan around obstacles and around themselves.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
-- **ROS 2 messages.** Robots that run ROS 2 connect through the standard Zenoh bridge, without ROS on your computer.
+- **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, and to anything else through a [small adapter program](examples/adapter.py) in any language.
 - **Your own robots and scenes** in short text files, with STL, OBJ, and DAE models.
 - **Runs without a window** too, many times faster than real time, for automated tests.
 
@@ -42,6 +51,8 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 
 ## Using the app
 
+- **Get or import robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
+- To import a model, drop its file on the window and say what kind of robot it is. Then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there. For an arm, set the tool position and choose **Go**.
 - Right mouse button turns the view, middle button moves it, and the wheel zooms.
 - **STOP** or **Space** cancels the goal. **P** pauses the simulation.
@@ -50,19 +61,34 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 
 The app keeps everything in **Robo-Sim Data** beside it: `robots/`, `scenes/`, and `settings.toml`. **Open folder** shows it.
 
-## Add a robot or a scene
+## Robots in the library
 
-Copy a file in `robots/` or `scenes/`, change it, and choose **Reload files**. The [included files](robots/) explain each value. To use your own arm, point `urdf` at its URDF file:
+| Kind | Robots |
+| --- | --- |
+| Arms | ABB IRB 120, IRB 1200, IRB 6700, GoFa; AgileX PiPER; FANUC CRX-5iA; Franka FR3; KUKA KR 10, KR 210, LBR iiwa 14; UFACTORY Lite 6, xArm 7; Unitree Z1; Universal Robots UR5e, UR10e |
+| Walking | ANYbotics ANYmal C; Booster T1; Boston Dynamics Spot; Unitree Go2, G1, H1 |
+| Wheels | MiR100; TurtleBot3 Burger, Waffle Pi |
+| Drones | Bitcraze Crazyflie 2; DJI Matrice 350 RTK, Mavic 3 Enterprise; Holybro X500 V2; Skydio X2 |
 
-```toml
-name = "My arm"
+The names belong to their makers, who are not connected with this project. The models are public ones, and each robot's folder names its source and license. DJI publishes no models, so its drones have simplified shapes.
 
-[type.arm]
-urdf = "my_arm/my_arm.urdf"
-tool_link = "tool0"
-home = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0]   # radians
-speed = 0.5                             # fraction of the URDF's speed limits
-```
+How far each kind of connection has been tested:
+
+| Robot | Tested with |
+| --- | --- |
+| Universal Robots UR5e, UR10e | The maker's simulator, which runs the real controller software |
+| PX4 drones | PX4's simulator, which runs the real flight software |
+| Unitree Go2, G1, H1 | Unitree's own message definitions, without a robot or a simulator behind them |
+| ROS 2 robots | Plain ROS 2 nodes. The ABB, KUKA, and other makers' drivers have not been tried. |
+| DJI, Skydio | Simulation only: the makers offer no open connection |
+
+Nothing has been tested on physical hardware yet. If you have one of these robots, a report is welcome.
+
+[Add a robot to the library](docs/add-a-robot.md) explains how to contribute one.
+
+## Add a robot or a scene of your own
+
+Import a model in the app, or copy a file in `robots/` or `scenes/`, change it, and choose **Reload files**. The [included files](robots/) explain each value.
 
 A 3D model of a building or machine becomes an obstacle in a scene:
 
@@ -83,9 +109,11 @@ This runs one mission at full speed and exits with 0 only if the robot arrived w
 ## Limits
 
 - The brain trusts the robot's own position (`odom`). Wheel odometry drifts, so for longer drives a real robot must supply a corrected position. The brain does not localize yet.
-- Arms avoid the floor, but not other obstacles or themselves.
+- Arms avoid the obstacles in the scene file. They have no camera, so they don't notice anything else.
+- Robots without a laser scanner also know only the scene file.
+- Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
+- Grippers don't move yet.
 - Drones map one horizontal layer at their flight height.
-- The control program has been tested against simulated robots and plain ROS 2 nodes, not yet on physical hardware.
 
 ## Build from source
 
@@ -97,7 +125,11 @@ docker compose run --rm build         # optimized Linux programs in target/relea
 docker compose run --rm windows       # optimized Windows programs
 docker compose run --rm screenshots   # regenerate the images in docs/screenshots/
 docker compose run --rm shell         # a shell with the Rust toolchain
-tests/ros2/run.sh                     # drive plain ROS 2 robots; run build first
+tests/ros2/run.sh                     # these need a build first: plain ROS 2 robots,
+tests/px4/run.sh                      # PX4's simulator,
+tests/ur/run.sh                       # Universal Robots' simulator,
+tests/unitree/run.sh                  # Unitree's messages,
+tests/json/run.sh                     # and the example adapter
 ```
 
 | Folder | Contents |
@@ -105,6 +137,8 @@ tests/ros2/run.sh                     # drive plain ROS 2 robots; run build firs
 | [crates/robo-msgs](crates/robo-msgs/) | Messages in the ROS 2 format, and the robot file |
 | [crates/robo-brain](crates/robo-brain/) | Mapping, planning, driving, and arm kinematics. Does not know the simulator. |
 | [crates/robo-sim](crates/robo-sim/) | Physics, sensors, and scenes, without a window. Includes `robo-run`. |
-| [crates/robo-link](crates/robo-link/) | The network connection, `robo-brain-node`, and `robo-sim-node` |
+| [crates/robo-models](crates/robo-models/) | Model import, the robot library, and `robo-check` |
+| [crates/robo-link](crates/robo-link/) | The connections to robots, `robo-brain-node`, and `robo-sim-node` |
 | [crates/robo-app](crates/robo-app/) | The desktop app |
-| [docs](docs/) | [Design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |
+| [catalog](catalog/) | The robots of the library |
+| [docs](docs/) | [Adding robots](docs/add-a-robot.md), [design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |

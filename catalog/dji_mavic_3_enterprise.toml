@@ -1,0 +1,22 @@
+name = "Mavic 3 Enterprise"
+maker = "DJI"
+notes = "Simulation only: DJI allows control only through its own Mobile SDK or Payload SDK. Size, weight and speed are from DJI's data sheet; the thrust is estimated and the shape is simplified."
+connection = "json"
+
+[type.drone]
+mass = 0.915
+arm_length = 0.19   # centre to rotor
+rotor_radius = 0.12
+max_thrust = 21.0
+motor_lag = 0.04
+max_speed = 8.0
+max_climb = 4.0
+max_accel = 3.0
+cruise_height = 1.5
+
+[type.drone.lidar]
+position = [0.0, 0.0, 0.08]
+rays = 360
+min_range = 0.3
+range = 20.0
+noise = 0.01

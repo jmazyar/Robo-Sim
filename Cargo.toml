@@ -12,9 +12,14 @@ robo-msgs = { path = "crates/robo-msgs" }
 robo-brain = { path = "crates/robo-brain" }
 robo-sim = { path = "crates/robo-sim" }
 robo-link = { path = "crates/robo-link" }
+robo-models = { path = "crates/robo-models" }
 
 anyhow = "1"
+mavlink = { version = "0.21", default-features = false, features = ["std", "dialect-common"] }
+mesh-loader = { version = "0.1", features = ["obj", "stl", "collada"] }
+mjcf-rs = "0.36.1"
 nalgebra = "0.35"
+parry3d = "0.31.1" # same version as rapier3d
 rapier3d = "0.36.1"
 rapier3d-urdf = { version = "0.36.1", features = ["stl", "wavefront"] }
 rapier3d-meshloader = { version = "0.36.1", features = ["stl", "wavefront", "collada"] }
@@ -22,8 +27,10 @@ serde = { version = "1", features = ["derive"] }
 cdr-encoding = "0.11"
 clap = { version = "4", features = ["derive"] }
 byteorder = "1"
+serde_json = "1"
 toml = "1"
 urdf-rs = "0.9" # same version as rapier3d-urdf
+xacro = "0.2"
 zenoh = { version = "1.10", default-features = false, features = ["transport_multilink", "transport_tcp", "transport_udp"] }
 
 # Physics in debug builds is unusably slow without this.

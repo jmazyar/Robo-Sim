@@ -1,0 +1,31 @@
+name = "KR 210 L150"
+maker = "KUKA"
+notes = "For the real robot, use KUKA's ROS 2 driver kuka_drivers."
+
+[source]
+files = [
+  "LICENSE",
+  "kuka_kr210_support/config/joint_names_kr210l150.yaml",
+  "kuka_kr210_support/meshes/kr210l150/collision/base_link.stl",
+  "kuka_kr210_support/meshes/kr210l150/collision/link_1.stl",
+  "kuka_kr210_support/meshes/kr210l150/collision/link_2.stl",
+  "kuka_kr210_support/meshes/kr210l150/collision/link_3.stl",
+  "kuka_kr210_support/meshes/kr210l150/collision/link_4.stl",
+  "kuka_kr210_support/meshes/kr210l150/collision/link_5.stl",
+  "kuka_kr210_support/meshes/kr210l150/collision/link_6.stl",
+  "kuka_kr210_support/package.xml",
+  "kuka_kr210_support/test/roslaunch_test.xml",
+  "kuka_kr210_support/urdf/kr210l150.urdf",
+  "kuka_kr210_support/urdf/kr210l150.xacro",
+  "kuka_kr210_support/urdf/kr210l150_macro.xacro",
+]
+repository = "ros-industrial/kuka_experimental"
+commit = "8d9292b04a22628b1b78d989e2ddd3abb913bf92"
+file = "kuka_kr210_support/urdf/kr210l150.urdf"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

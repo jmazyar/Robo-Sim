@@ -13,7 +13,6 @@ use bevy::render::render_resource::BlendState;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{PrimaryEguiContext, input::EguiWantsInput};
 use robo_msgs::RobotKind;
-use robo_sim::Visual;
 use std::f32::consts::FRAC_PI_2;
 
 /// From robot coordinates to Bevy's.
@@ -43,7 +42,9 @@ pub struct Orbit {
 #[derive(Resource, Default)]
 pub struct Shapes {
     generation: Option<u32>,
-    visuals: Vec<Visual>,
+    count: usize,
+    /// What the camera was set up for: the reach of an arm, or none.
+    view: Option<Option<f64>>,
 }
 
 pub fn setup(mut commands: Commands) {
@@ -104,16 +105,14 @@ pub fn rebuild(
     for child in children.into_iter().flatten() {
         commands.entity(*child).despawn();
     }
-    shapes.visuals = session.sim().visuals();
-    for (i, v) in shapes.visuals.iter_mut().enumerate() {
+    let visuals = session.sim().visuals();
+    shapes.count = visuals.len();
+    for (i, v) in visuals.into_iter().enumerate() {
         let [r, g, b] = v.color;
         let shape = commands
             .spawn((
                 Shape(i),
-                Mesh3d(meshes.add(mesh(
-                    std::mem::take(&mut v.vertices),
-                    std::mem::take(&mut v.triangles),
-                ))),
+                Mesh3d(meshes.add(mesh(v.vertices, v.triangles))),
                 MeshMaterial3d(materials.add(StandardMaterial {
                     base_color: Color::srgb(r, g, b),
                     perceptual_roughness: 0.75,
@@ -126,23 +125,27 @@ pub fn rebuild(
     }
 
     // Look at the whole scene the first time, then leave the camera alone
-    // unless the kind of robot asks for another distance.
-    let arm = matches!(session.cfg.kind, RobotKind::Arm(_));
-    if shapes.generation.is_none() || arm != (orbit.distance < 4.0) {
-        **orbit = if arm {
-            Orbit {
-                target: Vec3::new(0.2, 0.3, 0.0),
-                yaw: 0.7,
-                pitch: 0.35,
-                distance: 2.4,
+    // unless the robot asks for another distance.
+    let reach = session.arm.map(|a| a.reach);
+    if shapes.view != Some(reach) {
+        shapes.view = Some(reach);
+        **orbit = match reach {
+            Some(reach) => {
+                let r = reach as f32;
+                Orbit {
+                    target: point(session.sim().truth().pose.position)
+                        + Vec3::new(0.2, 0.25, 0.0) * r,
+                    yaw: 0.7,
+                    pitch: 0.35,
+                    distance: 2.0 * r,
+                }
             }
-        } else {
-            Orbit {
+            None => Orbit {
                 target: Vec3::ZERO,
                 yaw: 0.0,
                 pitch: 0.95,
                 distance: 21.0,
-            }
+            },
         };
     }
     shapes.generation = Some(session.generation);
@@ -168,11 +171,41 @@ pub fn move_shapes(
     if shapes.generation != Some(session.generation) {
         return;
     }
+    let poses = session.sim().poses();
     for (shape, mut at) in &mut query {
-        let (p, q) = session.sim().pose(shapes.visuals[shape.0].id);
+        let Some((p, q)) = poses
+            .get(shape.0)
+            .copied()
+            .filter(|_| poses.len() == shapes.count)
+        else {
+            continue;
+        };
         at.translation = p.into();
         at.rotation = Quat::from_array(q);
     }
+}
+
+/// Moves the camera close to the robot when asked to.
+pub fn look_at_robot(
+    session: Res<Session>,
+    mut options: ResMut<Options>,
+    mut orbit: Single<&mut Orbit>,
+) {
+    if !std::mem::take(&mut options.look) {
+        return;
+    }
+    let (size, up) = match &session.cfg.kind {
+        RobotKind::Mobile(m) => (m.radius(), m.size[2] / 2.0),
+        RobotKind::Legged(l) => (l.radius().max(l.size[2] / 2.0), l.size[2] / 2.0),
+        RobotKind::Drone(d) => (d.radius(), 0.0),
+        RobotKind::Arm(_) => (session.arm.map_or(0.5, |a| 0.5 * a.reach), 0.3),
+    };
+    let pose = session.sim().truth().pose;
+    orbit.target = point(pose.position) + Vec3::Y * up as f32;
+    // From the front left of the robot.
+    orbit.yaw = pose.yaw() as f32 + 2.2;
+    orbit.pitch = 0.4;
+    orbit.distance = 4.5 * size as f32;
 }
 
 /// Right button turns, middle button moves, wheel zooms.
@@ -199,7 +232,7 @@ pub fn move_camera(
             MouseScrollUnit::Line => scroll.delta.y,
             MouseScrollUnit::Pixel => scroll.delta.y / 50.0,
         };
-        orbit.distance = (orbit.distance * (-0.12 * lines).exp()).clamp(0.5, 80.0);
+        orbit.distance = (orbit.distance * (-0.12 * lines).exp()).clamp(0.15, 80.0);
     }
     let turn = Quat::from_euler(EulerRot::YXZ, orbit.yaw, -orbit.pitch, 0.0);
     *at = Transform::from_translation(orbit.target + turn * Vec3::Z * orbit.distance)
@@ -253,11 +286,7 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
             gizmos.line(point([x, y, 0.01]), point([x, y, 0.12]), color);
         }
     }
-    let lidar = match &session.cfg.kind {
-        RobotKind::Mobile(m) => Some(m.lidar.position),
-        RobotKind::Drone(d) => Some(d.lidar.position),
-        RobotKind::Arm(_) => None,
-    };
+    let lidar = session.cfg.lidar().map(|l| l.position);
     if show.laser
         && let (Some(scan), Some(odom), Some(lidar)) = (&session.scan, &session.odom, lidar)
     {

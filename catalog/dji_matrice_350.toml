@@ -1,0 +1,22 @@
+name = "Matrice 350 RTK"
+maker = "DJI"
+notes = "Simulation only: DJI allows control only through its own Mobile SDK or Payload SDK. Size, weight and speed are from DJI's data sheet; the thrust is estimated and the shape is simplified."
+connection = "json"
+
+[type.drone]
+mass = 6.47
+arm_length = 0.4475   # centre to rotor
+rotor_radius = 0.266
+max_thrust = 180.0
+motor_lag = 0.04
+max_speed = 8.0
+max_climb = 4.0
+max_accel = 3.0
+cruise_height = 2.0
+
+[type.drone.lidar]
+position = [0.0, 0.0, 0.08]
+rays = 360
+min_range = 0.3
+range = 30.0
+noise = 0.01

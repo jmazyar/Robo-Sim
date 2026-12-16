@@ -6,6 +6,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+mavlink.workspace = true
+nalgebra.workspace = true
+serde_json.workspace = true
 robo-brain.workspace = true
 robo-msgs.workspace = true
 serde.workspace = true

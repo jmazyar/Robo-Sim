@@ -1,12 +1,14 @@
-//! Moves an arm's tool to a pose with one smooth joint motion.
+//! Moves an arm's tool to a pose, around obstacles.
 
+use crate::collision::ArmBody;
 use crate::kinematics::Chain;
+use crate::planner;
 use crate::{Brain, SENSOR_TIMEOUT, State};
 use anyhow::ensure;
-use robo_msgs::{Arm, Command, JointTrajectory, JointTrajectoryPoint, Pose, Sensors, Time};
+use robo_msgs::{
+    Arm, Command, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose, Sensors, Time,
+};
 
-/// No joint and no tool may go below this height above the arm's base plane.
-const FLOOR_CLEARANCE: f64 = 0.04;
 const POINTS_PER_SECOND: f64 = 20.0;
 /// Every joint must get this close for a motion to count as done, in rad.
 const ARRIVED: f64 = 0.005;
@@ -20,61 +22,68 @@ struct Motion {
 
 pub struct ArmBrain {
     chain: Chain,
+    body: ArmBody,
     speed: f64,
-    home: Vec<f64>,
     joints: Option<Vec<f64>>,
     joints_at: f64,
     goal: Option<Pose>,
     stop: bool,
     motion: Option<Motion>,
     state: State,
+    reason: Option<String>,
 }
 
 impl ArmBrain {
     pub fn new(cfg: &Arm) -> anyhow::Result<Self> {
-        let chain = Chain::load(&cfg.urdf, &cfg.tool_link)?;
+        let chain = Chain::of(cfg)?;
         ensure!(
             cfg.home.len() == chain.limits.len(),
             "'home' has {} values, but the arm has {} joints",
             cfg.home.len(),
             chain.limits.len()
         );
+        let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home)?;
         Ok(Self {
             chain,
             speed: cfg.speed,
-            home: cfg.home.clone(),
+            body,
             joints: None,
             joints_at: f64::NEG_INFINITY,
             goal: None,
             stop: false,
             motion: None,
             state: State::NoSensors,
+            reason: None,
         })
     }
 
-    fn above_floor(&self, q: &[f64]) -> bool {
-        // The first joints sit in the base, next to the floor by design.
-        let frames = self.chain.frames(q);
-        frames
-            .iter()
-            .skip(2)
-            .all(|f| f.translation.z > FLOOR_CLEARANCE)
-    }
-
-    fn line_is_safe(&self, a: &[f64], b: &[f64]) -> bool {
-        (0..=50).all(|i| self.above_floor(&blend(a, b, i as f64 / 50.0)))
-    }
-
-    /// Straight in joint space if that stays above the floor, else over home.
-    fn plan(&self, from: &[f64], goal: &Pose) -> Option<Vec<Vec<f64>>> {
-        let to = self.chain.solve(goal, from, |q| self.above_floor(q))?;
-        if self.line_is_safe(from, &to) {
-            Some(vec![from.to_vec(), to])
-        } else if self.line_is_safe(from, &self.home) && self.line_is_safe(&self.home, &to) {
-            Some(vec![from.to_vec(), self.home.clone(), to])
-        } else {
-            None
+    /// Around everything it knows about, its own links included.
+    fn plan(&self, from: &[f64], goal: &Pose) -> Result<Vec<Vec<f64>>, String> {
+        let free = |q: &[f64]| self.body.is_free(q);
+        // It may have stopped a little closer to something than planned. Then
+        // it backs off first.
+        let Some(start) = planner::nearest_free(from, free) else {
+            let contact = self.body.contact(from, 1.0).unwrap_or_default();
+            return Err(format!("Too close already: {contact}."));
+        };
+        if let Some(contact) = self.body.contact(from, 0.3) {
+            return Err(format!("Too close already: {contact}."));
         }
+        let to = self.chain.solve(goal, &start, free).ok_or_else(|| {
+            match self.chain.solve(goal, &start, |_| true) {
+                Some(q) => format!(
+                    "Something is in the way there: {}.",
+                    self.body.contact(&q, 1.0).unwrap_or_default()
+                ),
+                None => "The arm cannot reach this point.".into(),
+            }
+        })?;
+        let mut path = planner::plan(&start, &to, &self.chain.limits, free)
+            .ok_or("There is no free way to this point.")?;
+        if start != from {
+            path.insert(0, from.to_vec());
+        }
+        Ok(path)
     }
 
     fn start(&mut self, stops: Vec<Vec<f64>>, now: f64) -> Command {
@@ -143,6 +152,10 @@ impl Brain for ArmBrain {
         self.state = State::Moving;
     }
 
+    fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
+        self.body.set_obstacles(obstacles);
+    }
+
     fn cancel(&mut self) {
         self.goal = None;
         self.stop = self.motion.take().is_some();
@@ -176,8 +189,12 @@ impl Brain for ArmBrain {
         }
         if let Some(goal) = self.goal.take() {
             return match self.plan(&q, &goal) {
-                Some(stops) => Some(self.start(stops, now)),
-                None => {
+                Ok(stops) => {
+                    self.reason = None;
+                    Some(self.start(stops, now))
+                }
+                Err(reason) => {
+                    self.reason = Some(reason);
                     self.stop = self.motion.take().is_some();
                     self.state = State::Blocked;
                     None
@@ -199,6 +216,7 @@ impl Brain for ArmBrain {
             } else if now - m.started > m.duration + 2.0 {
                 // Something holds the arm. Do not keep pushing.
                 self.state = State::Blocked;
+                self.reason = Some("Something holds the arm.".into());
                 self.motion = None;
                 self.stop = true;
             }
@@ -208,6 +226,12 @@ impl Brain for ArmBrain {
 
     fn state(&self) -> State {
         self.state
+    }
+
+    fn reason(&self) -> Option<&str> {
+        self.reason
+            .as_deref()
+            .filter(|_| self.state == State::Blocked)
     }
 
     fn path(&self) -> Vec<[f64; 3]> {

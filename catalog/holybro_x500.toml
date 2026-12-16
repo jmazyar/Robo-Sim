@@ -1,0 +1,16 @@
+name = "X500 V2"
+maker = "Holybro"
+notes = "PX4 development drone. The weight is for a 4S battery, and the thrust is estimated. It has no laser scanner, so it only avoids what is in the scene file."
+support = "protocol"
+connection = "mavlink"
+
+[type.drone]
+mass = 2.0
+arm_length = 0.25   # centre to rotor
+rotor_radius = 0.127
+max_thrust = 44.0
+motor_lag = 0.04
+max_speed = 5.0
+max_climb = 2.0
+max_accel = 3.0
+cruise_height = 1.5

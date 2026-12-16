@@ -1,0 +1,45 @@
+name = "IRB 1200-7/0.7"
+maker = "ABB"
+notes = "The masses are placeholders. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb1200_support/LICENSE",
+  "abb_irb1200_support/config/joint_names_irb1200_5_90.yaml",
+  "abb_irb1200_support/config/joint_names_irb1200_7_70.yaml",
+  "abb_irb1200_support/meshes/irb1200_5_90/collision/base_link.stl",
+  "abb_irb1200_support/meshes/irb1200_5_90/collision/link_1.stl",
+  "abb_irb1200_support/meshes/irb1200_5_90/collision/link_4.stl",
+  "abb_irb1200_support/meshes/irb1200_5_90/collision/link_5.stl",
+  "abb_irb1200_support/meshes/irb1200_5_90/collision/link_6.stl",
+  "abb_irb1200_support/meshes/irb1200_5_90/visual/base_link.dae",
+  "abb_irb1200_support/meshes/irb1200_5_90/visual/link_1.dae",
+  "abb_irb1200_support/meshes/irb1200_5_90/visual/link_4.dae",
+  "abb_irb1200_support/meshes/irb1200_5_90/visual/link_5.dae",
+  "abb_irb1200_support/meshes/irb1200_5_90/visual/link_6.dae",
+  "abb_irb1200_support/meshes/irb1200_7_70/collision/link_2.stl",
+  "abb_irb1200_support/meshes/irb1200_7_70/collision/link_3.stl",
+  "abb_irb1200_support/meshes/irb1200_7_70/visual/link_2.dae",
+  "abb_irb1200_support/meshes/irb1200_7_70/visual/link_3.dae",
+  "abb_irb1200_support/package.xml",
+  "abb_irb1200_support/tests/roslaunch_test_irb1200_5_90.xml",
+  "abb_irb1200_support/tests/roslaunch_test_irb1200_7_70.xml",
+  "abb_irb1200_support/urdf/irb1200_5_90.xacro",
+  "abb_irb1200_support/urdf/irb1200_5_90_macro.xacro",
+  "abb_irb1200_support/urdf/irb1200_7_70.xacro",
+  "abb_irb1200_support/urdf/irb1200_7_70_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb1200_support/urdf/irb1200_7_70.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

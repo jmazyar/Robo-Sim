@@ -1,0 +1,39 @@
+name = "X2"
+maker = "Skydio"
+notes = "Simulation only: the maker offers no open velocity control. The thrust is estimated."
+connection = "json"
+
+[source]
+files = [
+  "LICENSE",
+  "skydio_x2/LICENSE",
+  "skydio_x2/assets/X2_lowpoly.obj",
+  "skydio_x2/scene.xml",
+  "skydio_x2/x2.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "skydio_x2/x2.xml"
+license = "Apache-2.0"
+
+[type.drone]
+mass = 1.325
+arm_length = 0.25   # centre to rotor
+rotor_radius = 0.12
+max_thrust = 32.0
+motor_lag = 0.04
+max_speed = 6.0
+max_climb = 3.0
+max_accel = 3.0
+cruise_height = 1.5
+
+[type.drone.lidar]
+position = [0.0, 0.0, 0.08]
+rays = 360
+min_range = 0.3
+range = 15.0
+noise = 0.01
+
+[type.drone.skin]
+model = "model.urdf"
+origin = [0.0, 0.0, 0.0]

@@ -3,6 +3,7 @@
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +29,8 @@ const BUILT_IN: &[(&str, &str)] = built_in![
 #[serde(default)]
 pub struct Settings {
     pub check_for_updates: bool,
-    /// Of the real robot.
-    pub address: String,
+    /// Of the real robots, by the names of their files.
+    pub addresses: BTreeMap<String, String>,
     pub namespace: String,
 }
 
@@ -37,7 +38,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             check_for_updates: true,
-            address: String::new(),
+            addresses: BTreeMap::new(),
             namespace: String::new(),
         }
     }
@@ -79,12 +80,23 @@ impl Library {
 
     /// Looks for files that were added or removed.
     pub fn refresh(&mut self) {
-        self.robots = toml_files(&self.folder.join("robots"));
+        self.robots = toml_files(&self.robots_folder());
+        // Robots with a 3D model have a folder of their own.
+        let folders = fs::read_dir(self.robots_folder()).into_iter().flatten();
+        let packages = folders
+            .filter_map(|e| Some(e.ok()?.path().join("robot.toml")))
+            .filter(|f| f.is_file() && !id(f).starts_with('.'));
+        self.robots.extend(packages);
+        self.robots.sort_by_key(|f| id(f));
         self.scenes = toml_files(&self.folder.join("scenes"));
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    pub fn robots_folder(&self) -> PathBuf {
+        self.folder.join("robots")
     }
 
     pub fn update_dir(&self) -> PathBuf {
@@ -126,9 +138,17 @@ fn toml_files(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The short name of a robot or scene file, as used in the library.
+pub fn id(path: &Path) -> String {
+    let named = if path.ends_with("robot.toml") {
+        path.parent()
+    } else {
+        None
+    };
+    let name = named.map_or(path.file_stem(), Path::file_name);
+    name.unwrap_or_default().to_string_lossy().into_owned()
+}
+
 pub fn label(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .replace('_', " ")
+    id(path).replace('_', " ")
 }

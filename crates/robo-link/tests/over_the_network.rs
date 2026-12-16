@@ -1,7 +1,7 @@
 //! Brain and robot in separate sessions, talking over a real TCP connection.
 
 use robo_brain::{State, make_brain};
-use robo_link::{Address, ToBrain, ToRobot};
+use robo_link::{Address, RobotLink, ToBrain, ToRobot};
 use robo_msgs::{Pose, RobotConfig};
 use robo_sim::{Scene, Simulation};
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ fn a_mission_over_tcp_with_a_digital_twin() {
         },
     )
     .unwrap();
-    let to_robot = ToRobot::connect(
+    let mut to_robot = ToRobot::connect(
         &cfg,
         &Address {
             connect: at,

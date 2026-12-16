@@ -1,0 +1,49 @@
+name = "IRB 6700-200/2.60"
+maker = "ABB"
+notes = "The masses are placeholders, and the balancing cylinder does not move along. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb6700_support/LICENSE",
+  "abb_irb6700_support/config/joint_names_irb6700_200_260.yaml",
+  "abb_irb6700_support/config/joint_names_irb6700_235_265.yaml",
+  "abb_irb6700_support/meshes/irb6700/collision/base_link.stl",
+  "abb_irb6700_support/meshes/irb6700/collision/cylinder.stl",
+  "abb_irb6700_support/meshes/irb6700/collision/link_1.stl",
+  "abb_irb6700_support/meshes/irb6700/collision/link_5.stl",
+  "abb_irb6700_support/meshes/irb6700/collision/link_6.stl",
+  "abb_irb6700_support/meshes/irb6700/collision/piston.stl",
+  "abb_irb6700_support/meshes/irb6700/visual/base_link.stl",
+  "abb_irb6700_support/meshes/irb6700/visual/cylinder.stl",
+  "abb_irb6700_support/meshes/irb6700/visual/link_1.stl",
+  "abb_irb6700_support/meshes/irb6700/visual/link_5.stl",
+  "abb_irb6700_support/meshes/irb6700/visual/link_6.stl",
+  "abb_irb6700_support/meshes/irb6700/visual/piston.stl",
+  "abb_irb6700_support/meshes/irb6700_200_260/collision/link_2.stl",
+  "abb_irb6700_support/meshes/irb6700_200_260/collision/link_3.stl",
+  "abb_irb6700_support/meshes/irb6700_200_260/collision/link_4.stl",
+  "abb_irb6700_support/meshes/irb6700_200_260/visual/link_2.stl",
+  "abb_irb6700_support/meshes/irb6700_200_260/visual/link_3.stl",
+  "abb_irb6700_support/meshes/irb6700_200_260/visual/link_4.stl",
+  "abb_irb6700_support/package.xml",
+  "abb_irb6700_support/test/roslaunch_test_irb6700_200_260.xml",
+  "abb_irb6700_support/test/roslaunch_test_irb6700_235_265.xml",
+  "abb_irb6700_support/urdf/irb6700_200_260.xacro",
+  "abb_irb6700_support/urdf/irb6700_200_260_macro.xacro",
+  "abb_irb6700_support/urdf/irb6700_235_265.xacro",
+  "abb_irb6700_support/urdf/irb6700_235_265_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb6700_support/urdf/irb6700_200_260.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

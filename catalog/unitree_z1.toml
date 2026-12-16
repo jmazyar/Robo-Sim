@@ -1,0 +1,32 @@
+name = "Z1"
+maker = "Unitree"
+notes = "For the real robot, an adapter to Unitree's z1_sdk is needed."
+connection = "json"
+
+[source]
+files = [
+  "LICENSE",
+  "unitree_z1/LICENSE",
+  "unitree_z1/assets/z1_Link00.stl",
+  "unitree_z1/assets/z1_Link01.stl",
+  "unitree_z1/assets/z1_Link02.stl",
+  "unitree_z1/assets/z1_Link03.stl",
+  "unitree_z1/assets/z1_Link04.stl",
+  "unitree_z1/assets/z1_Link05.stl",
+  "unitree_z1/assets/z1_Link06.stl",
+  "unitree_z1/scene.xml",
+  "unitree_z1/z1.xml",
+  "unitree_z1/z1_gripper.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "unitree_z1/z1.xml"
+license = "BSD-3-Clause"
+# The model file gives no joint speeds. This is the slowest joint's, in rad/s.
+joint_speed = 3.14
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "link06"
+home = [0.0, 0.785, -0.8, -0.2, 0.0, 0.0]
+speed = 0.5

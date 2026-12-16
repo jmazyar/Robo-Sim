@@ -1,0 +1,47 @@
+name = "CRX-5iA"
+maker = "FANUC"
+notes = "For the real robot, use FANUC's ROS 2 driver."
+
+[source]
+files = [
+  "LICENSE",
+  "fanuc_crx5ia/LICENSE",
+  "fanuc_crx5ia/assets/base_0.obj",
+  "fanuc_crx5ia/assets/base_1.obj",
+  "fanuc_crx5ia/assets/base_2.obj",
+  "fanuc_crx5ia/assets/base_3.obj",
+  "fanuc_crx5ia/assets/base_4.obj",
+  "fanuc_crx5ia/assets/base_collision.stl",
+  "fanuc_crx5ia/assets/j1_0.obj",
+  "fanuc_crx5ia/assets/j1_1.obj",
+  "fanuc_crx5ia/assets/j1_collision.stl",
+  "fanuc_crx5ia/assets/j2.obj",
+  "fanuc_crx5ia/assets/j2_collision.stl",
+  "fanuc_crx5ia/assets/j3_0.obj",
+  "fanuc_crx5ia/assets/j3_1.obj",
+  "fanuc_crx5ia/assets/j3_collision.stl",
+  "fanuc_crx5ia/assets/j4_0.obj",
+  "fanuc_crx5ia/assets/j4_1.obj",
+  "fanuc_crx5ia/assets/j4_2.obj",
+  "fanuc_crx5ia/assets/j4_collision.stl",
+  "fanuc_crx5ia/assets/j5_0.obj",
+  "fanuc_crx5ia/assets/j5_1.obj",
+  "fanuc_crx5ia/assets/j5_collision.stl",
+  "fanuc_crx5ia/assets/j6_0.obj",
+  "fanuc_crx5ia/assets/j6_1.obj",
+  "fanuc_crx5ia/assets/j6_collision.stl",
+  "fanuc_crx5ia/crx5ia.xml",
+  "fanuc_crx5ia/scene.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "fanuc_crx5ia/crx5ia.xml"
+license = "Apache-2.0"
+# The model file gives no joint speeds, so this is a careful guess.
+joint_speed = 1.0
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "attachment_site"
+home = [0.0, 0.0, 0.0, 0.0, -0.785, 0.0]
+speed = 0.5

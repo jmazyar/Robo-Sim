@@ -1,0 +1,59 @@
+name = "FR3"
+maker = "Franka Robotics"
+notes = "For the real robot, use Franka's ROS 2 driver franka_ros2."
+
+[source]
+files = [
+  "LICENSE",
+  "franka_fr3/LICENSE",
+  "franka_fr3/assets/link0.stl",
+  "franka_fr3/assets/link0_0.obj",
+  "franka_fr3/assets/link0_1.obj",
+  "franka_fr3/assets/link0_2.obj",
+  "franka_fr3/assets/link0_3.obj",
+  "franka_fr3/assets/link0_4.obj",
+  "franka_fr3/assets/link0_5.obj",
+  "franka_fr3/assets/link0_6.obj",
+  "franka_fr3/assets/link1.obj",
+  "franka_fr3/assets/link1.stl",
+  "franka_fr3/assets/link2.obj",
+  "franka_fr3/assets/link2.stl",
+  "franka_fr3/assets/link3.stl",
+  "franka_fr3/assets/link3_0.obj",
+  "franka_fr3/assets/link3_1.obj",
+  "franka_fr3/assets/link4.stl",
+  "franka_fr3/assets/link4_0.obj",
+  "franka_fr3/assets/link4_1.obj",
+  "franka_fr3/assets/link5.stl",
+  "franka_fr3/assets/link5_0.obj",
+  "franka_fr3/assets/link5_1.obj",
+  "franka_fr3/assets/link5_2.obj",
+  "franka_fr3/assets/link6.stl",
+  "franka_fr3/assets/link6_0.obj",
+  "franka_fr3/assets/link6_1.obj",
+  "franka_fr3/assets/link6_2.obj",
+  "franka_fr3/assets/link6_3.obj",
+  "franka_fr3/assets/link6_4.obj",
+  "franka_fr3/assets/link6_5.obj",
+  "franka_fr3/assets/link6_6.obj",
+  "franka_fr3/assets/link6_7.obj",
+  "franka_fr3/assets/link7.stl",
+  "franka_fr3/assets/link7_0.obj",
+  "franka_fr3/assets/link7_1.obj",
+  "franka_fr3/assets/link7_2.obj",
+  "franka_fr3/assets/link7_3.obj",
+  "franka_fr3/fr3.xml",
+  "franka_fr3/scene.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "franka_fr3/fr3.xml"
+license = "Apache-2.0"
+# The model file gives no joint speeds. This is the slowest joint's, in rad/s.
+joint_speed = 2.62
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "attachment_site"
+home = [0.0, 0.0, 0.0, -1.571, 0.0, 1.571, -0.785]
+speed = 0.5

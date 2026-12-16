@@ -1,0 +1,247 @@
+//! Checks robot packages, for contributors and for the automatic checks.
+
+use anyhow::{Context, bail, ensure};
+use clap::{Parser, Subcommand};
+use robo_brain::{State, kinematics::Chain};
+use robo_models::library::{self, Kind};
+use robo_msgs::{Pose, RobotConfig, RobotKind};
+use robo_sim::{Runner, Scene};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(about = "Checks, downloads and imports robots.")]
+struct Args {
+    #[command(subcommand)]
+    what: What,
+}
+
+#[derive(Subcommand)]
+enum What {
+    /// Load robot files and let each robot do a test mission
+    Check {
+        #[arg(required = true)]
+        robots: Vec<PathBuf>,
+    },
+    /// List the robots of the library
+    List,
+    /// Download robots of the library, check them, and keep them in a folder
+    Install {
+        /// Names from `list`, or nothing for all
+        ids: Vec<String>,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Make a robot from a URDF, xacro or MJCF file
+    Import {
+        file: PathBuf,
+        #[arg(long = "as")]
+        kind: Kind,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// List the files a catalog entry needs, from a clone of its repository
+    Pin { entry: PathBuf, clone: PathBuf },
+    /// Show what is in a URDF, xacro or MJCF file
+    Inspect { file: PathBuf },
+}
+
+fn main() -> anyhow::Result<ExitCode> {
+    let mut failed = 0;
+    let mut report = |name: &str, result: anyhow::Result<String>| match result {
+        Ok(text) => println!("ok      {name}: {text}"),
+        Err(e) => {
+            failed += 1;
+            println!("FAILED  {name}: {e:#}");
+        }
+    };
+    match Args::parse().what {
+        What::Check { robots } => {
+            for r in robots {
+                report(&r.display().to_string(), check(&r));
+            }
+        }
+        What::List => {
+            for e in library::catalog()? {
+                println!("{:24} {} {}", e.id, e.robot.maker, e.robot.name);
+            }
+        }
+        What::Install { ids, to } => {
+            let catalog = library::catalog()?;
+            if let Some(id) = ids.iter().find(|id| catalog.iter().all(|e| e.id != **id)) {
+                bail!("the library has no robot '{id}'");
+            }
+            for e in catalog
+                .iter()
+                .filter(|e| ids.is_empty() || ids.iter().any(|i| i == e.id))
+            {
+                let result = library::install(e, &to, |_| {}).and_then(|(file, warnings)| {
+                    warnings.iter().for_each(|w| println!("        {w}"));
+                    check(&file)
+                });
+                report(e.id, result);
+            }
+        }
+        What::Import { file, kind, to } => {
+            let (robot, warnings) = library::import(&file, kind, &to)?;
+            warnings.iter().for_each(|w| println!("        {w}"));
+            report(&robot.display().to_string(), check(&robot));
+        }
+        What::Pin { entry, clone } => {
+            let text = std::fs::read_to_string(&entry)?;
+            let robot = RobotConfig::parse(&text)?;
+            let source = robot.source.context("the entry has no [source]")?;
+            let files = library::needed_files(&source, &clone)?;
+            let list: String = files.iter().map(|f| format!("  {f:?},\n")).collect();
+            // Replaces an older list.
+            let (before, after) = match text.split_once("files = [") {
+                Some((before, rest)) => (before, rest.split_once("]\n").map_or("", |r| r.1)),
+                None => {
+                    let end = text.find("[source]").context("no [source]")? + "[source]\n".len();
+                    (&text[..end], &text[end..])
+                }
+            };
+            std::fs::write(&entry, format!("{before}files = [\n{list}]\n{after}"))?;
+            println!("{}: {} files", entry.display(), files.len());
+        }
+        What::Inspect { file } => inspect(&file)?,
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn inspect(file: &Path) -> anyhow::Result<()> {
+    let root = file.ancestors().nth(3).unwrap_or(Path::new("."));
+    let (model, warnings) = robo_models::read(file, root, None)?;
+    let (low, high) = model.bounds()?;
+    println!(
+        "{}: {:.2} kg, from {low:.3?} to {high:.3?}",
+        model.name,
+        model.mass()
+    );
+    for j in &model.joints {
+        println!(
+            "  {:?} {} ({} -> {}) {:.2}..{:.2} axis {:.0?}",
+            j.kind,
+            j.name,
+            j.parent,
+            j.child,
+            j.min,
+            j.max,
+            j.axis.as_slice()
+        );
+    }
+    println!("tips: {}", model.tips().join(", "));
+    warnings.iter().for_each(|w| println!("{w}"));
+    Ok(())
+}
+
+fn check(file: &Path) -> anyhow::Result<String> {
+    let robot = RobotConfig::load(file)?;
+    let speed = match &robot.kind {
+        RobotKind::Arm(a) => {
+            return check_arm(&robot, &Chain::of(a)?, &a.home);
+        }
+        RobotKind::Mobile(m) => m.max_speed,
+        RobotKind::Legged(l) => l.max_speed,
+        RobotKind::Drone(d) => d.max_speed,
+    };
+    // Around a wall, with and without people knowing about it in advance.
+    let scene = Scene::parse(
+        "name = \"Check\"\nfloor = [20.0, 20.0]\nstart = [-4.0, 0.0, 0.0]\n\
+         [[box]]\npos = [0.0, 0.0, 1.5]\nsize = [0.4, 3.0, 3.0]\n",
+    )?;
+    let goal = [4.0, 0.5, 0.0];
+    let mut run = Runner::new(&robot, &scene)?;
+    drawn(&run)?;
+    let (state, hit) = run.run_to(Pose::at(goal), 60.0 + 30.0 / speed)?;
+    let at = run.sim.truth().pose.position;
+    ensure!(!hit, "it touched the wall");
+    ensure!(state == State::Reached, "it ended as {state:?} at {at:.2?}");
+    let off = (at[0] - goal[0]).hypot(at[1] - goal[1]);
+    ensure!(off < 0.35, "it stopped {off:.2} m from the goal");
+    Ok(format!(
+        "around a wall in {:.0} s, {:.0} cm off",
+        run.sim.time(),
+        off * 100.0
+    ))
+}
+
+/// The 3D view has to be able to show it.
+fn drawn(run: &Runner) -> anyhow::Result<()> {
+    let (shapes, poses) = (run.sim.visuals(), run.sim.poses());
+    ensure!(!shapes.is_empty(), "there is nothing to see");
+    ensure!(
+        shapes.len() == poses.len(),
+        "{} shapes have {} positions",
+        shapes.len(),
+        poses.len()
+    );
+    Ok(())
+}
+
+fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result<String> {
+    for (l, q) in chain.limits.iter().zip(home) {
+        ensure!(
+            (l.min..=l.max).contains(q),
+            "the home position of {} is outside {:.2} to {:.2}",
+            l.name,
+            l.min,
+            l.max
+        );
+    }
+    let scene = Scene::parse("name = \"Check\"\nfloor = [10.0, 10.0]\n")?;
+    let mut run = Runner::new(robot, &scene)?;
+    drawn(&run)?;
+    let mut seed = 3u64;
+    let mut random = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as f64 / (1u64 << 30) as f64 - 1.0
+    };
+    let (mut reached, mut worst, mut problem) = (0, 0f64, String::new());
+    // Some of the poses are impossible, because the arm would touch itself.
+    for _ in 0..30 {
+        if reached == 8 {
+            break;
+        }
+        let q: Vec<f64> = (chain.limits.iter().zip(home))
+            .map(|(l, h)| (h + 0.7 * random()).clamp(l.min, l.max))
+            .collect();
+        let goal = chain.tool(&q);
+        let target = Pose {
+            position: goal.translation.vector.into(),
+            orientation: goal.rotation.coords.into(),
+        };
+        let (state, hit) = run.run_to(target, 60.0)?;
+        ensure!(!hit, "it touched something");
+        if state != State::Reached {
+            problem = run.brain.reason().unwrap_or("it did not arrive").to_owned();
+            continue;
+        }
+        let joints = loop {
+            if let Some(s) = run.step()? {
+                break s.joints.context("the arm reports no joints")?;
+            }
+        };
+        let q: Option<Vec<f64>> = (chain.limits.iter())
+            .map(|l| Some(joints.position[joints.name.iter().position(|n| *n == l.name)?]))
+            .collect();
+        let tool = chain.tool(&q.context("the arm does not report all joints")?);
+        worst = worst.max((tool.translation.vector - goal.translation.vector).norm());
+        reached += 1;
+    }
+    ensure!(
+        reached >= 5,
+        "it reached only {reached} of 30 poses near its home position. {problem}"
+    );
+    ensure!(worst < 0.005, "the tool was {:.1} mm off", worst * 1000.0);
+    Ok(format!(
+        "{reached} poses, at most {:.2} mm off",
+        worst * 1000.0
+    ))
+}

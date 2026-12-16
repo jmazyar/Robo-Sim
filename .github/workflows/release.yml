@@ -174,10 +174,10 @@ jobs:
       - name: Package robot tools
         if: runner.os == 'Linux'
         run: |
-          cargo build --release --locked -p robo-link -p robo-sim --target ${{ matrix.target }}
+          cargo build --release --locked -p robo-link -p robo-sim -p robo-models --target ${{ matrix.target }}
           tools="$RUNNER_TEMP/robo-tools"
           mkdir -p "$tools"
-          cp target/${{ matrix.target }}/release/{robo-brain-node,robo-sim-node,robo-run} "$tools"
+          cp target/${{ matrix.target }}/release/{robo-brain-node,robo-sim-node,robo-run,robo-check} "$tools"
           cp -r robots scenes "$tools"
           tar -czf "dist/robo-tools-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP" robo-tools
 
