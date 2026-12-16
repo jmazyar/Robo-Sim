@@ -1,0 +1,39 @@
+[package]
+name = "robo-app"
+# No version here: a release takes it from its tag, and other builds report
+# 0.0.0, which the app shows as a development build.
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "A light robot simulator that also drives real robots."
+# Where updates are looked for: the latest release of this repository.
+repository = "https://github.com/jmazyar/Robo-Sim"
+
+[[bin]]
+name = "robo-sim"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bevy_egui = { version = "0.43", default-features = false, features = ["manage_clipboard", "default_fonts", "render"] }
+clap.workspace = true
+robo-brain.workspace = true
+robo-link.workspace = true
+robo-msgs.workspace = true
+robo-sim.workspace = true
+serde.workspace = true
+serde_json = "1"
+sha2 = "0.11"
+toml.workspace = true
+
+[dependencies.bevy]
+version = "0.20"
+default-features = false
+features = [
+    "std", "multi_threaded", "bevy_log", "bevy_asset", "bevy_winit", "bevy_window",
+    "x11", "wayland", "bevy_core_pipeline", "bevy_pbr", "bevy_gizmos", "bevy_gizmos_render",
+    "tonemapping_luts", "zstd_rust", "png",
+]
+
+[build-dependencies]
+winresource = "0.1"

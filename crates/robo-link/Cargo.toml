@@ -1,0 +1,14 @@
+[package]
+name = "robo-link"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+robo-brain.workspace = true
+robo-msgs.workspace = true
+serde.workspace = true
+robo-sim.workspace = true
+zenoh.workspace = true
+clap.workspace = true

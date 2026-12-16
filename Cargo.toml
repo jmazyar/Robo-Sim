@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[workspace.dependencies]
+robo-msgs = { path = "crates/robo-msgs" }
+robo-brain = { path = "crates/robo-brain" }
+robo-sim = { path = "crates/robo-sim" }
+robo-link = { path = "crates/robo-link" }
+
+anyhow = "1"
+nalgebra = "0.35"
+rapier3d = "0.36.1"
+rapier3d-urdf = { version = "0.36.1", features = ["stl", "wavefront"] }
+rapier3d-meshloader = { version = "0.36.1", features = ["stl", "wavefront", "collada"] }
+serde = { version = "1", features = ["derive"] }
+cdr-encoding = "0.11"
+clap = { version = "4", features = ["derive"] }
+byteorder = "1"
+toml = "1"
+urdf-rs = "0.9" # same version as rapier3d-urdf
+zenoh = { version = "1.10", default-features = false, features = ["transport_multilink", "transport_tcp", "transport_udp"] }
+
+# Physics in debug builds is unusably slow without this.
+[profile.dev.package."*"]
+opt-level = 3
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"
+strip = true
+
+# The physics and the planner are worth the extra size.
+[profile.release.package]
+rapier3d.opt-level = 3
+parry3d.opt-level = 3
+robo-brain.opt-level = 3
+robo-sim.opt-level = 3

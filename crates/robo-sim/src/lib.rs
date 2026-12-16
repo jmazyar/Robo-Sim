@@ -1,0 +1,328 @@
+//! A headless robot simulator. It has no window, no clock and no network: the
+//! caller decides when time passes, so runs are repeatable and can go much
+//! faster than real time.
+
+mod robots;
+mod scene;
+
+pub use scene::Scene;
+
+use rapier3d::parry::shape::TypedShape;
+use rapier3d::prelude::*;
+use robo_brain::{Brain, State, make_brain};
+use robo_msgs::{
+    Command, Header, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Twist,
+};
+use robots::{ArmSim, DroneSim, MobileSim, ROBOT, Robot};
+use std::f32::consts::{PI, TAU};
+
+/// Physics steps per second.
+pub const STEPS_PER_SECOND: u32 = 240;
+/// Odometry and joint states come at 60 Hz, laser scans at 10 Hz.
+const STATE_EVERY: u64 = 4;
+const SCAN_EVERY: u64 = 24;
+
+pub struct Simulation {
+    world: PhysicsWorld,
+    robot: Robot,
+    walkers: Vec<scene::Walker>,
+    colors: Vec<(ColliderHandle, [f32; 3])>,
+    steps: u64,
+    noise: Noise,
+}
+
+/// Something to draw: a triangle mesh attached to a moving frame.
+pub struct Visual {
+    pub id: ColliderHandle,
+    pub vertices: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub color: [f32; 3],
+}
+
+impl Simulation {
+    pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
+        let mut world = PhysicsWorld::new();
+        world.gravity = Vector::new(0.0, 0.0, -9.81);
+        world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
+        let (walkers, mut colors) = scene.build(&mut world)?;
+        let robot = match &cfg.kind {
+            RobotKind::Mobile(m) => {
+                Robot::Mobile(MobileSim::new(m, &mut world, scene.start, &mut colors))
+            }
+            RobotKind::Drone(d) => {
+                Robot::Drone(DroneSim::new(d, &mut world, scene.start, &mut colors))
+            }
+            RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, &mut world, scene.start, &mut colors)?),
+        };
+        world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut world.colliders);
+        Ok(Self {
+            world,
+            robot,
+            walkers,
+            colors,
+            steps: 0,
+            noise: Noise(1),
+        })
+    }
+
+    /// Simulated seconds since the start.
+    pub fn time(&self) -> f64 {
+        self.steps as f64 / STEPS_PER_SECOND as f64
+    }
+
+    pub fn command(&mut self, cmd: &Command) -> anyhow::Result<()> {
+        let now = self.time();
+        self.robot.command(cmd, now)
+    }
+
+    /// Advances by one physics step and returns the measurements that are due.
+    pub fn step(&mut self) -> Option<Sensors> {
+        let now = self.time();
+        self.robot.actuate(&mut self.world, now);
+        for w in &self.walkers {
+            w.step(&mut self.world.bodies, now as f32);
+        }
+        self.world.step();
+        self.steps += 1;
+        if !self.steps.is_multiple_of(STATE_EVERY) {
+            return None;
+        }
+        let header = |frame| Header::new(self.time(), frame);
+        let mut out = Sensors::default();
+        if let Robot::Arm(arm) = &self.robot {
+            out.joints = Some(arm.state(&self.world, header("")));
+            return Some(out);
+        }
+        out.odom = Some(Odometry {
+            header: header("odom"),
+            ..self.truth()
+        });
+        if self.steps.is_multiple_of(SCAN_EVERY)
+            && let Some(lidar) = self.robot.lidar().cloned()
+        {
+            out.scan = Some(self.scan(&lidar));
+        }
+        Some(out)
+    }
+
+    /// Moves the simulated robot to where a real one says it is, without any
+    /// physics: a digital twin. Do not mix with `step`.
+    pub fn mirror(&mut self, measured: &Sensors) {
+        if let Some(odom) = &measured.odom {
+            let (base, height) = self.robot.base();
+            let p = odom.pose.position.map(|v| v as f32);
+            let q = odom.pose.orientation.map(|v| v as f32);
+            let rot = Rotation::from_array(q);
+            if rot.length_squared() > 0.5 && p.iter().all(|v| v.is_finite()) {
+                let rot = rot.normalize();
+                let at = Vector::from(p) + rot * Vector::new(0.0, 0.0, height);
+                let moved =
+                    Pose::from_parts(at, rot) * self.world.bodies[base].position().inverse();
+                for body in self.robot.bodies(&self.world) {
+                    let body = &mut self.world.bodies[body];
+                    let mut pose = moved * *body.position();
+                    // Rounding errors would grow with every message.
+                    pose.rotation = pose.rotation.normalize();
+                    body.set_position(pose, true);
+                }
+            }
+        }
+        if let (Some(joints), Robot::Arm(arm)) = (&measured.joints, &mut self.robot) {
+            arm.show(&mut self.world, joints);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+    }
+
+    /// Where the robot really is.
+    pub fn truth(&self) -> Odometry {
+        let (body, height) = self.robot.base();
+        let body = &self.world.bodies[body];
+        let rot = *body.rotation();
+        let at = body.position() * Vector::new(0.0, 0.0, -height);
+        Odometry {
+            child_frame_id: "base_link".into(),
+            pose: robo_msgs::Pose {
+                position: at.to_array().map(f64::from),
+                orientation: rot.to_array().map(f64::from),
+            },
+            twist: Twist {
+                linear: (rot.inverse() * body.linvel()).to_array().map(f64::from),
+                angular: (rot.inverse() * body.angvel()).to_array().map(f64::from),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn scan(&mut self, lidar: &Lidar) -> LaserScan {
+        let (body, height) = self.robot.base();
+        let pose = *self.world.bodies[body].position();
+        let p = lidar.position.map(|v| v as f32);
+        let origin = pose * Vector::new(p[0], p[1], p[2] - height);
+        let not_self = |_: ColliderHandle, c: &Collider| c.user_data != ROBOT;
+        let query = self
+            .world
+            .query_pipeline_with_filter(QueryFilter::new().predicate(&not_self));
+        let step = TAU / lidar.rays as f32;
+        let mut ranges: Vec<f32> = (0..lidar.rays)
+            .map(|i| {
+                let a = -PI + i as f32 * step;
+                let dir = pose.rotation * Vector::new(a.cos(), a.sin(), 0.0);
+                let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
+                hit.map_or(f32::INFINITY, |(_, d)| d)
+            })
+            .collect();
+        for r in ranges.iter_mut().filter(|r| r.is_finite()) {
+            *r = (*r + self.noise.gauss() * lidar.noise as f32).max(0.0);
+        }
+        LaserScan {
+            header: Header::new(self.time(), "laser"),
+            angle_min: -PI,
+            angle_max: PI - step,
+            angle_increment: step,
+            scan_time: SCAN_EVERY as f32 / STEPS_PER_SECOND as f32,
+            range_min: lidar.min_range as f32,
+            range_max: lidar.range as f32,
+            ranges,
+            ..Default::default()
+        }
+    }
+
+    /// True while the robot touches something other than the floor.
+    pub fn robot_touches_obstacle(&self) -> bool {
+        let floor = self.colors[0].0;
+        self.world.contact_pairs().any(|p| {
+            let robot = |h: ColliderHandle| self.world.colliders[h].user_data == ROBOT;
+            p.has_any_active_contact()
+                && robot(p.collider1) != robot(p.collider2)
+                && p.collider1 != floor
+                && p.collider2 != floor
+        })
+    }
+
+    /// The shapes of everything in the world. They never change; see `pose`.
+    pub fn visuals(&self) -> Vec<Visual> {
+        let mut out = Vec::new();
+        for &(id, color) in &self.colors {
+            let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+            triangulate(
+                self.world.colliders[id].shape(),
+                Pose::IDENTITY,
+                &mut vertices,
+                &mut triangles,
+            );
+            out.push(Visual {
+                id,
+                vertices,
+                triangles,
+                color,
+            });
+        }
+        out
+    }
+
+    /// Position and rotation (x, y, z, w) of a visual. z is up.
+    pub fn pose(&self, id: ColliderHandle) -> ([f32; 3], [f32; 4]) {
+        let p = self.world.colliders[id].position();
+        (p.translation.to_array(), p.rotation.to_array())
+    }
+}
+
+fn triangulate(
+    shape: &dyn Shape,
+    at: Pose,
+    vertices: &mut Vec<[f32; 3]>,
+    triangles: &mut Vec<[u32; 3]>,
+) {
+    let (v, t) = match shape.as_typed_shape() {
+        TypedShape::Ball(s) => s.to_trimesh(24, 12),
+        TypedShape::Cuboid(s) => s.to_trimesh(),
+        TypedShape::Cylinder(s) => s.to_trimesh(32),
+        TypedShape::Cone(s) => s.to_trimesh(32),
+        TypedShape::Capsule(s) => s.to_trimesh(24, 12),
+        TypedShape::ConvexPolyhedron(s) => s.to_trimesh(),
+        TypedShape::TriMesh(s) => (s.vertices().to_vec(), s.indices().to_vec()),
+        TypedShape::Compound(s) => {
+            for (pose, part) in s.shapes() {
+                triangulate(&**part, at * *pose, vertices, triangles);
+            }
+            return;
+        }
+        _ => return,
+    };
+    let first = vertices.len() as u32;
+    vertices.extend(v.into_iter().map(|p| (at * p).to_array()));
+    triangles.extend(t.into_iter().map(|t| t.map(|i| i + first)));
+}
+
+/// Repeatable sensor noise.
+struct Noise(u64);
+
+impl Noise {
+    fn uniform(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    }
+
+    fn gauss(&mut self) -> f32 {
+        (-2.0 * self.uniform().ln()).sqrt() * (TAU * self.uniform()).cos()
+    }
+}
+
+/// A simulation and a brain in one program, in lockstep.
+pub struct Runner {
+    pub sim: Simulation,
+    pub brain: Box<dyn Brain>,
+}
+
+/// The brain thinks at 20 Hz.
+const THINK_EVERY: u64 = 12;
+
+impl Runner {
+    pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
+        Ok(Self {
+            sim: Simulation::new(cfg, scene)?,
+            brain: make_brain(cfg)?,
+        })
+    }
+
+    pub fn step(&mut self) -> anyhow::Result<Option<Sensors>> {
+        let sensors = self.sim.step();
+        let now = self.sim.time();
+        if let Some(s) = &sensors {
+            self.brain.sense(s, now);
+        }
+        if self.sim.steps.is_multiple_of(THINK_EVERY)
+            && let Some(cmd) = self.brain.think(now)
+        {
+            self.sim.command(&cmd)?;
+        }
+        Ok(sensors)
+    }
+
+    /// Runs until the goal is reached or `timeout` simulated seconds have
+    /// passed. Returns the brain's final state and whether anything was hit.
+    pub fn run_to(&mut self, goal: robo_msgs::Pose, timeout: f64) -> anyhow::Result<(State, bool)> {
+        // Let the robot settle and look around first.
+        for _ in 0..STEPS_PER_SECOND / 2 {
+            self.step()?;
+        }
+        self.brain.set_goal(goal);
+        let end = self.sim.time() + timeout;
+        let mut hit = false;
+        while self.sim.time() < end {
+            self.step()?;
+            hit |= self.sim.robot_touches_obstacle();
+            if self.brain.state() == State::Reached {
+                break;
+            }
+        }
+        Ok((self.brain.state(), hit))
+    }
+}

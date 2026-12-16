@@ -1,0 +1,70 @@
+name = "Warehouse"
+floor = [24.0, 16.0]
+start = [-10.0, -6.0, 0.0]   # x, y, heading
+
+# Outer walls
+[[box]]
+pos = [0.0, 8.0, 1.0]
+size = [24.0, 0.2, 2.0]
+[[box]]
+pos = [0.0, -8.0, 1.0]
+size = [24.0, 0.2, 2.0]
+[[box]]
+pos = [12.0, 0.0, 1.0]
+size = [0.2, 16.0, 2.0]
+[[box]]
+pos = [-12.0, 0.0, 1.0]
+size = [0.2, 16.0, 2.0]
+
+# Shelves
+[[box]]
+pos = [-5.0, 4.0, 1.0]
+size = [8.0, 1.0, 2.0]
+color = [0.25, 0.42, 0.68]
+[[box]]
+pos = [5.0, 4.0, 1.0]
+size = [6.0, 1.0, 2.0]
+color = [0.25, 0.42, 0.68]
+[[box]]
+pos = [-5.0, 0.0, 1.0]
+size = [8.0, 1.0, 2.0]
+color = [0.25, 0.42, 0.68]
+[[box]]
+pos = [5.0, 0.0, 1.0]
+size = [6.0, 1.0, 2.0]
+color = [0.25, 0.42, 0.68]
+[[box]]
+pos = [-3.0, -4.0, 1.0]
+size = [6.0, 1.0, 2.0]
+color = [0.25, 0.42, 0.68]
+
+# Pillars
+[[cylinder]]
+pos = [3.0, -4.5, 1.0]
+radius = 0.3
+height = 2.0
+[[cylinder]]
+pos = [7.0, -4.5, 1.0]
+radius = 0.3
+height = 2.0
+
+# Loose boxes that can be pushed
+[[box]]
+pos = [9.0, -2.0, 0.25]
+size = [0.5, 0.5, 0.5]
+mass = 8.0
+color = [0.76, 0.58, 0.36]
+[[box]]
+pos = [9.6, -2.1, 0.25]
+size = [0.5, 0.5, 0.5]
+mass = 8.0
+color = [0.76, 0.58, 0.36]
+
+# A person walking up and down an aisle
+[[cylinder]]
+pos = [-4.0, -2.0, 0.9]
+radius = 0.25
+height = 1.8
+color = [0.90, 0.45, 0.20]
+walk_to = [4.0, -2.0]
+speed = 0.7

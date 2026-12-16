@@ -1,0 +1,11 @@
+[package]
+name = "robo-brain"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+nalgebra.workspace = true
+robo-msgs.workspace = true
+urdf-rs.workspace = true

@@ -1,0 +1,8 @@
+# A generic 6-axis arm. Point `urdf` at your own robot's file to use that one.
+name = "6-axis arm"
+
+[type.arm]
+urdf = "arm6.urdf"
+tool_link = "tool0"
+home = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0]   # tool in front, pointing down
+speed = 0.5                             # fraction of the URDF's speed limits

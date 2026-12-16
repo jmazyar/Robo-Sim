@@ -1,0 +1,13 @@
+# A small warehouse robot with two driven wheels.
+name = "AMR (differential drive)"
+
+[type.mobile]
+drive = "differential"
+size = [0.70, 0.50, 0.25]   # length, width, height in m
+mass = 45.0                 # kg
+wheel_radius = 0.09
+track = 0.44                # distance between the wheels
+max_speed = 1.2             # m/s
+max_accel = 0.8             # m/s2
+max_turn = 1.5              # rad/s
+lidar = { position = [0.0, 0.0, 0.35], rays = 360, min_range = 0.15, range = 12.0, noise = 0.01 }

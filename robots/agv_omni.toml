@@ -1,0 +1,13 @@
+# A heavier transport platform on mecanum wheels. It can drive sideways.
+name = "AGV (omnidirectional)"
+
+[type.mobile]
+drive = "omni"
+size = [0.90, 0.60, 0.30]
+mass = 120.0
+wheel_radius = 0.10
+track = 0.54
+max_speed = 1.0
+max_accel = 0.6
+max_turn = 1.0
+lidar = { position = [0.0, 0.0, 0.40], rays = 360, min_range = 0.15, range = 15.0, noise = 0.01 }

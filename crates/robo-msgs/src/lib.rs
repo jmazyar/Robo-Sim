@@ -1,0 +1,257 @@
+//! The contract between a robot and its brain.
+//!
+//! Every message has the exact field layout of the ROS 2 message it is named
+//! after and is encoded as CDR, the ROS 2 wire format. A robot that runs ROS 2
+//! can therefore be driven through the standard Zenoh bridge, with no adapter.
+
+mod config;
+
+pub use config::*;
+
+use byteorder::LittleEndian;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Time {
+    pub sec: i32,
+    pub nanosec: u32,
+}
+
+impl Time {
+    pub fn from_secs(t: f64) -> Self {
+        let nanos = (t * 1e9).round() as i64;
+        Self {
+            sec: nanos.div_euclid(1_000_000_000) as i32,
+            nanosec: nanos.rem_euclid(1_000_000_000) as u32,
+        }
+    }
+
+    pub fn secs(self) -> f64 {
+        self.sec as f64 + self.nanosec as f64 * 1e-9
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Header {
+    pub stamp: Time,
+    pub frame_id: String,
+}
+
+impl Header {
+    pub fn new(t: f64, frame_id: &str) -> Self {
+        Self {
+            stamp: Time::from_secs(t),
+            frame_id: frame_id.into(),
+        }
+    }
+}
+
+/// `geometry_msgs/Pose`. The orientation is a quaternion in x, y, z, w order.
+/// In a goal, an all-zero orientation means "any orientation".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Pose {
+    pub position: [f64; 3],
+    pub orientation: [f64; 4],
+}
+
+impl Pose {
+    pub fn at(position: [f64; 3]) -> Self {
+        Self {
+            position,
+            orientation: [0.0; 4],
+        }
+    }
+
+    pub fn has_orientation(&self) -> bool {
+        self.orientation.iter().map(|c| c * c).sum::<f64>() > 0.5
+    }
+
+    pub fn yaw(&self) -> f64 {
+        let [x, y, z, w] = self.orientation;
+        (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z))
+    }
+}
+
+/// `geometry_msgs/PoseStamped`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoseStamped {
+    pub header: Header,
+    pub pose: Pose,
+}
+
+/// `geometry_msgs/Twist`, in the robot's own frame: x forward, y left, z up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Twist {
+    pub linear: [f64; 3],
+    pub angular: [f64; 3],
+}
+
+/// `geometry_msgs/TwistStamped`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TwistStamped {
+    pub header: Header,
+    pub twist: Twist,
+}
+
+type Covariance = [[f64; 6]; 6];
+
+/// `nav_msgs/Odometry`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Odometry {
+    pub header: Header,
+    pub child_frame_id: String,
+    pub pose: Pose,
+    pub pose_covariance: Covariance,
+    pub twist: Twist,
+    pub twist_covariance: Covariance,
+}
+
+/// `sensor_msgs/LaserScan`. A ray that hits nothing reads infinity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaserScan {
+    pub header: Header,
+    pub angle_min: f32,
+    pub angle_max: f32,
+    pub angle_increment: f32,
+    pub time_increment: f32,
+    pub scan_time: f32,
+    pub range_min: f32,
+    pub range_max: f32,
+    pub ranges: Vec<f32>,
+    pub intensities: Vec<f32>,
+}
+
+impl LaserScan {
+    /// The points that were hit, in the frame of the sensor.
+    pub fn hits(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
+        self.rays()
+            .filter(|r| r.2)
+            .map(|(a, r, _)| [r * a.cos(), r * a.sin()])
+    }
+
+    /// Angle, distance, and whether something was hit, for every valid ray.
+    pub fn rays(&self) -> impl Iterator<Item = (f64, f64, bool)> + '_ {
+        self.ranges.iter().enumerate().filter_map(|(i, &r)| {
+            let angle = (self.angle_min + i as f32 * self.angle_increment) as f64;
+            if r.is_nan() || r < self.range_min {
+                None
+            } else if r <= self.range_max {
+                Some((angle, r as f64, true))
+            } else {
+                Some((angle, self.range_max as f64, false))
+            }
+        })
+    }
+}
+
+/// `sensor_msgs/JointState`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JointState {
+    pub header: Header,
+    pub name: Vec<String>,
+    pub position: Vec<f64>,
+    pub velocity: Vec<f64>,
+    pub effort: Vec<f64>,
+}
+
+/// `trajectory_msgs/JointTrajectoryPoint`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JointTrajectoryPoint {
+    pub positions: Vec<f64>,
+    pub velocities: Vec<f64>,
+    pub accelerations: Vec<f64>,
+    pub effort: Vec<f64>,
+    pub time_from_start: Time,
+}
+
+/// `trajectory_msgs/JointTrajectory`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JointTrajectory {
+    pub header: Header,
+    pub joint_names: Vec<String>,
+    pub points: Vec<JointTrajectoryPoint>,
+}
+
+/// Whatever the robot measured since the last time.
+#[derive(Clone, Debug, Default)]
+pub struct Sensors {
+    pub odom: Option<Odometry>,
+    pub scan: Option<LaserScan>,
+    pub joints: Option<JointState>,
+}
+
+/// What a robot can be told to do. The fast inner loops (motor current, wheel
+/// speed, attitude) belong to the robot: on real hardware the vendor's
+/// controller runs them, in simulation the simulator does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Velocity(Twist),
+    Trajectory(JointTrajectory),
+}
+
+/// The CDR header for "plain CDR, little endian".
+const CDR_LE: [u8; 4] = [0, 1, 0, 0];
+
+pub fn encode<T: Serialize>(msg: &T) -> anyhow::Result<Vec<u8>> {
+    let mut out = CDR_LE.to_vec();
+    out.extend(cdr_encoding::to_vec::<T, LittleEndian>(msg)?);
+    Ok(out)
+}
+
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    anyhow::ensure!(
+        bytes.len() > 4 && bytes[..2] == CDR_LE[..2],
+        "not a little-endian CDR message"
+    );
+    Ok(cdr_encoding::from_bytes::<T, LittleEndian>(&bytes[4..])?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twist_is_byte_identical_to_ros() {
+        let t = Twist {
+            linear: [1.0, 0.0, 0.0],
+            angular: [0.0, 0.0, -0.5],
+        };
+        let bytes = encode(&t).unwrap();
+        assert_eq!(bytes.len(), 4 + 6 * 8);
+        assert_eq!(bytes[4..12], 1.0f64.to_le_bytes());
+        assert_eq!(bytes[44..52], (-0.5f64).to_le_bytes());
+    }
+
+    #[test]
+    fn messages_survive_a_round_trip() {
+        let odom = Odometry {
+            header: Header::new(12.5, "odom"),
+            child_frame_id: "base_link".into(),
+            pose: Pose {
+                position: [1.0, 2.0, 3.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+            ..Default::default()
+        };
+        assert_eq!(decode::<Odometry>(&encode(&odom).unwrap()).unwrap(), odom);
+        let traj = JointTrajectory {
+            joint_names: vec!["a".into(), "bcd".into()],
+            points: vec![JointTrajectoryPoint {
+                positions: vec![0.1, 0.2],
+                time_from_start: Time::from_secs(1.25),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            decode::<JointTrajectory>(&encode(&traj).unwrap()).unwrap(),
+            traj
+        );
+    }
+
+    #[test]
+    fn garbage_is_an_error_not_a_panic() {
+        assert!(decode::<Odometry>(&[]).is_err());
+        assert!(decode::<Odometry>(&[0, 1, 0, 0, 1, 2, 3]).is_err());
+    }
+}

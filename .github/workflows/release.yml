@@ -1,0 +1,298 @@
+name: Build/Release
+
+# Started by hand from the Actions tab: pick the branch, the tag, the platforms, and
+# whether to publish a release or only build the files.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag, such as v0.1, v1.1.0 or v1.1.0-beta.1. Needed to publish; without one, Build only makes a development build.
+        type: string
+        default: ''
+      mode:
+        description: What to do with the files
+        type: choice
+        options:
+          - Publish release
+          - Build only
+        default: Publish release
+      windows-x64:
+        description: Windows x64
+        type: boolean
+        default: true
+      windows-arm64:
+        description: Windows ARM64
+        type: boolean
+        default: true
+      linux-x64:
+        description: Linux x64
+        type: boolean
+        default: true
+      linux-arm64:
+        description: Linux ARM64
+        type: boolean
+        default: true
+      macos-universal:
+        description: macOS (universal)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Reads the form: the tag, the version, and the platforms to build.
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan the run
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          MODE: ${{ inputs.mode }}
+          WINDOWS_X64: ${{ inputs.windows-x64 }}
+          WINDOWS_ARM64: ${{ inputs.windows-arm64 }}
+          LINUX_X64: ${{ inputs.linux-x64 }}
+          LINUX_ARM64: ${{ inputs.linux-arm64 }}
+          MACOS_UNIVERSAL: ${{ inputs.macos-universal }}
+        run: |
+          # The tag is the only source of the version; Cargo.toml has none.
+          tag="${TAG// /}"
+          if [[ -z "$tag" ]]; then
+            if [[ "$MODE" != 'Build only' ]]; then
+              echo '::error::Enter a tag, such as v1.0.0, to publish a release.'
+              exit 1
+            fi
+          else
+            [[ "$tag" == v* ]] || tag="v$tag"
+            if [[ ! "$tag" =~ ^v([0-9]+)(\.([0-9]+))?(\.([0-9]+))?(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::$tag is not a version tag. Use the form v0.1, v1.2.3 or v1.2.3-beta.1."
+              exit 1
+            fi
+            # Cargo needs three numbers, so v0.1 builds as version 0.1.0. The tag and the
+            # release keep the name as entered.
+            version="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}${BASH_REMATCH[6]}"
+          fi
+          if [[ "$MODE" == 'Publish release' ]]; then
+            if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+              echo "::error::$tag is already published. Choose a new tag."
+              exit 1
+            fi
+            # A tag that already exists must point at the commit being built.
+            tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
+            if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
+              echo "::error::$tag already exists on another commit (${tagged::7}). Choose a new tag, or run the workflow from that commit."
+              exit 1
+            fi
+          fi
+
+          all='[
+            {"name":"windows-x64","os":"windows-2025","target":"x86_64-pc-windows-msvc"},
+            {"name":"windows-arm64","os":"windows-2025","target":"aarch64-pc-windows-msvc"},
+            {"name":"linux-x64","os":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"},
+            {"name":"linux-arm64","os":"ubuntu-22.04-arm","target":"aarch64-unknown-linux-gnu"},
+            {"name":"macos-universal","os":"macos-latest","target":"aarch64-apple-darwin"}
+          ]'
+          selected=$(jq -nc \
+            --argjson x64 "$WINDOWS_X64" --argjson arm64 "$WINDOWS_ARM64" \
+            --argjson lx64 "$LINUX_X64" --argjson larm64 "$LINUX_ARM64" --argjson mac "$MACOS_UNIVERSAL" \
+            '{"windows-x64":$x64,"windows-arm64":$arm64,"linux-x64":$lx64,"linux-arm64":$larm64,"macos-universal":$mac}')
+          matrix=$(jq -c --argjson on "$selected" '{include: map(select($on[.name]))}' <<< "$all")
+          if [[ "$(jq '.include | length' <<< "$matrix")" == 0 ]]; then
+            echo '::error::Select at least one platform.'
+            exit 1
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=${version:-}"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### $MODE: ${tag:-development build}"
+            echo "Commit \`${GITHUB_SHA::7}\` on \`$GITHUB_REF_NAME\`. Platforms: $(jq -r '[.include[].name] | join(", ")' <<< "$matrix")."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # The tag sets the version the app reports. Without a tag it stays 0.0.0, which the
+      # app shows as a development build.
+      - name: Set version from the tag
+        if: needs.plan.outputs.version != ''
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          perl -0pi -e 's/^(name = "robo-app"\r?\n)/$1version = "$ENV{VERSION}"\n/m' crates/robo-app/Cargo.toml
+          perl -0pi -e 's/(name = "robo-app"\r?\nversion = ")[^"]*/$1$ENV{VERSION}/' Cargo.lock
+          grep -m1 '^version' crates/robo-app/Cargo.toml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos-universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p robo-app --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/robo-sim.exe" "dist/robo-sim-${{ matrix.name }}.exe"
+
+      - name: Package Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p robo-app --target ${{ matrix.target }}
+          mkdir -p dist
+          tar -czf "dist/robo-sim-${{ matrix.name }}.tar.gz" -C "target/${{ matrix.target }}/release" robo-sim
+
+      # The programs without a window, for the computer on the robot and for servers.
+      - name: Package robot tools
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p robo-link -p robo-sim --target ${{ matrix.target }}
+          tools="$RUNNER_TEMP/robo-tools"
+          mkdir -p "$tools"
+          cp target/${{ matrix.target }}/release/{robo-brain-node,robo-sim-node,robo-run} "$tools"
+          cp -r robots scenes "$tools"
+          tar -czf "dist/robo-tools-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP" robo-tools
+
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --locked -p robo-app --target aarch64-apple-darwin
+          cargo build --release --locked -p robo-app --target x86_64-apple-darwin
+          # macOS bundle versions are numbers only, so v1.2.0-beta.1 becomes 1.2.0.
+          version="${{ needs.plan.outputs.version }}"
+          version="${version:-0.0.0}"
+          version="${version%%-*}"
+          app="dist/Robo-Sim.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          lipo -create -output "$app/Contents/MacOS/robo-sim" \
+            target/aarch64-apple-darwin/release/robo-sim \
+            target/x86_64-apple-darwin/release/robo-sim
+          iconset="$RUNNER_TEMP/AppIcon.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256; do
+            sips -z $size $size assets/app_icon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            if [ $double -le 256 ]; then
+              sips -z $double $double assets/app_icon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+            fi
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>robo-sim</string>
+            <key>CFBundleIdentifier</key><string>com.jmazyar.robosim</string>
+            <key>CFBundleName</key><string>Robo-Sim</string>
+            <key>CFBundleDisplayName</key><string>Robo-Sim</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" dist/robo-sim-macos-universal.zip
+          rm -rf "$app"
+
+      - name: Report sizes
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.name }}"
+            echo '| File | Size |'
+            echo '| --- | --- |'
+            for file in dist/*; do
+              bytes=$(wc -c < "$file")
+              echo "| $(basename "$file") | $(awk "BEGIN { printf \"%.1f MB\", $bytes / 1048576 }") |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build]
+    if: inputs.mode != 'Build only'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          tag="$TAG"
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          notes="$RUNNER_TEMP/release-notes.md"
+          # Only the page text from release-notes.sh: no list of changes or changelog link.
+          .github/scripts/release-notes.sh "$tag" "$GITHUB_REPOSITORY" dist > "$notes"
+          repo=(--repo "$GITHUB_REPOSITORY")
+          # Tags with a suffix, such as v1.1.0-beta.1, become pre-releases; others become
+          # the latest release.
+          kind=(--latest)
+          [[ "$tag" == *-* ]] && kind=(--prerelease --latest=false)
+
+          # Remove an unpublished leftover for this tag, such as one from an older run.
+          if gh release view "$tag" "${repo[@]}" >/dev/null 2>&1; then
+            gh release delete "$tag" "${repo[@]}" --yes
+          fi
+          # Tag the built commit, unless the tag already points at it.
+          if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          gh release create "$tag" dist/* "${repo[@]}" --verify-tag \
+            --title "Robo-Sim $tag" --notes-file "$notes" "${kind[@]}"
+
+          # gh holds the release back while it uploads the files; make sure it went public.
+          if [[ "$(gh release view "$tag" "${repo[@]}" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$tag" "${repo[@]}" --draft=false "${kind[@]}"
+          fi
+          read -r unpublished url < <(gh release view "$tag" "${repo[@]}" --json isDraft,url --jq '"\(.isDraft) \(.url)"')
+          if [[ "$unpublished" == true ]]; then
+            echo "::error::GitHub did not publish $tag. Open $url to check it."
+            exit 1
+          fi
+          echo "**Published**: $url" >> "$GITHUB_STEP_SUMMARY"

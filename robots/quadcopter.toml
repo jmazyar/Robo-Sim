@@ -1,0 +1,14 @@
+# A quadcopter that avoids obstacles with a 2D laser scanner.
+name = "Quadcopter"
+
+[type.drone]
+mass = 1.6
+arm_length = 0.22           # centre to rotor
+rotor_radius = 0.12
+max_thrust = 36.0           # N, all rotors together
+motor_lag = 0.04            # s
+max_speed = 1.5
+max_climb = 1.0
+max_accel = 1.5
+cruise_height = 1.2
+lidar = { position = [0.0, 0.0, 0.08], rays = 360, min_range = 0.15, range = 10.0, noise = 0.01 }

@@ -1,0 +1,43 @@
+# Build, test and render screenshots without installing anything on the host.
+#   docker compose run --rm check         format check, Clippy, Windows check and tests
+#   docker compose run --rm build         optimized Linux programs in target/release/
+#   docker compose run --rm windows       optimized Windows programs
+#   docker compose run --rm screenshots   README images in docs/screenshots/
+#   docker compose run --rm shell         a shell with the toolchain
+
+x-rust: &rust
+  build: ./docker
+  image: robo-sim-dev
+  user: "${UID:-1000}:${GID:-1000}"
+  working_dir: /work
+  volumes:
+    - .:/work
+  environment:
+    # Keep downloaded crates in the project, so they survive between runs.
+    CARGO_HOME: /work/.cache/cargo
+    HOME: /tmp
+
+services:
+  check:
+    <<: *rust
+    command: >-
+      sh -c "cargo fmt --check
+      && cargo clippy --workspace --all-targets --locked -- -D warnings
+      && cargo check --workspace --locked --target x86_64-pc-windows-gnu
+      && cargo test --workspace --locked"
+
+  build:
+    <<: *rust
+    command: cargo build --workspace --release --locked
+
+  windows:
+    <<: *rust
+    command: cargo build --workspace --release --locked --target x86_64-pc-windows-gnu
+
+  screenshots:
+    <<: *rust
+    command: docker/screenshots.sh
+
+  shell:
+    <<: *rust
+    command: bash
