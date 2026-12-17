@@ -7,7 +7,11 @@ A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robo
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Built with Bevy](https://img.shields.io/badge/built%20with-Bevy-232326?logo=bevy&logoColor=white)](https://bevy.org/)
 
-[![Download](https://img.shields.io/badge/Download-2563EB?style=for-the-badge&logo=github&logoColor=white)](#download)
+<p align="center">
+  <a href="#download"><img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-2563EB?style=for-the-badge&logo=github&logoColor=white&labelColor=EE7F1F" alt="Download for Windows, Linux, and macOS" height="52"></a>
+  <br>
+  <sub>Free · One file, no installer · <a href="https://github.com/jmazyar/Robo-Sim/releases/latest">Latest release</a></sub>
+</p>
 
 ![A warehouse robot drives around shelves to its goal. Laser hits are red, the map it draws is purple, and its planned path is green](docs/screenshots/amr.png)
 
