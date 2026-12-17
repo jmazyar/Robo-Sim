@@ -4,7 +4,7 @@ The [Build/Release workflow](../.github/workflows/release.yml) builds the downlo
 
 ## Make a release
 
-1. Push the commit you want to release. If the UI changed, run `docker compose run --rm screenshots` first and include the images.
+1. Push the commit you want to release. If the UI changed, run `docker compose -f dev/compose.yaml run --rm screenshots` first and include the images.
 2. On GitHub, open **Actions → Build/Release → Run workflow**.
 3. Fill in the form:
 
@@ -23,7 +23,7 @@ The run summary ends with **Published** and the release link. The workflow never
 
 The latest published release appears in the **Releases** box on the repository's home page. If that box is missing, click the gear next to **About** on the home page and tick **Releases** under "Include in the home page".
 
-If a build fails, nothing is tagged or released. Run `docker compose run --rm check` locally before releasing: the workflow doesn't run formatting, Clippy, or tests. A tag whose release is already published is refused, and so is an existing tag on a different commit, so choose a new tag. These are checked before anything is built.
+If a build fails, nothing is tagged or released. Run `docker compose -f dev/compose.yaml run --rm check` locally before releasing: the workflow doesn't run formatting, Clippy, or tests. A tag whose release is already published is refused, and so is an existing tag on a different commit, so choose a new tag. These are checked before anything is built.
 
 The release page text comes from [release-notes.sh](../.github/scripts/release-notes.sh): a short introduction, a downloads table with sizes, and getting-started steps. GitHub's generated "What's Changed" list and "Full Changelog" link are left out. Edit that script to change the wording. To preview it, run it with a tag, the repository, and a folder of files: `.github/scripts/release-notes.sh v1.0.0 jmazyar/Robo-Sim dist`.
 

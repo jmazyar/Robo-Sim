@@ -1,16 +1,19 @@
 # Build, test and render screenshots without installing anything on the host.
-#   docker compose run --rm check         format check, Clippy, Windows check and tests
-#   docker compose run --rm build         optimized Linux programs in target/release/
-#   docker compose run --rm windows       optimized Windows programs
-#   docker compose run --rm screenshots   README images in docs/screenshots/
-#   docker compose run --rm shell         a shell with the toolchain
+# From the project folder:
+#   docker compose -f dev/compose.yaml run --rm check         format check, Clippy, Windows check and tests
+#   docker compose -f dev/compose.yaml run --rm build         optimized Linux programs in target/release/
+#   docker compose -f dev/compose.yaml run --rm windows       optimized Windows programs
+#   docker compose -f dev/compose.yaml run --rm screenshots   README images in docs/screenshots/
+#   docker compose -f dev/compose.yaml run --rm shell         a shell with the toolchain
+
+name: robo-sim
 
 x-rust: &rust
-  build: ./docker
+  build: .
   image: robo-sim-dev
   user: "${UID:-1000}:${GID:-1000}"
   working_dir: /work
-  # Leave room for the rest of the computer. More: CPUS=8 MEMORY=12g docker compose ...
+  # Leave room for the rest of the computer. More: CPUS=8 MEMORY=12g docker compose -f dev/compose.yaml ...
   cpus: ${CPUS:-4}
   mem_limit: ${MEMORY:-8g}
   memswap_limit: ${MEMORY:-8g}
@@ -18,7 +21,7 @@ x-rust: &rust
   ulimits:
     core: 0
   volumes:
-    - .:/work
+    - ..:/work
   environment:
     # Keep downloaded crates in the project, so they survive between runs.
     CARGO_HOME: /work/.cache/cargo
@@ -43,7 +46,7 @@ services:
 
   screenshots:
     <<: *rust
-    command: docker/screenshots.sh
+    command: dev/screenshots.sh
 
   shell:
     <<: *rust

@@ -14,7 +14,7 @@ Look at what is in it:
 
 ```sh
 git clone https://github.com/maker/models ../models
-docker compose run --rm -v "$PWD/../models:/models" shell \
+docker compose -f dev/compose.yaml run --rm -v "$PWD/../models:/models" shell \
   cargo run -p robo-models --bin robo-check -- inspect /models/my_arm/my_arm.urdf
 ```
 
@@ -53,7 +53,7 @@ For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the
 ## 3. List the files it needs
 
 ```sh
-docker compose run --rm -v "$PWD/../models:/models" shell \
+docker compose -f dev/compose.yaml run --rm -v "$PWD/../models:/models" shell \
   cargo run -p robo-models --bin robo-check -- pin catalog/maker_model.toml /models
 ```
 
@@ -62,7 +62,7 @@ This writes `files = [...]` into your file: the model, its meshes, and the licen
 ## 4. Test it
 
 ```sh
-docker compose run --rm shell \
+docker compose -f dev/compose.yaml run --rm shell \
   cargo run --release -p robo-models --bin robo-check -- install --to .cache/robots maker_model
 ```
 

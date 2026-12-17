@@ -60,4 +60,4 @@ Good to know:
 
 ## What has been tested
 
-`tests/simulators/run.sh` exports robots of every kind, loads them in the real MuJoCo, checks them with Gazebo's and ROS's own tools, and lets the brain drive a robot through the warehouse inside Gazebo. All robots of the library were also loaded and run in MuJoCo and checked with Gazebo's tool once. Opening the URDF files in Isaac Sim, PyBullet, Webots, and CoppeliaSim has not been tried.
+`dev/tests/simulators/run.sh` exports robots of every kind, loads them in the real MuJoCo, checks them with Gazebo's and ROS's own tools, and lets the brain drive a robot through the warehouse inside Gazebo. All robots of the library were also loaded and run in MuJoCo and checked with Gazebo's tool once. Opening the URDF files in Isaac Sim, PyBullet, Webots, and CoppeliaSim has not been tried.

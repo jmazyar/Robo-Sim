@@ -54,7 +54,6 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - [Run without a window](#run-without-a-window)
 - [Test suites](#test-suites)
 - [Limits](#limits)
-- [Build from source](#build-from-source)
 
 ## Download
 
@@ -180,39 +179,3 @@ The [included suites](suites/) explain every setting.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
 - Grippers don't move yet, there are no cameras, and there is only one robot at a time.
 - Drones map one horizontal layer at their flight height.
-
-## Build from source
-
-Builds run in Docker, so nothing else needs to be installed. From the project folder:
-
-```sh
-docker compose run --rm check         # formatting, Clippy, Windows check, and tests
-docker compose run --rm build         # optimized Linux programs in target/release/
-docker compose run --rm windows       # optimized Windows programs
-docker compose run --rm screenshots   # regenerate the images in docs/screenshots/
-docker compose run --rm shell         # a shell with the Rust toolchain
-tests/ros2/run.sh                     # these need a build first: plain ROS 2 robots,
-tests/px4/run.sh                      # PX4's simulator,
-tests/ur/run.sh                       # Universal Robots' simulator,
-tests/unitree/run.sh                  # Unitree's messages,
-tests/json/run.sh                     # the example adapter,
-tests/serial/run.sh                   # the adapter for Roomba and Arduino,
-tests/python/run.sh                   # Python,
-tests/simulators/run.sh               # and exports in Gazebo and MuJoCo
-```
-
-Builds use at most 4 processor cores and 8 GB of memory, to leave room for other programs. To give them more: `CPUS=8 MEMORY=12g docker compose run --rm build`.
-
-| Folder | Contents |
-| --- | --- |
-| [crates/robo-msgs](crates/robo-msgs/) | Messages in the ROS 2 format, and the robot file |
-| [crates/robo-brain](crates/robo-brain/) | Mapping, planning, driving, and arm kinematics. Does not know the simulator. |
-| [crates/robo-sim](crates/robo-sim/) | Physics, sensors, scenes, and test suites, without a window. Includes `robo-run` and `robo-test`. |
-| [crates/robo-models](crates/robo-models/) | Import and export, the robot library, `robo-check`, and `robo-serve` for Python |
-| [crates/robo-link](crates/robo-link/) | The connections to robots, `robo-brain-node`, and `robo-sim-node` |
-| [crates/robo-app](crates/robo-app/) | The desktop app |
-| [catalog](catalog/) | The robots of the library |
-| [examples](examples/) | Adapters for robots without ROS, and an Arduino sketch |
-| [suites](suites/) | Test suites |
-| [python](python/) | The Python module |
-| [docs](docs/) | [User guide](docs/guide.md), [other simulators](docs/other-simulators.md), [Python](docs/python.md), [adding robots](docs/add-a-robot.md), [design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |

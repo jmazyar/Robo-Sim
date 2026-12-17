@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Opens exported files in MuJoCo and Gazebo, and lets the brain drive a robot
 # inside Gazebo, through ROS 2. Everything runs in Docker.
-# Build first: docker compose run --rm build
+# Build first: docker compose -f dev/compose.yaml run --rm build
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../../.."
 net=robo-sim-simulators
 out=.cache/simulators
 clean() { docker rm -f sims-gazebo sims-bridge sims-brain >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; }
 trap clean EXIT
 clean
-docker build -q -t robo-sim-simulators tests/simulators >/dev/null
+docker build -q -t robo-sim-simulators dev/tests/simulators >/dev/null
 rm -rf $out && mkdir -p $out
 for job in "amr warehouse" "agv_omni warehouse" "quadcopter warehouse" "arm6 workcell"; do
   read -r robot scene <<< "$job"
@@ -21,7 +21,7 @@ done
 sims() { docker run --rm --cpus 4 --memory 6g -v "$PWD:/work:ro" -w /work robo-sim-simulators bash -c "source /opt/ros/jazzy/setup.bash; $1"; }
 
 echo "== MuJoCo"
-sims "/opt/sims/bin/python tests/simulators/check_mujoco.py $out/*-mujoco/scene.xml"
+sims "/opt/sims/bin/python dev/tests/simulators/check_mujoco.py $out/*-mujoco/scene.xml"
 echo "== URDF"
 sims "for f in $out/*-urdf/*.urdf; do check_urdf \$f >/dev/null && echo \"ok      \$f\"; done"
 echo "== Gazebo"
@@ -40,6 +40,6 @@ docker run -d --name sims-bridge --network $net -e ROS_DISTRO=jazzy \
   eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447 >/dev/null
 docker run -d --name sims-brain --network $net -v "$PWD:/work:ro" -w /work robo-sim-dev \
   target/release/robo-brain-node robots/amr.toml --connect tcp/sims-bridge:7447 >/dev/null
-docker run --rm --network $net -v "$PWD/tests/simulators:/test:ro" robo-sim-simulators bash -c \
+docker run --rm --network $net -v "$PWD/dev/tests/simulators:/test:ro" robo-sim-simulators bash -c \
   'source /opt/ros/jazzy/setup.bash; python3 -u /test/mission.py 10,6 180' ||
   { docker logs sims-brain | tail -20; docker logs sims-gazebo 2>&1 | tail -20; exit 1; }

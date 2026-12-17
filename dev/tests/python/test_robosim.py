@@ -1,4 +1,4 @@
-"""Run by tests/python/run.sh, in a container with nothing but Python."""
+"""Run by dev/tests/python/run.sh, in a container with nothing but Python."""
 
 import math
 import sys
