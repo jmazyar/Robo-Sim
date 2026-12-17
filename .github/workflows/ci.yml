@@ -83,7 +83,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev
       # Optimized: the physics in the tests is many times faster.
-      - run: cargo test --workspace --locked --release --no-fail-fast
+      - run: cargo test --workspace --locked --release --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: What failed
+        if: failure()
+        run: bash .github/scripts/show-failures.sh cargo "$RUNNER_TEMP/tests.log"
 
   windows:
     name: Tests (Windows)
@@ -93,7 +96,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked --release --no-fail-fast
+      - run: cargo test --workspace --locked --release --no-fail-fast 2>&1 | tee tests.log
+        shell: bash
+      - name: What failed
+        if: failure()
+        shell: bash
+        run: bash .github/scripts/show-failures.sh cargo tests.log
 
   suites:
     name: Test suites
@@ -103,7 +111,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo run --release --locked -p robo-sim --bin robo-test -- suites/*.toml
+      - run: cargo run --release --locked -p robo-sim --bin robo-test -- suites/*.toml 2>&1 | tee "$RUNNER_TEMP/suites.log"
+      - name: What failed
+        if: failure()
+        run: bash .github/scripts/show-failures.sh tail "$RUNNER_TEMP/suites.log" "Test suites"
 
   # Downloads each robot's model, converts it, and lets it do a short mission.
   robots:
@@ -135,7 +146,12 @@ jobs:
             read -ra robots <<< "${WHICH//,/ }"
           fi
           # No names: every robot.
-          cargo run --release --locked -p robo-models --bin robo-check -- install --to "$RUNNER_TEMP/robots" "${robots[@]}"
+          cargo run --release --locked -p robo-models --bin robo-check -- install --to "$RUNNER_TEMP/robots" "${robots[@]}" 2>&1 | tee "$RUNNER_TEMP/robots.log"
+      - name: What failed
+        if: failure()
+        run: |
+          grep -E '^(FAILED|error)' "$RUNNER_TEMP/robots.log" > "$RUNNER_TEMP/failed.log" || cp "$RUNNER_TEMP/robots.log" "$RUNNER_TEMP/failed.log"
+          bash .github/scripts/show-failures.sh tail "$RUNNER_TEMP/failed.log" "Robots"
 
   # The connection tests and screenshots use the same Docker image as local
   # builds, so they behave the same here.
@@ -161,7 +177,12 @@ jobs:
           failed=()
           for test in "${tests[@]}"; do
             echo "::group::$test"
-            bash "$test" || failed+=("$test")
+            log="$RUNNER_TEMP/$(basename "$(dirname "$test")").log"
+            if ! bash "$test" 2>&1 | tee "$log"; then
+              failed+=("$test")
+              # Its last lines, on the run's summary page.
+              bash .github/scripts/show-failures.sh tail "$log" "$test"
+            fi
             echo "::endgroup::"
           done
           if (( ${#failed[@]} )); then

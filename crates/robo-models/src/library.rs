@@ -149,8 +149,16 @@ fn tool_of(model: &Model) -> Option<&str> {
                 .map(|j| &j.name)
                 .eq(arm.iter().map(|j| &j.name))
     };
-    let fingers = tips.iter().filter(same_arm).count();
-    if fingers < 2 {
+    // Fingers end in joints of their own. Tips that share the last joint, such as
+    // `flange` and `tool0`, are one hand.
+    let mut fingers: Vec<&str> = tips
+        .iter()
+        .filter(same_arm)
+        .filter_map(|t| model.chain(t).last().map(|j| j.name.as_str()))
+        .collect();
+    fingers.sort_unstable();
+    fingers.dedup();
+    if fingers.len() < 2 {
         return Some(last);
     }
     // A tip fixed to the hand, such as `tool0`, or the hand itself.

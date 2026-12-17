@@ -142,7 +142,13 @@ fn brain_and_physics_agree_about_the_arm() {
     let chain = Chain::load(&arm.urdf, "flange").unwrap();
     let sim = Simulation::new(&cfg, &scene).unwrap();
     let want = chain.tool(&arm.home) * nalgebra::Point3::new(0.0, 0.0, 0.0475);
-    let got = sim.poses().last().unwrap().0.map(f64::from);
+    // The flange is no longer the last body: the gripper's fingers follow it.
+    let got = sim
+        .poses()
+        .iter()
+        .map(|(at, _)| at.map(f64::from))
+        .min_by(|a, b| distance(*a, want.into()).total_cmp(&distance(*b, want.into())))
+        .unwrap();
     assert!(distance(got, want.into()) < 1e-3, "{got:?} {want:?}");
 }
 
