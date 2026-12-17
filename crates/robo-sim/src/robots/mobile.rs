@@ -6,7 +6,7 @@ use rapier3d::prelude::*;
 use robo_msgs::{Drive, Mobile, Twist};
 
 pub(crate) struct MobileSim {
-    pub(super) cfg: Mobile,
+    pub(crate) cfg: Mobile,
     pub(super) body: RigidBodyHandle,
     /// Of the body's centre above the floor.
     pub(super) height: f32,

@@ -57,6 +57,7 @@ class TwoWheels:
         self.wheels = (0.0, 0.0)
         self.heard = time.monotonic()
         self.message = ""
+        self.bumped = None  # None: no bumper
 
     def drive(self, x, _y, turn):
         left, right = x - turn * self.track / 2, x + turn * self.track / 2
@@ -82,6 +83,9 @@ class TwoWheels:
 
     def status(self):
         return self.message if self.position() else "The robot does not answer. Is it on?"
+
+    def bumper(self):
+        return self.bumped
 
 
 class Roomba(TwoWheels):
@@ -143,14 +147,15 @@ class Roomba(TwoWheels):
         if mode < 2:
             self.message = "Roomba stopped itself: lifted, at a stair, or charging. Put it on the floor and connect again."
         elif hit:
-            self.message = "The bumper is pressed. Drive backwards by hand."
+            self.message = "The bumper is pressed. It only drives backwards now."
         else:
             self.message = ""
 
 
 class Arduino(TwoWheels):
     """Sends "d LEFT RIGHT", the speeds in mm/s. Gets back "w LEFT RIGHT", the
-    distance that each wheel has rolled since the start, in mm."""
+    distance that each wheel has rolled since the start, in mm, and "b 1" or
+    "b 0" if it has a bumper switch."""
 
     def __init__(self, path, track, max_speed):
         super().__init__(track, max_speed)
@@ -168,6 +173,9 @@ class Arduino(TwoWheels):
         self.received += self.read()
         *lines, self.received = self.received.split(b"\n")
         for line in lines:
+            if line.startswith(b"b "):
+                self.bumped = line[2:3] == b"1"
+                continue
             try:
                 word, left, right = line.split()
                 rolled = (float(left), float(right))

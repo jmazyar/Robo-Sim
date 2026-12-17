@@ -1,6 +1,6 @@
 name = "Two-wheel robot with an Arduino"
 maker = "Homemade"
-notes = "Works with examples/serial_robot.py and the sketch in examples/arduino_robot. Measure your robot and change the sizes in this file. It has no laser, so it avoids only what is in the scene."
+notes = "Works with examples/serial_robot.py and the sketch in examples/arduino_robot. Measure your robot and change the sizes in this file. It has no laser, so it avoids what is in the scene. With a bumper switch (see the sketch), it also finds what it touches."
 connection = "json"
 
 [type.mobile]
@@ -12,3 +12,4 @@ track = 0.15              # distance between the wheels
 max_speed = 0.3
 max_accel = 0.5
 max_turn = 2.0
+bumper = true             # remove if it has no bumper switch

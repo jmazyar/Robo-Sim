@@ -1,6 +1,6 @@
 name = "Create 3"
 maker = "iRobot"
-notes = "It has no laser, so it avoids only what is in the scene."
+notes = "It has no laser, so it avoids what is in the scene, and what it touches with its bumper. Over ROS 2 the bumper is not read yet: only the simulation uses it."
 
 [source]
 files = [
@@ -51,6 +51,7 @@ track = 0.233
 max_speed = 0.3   # its own limit in safe mode
 max_accel = 0.9
 max_turn = 1.9
+bumper = true
 
 [type.mobile.skin]
 model = "model.urdf"

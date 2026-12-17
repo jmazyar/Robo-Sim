@@ -120,10 +120,42 @@ fn kind_of(kind: &RobotKind) -> &'static str {
     }
 }
 
-/// A model file that is dropped on the window can be imported.
-pub fn drop_file(mut shop: ResMut<Shop>, mut dropped: MessageReader<FileDragAndDrop>) {
+/// A model file that is dropped on the window can be imported. A map from ROS
+/// (its .yaml file) becomes a scene.
+pub fn drop_file(
+    mut shop: ResMut<Shop>,
+    mut dropped: MessageReader<FileDragAndDrop>,
+    mut session: ResMut<Session>,
+    mut options: ResMut<Options>,
+    mut files: ResMut<Files>,
+    mut mode: ResMut<crate::ViewMode>,
+) {
     for event in dropped.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
+            let is_map = path_buf
+                .extension()
+                .is_some_and(|e| e == "yaml" || e == "yml")
+                && std::fs::read_to_string(path_buf).is_ok_and(|t| t.contains("image:"));
+            if is_map {
+                let name = path_buf.file_stem().unwrap_or_default().to_string_lossy();
+                let name = format!("Map {name}");
+                // ROS robots usually start a map where they stand.
+                let result = robo_brain::GridMap::load(path_buf).and_then(|map| {
+                    crate::panel::scene_from_map(
+                        &map,
+                        &name,
+                        [0.0; 3],
+                        &mut session,
+                        &mut options,
+                        &mut files,
+                    )
+                });
+                match result {
+                    Ok(()) => *mode = crate::ViewMode::Drive,
+                    Err(e) => session.error = Some(format!("No scene was made: {e:#}")),
+                }
+                continue;
+            }
             shop.file = path_buf.display().to_string();
             let world = path_buf.extension().is_some_and(|e| e == "world")
                 || std::fs::read_to_string(path_buf).is_ok_and(|t| t.contains("<world"));

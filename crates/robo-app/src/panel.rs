@@ -7,14 +7,15 @@ use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
-use crate::{Options, Show, restart};
+use crate::{Options, Show, ViewMode, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
-use robo_brain::State;
+use robo_brain::{GridMap, State};
 use robo_models::export::Format;
 use robo_msgs::RobotKind;
 use robo_sim::Scene;
+use robo_sim::suite::{Goal, Hand};
 use std::path::{Path, PathBuf};
 
 pub const PANEL_WIDTH: f32 = 310.0;
@@ -49,9 +50,18 @@ pub fn panel(
     mut editor: ResMut<Editor>,
     mut graphs: ResMut<Graphs>,
     mut real: ResMut<RealWindow>,
+    mut mode: ResMut<ViewMode>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    mode_bar(
+        ctx,
+        &mut mode,
+        &mut session,
+        &mut options,
+        &mut editor,
+        &mut show,
+    );
     // Space stops the robot. It must not also press the button that has the
     // focus, which may be the one that starts it.
     let focused = ctx.memory(|m| m.focused());
@@ -101,8 +111,10 @@ pub fn panel(
                 });
                 ui.separator();
                 controls(ui, &mut session, &options, editor.open);
-                if !editor.open {
-                    goal(ui, &mut session, &mut options);
+                if *mode == ViewMode::Map {
+                    map_tools(ui, &mut session, &mut options, &mut files, &mut mode);
+                } else if !editor.open {
+                    goal(ui, &mut session, &mut options, *mode);
                 }
                 ui.separator();
                 status(ui, &session);
@@ -267,9 +279,15 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
             session.error = None;
         }
     }
+    if let Some(notice) = session.notice.clone() {
+        ui.colored_label(GREEN, notice);
+        if ui.small_button("OK").clicked() {
+            session.notice = None;
+        }
+    }
 }
 
-fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
+fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: ViewMode) {
     if !session.can_move() {
         return;
     }
@@ -279,16 +297,237 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
         ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
         ui.add(egui::Slider::new(z, 0.02..=arm.reach).text("z  m"));
-        if ui.button("Go").clicked() {
-            session.go(options.tool);
+        ui.horizontal(|ui| {
+            if ui.button("Go").clicked() {
+                session.go(options.tool);
+            }
+            if ui
+                .button("Then go")
+                .on_hover_text("After what it does now, as the next step of the mission")
+                .clicked()
+            {
+                session.go_later(options.tool);
+            }
+        });
+        let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.gripper.is_some());
+        if gripper {
+            ui.horizontal(|ui| {
+                ui.label("Gripper");
+                if ui.button("Close").clicked() {
+                    session.then(Goal::Hand(Hand::Close));
+                }
+                if ui.button("Open").clicked() {
+                    session.then(Goal::Hand(Hand::Open));
+                }
+            })
+            .response
+            .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
+        mission(ui, session);
+    } else if mode == ViewMode::Look {
+        ui.label(
+            "Clicks do not move the robot now. Choose Drive above the view to send it somewhere.",
+        )
+        .on_hover_text("The arrow keys still drive it by hand.");
+        mission(ui, session);
     } else {
         ui.label("Click on the floor to send the robot there.")
             .on_hover_text("Shift+click adds another stop. The arrow keys drive it by hand.");
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
         }
+        mission(ui, session);
     }
+}
+
+/// What a click in the 3D view does, above the view.
+fn mode_bar(
+    ctx: &egui::Context,
+    mode: &mut ViewMode,
+    session: &mut Session,
+    options: &mut Options,
+    editor: &mut Editor,
+    show: &mut Show,
+) {
+    // The editor also opens and closes by itself.
+    if editor.open {
+        *mode = ViewMode::Edit;
+    } else if *mode == ViewMode::Edit {
+        *mode = ViewMode::Drive;
+    }
+    let maps = !session.is_arm() && session.cfg.lidar().is_some();
+    let modes = [
+        (
+            ViewMode::Look,
+            "Look",
+            "Clicks do not move the robot. Drag with the left button to turn the view, with Shift to move it.",
+            true,
+        ),
+        (
+            ViewMode::Drive,
+            "Drive",
+            "Click on the floor to send the robot there. Shift+click adds a stop.",
+            true,
+        ),
+        (
+            ViewMode::Map,
+            "Map",
+            "Drive it around to draw a map of the place, save the map, and make a scene from it.",
+            maps,
+        ),
+        (
+            ViewMode::Edit,
+            "Edit scene",
+            "Add, move and change the things in the scene.",
+            !session.is_real(),
+        ),
+    ];
+    egui::Area::new("modes".into())
+        .fixed_pos(egui::pos2(PANEL_WIDTH + 12.0, 10.0))
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (this, name, hint, allowed) in modes {
+                        let allowed = allowed && (!editor.open || this == ViewMode::Edit);
+                        let button = egui::Button::selectable(*mode == this, name);
+                        let response = ui.add_enabled(allowed, button).on_hover_text(hint);
+                        let response = if editor.open && this != ViewMode::Edit {
+                            response.on_disabled_hover_text("Close the scene editor first.")
+                        } else if this == ViewMode::Map {
+                            response.on_disabled_hover_text(
+                                "Only robots with a laser scanner draw a map.",
+                            )
+                        } else {
+                            response.on_disabled_hover_text("Disconnect the real robot first.")
+                        };
+                        if response.clicked() && *mode != this {
+                            *mode = this;
+                            match this {
+                                ViewMode::Edit => editor.start(session, options),
+                                ViewMode::Map => {
+                                    show.map = true;
+                                    show.laser = true;
+                                }
+                                ViewMode::Look | ViewMode::Drive => {}
+                            }
+                        }
+                    }
+                });
+            });
+        });
+}
+
+/// Saves the map, and makes a scene of it.
+fn map_tools(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+    mode: &mut ViewMode,
+) {
+    ui.label(RichText::new("Map").strong());
+    ui.label("Drive the robot around with clicks or the arrow keys. The map grows from what its laser scanner sees.");
+    let file = options.map_file();
+    ui.horizontal_wrapped(|ui| {
+        let drawn = !session.view.map.is_empty();
+        let hint = "In the format of ROS, so that the real robot can start from it and find where it stands";
+        if ui
+            .add_enabled(drawn, egui::Button::new("Save map"))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            session.save_map(file.clone());
+        }
+        let hint = "A new scene with the walls of the saved map, to practise in the real place";
+        let can = drawn || file.exists();
+        if ui
+            .add_enabled(can, egui::Button::new("Make a scene from it"))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            if !session.is_real() && drawn {
+                session.save_map(file.clone());
+            }
+            let result = (|| {
+                anyhow::ensure!(file.exists(), "save the map first");
+                let map = GridMap::load(&file)?;
+                let scene = options.scene()?;
+                let name = format!("{} from its map", scene.name.trim_end_matches(" from its map"));
+                scene_from_map(&map, &name, scene.start, session, options, files)
+            })();
+            match result {
+                Ok(()) => *mode = ViewMode::Drive,
+                Err(e) => session.error = Some(format!("No scene was made: {e:#}")),
+            }
+        }
+        if !session.is_real() && ui.button("Start again").on_hover_text("R").clicked() {
+            restart(session, options);
+        }
+    });
+    if file.exists() {
+        ui.weak(format!("Saved map: {}", file.display()));
+    }
+    ui.weak("A map from ROS, such as one from slam_toolbox, can be dropped on the window as its .yaml file.");
+}
+
+/// Saves a scene with the walls of `map` in the library, with its own copy of
+/// the map, and simulates it.
+pub fn scene_from_map(
+    map: &GridMap,
+    name: &str,
+    start: [f32; 3],
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) -> anyhow::Result<()> {
+    let scene = Scene::from_map(map, name, start);
+    anyhow::ensure!(!scene.boxes.is_empty(), "the map has no walls yet");
+    let id = crate::editor::file_name(name);
+    let file = files.0.folder().join("scenes").join(format!("{id}.toml"));
+    crate::editor::save(&scene, &file)?;
+    map.save(&options.maps.join(format!("{id}.yaml")))?;
+    files.0.refresh();
+    let walls = scene.boxes.len();
+    if session.is_real() {
+        session.notice = Some(format!(
+            "The scene '{name}' was saved, with {walls} walls. Choose it after disconnecting."
+        ));
+        return Ok(());
+    }
+    options.scene = file;
+    options.edited = None;
+    options.replay = None;
+    restart(session, options);
+    session.notice = Some(format!(
+        "This is the scene '{name}', made from the map, with {walls} walls."
+    ));
+    Ok(())
+}
+
+/// The steps it was told last, to do them again.
+fn mission(ui: &mut egui::Ui, session: &mut Session) {
+    if session.mission.len() < 2 {
+        return;
+    }
+    let text: Vec<String> = (session.mission.iter())
+        .map(|g| match g {
+            Goal::At([x, y, z]) if session.is_arm() => format!("{x:.2} {y:.2} {z:.2}"),
+            Goal::At([x, y, _]) => format!("{x:.1} {y:.1}"),
+            Goal::Hand(Hand::Close) => "close".into(),
+            Goal::Hand(Hand::Open) => "open".into(),
+        })
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Mission: {} steps", text.len()))
+            .on_hover_text(text.join(" → "));
+        if ui.small_button("Run again").clicked() {
+            session.run_mission();
+        }
+        if ui.small_button("Clear").clicked() {
+            session.stop();
+            session.mission.clear();
+        }
+    });
 }
 
 fn status(ui: &mut egui::Ui, session: &Session) {
@@ -299,6 +538,7 @@ fn status(ui: &mut egui::Ui, session: &Session) {
         State::Reached => ("Goal reached", GREEN),
         State::Blocked => ("No way to the goal", ORANGE),
         State::NoSensors => ("No sensor data", ORANGE),
+        State::Locating => ("Finding where it stands", Color32::from_rgb(120, 180, 255)),
     };
     ui.label(RichText::new(text).strong().size(17.0).color(color));
     if let Some(reason) = &session.view.reason {

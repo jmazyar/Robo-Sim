@@ -12,6 +12,8 @@ use robo_msgs::{
 const POINTS_PER_SECOND: f64 = 20.0;
 /// Every joint must get this close for a motion to count as done, in rad.
 const ARRIVED: f64 = 0.005;
+/// How long a gripper takes to open or close, in seconds.
+const GRIP_TIME: f64 = 0.8;
 
 struct Motion {
     target: Vec<f64>,
@@ -31,6 +33,11 @@ pub struct ArmBrain {
     motion: Option<Motion>,
     state: State,
     reason: Option<String>,
+    has_gripper: bool,
+    /// To close (true) or open, once the arm stands still.
+    grip: Option<bool>,
+    /// The gripper moves until then.
+    gripping: Option<f64>,
 }
 
 impl ArmBrain {
@@ -42,6 +49,12 @@ impl ArmBrain {
             cfg.home.len(),
             chain.limits.len()
         );
+        if let Some(g) = &cfg.gripper {
+            ensure!(
+                g.open.len() == g.joints.len() && g.closed.len() == g.joints.len(),
+                "the gripper needs one 'open' and one 'closed' position per joint"
+            );
+        }
         let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home)?;
         Ok(Self {
             chain,
@@ -54,6 +67,9 @@ impl ArmBrain {
             motion: None,
             state: State::NoSensors,
             reason: None,
+            has_gripper: cfg.gripper.is_some(),
+            grip: None,
+            gripping: None,
         })
     }
 
@@ -156,8 +172,15 @@ impl Brain for ArmBrain {
         self.body.set_obstacles(obstacles);
     }
 
+    fn grip(&mut self, close: bool) {
+        self.grip = Some(close);
+        self.state = State::Moving;
+    }
+
     fn cancel(&mut self) {
         self.goal = None;
+        self.grip = None;
+        self.gripping = None;
         self.stop = self.motion.take().is_some();
         self.state = State::Idle;
     }
@@ -186,6 +209,26 @@ impl Brain for ArmBrain {
                 time_from_start: Time::from_secs(0.2),
                 ..Default::default()
             }]));
+        }
+        if let Some(until) = self.gripping {
+            if now < until {
+                return None;
+            }
+            self.gripping = None;
+            self.state = State::Reached;
+        }
+        if self.motion.is_none()
+            && self.goal.is_none()
+            && let Some(close) = self.grip.take()
+        {
+            if !self.has_gripper {
+                self.state = State::Blocked;
+                self.reason = Some("This arm has no gripper in its robot file.".into());
+                return None;
+            }
+            self.gripping = Some(now + GRIP_TIME);
+            self.state = State::Moving;
+            return Some(Command::Gripper(close));
         }
         if let Some(goal) = self.goal.take() {
             return match self.plan(&q, &goal) {

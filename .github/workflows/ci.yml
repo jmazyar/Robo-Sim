@@ -1,0 +1,122 @@
+name: Check
+
+# Everything that can also be run locally with dev/compose.yaml and dev/tests,
+# on GitHub's computers instead. Started by hand: Actions, Check, Run workflow.
+# Tick what to run.
+on:
+  workflow_dispatch:
+    inputs:
+      linux:
+        description: Formatting, Clippy and all tests on Linux
+        type: boolean
+        default: true
+      windows:
+        description: All tests on Windows
+        type: boolean
+        default: true
+      connections:
+        description: Connection tests
+        type: choice
+        options:
+          - none
+          - all
+          - ros2
+          - px4
+          - ur
+          - unitree
+          - json
+          - serial
+          - python
+          - simulators
+        default: all
+      suites:
+        description: The test suites in suites/
+        type: boolean
+        default: true
+      screenshots:
+        description: Render the README images, to download from this run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Formatting, Clippy, tests (Linux)
+    if: inputs.linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Optimized: the physics in the tests is many times faster.
+      - run: cargo test --workspace --locked --release
+
+  windows:
+    name: Tests (Windows)
+    if: inputs.windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --release
+
+  suites:
+    name: Test suites
+    if: inputs.suites
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release --locked -p robo-sim --bin robo-test -- suites/*.toml
+
+  # The connection tests and screenshots use the same Docker image as local
+  # builds, so they behave the same here.
+  docker:
+    name: Connection tests and screenshots
+    if: inputs.connections != 'none' || inputs.screenshots
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the programs in the development image
+        run: env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build
+      - name: Connection tests
+        if: inputs.connections != 'none'
+        env:
+          WHICH: ${{ inputs.connections }}
+        run: |
+          if [[ "$WHICH" == all ]]; then
+            tests=(dev/tests/*/run.sh)
+          else
+            tests=("dev/tests/$WHICH/run.sh")
+          fi
+          failed=()
+          for test in "${tests[@]}"; do
+            echo "::group::$test"
+            bash "$test" || failed+=("$test")
+            echo "::endgroup::"
+          done
+          if (( ${#failed[@]} )); then
+            echo "::error::Failed: ${failed[*]}"
+            exit 1
+          fi
+      - name: Screenshots
+        if: inputs.screenshots
+        run: env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm screenshots
+      - if: inputs.screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots/

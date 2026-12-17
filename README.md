@@ -33,13 +33,14 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 
 - **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
 - **Works with other simulators.** Import robots and scenes from Gazebo and MuJoCo files, and [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
-- **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, plan a path, and go around obstacles, moving ones included.
+- **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
-- **Robot arms** that plan around obstacles and around themselves.
+- **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.
 - **From the simulation to the real robot** in four steps in one window: test the mission, connect, check the sensors, and drive. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
+- **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself.
 - **A scene editor**, and scenes and robots in short text files, with STL, OBJ, and DAE models.
 - **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail. Any run can be watched again.
 - **[Python](docs/python.md)** for your own experiments and robot brains.
@@ -173,9 +174,10 @@ The [included suites](suites/) explain every setting.
 
 ## Limits
 
-- The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. It must start where you say it does, and it does not recognize a place after a long way around. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
+- The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. On a saved map it can find where it stands by itself, but in a room that looks the same from two places it says it cannot tell. It does not recognize a place after a long way around on a new map. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
 - Arms avoid the obstacles in the scene file. They have no camera, so they don't notice anything else.
-- Robots without a laser scanner also know only the scene file.
+- Robots without a laser scanner know the scene file, and with a bumper also what they bump into.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
-- Grippers don't move yet, there are no cameras, and there is only one robot at a time.
+- In the simulation, a closed gripper takes what is at its tool point, without the physics of fingers and friction. What it holds is not part of the arm's collision check.
+- There are no cameras, and there is only one robot at a time.
 - Drones map one horizontal layer at their flight height.

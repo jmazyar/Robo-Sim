@@ -2,7 +2,7 @@
 //! the robot.
 
 use robo_brain::{State, kinematics::Chain};
-use robo_msgs::{Command, Pose, RobotConfig, RobotKind, Twist};
+use robo_msgs::{Command, Pose, RobotConfig, RobotKind, Step, Twist};
 use robo_sim::{Runner, STEPS_PER_SECOND, Scene, Simulation};
 
 fn load(robot: &str, scene: &str) -> (RobotConfig, Scene) {
@@ -261,4 +261,153 @@ fn empty_links_do_not_shift_the_3d_model() {
             "{a:?} is not {b:?}"
         );
     }
+}
+
+/// Runs the steps of a mission until all are done.
+fn run_steps(run: &mut Runner, steps: Vec<Step>, timeout: f64) {
+    run.goals = steps.into();
+    let end = run.sim.time() + timeout;
+    while run.sim.time() < end {
+        run.step().unwrap();
+        if run.goals.is_empty() && run.goal.is_some() && run.brain.state() == State::Reached {
+            return;
+        }
+    }
+    panic!(
+        "not done in time: {:?} {:?} at {:?}, {} steps left",
+        run.brain.state(),
+        run.brain.reason(),
+        run.goal,
+        run.goals.len()
+    );
+}
+
+#[test]
+fn arm_moves_a_box_with_its_gripper() {
+    let (cfg, scene) = load("arm6", "workcell");
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    // The scene's things come first: the floor, the table, then the red box.
+    let red = |sim: &Simulation| sim.poses()[2].0.map(f64::from);
+    let go = |p: [f64; 3]| Step::Go(Pose::at(p));
+    let from = red(&run.sim);
+    let to = [0.42, -0.05, from[2]];
+    run_steps(
+        &mut run,
+        vec![
+            go([from[0], from[1], 0.3]),
+            go(from),
+            Step::Grip(true),
+            go([from[0], from[1], 0.3]),
+            go([to[0], to[1], 0.3]),
+            go([to[0], to[1], to[2] + 0.005]),
+            Step::Grip(false),
+            go([to[0], to[1], 0.3]),
+        ],
+        60.0,
+    );
+    // Let it settle on the table.
+    for _ in 0..STEPS_PER_SECOND {
+        run.sim.step();
+    }
+    let now = red(&run.sim);
+    println!("the box went from {from:?} to {now:?}");
+    assert!(distance(now, to) < 0.03, "the box is at {now:?}");
+}
+
+#[test]
+fn an_arm_without_a_gripper_says_so() {
+    let (mut cfg, scene) = load("arm6", "workcell");
+    if let RobotKind::Arm(a) = &mut cfg.kind {
+        a.gripper = None;
+    }
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    run.goals = vec![Step::Grip(true)].into();
+    for _ in 0..2 * STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    assert_eq!(run.brain.state(), State::Blocked);
+    assert!(run.brain.reason().unwrap().contains("gripper"));
+}
+
+#[test]
+fn a_blind_robot_with_a_bumper_finds_its_way_around_a_box() {
+    let (_, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    let text = "name = \"Bumper robot\"\n[type.mobile]\ndrive = \"differential\"\n\
+                size = [0.34, 0.34, 0.1]\nmass = 3.5\nwheel_radius = 0.036\ntrack = 0.235\n\
+                max_speed = 0.3\nmax_accel = 0.5\nmax_turn = 1.5\nbumper = true\n";
+    let cfg = RobotConfig::parse(text).unwrap();
+    // The brain does not know about the box: only the bumper can tell it.
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let mut boxed = scene.clone();
+    boxed.boxes.push(robo_sim::scene::BoxItem {
+        pos: [1.5, 0.0, 0.25],
+        size: [0.4, 1.0, 0.5],
+        yaw: 0.0,
+        mass: None,
+        color: None,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    });
+    run.sim = Simulation::new(&cfg, &boxed).unwrap();
+    let goal = [3.0, 0.0, 0.0];
+    let (state, hit) = run.run_to(Pose::at(goal), 120.0).unwrap();
+    let at = position(&run.sim);
+    println!(
+        "bumper robot: {state:?} at {at:?} after {:.1} s",
+        run.sim.time()
+    );
+    assert!(hit, "it should have bumped into the box");
+    assert_eq!(state, State::Reached, "ended at {at:?}");
+    assert!(distance(at, goal) < 0.2, "ended at {at:?}");
+}
+
+#[test]
+fn a_saved_map_tells_the_robot_where_it_stands() {
+    let (cfg, mut scene) = load("amr", "warehouse");
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let (state, _) = run.run_to(Pose::at([10.0, 6.0, 0.0]), 120.0).unwrap();
+    assert_eq!(state, State::Reached);
+    let file = std::env::temp_dir()
+        .join(format!("robo-sim-map-{}", std::process::id()))
+        .join("warehouse.yaml");
+    run.brain.map().unwrap().save(&file).unwrap();
+
+    // The map as a scene: the robot drives back to the start in it.
+    let mapped = Scene::from_map(
+        &robo_brain::GridMap::load(&file).unwrap(),
+        "Mapped warehouse",
+        scene.start,
+    );
+    assert!(mapped.boxes.len() > 10, "{} walls", mapped.boxes.len());
+    let mut practice = Runner::new(&cfg, &mapped).unwrap();
+    let back = [-9.0, -5.0, 0.0];
+    let (state, hit) = practice.run_to(Pose::at(back), 120.0).unwrap();
+    assert_eq!(state, State::Reached, "in the scene of the map");
+    assert!(!hit, "touched a wall of the map");
+
+    // Somewhere else, turned, and without being told where.
+    scene.start = [9.0, 6.5, 2.5];
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    run.brain = robo_brain::make_brain(&cfg).unwrap();
+    run.brain.set_map(robo_brain::GridMap::load(&file).unwrap());
+    run.brain.find_position();
+    for _ in 0..3 * STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    assert_ne!(
+        run.brain.state(),
+        State::Locating,
+        "{:?}",
+        run.brain.reason()
+    );
+    let found = run.brain.pose().unwrap();
+    let truth = run.sim.truth().pose;
+    println!("found {:?}, really {:?}", found.position, truth.position);
+    assert!(distance(found.position, truth.position) < 0.15);
+    let turn = (found.yaw() - truth.yaw() + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    assert!(turn.abs() < 0.05, "turned {turn}");
 }

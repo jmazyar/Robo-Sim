@@ -4,7 +4,7 @@
 use crate::editor::Editor;
 use crate::panel::PANEL_WIDTH;
 use crate::session::Session;
-use crate::{Options, Show};
+use crate::{Options, Show, ViewMode};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{CameraOutputMode, Viewport, visibility::RenderLayers};
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -239,22 +239,28 @@ pub fn follow(
     }
 }
 
-/// Right button turns, middle button moves, wheel zooms.
+/// Right button turns, middle button moves, wheel zooms. In Look mode the
+/// left button turns too, and moves with Shift: easier on a touchpad.
+#[allow(clippy::too_many_arguments)]
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &mut Camera), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<ViewMode>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     egui: Res<EguiWantsInput>,
 ) {
     let (mut orbit, mut at, mut camera) = camera.into_inner();
     if !egui.wants_any_pointer_input() {
-        if buttons.pressed(MouseButton::Right) {
+        let left = *mode == ViewMode::Look && buttons.pressed(MouseButton::Left);
+        let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        if buttons.pressed(MouseButton::Right) || (left && !shift) {
             orbit.yaw -= motion.delta.x * 0.006;
             orbit.pitch = (orbit.pitch + motion.delta.y * 0.006).clamp(0.05, FRAC_PI_2 - 0.01);
         }
-        if buttons.pressed(MouseButton::Middle) {
+        if buttons.pressed(MouseButton::Middle) || (left && shift) {
             let shift = Vec3::new(-motion.delta.x, 0.0, -motion.delta.y) * orbit.distance * 0.0012;
             let turn = Quat::from_rotation_y(orbit.yaw);
             orbit.target += turn * shift;
@@ -278,12 +284,14 @@ pub fn move_camera(
     });
 }
 
-/// A left click on the floor sends a wheeled robot or drone there.
+/// A left click on the floor sends a wheeled robot or drone there, in the
+/// modes for driving and mapping.
 #[allow(clippy::too_many_arguments)]
 pub fn click_goal(
     mut session: ResMut<Session>,
     options: Res<Options>,
     editor: Res<Editor>,
+    mode: Res<ViewMode>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -294,6 +302,7 @@ pub fn click_goal(
         || egui.wants_any_pointer_input()
         || session.is_arm()
         || editor.open
+        || !matches!(*mode, ViewMode::Drive | ViewMode::Map)
     {
         return;
     }

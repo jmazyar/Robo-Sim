@@ -13,6 +13,11 @@ To Robo-Sim, about 20 times per second or more:
       One turn of a laser scanner. null: nothing was hit.
   {"joints": {"names": ["joint1", ...], "positions": [0.1, ...]}}
       For arms, with the names from the URDF file.
+  {"bumper": true}
+      Whether the bumper is pressed, for robots with "bumper = true".
+  {"located": {"position": [x, y, z], "yaw": a}}
+      Where the robot's own navigation says it is on its map, if it has one.
+      Better than odometry, which drifts.
   {"status": "Battery low"}
       Shown to the user. "" clears it.
 
@@ -21,6 +26,8 @@ From Robo-Sim:
       20 times per second, in the robot's own frame: x forward, y left, z up.
   {"trajectory": {"joints": [...], "points": [{"time": 0.05, "positions": [...]}]}}
       Replaces the one that is running. A single point means: stop.
+  {"gripper": {"close": true}}
+      Closes an arm's gripper; false opens it.
   {"land": true}
 
 IMPORTANT: the robot must stop by itself when no velocity came for half a
@@ -63,6 +70,13 @@ class Robot:
         """Anything the user should know, such as an emergency stop."""
         return ""
 
+    def bumper(self):
+        """True while the bumper is pressed. None: the robot has none."""
+        return None
+
+    def grip(self, close):
+        """Closes the gripper, or opens it."""
+
 
 def serve(connection, robot):
     connection.setblocking(False)
@@ -84,12 +98,17 @@ def serve(connection, robot):
                 v = message["velocity"]
                 robot.drive(v["x"], v["y"], v["turn"])
                 last_command = time.monotonic()
+            if "gripper" in message and hasattr(robot, "grip"):
+                robot.grip(bool(message["gripper"]["close"]))
         now = time.monotonic()
         if now - last_command > 0.5:
             robot.drive(0.0, 0.0, 0.0)
         robot.update(now - last_time)
         last_time = now
         message = {"odom": robot.position(), "status": robot.status()}
+        bumper = robot.bumper() if hasattr(robot, "bumper") else None
+        if bumper is not None:
+            message["bumper"] = bool(bumper)
         connection.sendall(json.dumps(message).encode() + b"\n")
 
 

@@ -7,12 +7,12 @@ use std::ops::Range;
 
 pub const CELL: f64 = 0.1;
 /// Cells per side: the map covers 80 m x 80 m around the starting point.
-const N: usize = 800;
+pub(crate) const N: usize = 800;
 
 const HIT: i8 = 30;
 const MISS: i8 = -10;
-const LIMIT: i8 = 100;
-const OCCUPIED: i8 = 25;
+pub(crate) const LIMIT: i8 = 100;
+pub(crate) const OCCUPIED: i8 = 25;
 /// Extra distance to walls that paths prefer, beyond the robot's radius.
 const COMFORT: f64 = 0.3;
 /// The same for things that move, such as people.
@@ -25,16 +25,17 @@ const FREE: i8 = -90;
 /// How much longer the current path may be than the best one.
 const KEEP: f64 = 1.2;
 /// How many hits are enough to know exactly where a wall is.
-const WALL_HITS: u32 = 30;
+pub(crate) const WALL_HITS: u32 = 30;
 
-type Cell = (usize, usize);
+pub(crate) type Cell = (usize, usize);
 
+#[derive(Clone)]
 pub struct GridMap {
-    origin: [f64; 2],
+    pub(crate) origin: [f64; 2],
     /// Evidence per cell: above `OCCUPIED` is a wall, 0 is unknown.
-    cells: Vec<i8>,
+    pub(crate) cells: Vec<i8>,
     /// The rows that walls were ever seen in, to skip the rest of the map.
-    rows: Range<usize>,
+    pub(crate) rows: Range<usize>,
     scans: u32,
     step: f64,
     /// Cells where something appeared in free space, and in which scan.
@@ -43,7 +44,7 @@ pub struct GridMap {
     /// Much finer than the cells. It stops changing, so the map cannot drift.
     /// Cells with negative evidence are never in here. Looking something up is
     /// slow, so check `cells` first.
-    walls: HashMap<Cell, (Vector2<f64>, u32)>,
+    pub(crate) walls: HashMap<Cell, (Vector2<f64>, u32)>,
 }
 
 impl GridMap {
@@ -76,7 +77,7 @@ impl GridMap {
         (ok(x) && ok(y)).then_some((x as usize, y as usize))
     }
 
-    fn center(&self, (x, y): Cell) -> [f64; 2] {
+    pub(crate) fn center(&self, (x, y): Cell) -> [f64; 2] {
         [
             self.origin[0] + (x as f64 + 0.5) * CELL,
             self.origin[1] + (y as f64 + 0.5) * CELL,
@@ -185,7 +186,7 @@ impl GridMap {
         }
     }
 
-    fn use_row(&mut self, y: usize) {
+    pub(crate) fn use_row(&mut self, y: usize) {
         self.rows = if self.rows.is_empty() {
             y..y + 1
         } else {

@@ -6,7 +6,7 @@ use crate::scene::{BoxItem, Scene};
 use crate::{Faults, Noise, Runner};
 use anyhow::{Context, ensure};
 use robo_brain::{State, kinematics::Chain};
-use robo_msgs::{Pose, RobotConfig, RobotKind};
+use robo_msgs::{Pose, RobotConfig, RobotKind, Step};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,14 +21,45 @@ pub struct Suite {
     #[serde(default = "runs")]
     pub runs: u64,
     /// Where to go, one after the other: x, y, z in metres. For an arm, where
-    /// to move the tool, from the arm's base.
-    pub goals: Vec<[f64; 3]>,
+    /// to move the tool, from the arm's base, or "close" and "open" for its
+    /// gripper.
+    pub goals: Vec<Goal>,
     #[serde(default)]
     pub vary: Vary,
     #[serde(default)]
     pub faults: Faults,
     #[serde(default)]
     pub pass: Pass,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Goal {
+    At([f64; 3]),
+    Hand(Hand),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hand {
+    Close,
+    Open,
+}
+
+impl Goal {
+    pub fn step(&self) -> Step {
+        match self {
+            Goal::At(p) => Step::Go(Pose::at(*p)),
+            Goal::Hand(h) => Step::Grip(matches!(h, Hand::Close)),
+        }
+    }
+
+    pub fn point(&self) -> Option<[f64; 3]> {
+        match self {
+            Goal::At(p) => Some(*p),
+            Goal::Hand(_) => None,
+        }
+    }
 }
 
 fn runs() -> u64 {
@@ -168,18 +199,23 @@ impl Suite {
         let mut runner = Runner::new(robot, &scene)?;
         runner.sim.set_seed(seed);
         runner.sim.set_faults(self.faults);
-        runner.goals = self.goals.iter().map(|g| Pose::at(*g)).collect();
+        runner.goals = self.goals.iter().map(Goal::step).collect();
         Ok(Run { scene, runner })
     }
 
     fn add_boxes(&self, scene: &mut Scene, width: f32, random: &mut Noise) {
         const SIZE: f32 = 0.4;
         let keep: Vec<[f32; 2]> = std::iter::once([scene.start[0], scene.start[1]])
-            .chain(self.goals.iter().map(|g| [g[0] as f32, g[1] as f32]))
+            .chain(
+                self.goals
+                    .iter()
+                    .filter_map(Goal::point)
+                    .map(|g| [g[0] as f32, g[1] as f32]),
+            )
             .collect();
         // Wide enough to pass on every side, even when the map is not exact.
         let gap = width + 0.8;
-        let height = (self.goals.iter())
+        let height = (self.goals.iter().filter_map(Goal::point))
             .map(|g| g[2] as f32)
             .fold(SIZE, f32::max)
             + SIZE;
@@ -252,6 +288,9 @@ impl Suite {
                     break;
                 }
             }
+            let Some(goal) = goal.point() else {
+                continue;
+            };
             let reached = match (&chain, &joints) {
                 (Some(chain), Some(j)) => {
                     let q: Vec<f64> = (chain.limits.iter())
@@ -265,7 +304,7 @@ impl Suite {
                 _ if !matches!(robot.kind, RobotKind::Drone(_)) => [at[0], at[1], goal[2]],
                 _ => at,
             };
-            let error = distance(reached, *goal);
+            let error = distance(reached, goal);
             out.error = out.error.max(error);
             out.goals_reached += 1;
             if error > self.pass.tolerance {

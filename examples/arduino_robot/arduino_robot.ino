@@ -7,12 +7,16 @@
 // Over USB, 115200 baud:
 //   from the computer: "d LEFT RIGHT"  the speed of each wheel, in mm/s
 //   to the computer:   "w LEFT RIGHT"  how far each wheel has rolled, in mm
+//                      "b 1" or "b 0"  whether the bumper switch is pressed
 //
 // The motors stop when no speed came for half a second.
 
 const float WHEEL_DIAMETER = 65.0;   // mm
 const float TICKS_PER_TURN = 330.0;  // of the encoder's channel A, rising edges
 const float FULL_SPEED = 500.0;      // mm/s of a wheel at full power
+// A switch from this pin to GND that closes when the robot bumps into
+// something. -1 if it has none.
+const int BUMPER = -1;
 
 struct Wheel {
   int pwm, forward, backward;  // pins of the motor driver
@@ -86,6 +90,7 @@ void setup() {
   prepare(right);
   attachInterrupt(digitalPinToInterrupt(left.a), leftTick, RISING);
   attachInterrupt(digitalPinToInterrupt(right.a), rightTick, RISING);
+  if (BUMPER >= 0) pinMode(BUMPER, INPUT_PULLUP);
 }
 
 void loop() {
@@ -110,4 +115,8 @@ void loop() {
   Serial.print(ticksOf(left) * MM_PER_TICK, 1);
   Serial.print(" ");
   Serial.println(ticksOf(right) * MM_PER_TICK, 1);
+  if (BUMPER >= 0) {
+    Serial.print("b ");
+    Serial.println(digitalRead(BUMPER) == LOW ? 1 : 0);
+  }
 }

@@ -122,6 +122,11 @@ pub struct Topics {
     pub cmd_vel_stamped: bool,
     pub joint_trajectory: String,
     pub goal: String,
+    /// Where the robot's own navigation says it is on its map, such as
+    /// "amcl_pose" (geometry_msgs/PoseWithCovarianceStamped). Empty: not used.
+    pub pose: String,
+    /// For the gripper's joints, as for the arm's.
+    pub gripper: String,
 }
 
 impl Topics {
@@ -159,6 +164,8 @@ impl Default for Topics {
             cmd_vel_stamped: false,
             joint_trajectory: "joint_trajectory_controller/joint_trajectory".into(),
             goal: "goal_pose".into(),
+            pose: String::new(),
+            gripper: "gripper_controller/joint_trajectory".into(),
         }
     }
 }
@@ -188,6 +195,9 @@ pub struct Mobile {
     pub max_turn: f64,
     /// Without one, only obstacles from the scene file are avoided.
     pub lidar: Option<Lidar>,
+    /// Whether it has a bumper. It then finds obstacles by touching them.
+    #[serde(default)]
+    pub bumper: bool,
     #[serde(default)]
     pub skin: Skin,
 }
@@ -305,6 +315,24 @@ pub struct Arm {
     pub home: Vec<f64>,
     /// Fraction of the URDF's joint speed limits to use.
     pub speed: f64,
+    pub gripper: Option<Gripper>,
+}
+
+/// A gripper whose fingers are joints in the URDF.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gripper {
+    pub joints: Vec<String>,
+    /// One position per joint.
+    pub open: Vec<f64>,
+    pub closed: Vec<f64>,
+    /// How close the tool point must be to an object to take it, in metres.
+    #[serde(default = "grasp_distance")]
+    pub reach: f64,
+}
+
+fn grasp_distance() -> f64 {
+    0.03
 }
 
 /// A 2D laser scanner that looks all the way around.

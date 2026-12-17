@@ -145,6 +145,7 @@ impl RobotLink for Unitree {
             odom: self.state.take().map(|s| odometry(&s)),
             scan: self.scan.take(),
             joints: None,
+            ..Default::default()
         }
     }
 

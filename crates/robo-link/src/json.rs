@@ -4,7 +4,9 @@
 
 use crate::{Address, RobotLink, lock};
 use anyhow::{Context, bail};
-use robo_msgs::{Command, Header, JointState, LaserScan, Odometry, Pose, Sensors, Twist};
+use robo_msgs::{
+    Command, Header, JointState, LaserScan, Odometry, Pose, PoseStamped, Sensors, Twist,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,7 +22,18 @@ struct Message {
     odom: Option<Odom>,
     scan: Option<Scan>,
     joints: Option<Joints>,
+    /// Whether the bumper is pressed.
+    bumper: Option<bool>,
+    /// Where the robot's own navigation says it is on its map.
+    located: Option<Located>,
     status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Located {
+    position: [f64; 3],
+    #[serde(default)]
+    yaw: f64,
 }
 
 #[derive(Deserialize)]
@@ -172,6 +185,19 @@ fn store(m: Message, now: f64, shared: &mut Shared) {
             ..Default::default()
         });
     }
+    if let Some(b) = m.bumper {
+        shared.sensors.bumper = Some(b);
+    }
+    if let Some(l) = m.located {
+        let (sin, cos) = (l.yaw / 2.0).sin_cos();
+        shared.sensors.located = Some(PoseStamped {
+            header: Header::new(now, "map"),
+            pose: Pose {
+                position: l.position,
+                orientation: [0.0, 0.0, sin, cos],
+            },
+        });
+    }
     if m.status.is_some() {
         shared.status = m.status.filter(|s| !s.is_empty());
     }
@@ -194,6 +220,7 @@ impl RobotLink for Json {
                     .collect();
                 json!({"trajectory": {"joints": t.joint_names, "points": points}})
             }
+            Command::Gripper(close) => json!({"gripper": {"close": close}}),
         })
     }
 

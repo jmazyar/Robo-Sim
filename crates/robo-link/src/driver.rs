@@ -3,9 +3,10 @@
 
 use crate::{Address, Offer, RobotLink, connect};
 use nalgebra::{Isometry2, UnitQuaternion, Vector2};
-use robo_brain::{Brain, State, View, make_brain};
-use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors, Twist};
+use robo_brain::{Brain, GridMap, State, View, make_brain};
+use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -65,8 +66,10 @@ pub struct Report {
     /// False while it only listens.
     pub driving: bool,
     pub view: View,
-    pub goal: Option<Pose>,
-    pub later: Vec<Pose>,
+    pub goal: Option<Step>,
+    pub later: Vec<Step>,
+    /// Where the map was saved, once after it was.
+    pub saved: Option<PathBuf>,
     pub status: Option<String>,
     pub can_land: bool,
     pub error: Option<String>,
@@ -81,12 +84,17 @@ pub struct Terms {
     /// Where in the scene the robot stands now: x, y and heading. None if the
     /// positions that it reports are right already.
     pub stands_at: Option<[f64; 3]>,
+    /// A map to start from, such as one saved before. Positions are then on it.
+    pub map: Option<GridMap>,
+    /// Find out on `map` where the robot stands, instead of `stands_at`.
+    pub find: bool,
 }
 
 enum Order {
     Drive(Box<Terms>),
-    Go(Vec<Pose>),
-    Later(Pose),
+    Go(Vec<Step>),
+    Later(Step),
+    SaveMap(PathBuf),
     Manual(Twist),
     Stop,
     Land,
@@ -128,6 +136,8 @@ impl Driver {
             stands_at,
             frame: None,
             raw: None,
+            located_frame: None,
+            raw_located: None,
             goal: None,
             later: VecDeque::new(),
             manual: None,
@@ -147,13 +157,19 @@ impl Driver {
         self.order(Order::Drive(Box::new(terms)));
     }
 
-    /// Goes there, one after the other, instead of where it is going now.
-    pub fn go(&self, goals: Vec<Pose>) {
-        self.order(Order::Go(goals));
+    /// Does these, one after the other, instead of what it does now.
+    pub fn go(&self, steps: Vec<Step>) {
+        self.order(Order::Go(steps));
     }
 
-    pub fn go_later(&self, goal: Pose) {
-        self.order(Order::Later(goal));
+    pub fn go_later(&self, step: Step) {
+        self.order(Order::Later(step));
+    }
+
+    /// Saves the map that the brain drew, as `path` (YAML) and an image.
+    /// `Report::saved` or `Report::error` tells how it went.
+    pub fn save_map(&self, path: PathBuf) {
+        self.order(Order::SaveMap(path));
     }
 
     /// Moves the robot directly. Repeat it at least five times per second.
@@ -182,9 +198,11 @@ impl Driver {
         shared.polled_at = Instant::now();
         let sensors = std::mem::take(&mut shared.report.sensors);
         let error = shared.report.error.take();
+        let saved = shared.report.saved.take();
         Report {
             sensors,
             error,
+            saved,
             ..shared.report.clone()
         }
     }
@@ -213,8 +231,11 @@ struct Work {
     frame: Option<Frame>,
     /// The last position in the robot's own frame.
     raw: Option<Pose>,
-    goal: Option<Pose>,
-    later: VecDeque<Pose>,
+    /// The same for the position on the robot's own map.
+    located_frame: Option<Frame>,
+    raw_located: Option<Pose>,
+    goal: Option<Step>,
+    later: VecDeque<Step>,
     manual: Option<(Twist, f64)>,
     /// The fastest it may drive and turn when moved directly.
     limits: [f64; 2],
@@ -257,7 +278,7 @@ impl Work {
                 && self.driving
             {
                 let frame = self.frame.unwrap_or(Frame::same());
-                self.set_goals(vec![frame.place(&goal.pose)]);
+                self.set_goals(vec![Step::Go(frame.place(&goal.pose))]);
             }
             let mut error = None;
             // Sense at 100 Hz, think at 20 Hz.
@@ -299,9 +320,8 @@ impl Work {
                     }
                 }
                 if self.goal.is_some() && self.brain.state() == State::Reached {
-                    if let Some(goal) = self.later.pop_front() {
-                        self.brain.set_goal(goal);
-                        self.goal = Some(goal);
+                    if let Some(step) = self.later.pop_front() {
+                        self.begin(step);
                     } else if !self.arm {
                         self.goal = None;
                     }
@@ -333,10 +353,19 @@ impl Work {
                         cfg,
                         obstacles,
                         stands_at,
+                        map,
+                        find,
                     } = *terms;
                     match make_brain(&cfg) {
                         Ok(mut brain) => {
                             brain.set_obstacles(&obstacles);
+                            let has_map = map.is_some();
+                            if let Some(map) = map {
+                                brain.set_map(map);
+                            }
+                            if find && has_map {
+                                brain.find_position();
+                            }
                             self.limits = match &cfg.kind {
                                 RobotKind::Mobile(m) => [m.max_speed, m.max_turn],
                                 RobotKind::Legged(l) => [l.max_speed, l.max_turn],
@@ -346,6 +375,7 @@ impl Work {
                             self.stop();
                             self.stands_at = stands_at;
                             self.frame = self.raw.map(|raw| self.frame_for(&raw));
+                            self.located_frame = self.raw_located.map(|raw| self.frame_for(&raw));
                             self.driving = true;
                         }
                         Err(e) => {
@@ -371,6 +401,19 @@ impl Work {
                     self.manual = Some((twist, now));
                 }
                 Ok(Order::Go(_) | Order::Later(_) | Order::Manual(_)) => {}
+                Ok(Order::SaveMap(path)) => {
+                    let saved = match self.brain.map() {
+                        Some(map) => map.save(&path),
+                        None => Err(anyhow::anyhow!("this robot draws no map")),
+                    };
+                    let mut shared = crate::lock(&self.shared);
+                    match saved {
+                        Ok(()) => shared.report.saved = Some(path),
+                        Err(e) => {
+                            shared.report.error = Some(format!("The map was not saved: {e:#}"))
+                        }
+                    }
+                }
                 Ok(Order::Stop) => {
                     self.stop();
                     result = Next::Stopped;
@@ -388,14 +431,24 @@ impl Work {
         }
     }
 
-    fn set_goals(&mut self, goals: Vec<Pose>) {
+    fn set_goals(&mut self, steps: Vec<Step>) {
         self.manual = None;
-        self.later = goals.into();
-        self.goal = self.later.pop_front();
-        match self.goal {
-            Some(goal) => self.brain.set_goal(goal),
-            None => self.brain.cancel(),
+        self.later = steps.into();
+        match self.later.pop_front() {
+            Some(step) => self.begin(step),
+            None => {
+                self.goal = None;
+                self.brain.cancel();
+            }
         }
+    }
+
+    fn begin(&mut self, step: Step) {
+        match step {
+            Step::Go(pose) => self.brain.set_goal(pose),
+            Step::Grip(close) => self.brain.grip(close),
+        }
+        self.goal = Some(step);
     }
 
     fn stop(&mut self) {
@@ -428,6 +481,16 @@ impl Work {
                 None => *self.frame.insert(self.frame_for(&odom.pose)),
             };
             odom.pose = frame.place(&odom.pose);
+        }
+        // Where the robot's own navigation says it is: on its own map, which
+        // need not start where odometry starts, so it has a frame of its own.
+        if let Some(located) = &mut seen.located {
+            self.raw_located = Some(located.pose);
+            let frame = match self.located_frame {
+                Some(f) => f,
+                None => *self.located_frame.insert(self.frame_for(&located.pose)),
+            };
+            located.pose = frame.place(&located.pose);
         }
     }
 

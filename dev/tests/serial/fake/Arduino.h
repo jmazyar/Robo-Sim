@@ -43,4 +43,5 @@ struct FakeSerial {
   void print(const char *s) { printf("%s", s); }
   void print(double v, int digits) { printf("%.*f", digits, v); }
   void println(double v, int digits) { printf("%.*f\r\n", digits, v); fflush(stdout); }
+  void println(int v) { printf("%d\r\n", v); fflush(stdout); }
 } Serial;

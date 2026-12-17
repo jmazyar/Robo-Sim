@@ -6,6 +6,7 @@ use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
+use robo_brain::GridMap;
 use robo_link::Address;
 use robo_msgs::{Connection, RobotConfig, RobotKind, Topics, Twist};
 use robo_sim::suite::{Pass, Report, Suite, Vary};
@@ -496,6 +497,16 @@ fn inspect(
             }
         }
     }
+    if let Some(topic) = own_position(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "The robot knows where it is on its own map ('{topic}'). That is better than its odometry."
+            ));
+            if ui.small_button("Use it").clicked() {
+                change = Some(("pose", format!("{topic:?}")));
+            }
+        });
+    }
     if let Some((key, value, text)) = wrong_command(&session.cfg, &real) {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(ORANGE, text);
@@ -541,6 +552,18 @@ fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()>
     let text = std::fs::read_to_string(&options.robot)?;
     std::fs::write(&options.robot, Topics::change(&text, key, value)?)?;
     Ok(())
+}
+
+/// A topic where the robot's own navigation says where it is, such as AMCL's,
+/// if the robot file does not use one yet.
+fn own_position<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
+    if !cfg.topics.pose.is_empty() || matches!(cfg.kind, RobotKind::Arm(_)) {
+        return None;
+    }
+    (real.offers.iter())
+        .filter(|o| !o.listens && o.kind.ends_with("/PoseWithCovarianceStamped"))
+        .map(|o| o.topic.as_str())
+        .find(|t| !t.contains("initialpose"))
 }
 
 /// Whether the robot listens for commands somewhere else, or in another form.
@@ -624,6 +647,19 @@ fn drive(
             "Goals then lead to the same places as in the simulation. Without this, positions count from the robot's own origin.",
         );
     }
+    let map_file = options.map_file();
+    let has_map = !session.is_arm() && map_file.exists();
+    if has_map {
+        ui.checkbox(
+            &mut options.use_map,
+            format!("Start from the map saved for '{name}'"),
+        )
+        .on_hover_text("Positions are then on that map, and the robot knows the walls at once.");
+        if options.use_map && session.cfg.lidar().is_some() {
+            ui.checkbox(&mut options.find, "Let it find where it stands on the map")
+                .on_hover_text("With its laser scanner, from what it sees. Then it does not need to stand at the start.");
+        }
+    }
     if session.cfg.lidar().is_none() && !options.real_scene {
         ui.colored_label(
             ORANGE,
@@ -661,7 +697,12 @@ fn drive(
             }
         });
         let speed = f64::from(options.real_speed) / 100.0;
-        let result = scene.and_then(|s| session.drive(&s, speed, options.at_start));
+        let use_map = has_map && options.use_map;
+        let find = use_map && options.find && session.cfg.lidar().is_some();
+        let result = scene.and_then(|s| {
+            let map = use_map.then(|| GridMap::load(&map_file)).transpose()?;
+            session.drive(&s, speed, options.at_start, map, find)
+        });
         if let Err(e) = result {
             session.error = Some(format!("{e:#}"));
         }

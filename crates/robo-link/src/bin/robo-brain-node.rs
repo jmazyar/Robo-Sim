@@ -1,7 +1,7 @@
 //! The brain on its own, for a robot's onboard computer.
 
 use clap::Parser;
-use robo_brain::{State, make_brain};
+use robo_brain::{GridMap, State, make_brain};
 use robo_link::Address;
 use robo_msgs::{Pose, RobotConfig, RobotKind, say};
 use robo_sim::Scene;
@@ -28,6 +28,18 @@ struct Args {
     /// without a laser scanner need it to avoid them.
     #[arg(long)]
     scene: Option<PathBuf>,
+    /// A map saved before, by this program or by ROS (map.yaml). Positions
+    /// are then on that map.
+    #[arg(long)]
+    map: Option<PathBuf>,
+    /// Find out on --map where the robot stands, instead of assuming that it
+    /// stands where the map was started
+    #[arg(long, requires = "map")]
+    find: bool,
+    /// Save the map that the robot draws as this file (YAML and an image) when
+    /// the goal is reached with --once, and every 10 seconds
+    #[arg(long)]
+    save_map: Option<PathBuf>,
     /// Quit when the goal is reached. Drones land first.
     #[arg(long)]
     once: bool,
@@ -61,6 +73,19 @@ fn main() -> anyhow::Result<()> {
     if let Some(scene) = &args.scene {
         brain.set_obstacles(&Scene::load(scene)?.obstacles(&cfg)?);
     }
+    if let Some(map) = &args.map {
+        brain.set_map(GridMap::load(map)?);
+        if args.find {
+            brain.find_position();
+        }
+    }
+    let save = |brain: &dyn robo_brain::Brain| {
+        if let (Some(file), Some(map)) = (&args.save_map, brain.map())
+            && let Err(e) = map.save(file)
+        {
+            say!("The map was not saved: {e:#}");
+        }
+    };
     let mut robot = robo_link::connect(
         &cfg,
         &Address {
@@ -116,6 +141,9 @@ fn main() -> anyhow::Result<()> {
             say!("New goal: {:?}", goal.pose.position);
             brain.set_goal(goal.pose);
         }
+        if tick.is_multiple_of(1000) && tick > 0 {
+            save(&*brain);
+        }
         // Sense at 100 Hz, think at 20 Hz.
         if tick.is_multiple_of(5) {
             if let Some(cmd) = brain.think(now) {
@@ -126,6 +154,7 @@ fn main() -> anyhow::Result<()> {
                 let why = brain.reason().unwrap_or_default();
                 say!("{now:8.1} s  {:?} {why}", brain.state());
                 if args.once && brain.state() == State::Reached && !landing {
+                    save(&*brain);
                     landing = matches!(cfg.kind, RobotKind::Drone(_)) && robot.can_land();
                     if !landing {
                         return Ok(());

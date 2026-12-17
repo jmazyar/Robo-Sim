@@ -203,12 +203,24 @@ impl RobotLink for Ur {
     }
 
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {
-        let Command::Trajectory(t) = cmd else {
-            bail!("an arm only understands trajectories")
-        };
         if let Some(problem) = self.status() {
             bail!(problem);
         }
+        let t = match cmd {
+            Command::Trajectory(t) => t,
+            // Most grippers on a UR hang on the tool's first digital output.
+            Command::Gripper(close) => {
+                let on = if *close { "True" } else { "False" };
+                self.moving = false;
+                return self
+                    .script
+                    .write_all(
+                        format!("def grip():\n  set_tool_digital_out(0, {on})\nend\n").as_bytes(),
+                    )
+                    .context("cannot send to the robot");
+            }
+            Command::Velocity(_) => bail!("an arm only understands trajectories"),
+        };
         self.moving = t.points.len() > 1;
         self.script
             .write_all(program(t)?.as_bytes())

@@ -161,7 +161,95 @@ impl Walker {
     }
 }
 
+/// How high the walls of a scene made from a map are, in metres.
+const MAP_WALL: f32 = 1.0;
+
 impl Scene {
+    /// The walls of a map as a scene, to practise in a real place. The map's
+    /// cells become boxes; lone cells, which are mostly noise or people, are
+    /// left out.
+    pub fn from_map(map: &robo_brain::GridMap, name: &str, start: [f32; 3]) -> Self {
+        use std::collections::{BTreeMap, HashSet};
+        let cell = robo_brain::CELL;
+        let cells: HashSet<(i32, i32)> = map
+            .occupied()
+            .map(|[x, y]| ((x / cell).floor() as i32, (y / cell).floor() as i32))
+            .collect();
+        let lone = |&(x, y): &(i32, i32)| {
+            !(-1..=1).any(|dx| {
+                (-1..=1).any(|dy| (dx, dy) != (0, 0) && cells.contains(&(x + dx, y + dy)))
+            })
+        };
+        // Runs of cells along each row, then runs of the same width on top of
+        // each other become one box.
+        let mut rows: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+        for c in cells.iter().filter(|c| !lone(c)) {
+            rows.entry(c.1).or_default().push(c.0);
+        }
+        // (first x, last x) -> (first y, last y)
+        let mut open: BTreeMap<(i32, i32), (i32, i32)> = BTreeMap::new();
+        let mut done = Vec::new();
+        for (&y, xs) in &mut rows {
+            xs.sort_unstable();
+            let mut runs = Vec::new();
+            for &x in xs.iter() {
+                match runs.last_mut() {
+                    Some((_, last)) if *last + 1 == x => *last = x,
+                    _ => runs.push((x, x)),
+                }
+            }
+            let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut open)
+                .into_iter()
+                .partition(|(run, (_, top))| *top + 1 == y && runs.contains(run));
+            done.extend(ended);
+            open = kept.into_iter().collect();
+            for run in runs {
+                open.entry(run).and_modify(|r| r.1 = y).or_insert((y, y));
+            }
+        }
+        done.extend(open);
+        let mut boxes: Vec<BoxItem> = done
+            .into_iter()
+            .map(|((x0, x1), (y0, y1))| {
+                let size = [(x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32].map(|n| n * cell as f32);
+                BoxItem {
+                    pos: [
+                        x0 as f32 * cell as f32 + size[0] / 2.0,
+                        y0 as f32 * cell as f32 + size[1] / 2.0,
+                        MAP_WALL / 2.0,
+                    ],
+                    size: [size[0], size[1], MAP_WALL],
+                    yaw: 0.0,
+                    mass: None,
+                    color: None,
+                    walk_to: None,
+                    speed: walking_speed(),
+                    walked: 0.0,
+                }
+            })
+            .collect();
+        boxes.sort_by(|a, b| {
+            a.pos[1]
+                .total_cmp(&b.pos[1])
+                .then(a.pos[0].total_cmp(&b.pos[0]))
+        });
+        // The floor is centred on 0, so it must reach the farthest wall.
+        let far = |i: usize| {
+            (boxes.iter())
+                .map(|b| b.pos[i].abs() + b.size[i] / 2.0)
+                .fold(start[i].abs(), f32::max)
+        };
+        let floor = [0, 1].map(|i| (2.0 * far(i) + 2.0).ceil());
+        Self {
+            name: name.to_owned(),
+            floor,
+            start,
+            boxes,
+            cylinders: Vec::new(),
+            meshes: Vec::new(),
+        }
+    }
+
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
@@ -393,4 +481,31 @@ pub(crate) fn upright_cylinder(radius: f32, height: f32) -> SharedShape {
         Pose::from_rotation(turn),
         SharedShape::cylinder(height / 2.0, radius),
     )])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walls_of_a_map_become_few_boxes() {
+        let mut map = robo_brain::GridMap::around([0.0, 0.0]);
+        let mut wall = |p: [f64; 2]| map.add_ray(p, p, true);
+        for i in -20..=20 {
+            let v = f64::from(i) * 0.1 + 0.05;
+            for p in [[v, -1.95], [v, 2.05], [-1.95, v], [2.05, v]] {
+                wall(p);
+            }
+        }
+        // Noise far away.
+        wall([6.05, 6.05]);
+        let scene = Scene::from_map(&map, "Room", [0.0, 0.0, 0.0]);
+        assert_eq!(scene.boxes.len(), 4, "{:?}", scene.boxes);
+        // 2.1 m to the farthest wall, twice, and 2 m to spare.
+        assert_eq!(scene.floor, [7.0, 7.0]);
+        let area: f32 = scene.boxes.iter().map(|b| b.size[0] * b.size[1]).sum();
+        assert!((area - 4.0 * 4.1 * 0.1).abs() < 0.1, "{area}");
+        // It loads like any other scene.
+        Scene::parse(&toml::to_string(&scene).unwrap()).unwrap();
+    }
 }

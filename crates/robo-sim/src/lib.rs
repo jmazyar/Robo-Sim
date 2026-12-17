@@ -16,9 +16,9 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
-    Command, Header, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Twist,
+    Command, Header, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Step, Twist,
 };
-use robots::{ArmSim, DroneSim, LeggedSim, MobileSim, ROBOT, Robot};
+use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
 use skin::Skin;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
@@ -144,6 +144,11 @@ impl Simulation {
         };
         self.sensors.disturb_odom(&mut odom);
         out.odom = Some(odom);
+        if let Robot::Mobile(m) = &self.robot
+            && m.cfg.bumper
+        {
+            out.bumper = Some(self.robot_touches_obstacle());
+        }
         if self.steps.is_multiple_of(SCAN_EVERY)
             && let Some(lidar) = self.robot.lidar().cloned()
         {
@@ -238,13 +243,17 @@ impl Simulation {
         }
     }
 
-    /// True while the robot touches something other than the floor.
+    /// True while the robot touches something other than the floor. What its
+    /// gripper holds does not count.
     pub fn robot_touches_obstacle(&self) -> bool {
         let floor = self.colors[0].0;
         self.world.contact_pairs().any(|p| {
-            let robot = |h: ColliderHandle| self.world.colliders[h].user_data == ROBOT;
+            let mark = |h: ColliderHandle| self.world.colliders[h].user_data;
+            let robot = |h| mark(h) == ROBOT;
             p.has_any_active_contact()
                 && robot(p.collider1) != robot(p.collider2)
+                && mark(p.collider1) != HELD
+                && mark(p.collider2) != HELD
                 && p.collider1 != floor
                 && p.collider2 != floor
         })
@@ -374,10 +383,10 @@ pub struct Runner {
     pub brain: Box<dyn Brain>,
     /// Drives the robot with this velocity, instead of the brain.
     pub manual: Option<Twist>,
-    /// Where to go next, one after the other.
-    pub goals: VecDeque<robo_msgs::Pose>,
-    /// Where it is going, if the goal came from `goals`.
-    pub goal: Option<robo_msgs::Pose>,
+    /// What to do next, one after the other.
+    pub goals: VecDeque<Step>,
+    /// What it is doing, if that came from `goals`.
+    pub goal: Option<Step>,
 }
 
 /// The brain thinks at 20 Hz.
@@ -402,9 +411,12 @@ impl Runner {
             None => self.sim.steps >= u64::from(STEPS_PER_SECOND / 2),
             Some(_) => self.brain.state() == State::Reached,
         };
-        if ready && let Some(goal) = self.goals.pop_front() {
-            self.brain.set_goal(goal);
-            self.goal = Some(goal);
+        if ready && let Some(step) = self.goals.pop_front() {
+            match step {
+                Step::Go(pose) => self.brain.set_goal(pose),
+                Step::Grip(close) => self.brain.grip(close),
+            }
+            self.goal = Some(step);
         }
         let sensors = self.sim.step();
         let now = self.sim.time();

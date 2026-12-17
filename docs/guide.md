@@ -23,6 +23,15 @@ You see a warehouse and a small wheeled robot. Click somewhere on the floor, and
 
 Turn the view with the right mouse button, move it with the middle button, and zoom with the wheel. **Space** stops the robot at any time.
 
+Above the view, choose what a click does:
+
+| Mode | A click | Use it to |
+| --- | --- | --- |
+| **Look** | Nothing moves. Drag with the left button to turn the view, with **Shift** to move it. | look around, also with a touchpad |
+| **Drive** | Sends the robot there. | give it goals |
+| **Map** | Sends the robot there. | draw a map of a place, save it, and make a scene of it |
+| **Edit scene** | Selects a thing. | change the scene |
+
 ## 2. Choose your robot
 
 Choose **Get robots**, search for yours, and choose **Get**. The app downloads the 3D model and starts the robot.
@@ -38,17 +47,25 @@ Choose **Get robots**, search for yours, and choose **Get**. The app downloads t
 
 ## 3. Make the scene
 
-Choose **Edit scene**. Add walls, shelves, tables, and people with the buttons, drag them to their places, and set exact sizes in the window. **R** turns a thing, **Ctrl+D** copies it, and **Ctrl+Z** undoes a change.
+Choose **Edit scene** above the view. Add walls, shelves, tables, and people with the buttons, drag them to their places, and set exact sizes in the window. **R** turns a thing, **Ctrl+D** copies it, and **Ctrl+Z** undoes a change.
 
 Measure the real place with a tape, and build it the same way: the closer it is, the more the simulation says about the real robot. Set the robot's start where the real one will stand. Then save the scene.
 
 A robot with a laser scanner also avoids things that are not in the scene. A robot without one knows only the scene, and the same is true for arms.
 
+### A scene from a map
+
+Instead of measuring, let a robot with a laser scanner draw the place. Choose **Map**, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Remove what was only there by chance, such as a person, with **Edit scene**.
+
+A map made with ROS, such as with slam_toolbox, works too: drop its `.yaml` file on the window. The image file must be next to it.
+
 ## 4. Give it a mission
 
-- **Wheels, legs, drones:** click on the floor. **Shift**-click adds more stops.
-- **Arms:** set the tool's position in the panel, then choose **Go**.
+- **Wheels, legs, drones:** choose **Drive** above the view, and click on the floor. **Shift**-click adds more stops.
+- **Arms:** set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. **Run again** repeats all the steps.
 - **By hand:** the arrow keys drive the robot.
+
+A robot with a laser scanner draws a map while it drives. **Save map**, under **Map**, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
 
 Open **Sensor errors** and make the sensors worse, to see whether the robot still manages. **Graphs** shows its speed and its distance from obstacles.
 
@@ -79,14 +96,14 @@ The window says what to start on your robot, and shows the command to copy. Ente
 
 ### Step 3: check what the robot sends
 
-The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed.
+The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too.
 
 Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
 
 ### Step 4: let it drive
 
 1. Make room, and take the emergency stop in your hand. For the first try, lift the wheels off the floor, or take a drone's propellers off.
-2. If the robot stands at the start of your scene, and faces the same way, tick that box. The goals then lead to the same places as in the simulation.
+2. If the robot stands at the start of your scene, and faces the same way, tick that box. The goals then lead to the same places as in the simulation. If you saved a map of the scene, tick **Start from the map**: the robot knows the walls at once. With **Let it find where it stands**, it may stand anywhere on that map. Turn it a little if it cannot tell.
 3. Leave the speed low, and choose **Let it drive**.
 4. Hold **Forward**, **Back**, **Turn left**, and **Turn right**, one after the other. The app says how far the robot believes it went. If the direction is wrong, stop here and fix that on the robot.
 5. Choose **Run the mission**.

@@ -39,7 +39,16 @@ cmd_vel = "diff_drive_controller/cmd_vel"
 cmd_vel_stamped = true   # the default of ros2_control since ROS 2 Jazzy
 ```
 
-The brain corrects small errors in `odom` with the laser scanner, as long as the robot drives on the ground.
+The brain corrects small errors in `odom` with the laser scanner, as long as the robot drives on the ground. If the robot runs its own localization, such as AMCL from Nav2, the brain can use it instead:
+
+```toml
+[topics]
+pose = "amcl_pose"   # geometry_msgs/PoseWithCovarianceStamped
+```
+
+Maps are saved in the format of ROS's map_server, a YAML file and a PGM image. Maps from slam_toolbox or `map_saver_cli` can be loaded too. On the robot: `robo-brain-node robot.toml --map map.yaml --find` starts from the map and finds where the robot stands. `--save-map map.yaml` saves what the robot draws.
+
+Arms with a gripper send its commands as a JointTrajectory of the finger joints, to `gripper_controller/joint_trajectory`. Change it with `gripper = "..."` under `[topics]`.
 
 The robot's own controller keeps the fast loops: wheel speed, attitude, and joint position.
 
@@ -79,7 +88,7 @@ The first goal starts the motors: the drone arms, takes off, climbs to its fligh
 
 Switch the robot on and release the brakes on the teach pendant, and select **Remote Control**. The app sends motions as small programs to port 30002 and reads the joint angles from port 30004. Protective and emergency stops show up in the app but must be released on the pendant.
 
-If you mounted a gripper, set the distance from the flange to its tip in the robot file, for example `tool_offset = [0.0, 0.0, 0.12]`. The gripper itself is not part of the collision check, so leave room for it.
+If you mounted a gripper, set the distance from the flange to its tip in the robot file, for example `tool_offset = [0.0, 0.0, 0.12]`. The gripper itself is not part of the collision check, so leave room for it. **Close** and **Open** switch the tool's first digital output on and off, which is how most grippers on a UR are wired. Check this on the pendant first.
 
 ## Unitree
 
@@ -87,7 +96,7 @@ Start the same Zenoh bridge on a computer in the robot's network. The robot must
 
 ## iRobot Create 3 and TurtleBot 4
 
-Both use ROS 2, so the bridge above is all they need. The Create 3 limits itself to 0.3 m/s, and keeps its own cliff sensors and bumper on.
+Both use ROS 2, so the bridge above is all they need. The Create 3 limits itself to 0.3 m/s, and keeps its own cliff sensors and bumper on. The brain does not read the Create 3's bumper over ROS 2 yet; only the simulated one uses it.
 
 ## Roomba and Create 2
 
@@ -101,7 +110,7 @@ In the app, get **Roomba 500 to 800, Create 2** from the library, and connect to
 
 - It stops by itself at stairs and when lifted. Connect again afterwards.
 - It keeps its last speed if the cable comes off, so fasten the cable well.
-- It has no laser scanner, so build the room in the scene editor first.
+- It has no laser scanner, so build the room in the scene editor first. When its bumper touches something that is not in the scene, the brain marks it, backs off, and plans around it.
 - It measures its way with its wheels only, so it is some centimetres off after a few metres on carpet. Keep missions short.
 
 Other household robots, such as newer Roombas, Roborock, and Ecovacs, have no open connection for driving commands. They can only be simulated.
@@ -115,6 +124,8 @@ python3 serial_robot.py arduino /dev/ttyACM0 --track 0.15
 ```
 
 `--track` is the distance between the wheels in metres. In the app, get **Two-wheel robot with an Arduino** from the library, and change the sizes in its file. The motors stop when no command came for half a second, even if the cable is pulled out.
+
+A bumper is a switch from a free pin to GND that closes on contact. Set `BUMPER` to that pin in the sketch. Without one, remove `bumper = true` from the robot's file.
 
 If you add a laser scanner, send its measurements from the adapter as `scan`, as [adapter.py](../examples/adapter.py) explains, and add a `lidar` to the robot's file.
 

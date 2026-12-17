@@ -4,7 +4,8 @@
 use crate::{Address, Offer, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
-    Command, Header, PoseStamped, RobotConfig, RobotKind, Sensors, Topics, TwistStamped, decode,
+    Command, Gripper, Header, JointTrajectory, JointTrajectoryPoint, PoseStamped,
+    PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Time, Topics, TwistStamped, decode,
     encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -167,7 +168,10 @@ pub struct ToRobot {
         Latest<robo_msgs::LaserScan>,
         Latest<robo_msgs::JointState>,
     ),
+    /// Where the robot's own navigation says it is, if it says so.
+    located: Option<Latest<PoseWithCovarianceStamped>>,
     goal: Latest<PoseStamped>,
+    gripper: Option<Gripper>,
     offers: Offers,
 }
 
@@ -181,7 +185,15 @@ impl ToRobot {
                 link.latest(&topics.scan)?,
                 link.latest(&topics.joint_states)?,
             ),
+            located: match topics.pose.trim() {
+                "" => None,
+                topic => Some(link.latest(topic)?),
+            },
             goal: link.latest(&topics.goal)?,
+            gripper: match &cfg.kind {
+                RobotKind::Arm(a) => a.gripper.clone(),
+                _ => None,
+            },
             offers: Offers::listen(&link)?,
             link,
             topics,
@@ -196,6 +208,14 @@ impl RobotLink for ToRobot {
             odom: odom.take(),
             scan: scan.take(),
             joints: joints.take(),
+            located: (self.located.as_ref())
+                .and_then(Latest::take)
+                .map(|m| PoseStamped {
+                    header: m.header,
+                    pose: m.pose,
+                }),
+            // ROS has no common message for bumpers.
+            bumper: None,
         }
     }
 
@@ -220,8 +240,46 @@ impl RobotLink for ToRobot {
             }
             Command::Velocity(t) => self.link.publish(&self.topics.cmd_vel, t, false),
             Command::Trajectory(t) => self.link.publish(&self.topics.joint_trajectory, t, true),
+            Command::Gripper(close) => {
+                let g =
+                    (self.gripper.as_ref()).context("this arm has no gripper in its robot file")?;
+                let msg = grip_trajectory(g, *close);
+                self.link.publish(&self.topics.gripper, &msg, true)
+            }
         }
     }
+}
+
+/// How a gripper is told to open or close in ROS: as a trajectory of its
+/// finger joints, the way ros2_control's controllers take it.
+fn grip_trajectory(g: &Gripper, close: bool) -> JointTrajectory {
+    JointTrajectory {
+        joint_names: g.joints.clone(),
+        points: vec![JointTrajectoryPoint {
+            positions: if close {
+                g.closed.clone()
+            } else {
+                g.open.clone()
+            },
+            time_from_start: Time::from_secs(0.5),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// Whether a gripper trajectory closes it: its last point is nearer to closed.
+fn closes(g: &Gripper, t: &JointTrajectory) -> Option<bool> {
+    let last = t.points.last()?;
+    let off = |to: &[f64]| -> f64 {
+        (g.joints.iter().zip(to))
+            .filter_map(|(name, v)| {
+                let i = t.joint_names.iter().position(|n| n == name)?;
+                Some((last.positions.get(i)? - v).abs())
+            })
+            .sum()
+    };
+    Some(off(&g.closed) < off(&g.open))
 }
 
 /// The robot's end of the connection: for the simulator and for drivers.
@@ -232,6 +290,7 @@ pub struct ToBrain {
     velocity: Latest<robo_msgs::Twist>,
     stamped: Latest<TwistStamped>,
     trajectory: Latest<robo_msgs::JointTrajectory>,
+    gripper: Option<(Gripper, Latest<robo_msgs::JointTrajectory>)>,
 }
 
 impl ToBrain {
@@ -243,6 +302,13 @@ impl ToBrain {
             velocity: link.latest(&topics.cmd_vel)?,
             stamped: link.latest(&topics.cmd_vel)?,
             trajectory: link.latest(&topics.joint_trajectory)?,
+            gripper: match &cfg.kind {
+                RobotKind::Arm(a) => match &a.gripper {
+                    Some(g) => Some((g.clone(), link.latest(&topics.gripper)?)),
+                    None => None,
+                },
+                _ => None,
+            },
             link,
             topics,
         })
@@ -262,6 +328,11 @@ impl ToBrain {
     }
 
     pub fn command(&self) -> Option<Command> {
+        if let Some((g, grip)) = &self.gripper
+            && let Some(close) = grip.take().and_then(|t| closes(g, &t))
+        {
+            return Some(Command::Gripper(close));
+        }
         if self.is_arm {
             self.trajectory.take().map(Command::Trajectory)
         } else if self.topics.cmd_vel_stamped {
@@ -284,5 +355,18 @@ mod tests {
         assert_eq!(found.kind, "sensor_msgs/msg/LaserScan");
         assert!(!found.listens);
         assert!(offer("@/ab12/@ros2_lv/SS/a/b").is_none());
+    }
+
+    #[test]
+    fn a_gripper_order_comes_back_the_same() {
+        let g = Gripper {
+            joints: vec!["a".into(), "b".into()],
+            open: vec![0.05, 0.05],
+            closed: vec![0.0, 0.0],
+            reach: 0.03,
+        };
+        for close in [true, false] {
+            assert_eq!(closes(&g, &grip_trajectory(&g, close)), Some(close));
+        }
     }
 }

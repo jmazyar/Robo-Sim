@@ -99,6 +99,11 @@ impl Library {
         self.folder.join("robots")
     }
 
+    /// Maps that robots drew, one per scene: `<scene>.yaml` and an image.
+    pub fn maps_folder(&self) -> PathBuf {
+        self.folder.join("maps")
+    }
+
     pub fn update_dir(&self) -> PathBuf {
         self.folder.join("update")
     }

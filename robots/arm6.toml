@@ -4,5 +4,12 @@ name = "6-axis arm"
 [type.arm]
 urdf = "arm6.urdf"
 tool_link = "tool0"
+tool_offset = [0.0, 0.0, 0.04]          # between the fingers
 home = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0]   # tool in front, pointing down
 speed = 0.5                             # fraction of the URDF's speed limits
+
+# Fingers that slide apart: 9 cm between them when open, just over 6 cm closed.
+[type.arm.gripper]
+joints = ["finger_left_joint", "finger_right_joint"]
+open = [0.05, 0.05]
+closed = [0.036, 0.036]

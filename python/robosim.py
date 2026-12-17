@@ -100,7 +100,7 @@ class Robot:
 
     @property
     def status(self):
-        """idle, moving, reached, blocked, driving, or no sensors."""
+        """idle, moving, reached, blocked, driving, locating, or no sensors."""
         return self._sim._state["status"]
 
     @property
@@ -132,6 +132,11 @@ class Robot:
     def move_tool(self, x, y, z, down=True):
         """Moves an arm's tool there, around obstacles. `down`: pointing down."""
         self._sim._ask("go", to=[x, y, z], down=down)
+
+    def grip(self, close=True):
+        """Closes an arm's gripper, or opens it with close=False. It takes what
+        is at the tool point. Wait until `reached`."""
+        self._sim._ask("grip", close=close)
 
     def move_joints(self, positions, seconds=2.0):
         """Moves joints to these angles, by name. Does not avoid obstacles."""

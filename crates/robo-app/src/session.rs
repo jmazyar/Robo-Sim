@@ -4,12 +4,12 @@
 use crate::graphs::History;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
-use robo_brain::{State, View};
+use robo_brain::{GridMap, State, View};
 use robo_link::{Address, Driver, Offer, Practice, Terms};
-use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Twist};
-use robo_sim::suite::Suite;
+use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
+use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[allow(clippy::large_enum_variant)] // there is only ever one
@@ -67,10 +67,12 @@ pub struct Session {
     pub scan: Option<LaserScan>,
     pub joints: Vec<(String, f64)>,
     pub goal: Option<[f64; 3]>,
-    /// Where it was sent last, one after the other.
-    pub mission: Vec<[f64; 3]>,
+    /// What it was told last, one after the other.
+    pub mission: Vec<Goal>,
     pub view: View,
     pub error: Option<String>,
+    /// Good news, such as where a map was saved.
+    pub notice: Option<String>,
     pub history: History,
 }
 
@@ -137,7 +139,16 @@ impl Session {
 
     /// Lets the real robot move, with this share of its speed limits. It keeps
     /// clear of what is in `scene`.
-    pub fn drive(&mut self, scene: &Scene, speed: f64, at_start: bool) -> anyhow::Result<()> {
+    /// With `map`, positions are on that map; with `find` too, the robot finds
+    /// out by itself where on it it stands.
+    pub fn drive(
+        &mut self,
+        scene: &Scene,
+        speed: f64,
+        at_start: bool,
+        map: Option<GridMap>,
+        find: bool,
+    ) -> anyhow::Result<()> {
         let mut cfg = self.cfg.clone();
         cfg.slow_down(speed);
         let Mode::Real { driver, twin, .. } = &mut self.mode else {
@@ -146,7 +157,9 @@ impl Session {
         **twin = Simulation::new(&cfg, scene)?;
         driver.drive(Terms {
             obstacles: scene.obstacles(&cfg)?,
-            stands_at: stands_at(&cfg, scene, at_start),
+            stands_at: stands_at(&cfg, scene, at_start && !find),
+            map,
+            find,
             cfg,
         });
         self.generation += 1;
@@ -181,6 +194,7 @@ impl Session {
             mission: Vec::new(),
             view: View::default(),
             error: None,
+            notice: None,
             history: History::default(),
         })
     }
@@ -254,20 +268,28 @@ impl Session {
         goal
     }
 
+    fn step_for(&self, goal: &Goal) -> Step {
+        match goal.point() {
+            Some(p) => Step::Go(self.pose_for(p)),
+            None => goal.step(),
+        }
+    }
+
     pub fn go(&mut self, position: [f64; 3]) {
         if self.can_move() {
-            self.mission = vec![position];
+            self.mission = vec![Goal::At(position)];
             self.run_mission();
         }
     }
 
-    /// Goes to all the places of the mission, one after the other.
+    /// Does all the steps of the mission, one after the other.
     pub fn run_mission(&mut self) {
-        let goals: Vec<Pose> = self.mission.iter().map(|g| self.pose_for(*g)).collect();
+        let goals: Vec<Step> = self.mission.iter().map(|g| self.step_for(g)).collect();
         if goals.is_empty() || !self.can_move() {
             return;
         }
-        self.goal = self.mission.first().copied();
+        // An arm that only grips stays where it is.
+        self.goal = self.mission.iter().find_map(Goal::point).or(self.goal);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.manual = None;
@@ -281,12 +303,21 @@ impl Session {
 
     /// Goes there after the goals it already has.
     pub fn go_later(&mut self, position: [f64; 3]) {
-        if self.goal.is_none() {
-            return self.go(position);
+        self.then(Goal::At(position));
+    }
+
+    /// Does this after what it does now, if anything.
+    pub fn then(&mut self, next: Goal) {
+        if !self.can_move() {
+            return;
         }
-        self.mission.push(position);
-        let goal = self.pose_for(position);
-        let now = self.goal.map(|g| self.pose_for(g));
+        if self.goal.is_none() {
+            self.mission = vec![next];
+            return self.run_mission();
+        }
+        self.mission.push(next);
+        let goal = self.step_for(&next);
+        let now = self.goal.map(|g| Step::Go(self.pose_for(g)));
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.goal = run.goal.or(now);
@@ -299,7 +330,9 @@ impl Session {
     /// The goals after the current one.
     pub fn later(&self) -> Vec<[f64; 3]> {
         match &self.mode {
-            Mode::Simulated { run, .. } => run.goals.iter().map(|g| g.position).collect(),
+            Mode::Simulated { run, .. } => (run.goals.iter())
+                .filter_map(|g| Some(g.pose()?.position))
+                .collect(),
             Mode::Real { about, .. } => about.later.clone(),
         }
     }
@@ -323,6 +356,25 @@ impl Session {
                     driver.manual(twist);
                 }
             }
+        }
+    }
+
+    /// Saves the map that the robot drew, as `file` (YAML) and an image.
+    pub fn save_map(&mut self, file: PathBuf) {
+        match &self.mode {
+            Mode::Simulated { run, .. } => {
+                let saved = match run.brain.map() {
+                    Some(map) => map.save(&file),
+                    None => Err(anyhow::anyhow!("this robot draws no map")),
+                };
+                match saved {
+                    Ok(()) => {
+                        self.notice = Some(format!("The map was saved as {}", file.display()))
+                    }
+                    Err(e) => self.error = Some(format!("The map was not saved: {e:#}")),
+                }
+            }
+            Mode::Real { driver, .. } => driver.save_map(file),
         }
     }
 
@@ -433,7 +485,14 @@ impl Session {
                 twin.mirror(&report.sensors);
                 twin.animate(dt as f32);
                 self.view = report.view;
-                self.goal = report.goal.map(|g| g.position);
+                self.goal = match report.goal {
+                    Some(Step::Go(p)) => Some(p.position),
+                    Some(Step::Grip(_)) => self.goal,
+                    None => None,
+                };
+                if let Some(file) = report.saved {
+                    self.notice = Some(format!("The map was saved as {}", file.display()));
+                }
                 *about = RealRobot {
                     driving: report.driving,
                     rates: report.rates,
@@ -441,7 +500,9 @@ impl Session {
                     offers: report.offers,
                     status: report.status,
                     can_land: report.can_land,
-                    later: report.later.iter().map(|g| g.position).collect(),
+                    later: (report.later.iter())
+                        .filter_map(|g| Some(g.pose()?.position))
+                        .collect(),
                 };
                 if report.error.is_some() {
                     self.error = report.error;
@@ -470,8 +531,8 @@ impl Session {
         if let Mode::Simulated { run, .. } = &mut self.mode {
             let reached = run.brain.state() == State::Reached;
             let more = !run.goals.is_empty();
-            if let Some(goal) = run.goal {
-                self.goal = Some(goal.position);
+            if let Some(p) = run.goal.as_ref().and_then(Step::pose) {
+                self.goal = Some(p.position);
             }
             if !more {
                 // The last one is like a goal that was clicked.

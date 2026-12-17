@@ -58,6 +58,8 @@ Planning and mapping are plain A* on a 10 cm grid that the robot fills in as it 
 
 Every scan is laid over the map to correct the robot's own measurement of its position. The points are matched to the walls in the map by least squares, with the measurement as a starting point that counts more where the scan says little, such as along a plain corridor. How far it may be wrong grows with the distance driven. The map cannot drift along: the position of a wall is fixed after its first hits.
 
+A saved map is the grid as an image. To find where the robot stands on it, every free cell and 72 headings are scored against a distance field of the walls, the 40 best are laid over the walls exactly, and the best one counts only if every clearly different place misses at least twice as many laser points. A bumper marks the robot's front edge as a wall, backs off for a second, and plans again. A gripper in the simulation takes the nearest loose thing at its tool point and carries it along without physics, because fingers that hold by friction need far more exact models than the makers publish.
+
 The planner stays on its current path unless another one is clearly shorter. Otherwise it can change its mind in front of an obstacle again and again.
 
 ## Test suites
@@ -70,9 +72,9 @@ Every imported model first becomes the same simple form, and every export starts
 
 ## Next steps
 
-1. Grippers and tools, also as part of the collision check.
-2. Several robots at once.
-3. Saved maps, and finding the starting position on one.
-4. ArduPilot.
+1. Doors and furniture that the scene made from a map tells apart from walls.
+2. Grippers held by friction, and what they hold as part of the collision check.
+3. Several robots at once.
+4. ArduPilot, and the Create 3's bumper over ROS 2.
 5. Ackermann steering, cameras, and glTF models.
 6. VDA 5050 for fleets of AGVs. Version 3.0 came out in 2026.

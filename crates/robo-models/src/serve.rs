@@ -51,6 +51,10 @@ enum Request {
         positions: BTreeMap<String, f64>,
         seconds: f64,
     },
+    /// Closes an arm's gripper, or opens it.
+    Grip {
+        close: bool,
+    },
     Stop,
     Faults {
         faults: Faults,
@@ -187,6 +191,10 @@ impl Running {
                 });
             }
             Request::Joints { positions, seconds } => self.move_joints(positions, seconds)?,
+            Request::Grip { close } => {
+                ensure!(self.chain.is_some(), "only arms have a gripper");
+                self.runner.brain.grip(close);
+            }
             Request::Stop => {
                 self.runner.manual = None;
                 self.runner.brain.cancel();
@@ -288,6 +296,7 @@ impl Running {
                 State::Reached => "reached",
                 State::Blocked => "blocked",
                 State::NoSensors => "no sensors",
+                State::Locating => "locating",
             },
             "reason": self.runner.brain.reason(),
             "position": truth.pose.position.map(round),

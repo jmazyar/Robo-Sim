@@ -1,7 +1,7 @@
 //! The way to a real robot, with a virtual one at the other end.
 
 use robo_link::{Driver, Practice, Report, Terms};
-use robo_msgs::{Pose, RobotConfig, Twist};
+use robo_msgs::{Pose, RobotConfig, Step, Twist};
 use robo_sim::Scene;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ fn listens_first_and_then_drives_to_the_same_places() {
     assert!(near(&seen, [-2.0, 1.0], 0.05) && !seen.driving);
 
     // Nothing moves while it only listens.
-    driver.go(vec![Pose::at([0.0, 0.0, 0.0])]);
+    driver.go(vec![Step::Go(Pose::at([0.0, 0.0, 0.0]))]);
     driver.manual(Twist {
         linear: [0.5, 0.0, 0.0],
         ..Default::default()
@@ -49,6 +49,8 @@ fn listens_first_and_then_drives_to_the_same_places() {
     let terms = |cfg: &RobotConfig| Terms {
         obstacles: scene.obstacles(cfg).unwrap(),
         stands_at: None,
+        map: None,
+        find: false,
         cfg: cfg.clone(),
     };
     driver.drive(Terms {
@@ -57,7 +59,10 @@ fn listens_first_and_then_drives_to_the_same_places() {
     });
     wait(&driver, 5, |r| r.driving);
     // Two stops, one after the other, in the scene's coordinates.
-    driver.go(vec![Pose::at([-1.0, 1.5, 0.0]), Pose::at([-1.0, 0.0, 0.0])]);
+    driver.go(vec![
+        Step::Go(Pose::at([-1.0, 1.5, 0.0])),
+        Step::Go(Pose::at([-1.0, 0.0, 0.0])),
+    ]);
     wait(&driver, 20, |r| near(r, [-1.0, 1.5], 0.3));
     let end = wait(&driver, 20, |r| {
         r.goal.is_none() && near(r, [-1.0, 0.0], 0.3)
@@ -82,14 +87,14 @@ fn listens_first_and_then_drives_to_the_same_places() {
     assert!((0.15..0.3).contains(&fastest), "{fastest} m/s");
 
     // Without a window that polls, it stops by itself.
-    driver.go(vec![Pose::at([8.0, 0.0, 0.0])]);
+    driver.go(vec![Step::Go(Pose::at([8.0, 0.0, 0.0]))]);
     std::thread::sleep(Duration::from_millis(3500));
     let report = driver.poll();
     assert!(report.error.unwrap().contains("did not respond"));
     assert!(report.goal.is_none());
 
     // When the robot falls silent, the mission ends.
-    driver.go(vec![Pose::at([8.0, 0.0, 0.0])]);
+    driver.go(vec![Step::Go(Pose::at([8.0, 0.0, 0.0]))]);
     wait(&driver, 5, |r| r.goal.is_some());
     drop(practice);
     let start = Instant::now();

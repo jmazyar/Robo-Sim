@@ -79,6 +79,15 @@ pub struct PoseStamped {
     pub pose: Pose,
 }
 
+/// `geometry_msgs/PoseWithCovarianceStamped`: where a robot's own navigation
+/// says it is on its map, such as `amcl_pose`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PoseWithCovarianceStamped {
+    pub header: Header,
+    pub pose: Pose,
+    pub covariance: Covariance,
+}
+
 /// `geometry_msgs/Twist`, in the robot's own frame: x forward, y left, z up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Twist {
@@ -178,6 +187,11 @@ pub struct Sensors {
     pub odom: Option<Odometry>,
     pub scan: Option<LaserScan>,
     pub joints: Option<JointState>,
+    /// Where the robot itself says it is on the map, if it knows. Better than
+    /// `odom`, which drifts.
+    pub located: Option<PoseStamped>,
+    /// Whether the bumper is pressed, for robots that have one.
+    pub bumper: Option<bool>,
 }
 
 impl Sensors {
@@ -186,6 +200,8 @@ impl Sensors {
         self.odom = new.odom.or(self.odom.take());
         self.scan = new.scan.or(self.scan.take());
         self.joints = new.joints.or(self.joints.take());
+        self.located = new.located.or(self.located.take());
+        self.bumper = new.bumper.or(self.bumper.take());
     }
 }
 
@@ -196,6 +212,25 @@ impl Sensors {
 pub enum Command {
     Velocity(Twist),
     Trajectory(JointTrajectory),
+    /// Closes the gripper if true, opens it if false.
+    Gripper(bool),
+}
+
+/// One step of a mission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    Go(Pose),
+    /// Closes the gripper if true, opens it if false.
+    Grip(bool),
+}
+
+impl Step {
+    pub fn pose(&self) -> Option<&Pose> {
+        match self {
+            Step::Go(p) => Some(p),
+            Step::Grip(_) => None,
+        }
+    }
 }
 
 /// The CDR header for "plain CDR, little endian".

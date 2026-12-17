@@ -108,6 +108,12 @@ pub struct Options {
     real_scene: bool,
     /// The real robot stands where the simulated one starts.
     at_start: bool,
+    /// Start the real robot from the map saved for the scene.
+    use_map: bool,
+    /// Let it find where it stands on that map.
+    find: bool,
+    /// Where maps are saved.
+    maps: PathBuf,
     /// Where the real robot was connected last.
     address: Address,
     /// Move the camera to the robot.
@@ -115,6 +121,11 @@ pub struct Options {
 }
 
 impl Options {
+    /// Where the map for the chosen scene is saved.
+    fn map_file(&self) -> PathBuf {
+        self.maps.join(format!("{}.yaml", library::id(&self.scene)))
+    }
+
     fn scene(&self) -> anyhow::Result<Scene> {
         match &self.edited {
             Some(scene) => Ok(scene.clone()),
@@ -139,6 +150,19 @@ fn restart(session: &mut Session, options: &Options) {
         Ok(new) => session.replace(new),
         Err(e) => session.error = Some(format!("{e:#}")),
     }
+}
+
+/// What a click in the 3D view does.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    /// Nothing moves the robot; the left button turns the view.
+    Look,
+    /// A click sends the robot there.
+    Drive,
+    /// As Drive, with the tools to save a map and make a scene of it.
+    Map,
+    /// The scene editor.
+    Edit,
 }
 
 /// What the 3D view shows on top of the scene.
@@ -178,6 +202,9 @@ fn main() -> anyhow::Result<()> {
         tool: [0.5, 0.2, 0.3],
         real_scene: false,
         at_start: true,
+        use_map: false,
+        find: false,
+        maps: library.maps_folder(),
         address: Address::default(),
         look: args.close_up,
         real_speed: 20,
@@ -245,6 +272,7 @@ fn main() -> anyhow::Result<()> {
         .insert_resource(editor)
         .insert_resource(Graphs::new(args.graphs))
         .insert_resource(RealWindow::new(args.real))
+        .insert_resource(ViewMode::Drive)
         .insert_resource(Show {
             laser: true,
             map: true,

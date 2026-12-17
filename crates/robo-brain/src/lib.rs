@@ -7,10 +7,12 @@ mod collision;
 mod grid;
 pub mod kinematics;
 mod localize;
+mod maps;
 mod navigator;
 mod planner;
 
-pub use grid::GridMap;
+pub use grid::{CELL, GridMap};
+pub use maps::Found;
 
 use std::sync::Arc;
 
@@ -29,6 +31,8 @@ pub enum State {
     /// No fresh sensor data.
     #[default]
     NoSensors,
+    /// Looking for its own position on the map.
+    Locating,
 }
 
 pub trait Brain: Send + Sync {
@@ -40,6 +44,14 @@ pub trait Brain: Send + Sync {
     /// robots without a laser scanner. For arms, relative to the arm's base.
     fn set_obstacles(&mut self, obstacles: &[Obstacle]);
     fn cancel(&mut self);
+    /// Starts from a map, such as one that was saved before. Positions are
+    /// then on that map.
+    fn set_map(&mut self, _map: GridMap) {}
+    /// Finds out by itself where on the map it stands, instead of trusting
+    /// where it was put.
+    fn find_position(&mut self) {}
+    /// Closes the gripper if true, opens it if false, once it stands still.
+    fn grip(&mut self, _close: bool) {}
     /// Call this about 20 times per second and send the result to the robot.
     fn think(&mut self, now: f64) -> Option<Command>;
     fn state(&self) -> State;

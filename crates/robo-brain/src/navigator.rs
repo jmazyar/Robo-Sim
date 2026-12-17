@@ -2,7 +2,7 @@
 //! plans with A*, follows the path, and brakes for anything in the way.
 
 use crate::localize::align;
-use crate::{Brain, GridMap, SENSOR_TIMEOUT, State};
+use crate::{Brain, Found, GridMap, SENSOR_TIMEOUT, State};
 use nalgebra::{Isometry2, Quaternion, Rotation2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
@@ -27,6 +27,12 @@ const BACK_OFF: f64 = 0.15;
 /// How far along the path the robot aims. Small robots aim closer, because they
 /// also pass closer to corners.
 const LOOKAHEAD: [f64; 2] = [0.2, 0.6];
+/// How long the robot backs off after its bumper was pressed.
+const BUMPED: f64 = 1.0;
+/// For this long after the robot said where it is, its scans need not.
+const TOLD: f64 = 2.0;
+/// Scans between two searches for its position, which take a while.
+const SEARCH_EVERY: u32 = 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Motion {
@@ -62,6 +68,20 @@ pub struct Navigator {
     correction: Isometry2<f64>,
     /// Where the robot said it was at the last correction.
     corrected_at: Option<Isometry2<f64>>,
+    /// A map it was given, to start from.
+    known: Option<GridMap>,
+    /// It does not know yet where on the map it is.
+    finding: bool,
+    /// Scans since the last search for its position.
+    since_search: u32,
+    /// When the robot last said itself where it is on its map.
+    told_at: f64,
+    /// Where it bumped into something.
+    bumps: Vec<[f64; 2]>,
+    pressed: bool,
+    /// Backs off until then, in this direction in its own frame.
+    backing: Option<(f64, Vector2<f64>)>,
+    reason: Option<String>,
 
     goal: Option<Pose>,
     path: Vec<[f64; 2]>,
@@ -149,6 +169,14 @@ impl Navigator {
             map: None,
             correction: Isometry2::identity(),
             corrected_at: None,
+            known: None,
+            finding: false,
+            since_search: 0,
+            told_at: f64::NEG_INFINITY,
+            bumps: Vec::new(),
+            pressed: false,
+            backing: None,
+            reason: None,
             goal: None,
             path: Vec::new(),
             planned_at: f64::NEG_INFINITY,
@@ -158,7 +186,7 @@ impl Navigator {
         }
     }
 
-    fn add_scan_to_map(&mut self, scan: &LaserScan) {
+    fn add_scan_to_map(&mut self, scan: &LaserScan, now: f64) {
         let Some(lidar) = self.lidar.clone() else {
             return;
         };
@@ -183,9 +211,33 @@ impl Navigator {
                 .copied()
                 .collect();
             let odom = flat(&measured);
+            if self.finding {
+                // Nothing goes on the map before the robot knows where it is.
+                self.since_search += 1;
+                if self.since_search < SEARCH_EVERY && self.reason.is_some() {
+                    return;
+                }
+                self.since_search = 0;
+                match map.find(&points) {
+                    Found::At(at) => {
+                        self.correction = at * odom.inverse();
+                        self.corrected_at = Some(odom);
+                        self.finding = false;
+                        self.reason = None;
+                    }
+                    Found::Unsure => {
+                        self.reason = Some(
+                            "It cannot tell where it stands on the map yet. Turn it a little, or put it at the start of the scene.".into(),
+                        );
+                        return;
+                    }
+                }
+            }
             let last = self.corrected_at.unwrap_or(odom);
             let moved = last.inverse() * odom;
-            if let Some(at) = align(map, &few, self.correction * odom, moved) {
+            if now - self.told_at > TOLD
+                && let Some(at) = align(map, &few, self.correction * odom, moved)
+            {
                 self.correction = at * odom.inverse();
                 self.corrected_at = Some(odom);
             }
@@ -277,9 +329,42 @@ impl Navigator {
         (lost * lost + 2.0 * self.max_accel * free).sqrt() - lost
     }
 
+    /// Something is where the bumper is: it goes on the map, and the robot
+    /// backs off.
+    fn bumped(&mut self, now: f64) {
+        let Some(odom) = self.odoms.back() else {
+            return;
+        };
+        let pose = flat(&self.corrected(&odom.pose));
+        let dir = self.velocity.try_normalize(0.01).unwrap_or(Vector2::x());
+        let side = Vector2::new(-dir.y, dir.x);
+        let (ahead, wide) = match self.half {
+            Some([l, w]) => (
+                dir.x.abs() * l + dir.y.abs() * w,
+                dir.y.abs() * l + dir.x.abs() * w,
+            ),
+            None => (self.radius, self.radius),
+        };
+        let steps = (2.0 * wide / 0.05).ceil() as i32;
+        for i in 0..=steps {
+            let across = -wide + f64::from(i) * 2.0 * wide / f64::from(steps);
+            let p = pose * nalgebra::Point2::from(dir * (ahead + 0.05) + side * across);
+            self.bumps.push([p.x, p.y]);
+            if let Some(map) = &mut self.map {
+                map.block([p.x, p.y]);
+            }
+        }
+        self.backing = Some((now + BUMPED, -dir));
+        self.velocity = Vector2::zeros();
+        self.path.clear();
+    }
+
     /// Without a laser scanner, the map holds the obstacles that were given.
     fn draw_known_map(&mut self, at: [f64; 2], height: f64) {
-        let mut map = GridMap::around(at);
+        let mut map = self.known.clone().unwrap_or_else(|| GridMap::around(at));
+        for p in &self.bumps {
+            map.block(*p);
+        }
         let (low, high) = match self.motion {
             Motion::Flying => (height - 0.4, height + 0.4),
             _ => (0.05, self.height),
@@ -360,7 +445,28 @@ impl Navigator {
             self.velocity = Vector2::zeros();
             return Twist::default();
         };
+        if self.finding {
+            self.state = State::Locating;
+            self.velocity = Vector2::zeros();
+            return Twist::default();
+        }
         let pose = self.corrected(&odom.pose);
+        if let Some((until, dir)) = self.backing {
+            if now < until {
+                let tilt = UnitQuaternion::from_euler_angles(0.0, 0.0, pose.yaw()).inverse()
+                    * rotation(&pose);
+                let speed = self.speed_limit(dir, &tilt).min(BACK_OFF);
+                self.velocity = dir * speed;
+                self.state = State::Moving;
+                return Twist {
+                    linear: [self.velocity.x, self.velocity.y, 0.0],
+                    ..Twist::default()
+                };
+            }
+            self.backing = None;
+            self.path.clear();
+            self.planned_at = f64::NEG_INFINITY;
+        }
         let Some(goal) = self.goal else {
             if self.state != State::Reached {
                 self.state = State::Idle;
@@ -531,10 +637,45 @@ impl Brain for Navigator {
                 self.odoms.pop_front();
             }
         }
+        if let Some(located) = &sensors.located {
+            let t = located.header.stamp.secs();
+            let off = |o: &&Odometry| (o.header.stamp.secs() - t).abs();
+            if let Some(odom) = self.odoms.iter().min_by(|a, b| off(a).total_cmp(&off(b))) {
+                let odom = flat(&odom.pose);
+                self.correction = flat(&located.pose) * odom.inverse();
+                self.corrected_at = Some(odom);
+                self.told_at = now;
+                self.finding = false;
+                self.reason = None;
+            }
+        }
         if let Some(scan) = &sensors.scan {
             self.scan_at = now;
-            self.add_scan_to_map(scan);
+            self.add_scan_to_map(scan, now);
             self.scan = Some(scan.clone());
+        }
+        if let Some(pressed) = sensors.bumper {
+            if pressed && !self.pressed {
+                self.bumped(now);
+            }
+            self.pressed = pressed;
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    fn set_map(&mut self, map: GridMap) {
+        self.known = Some(map.clone());
+        self.map = Some(map);
+    }
+
+    fn find_position(&mut self) {
+        if self.lidar.is_some() && self.map.is_some() {
+            self.finding = true;
+            self.since_search = 0;
+            self.reason = None;
         }
     }
 
@@ -642,6 +783,7 @@ mod tests {
             max_accel: 1.0,
             max_turn: 1.5,
             skin: Default::default(),
+            bumper: false,
             lidar: Some(Lidar {
                 position: [0.0, 0.0, 0.2],
                 rays: 360,
@@ -671,7 +813,7 @@ mod tests {
                 ranges: vec![range; 360],
                 ..Default::default()
             }),
-            joints: None,
+            ..Default::default()
         }
     }
 

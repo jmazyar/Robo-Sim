@@ -17,6 +17,8 @@ use robo_msgs::{Command, Lidar, Twist};
 
 /// Marks the robot's own colliders, which its laser scanner does not see.
 pub(crate) const ROBOT: u128 = 1;
+/// Marks what a gripper holds.
+pub(crate) const HELD: u128 = 2;
 
 /// Like real drivers, robots stop when no command came for this long.
 const COMMAND_TIMEOUT: f64 = 0.5;
@@ -41,6 +43,7 @@ impl Robot {
             (Robot::Legged(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
             (Robot::Drone(r), Command::Velocity(t)) => r.cmd = Some((finite(t)?, now)),
             (Robot::Arm(r), Command::Trajectory(t)) => r.follow(t, now)?,
+            (Robot::Arm(r), Command::Gripper(close)) => r.grip(*close)?,
             _ => bail!("this robot does not understand that kind of command"),
         }
         Ok(())

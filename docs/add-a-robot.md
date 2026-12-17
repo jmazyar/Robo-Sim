@@ -46,6 +46,18 @@ speed = 0.5
 
 The tool's z axis must point out of the tool. If it does not, turn it with `tool_rotation`, and move it to the tip with `tool_offset`. A robot without a public model needs no `[source]`: it is drawn as a simple shape.
 
+A gripper whose fingers are joints of the model gets its own part, with one position per finger joint:
+
+```toml
+[type.arm.gripper]
+joints = ["finger_left_joint", "finger_right_joint"]
+open = [0.05, 0.05]
+closed = [0.0, 0.0]
+reach = 0.03   # how close the tool point must be to a thing to take it, in metres
+```
+
+A robot on wheels with a bumper gets `bumper = true` under `[type.mobile]`.
+
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.

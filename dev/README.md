@@ -1,6 +1,12 @@
 # Development
 
-## Build and test
+## On GitHub
+
+Everything below can also run on GitHub's computers instead of your own. Under **Actions**, choose **Check**, then **Run workflow**, and tick what to run: formatting, Clippy and the tests on Linux, the tests on Windows, the test suites, the connection tests (all, or one of them), and the screenshots, which you can then download from the run. It only runs when you start it ([ci.yml](../.github/workflows/ci.yml)).
+
+**Check robots** tests the robots of the library the same way: every robot when started by hand, and by itself the robots that a pull request changes.
+
+## Build and test locally
 
 Builds run in Docker, so nothing else needs to be installed. From the project folder:
 
