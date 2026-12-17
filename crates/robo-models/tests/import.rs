@@ -49,6 +49,9 @@ fn mjcf_joints_away_from_the_bodys_origin() {
     )
     .unwrap();
     let (file, _) = library::import(&dir.join("two.xml"), Kind::Arm, &dir.join("robots")).unwrap();
+    // The masses of the shapes count.
+    let urdf = fs::read_to_string(file.with_file_name("model.urdf")).unwrap();
+    assert_eq!(urdf.matches("<mass value=\"1\"").count(), 2, "{urdf}");
     let robot = RobotConfig::load(file).unwrap();
     close(tool(&robot, &[0.0, 0.0]), [2.0, 0.0, 1.0]);
     // The second joint turns around a point half a metre into its body.
@@ -128,7 +131,7 @@ fn bad_files_leave_nothing_behind() {
 #[test]
 fn the_catalog_is_complete() {
     let catalog = library::catalog().unwrap();
-    assert!(catalog.len() >= 29);
+    assert!(catalog.len() >= 34);
     for e in &catalog {
         assert!(!e.robot.maker.is_empty(), "{} has no maker", e.id);
         let Some(source) = &e.robot.source else {

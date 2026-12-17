@@ -12,12 +12,14 @@ mod planner;
 
 pub use grid::GridMap;
 
+use std::sync::Arc;
+
 use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors};
 
 /// Without fresh sensor data for this long, the robot is told to stop.
 pub const SENSOR_TIMEOUT: f64 = 0.5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
     Idle,
     Moving,
@@ -25,6 +27,7 @@ pub enum State {
     /// There is no safe way to the goal at the moment.
     Blocked,
     /// No fresh sensor data.
+    #[default]
     NoSensors,
 }
 
@@ -52,6 +55,36 @@ pub trait Brain: Send + Sync {
     /// Where the robot is on the map. Better than its own `odom`, which drifts.
     fn pose(&self) -> Option<Pose> {
         None
+    }
+}
+
+/// What a brain thinks at one moment, to show it while the brain works on.
+#[derive(Clone, Default)]
+pub struct View {
+    pub state: State,
+    /// Why the state is `Blocked`, if more is known.
+    pub reason: Option<String>,
+    pub path: Vec<[f64; 3]>,
+    /// The walls on the map.
+    pub map: Arc<Vec<[f64; 2]>>,
+    /// Where the robot is on the map.
+    pub pose: Option<Pose>,
+}
+
+impl View {
+    /// `map` comes from `map_of`, and only when the map has changed.
+    pub fn update(&mut self, brain: &dyn Brain, map: Option<Arc<Vec<[f64; 2]>>>) {
+        self.state = brain.state();
+        self.reason = brain.reason().map(str::to_owned);
+        self.path = brain.path();
+        self.pose = brain.pose();
+        if let Some(map) = map {
+            self.map = map;
+        }
+    }
+
+    pub fn map_of(brain: &dyn Brain) -> Arc<Vec<[f64; 2]>> {
+        Arc::new(brain.map().map_or(Vec::new(), |m| m.occupied().collect()))
     }
 }
 

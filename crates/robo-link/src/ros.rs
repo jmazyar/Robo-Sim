@@ -1,16 +1,18 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, RobotLink};
+use crate::{Address, Offer, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
     Command, Header, PoseStamped, RobotConfig, RobotKind, Sensors, Topics, TwistStamped, decode,
     encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zenoh::qos::{CongestionControl, Priority};
+use zenoh::sample::SampleKind;
 use zenoh::{Session, Wait};
 
 pub(crate) struct Link {
@@ -104,6 +106,58 @@ impl Link {
     }
 }
 
+/// What the Zenoh bridge on the robot says about its topics.
+struct Offers(Arc<Mutex<BTreeSet<Offer>>>);
+
+impl Offers {
+    fn listen(link: &Link) -> anyhow::Result<Self> {
+        let all = Arc::new(Mutex::new(BTreeSet::new()));
+        let write = all.clone();
+        let space = match link.namespace.as_str() {
+            "" => String::new(),
+            name => format!("{name}/"),
+        };
+        link.session
+            .liveliness()
+            .declare_subscriber("@/*/@ros2_lv/**")
+            .history(true)
+            .callback(move |sample| {
+                if let Some(mut offer) = offer(sample.key_expr().as_str())
+                    && let Some(topic) = offer.topic.strip_prefix(&space)
+                {
+                    offer.topic = topic.to_owned();
+                    let mut all = crate::lock(&write);
+                    match sample.kind() {
+                        SampleKind::Put => all.insert(offer),
+                        SampleKind::Delete => all.remove(&offer),
+                    };
+                }
+            })
+            .background()
+            .wait()
+            .map_err(|e| anyhow!("cannot look for topics: {e}"))?;
+        Ok(Self(all))
+    }
+}
+
+/// Reads the bridge's `@/<id>/@ros2_lv/MP/<topic>/<type>/<settings>`, where
+/// slashes inside a part are written as §. MP is sent by the robot, MS is
+/// received.
+fn offer(key: &str) -> Option<Offer> {
+    let mut parts = key.split('/').skip(3);
+    let listens = match parts.next()? {
+        "MP" => false,
+        "MS" => true,
+        _ => return None,
+    };
+    let mut part = || Some(parts.next()?.replace('§', "/"));
+    Some(Offer {
+        topic: part()?,
+        kind: part()?,
+        listens,
+    })
+}
+
 /// The brain's end of the connection.
 pub struct ToRobot {
     link: Link,
@@ -114,6 +168,7 @@ pub struct ToRobot {
         Latest<robo_msgs::JointState>,
     ),
     goal: Latest<PoseStamped>,
+    offers: Offers,
 }
 
 impl ToRobot {
@@ -127,6 +182,7 @@ impl ToRobot {
                 link.latest(&topics.joint_states)?,
             ),
             goal: link.latest(&topics.goal)?,
+            offers: Offers::listen(&link)?,
             link,
             topics,
         })
@@ -145,6 +201,10 @@ impl RobotLink for ToRobot {
 
     fn goal(&mut self) -> Option<PoseStamped> {
         self.goal.take()
+    }
+
+    fn offers(&self) -> Vec<Offer> {
+        crate::lock(&self.offers.0).iter().cloned().collect()
     }
 
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {
@@ -209,5 +269,20 @@ impl ToBrain {
         } else {
             self.velocity.take().map(Command::Velocity)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_the_bridge_announces() {
+        let key = "@/ab12/@ros2_lv/MP/front§scan/sensor_msgs§msg§LaserScan/:::";
+        let found = offer(key).unwrap();
+        assert_eq!(found.topic, "front/scan");
+        assert_eq!(found.kind, "sensor_msgs/msg/LaserScan");
+        assert!(!found.listens);
+        assert!(offer("@/ab12/@ros2_lv/SS/a/b").is_none());
     }
 }

@@ -1,0 +1,14 @@
+name = "Two-wheel robot with an Arduino"
+maker = "Homemade"
+notes = "Works with examples/serial_robot.py and the sketch in examples/arduino_robot. Measure your robot and change the sizes in this file. It has no laser, so it avoids only what is in the scene."
+connection = "json"
+
+[type.mobile]
+drive = "differential"
+size = [0.2, 0.17, 0.1]   # length, width, height
+mass = 1.0
+wheel_radius = 0.0325
+track = 0.15              # distance between the wheels
+max_speed = 0.3
+max_accel = 0.5
+max_turn = 2.0

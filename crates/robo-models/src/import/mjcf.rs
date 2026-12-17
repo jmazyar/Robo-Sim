@@ -313,6 +313,23 @@ pub fn read(file: &Path, warnings: &mut Warnings) -> anyhow::Result<Model> {
             let Some((geometry, at)) = geometry(g, &assets)? else {
                 continue;
             };
+            // Without an own value, a body weighs as much as its shapes.
+            let mass = g.mass.or_else(|| {
+                let solid = g.contype != 0 && !matches!(geometry, Geometry::Mesh { .. });
+                solid.then(|| g.density.unwrap_or(1000.0) * volume(&geometry))
+            });
+            if let Some(mass) = mass.filter(|m| *m > 0.0)
+                && body.inertial.is_none()
+            {
+                // Close enough: a ball of the same volume.
+                let square = (volume(&geometry) * 0.75 / PI).powf(2.0 / 3.0);
+                let part = Inertial {
+                    pose: back * at,
+                    mass,
+                    inertia: Matrix3::identity() * (0.4 * mass * square),
+                };
+                link.inertial = Some(link.inertial.map_or(part.clone(), |i| i.with(&part)));
+            }
             let color = assets.color(g);
             // Such shapes only carry mass.
             let shown = color.is_none_or(|c| c[3] > 0.0);

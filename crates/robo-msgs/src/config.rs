@@ -124,6 +124,31 @@ pub struct Topics {
     pub goal: String,
 }
 
+impl Topics {
+    /// Changes one topic in the text of a robot file, and nothing else in it.
+    /// `value` is TOML: names need quotes.
+    pub fn change(text: &str, key: &str, value: &str) -> anyhow::Result<String> {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let line = format!("{key} = {value}");
+        match lines.iter().position(|l| l.trim() == "[topics]") {
+            Some(head) => {
+                let rest = &lines[head + 1..];
+                let end = rest.iter().position(|l| l.trim_start().starts_with('['));
+                let end = head + 1 + end.unwrap_or(rest.len());
+                let is_it = |l: &String| l.split('=').next().is_some_and(|k| k.trim() == key);
+                match (head + 1..end).find(|i| is_it(&lines[*i])) {
+                    Some(i) => lines[i] = line,
+                    None => lines.insert(head + 1, line),
+                }
+            }
+            None => lines.extend([String::new(), "[topics]".into(), line]),
+        }
+        let text = lines.join("\n") + "\n";
+        RobotConfig::parse(&text)?;
+        Ok(text)
+    }
+}
+
 impl Default for Topics {
     fn default() -> Self {
         Self {
@@ -272,6 +297,10 @@ pub struct Arm {
     /// gripper: x, y, z in metres in the link's frame.
     #[serde(default)]
     pub tool_offset: [f64; 3],
+    /// Turns the tool's frame so that its z axis points out of the tool: roll,
+    /// pitch and yaw in rad. Most makers' frames already do.
+    #[serde(default)]
+    pub tool_rotation: [f64; 3],
     /// Joint angles at start-up, in the order of the URDF.
     pub home: Vec<f64>,
     /// Fraction of the URDF's joint speed limits to use.
@@ -433,4 +462,25 @@ pub enum ObstacleShape {
         vertices: Vec<[f32; 3]>,
         triangles: Vec<[u32; 3]>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_topics_in_the_file() {
+        let text = include_str!("../../../robots/amr.toml");
+        let once = Topics::change(text, "scan", "\"front/scan\"").unwrap();
+        let twice = Topics::change(&once, "scan", "\"scan_2\"").unwrap();
+        let both = Topics::change(&twice, "cmd_vel_stamped", "true").unwrap();
+        assert_eq!(RobotConfig::parse(&once).unwrap().topics.scan, "front/scan");
+        let topics = RobotConfig::parse(&both).unwrap().topics;
+        assert_eq!(
+            (topics.scan.as_str(), topics.cmd_vel_stamped),
+            ("scan_2", true)
+        );
+        assert!(both.contains(text.lines().next().unwrap()));
+        assert!(Topics::change(text, "nonsense", "1").is_err());
+    }
 }

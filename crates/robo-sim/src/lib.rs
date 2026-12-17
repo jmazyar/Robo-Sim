@@ -102,6 +102,11 @@ impl Simulation {
         self.sensors.faults = faults;
     }
 
+    /// Whether things move by themselves, such as people.
+    pub fn is_lively(&self) -> bool {
+        !self.walkers.is_empty()
+    }
+
     /// Simulated seconds since the start.
     pub fn time(&self) -> f64 {
         self.steps as f64 / STEPS_PER_SECOND as f64

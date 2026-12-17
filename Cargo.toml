@@ -43,13 +43,5 @@ opt-level = 1
 [profile.release]
 lto = "thin"
 codegen-units = 1
-opt-level = "s"
 panic = "abort"
 strip = true
-
-# The physics and the planner are worth the extra size.
-[profile.release.package]
-rapier3d.opt-level = 3
-parry3d.opt-level = 3
-robo-brain.opt-level = 3
-robo-sim.opt-level = 3

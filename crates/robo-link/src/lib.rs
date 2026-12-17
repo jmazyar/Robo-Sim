@@ -1,12 +1,16 @@
 //! Connects the brain to robots. Each kind of robot speaks its own language;
 //! an adapter translates it to and from the messages that the brain knows.
 
+mod driver;
 mod json;
 mod mav;
+mod practice;
 mod ros;
 mod unitree;
 mod ur;
 
+pub use driver::{Driver, Frame, Report, Terms};
+pub use practice::{Practice, act_as_robot};
 pub use ros::{ToBrain, ToRobot};
 
 use robo_msgs::{Command, Connection, PoseStamped, RobotConfig, Sensors};
@@ -22,6 +26,16 @@ pub struct Address {
     pub listen: Option<String>,
     /// Zenoh only: put before every topic, to tell several robots apart.
     pub namespace: String,
+}
+
+/// A ROS 2 topic that a robot uses.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Offer {
+    pub topic: String,
+    /// Such as `nav_msgs/msg/Odometry`
+    pub kind: String,
+    /// The robot listens to it, instead of sending it.
+    pub listens: bool,
 }
 
 /// The brain's end of a connection to a robot.
@@ -41,6 +55,10 @@ pub trait RobotLink: Send + Sync {
     /// What the user should know: why the robot does not move, for example.
     fn status(&self) -> Option<String> {
         None
+    }
+    /// The topics of a ROS 2 robot, to find the right names.
+    fn offers(&self) -> Vec<Offer> {
+        Vec::new()
     }
     fn can_land(&self) -> bool {
         false

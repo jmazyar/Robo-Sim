@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 net=robo-sim-ros2
-clean() { docker rm -f robo-bridge robo-brain >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; }
+clean() { docker rm -f robo-bridge robo-brain robo-names >/dev/null 2>&1 || true; docker network rm $net >/dev/null 2>&1 || true; }
 trap clean EXIT
 clean
 docker network create $net >/dev/null
@@ -20,4 +20,19 @@ for test in "wheels amr" "arm arm6"; do
     python3 -u /test/robot.py "$robot" || { docker logs robo-brain; docker logs robo-bridge | tail -20; exit 1; }
   docker logs robo-brain
   docker rm -f robo-bridge robo-brain >/dev/null
+done
+
+echo "== topics with other names"
+docker run -d --name robo-bridge --network $net -e ROS_DISTRO=jazzy \
+  eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447 >/dev/null
+docker run -d --name robo-names --network $net -v "$PWD/tests/ros2:/test:ro" ros:jazzy-ros-base \
+  python3 -u /test/names.py >/dev/null
+sleep 5
+found=$(docker run --rm --network $net -v "$PWD:/work:ro" -w /work robo-sim-dev \
+  target/release/robo-brain-node robots/amr.toml --connect tcp/robo-bridge:7447 --topics)
+echo "$found"
+for line in "sends     odometry/filtered (nav_msgs/msg/Odometry)" \
+  "sends     front/scan (sensor_msgs/msg/LaserScan)" \
+  "receives  base/cmd_vel (geometry_msgs/msg/TwistStamped)"; do
+  grep -qxF "$line" <<< "$found" || { echo "missing: $line"; exit 1; }
 done

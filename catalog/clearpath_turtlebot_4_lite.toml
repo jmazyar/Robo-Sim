@@ -1,0 +1,63 @@
+name = "TurtleBot 4 Lite"
+maker = "Clearpath"
+notes = "The picture shows only its base, an iRobot Create 3. The height of the laser is estimated."
+
+[source]
+files = [
+  "LICENSE",
+  "irobot_create_common/irobot_create_common_bringup/config/hazard_vector_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/config/ir_intensity_vector_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/config/kidnap_estimator_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/config/mock_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/config/robot_state_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/config/ui_mgr_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/config/wheel_status_params.yaml",
+  "irobot_create_common/irobot_create_common_bringup/package.xml",
+  "irobot_create_common/irobot_create_control/config/control.yaml",
+  "irobot_create_common/irobot_create_control/package.xml",
+  "irobot_create_common/irobot_create_description/meshes/body_visual.dae",
+  "irobot_create_common/irobot_create_description/meshes/bumper_collision.dae",
+  "irobot_create_common/irobot_create_description/meshes/bumper_visual.dae",
+  "irobot_create_common/irobot_create_description/package.xml",
+  "irobot_create_common/irobot_create_description/urdf/bumper.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/button.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/caster.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/common_properties.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/create3.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/dock/ir_emitter.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/dock/standard_dock.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/sensors/cliff_sensor.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/sensors/imu.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/sensors/ir_intensity.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/sensors/ir_opcode_receivers.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/sensors/optical_mouse.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/wheel.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/wheel_drop.urdf.xacro",
+  "irobot_create_common/irobot_create_description/urdf/wheel_with_wheeldrop.urdf.xacro",
+  "irobot_create_common/irobot_create_nodes/package.xml",
+  "irobot_create_common/irobot_create_toolbox/package.xml",
+]
+repository = "iRobotEducation/create3_sim"
+commit = "6c305843afcfe094bf8eb2a0c6997f531e526b9d"
+file = "irobot_create_common/irobot_create_description/urdf/create3.urdf.xacro"
+license = "BSD-3-Clause"
+
+[type.mobile]
+drive = "differential"
+size = [0.328, 0.328, 0.19]   # length, width, height
+mass = 3.3
+wheel_radius = 0.03575
+track = 0.233
+max_speed = 0.3   # its own limit in safe mode
+max_accel = 0.9
+max_turn = 1.9
+
+[type.mobile.lidar]
+position = [-0.04, 0.0, 0.17]
+rays = 360
+min_range = 0.15
+range = 12.0
+noise = 0.01
+
+[type.mobile.skin]
+model = "model.urdf"

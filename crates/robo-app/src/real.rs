@@ -1,0 +1,844 @@
+//! The window that leads from the simulation to the real robot, step by step.
+
+use crate::panel::{Files, GREEN, ORANGE, PANEL_WIDTH, RED};
+use crate::session::{RealRobot, Session};
+use crate::{Options, restart};
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use egui::{Color32, RichText};
+use robo_link::Address;
+use robo_msgs::{Connection, RobotConfig, RobotKind, Topics, Twist};
+use robo_sim::suite::{Pass, Report, Suite, Vary};
+use robo_sim::{Faults, Scene};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+
+const RUNS: u64 = 20;
+
+struct Testing {
+    suite: Suite,
+    finished: Arc<AtomicU64>,
+    done: Mutex<Receiver<anyhow::Result<Report>>>,
+}
+
+/// A movement to try, and where the robot was before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Try {
+    Forward,
+    Back,
+    Left,
+    Right,
+}
+
+#[derive(Resource)]
+pub struct RealWindow {
+    pub open: bool,
+    testing: Option<Testing>,
+    tested: Option<(Suite, anyhow::Result<Report>)>,
+    /// The movement, and where it began: x, y and heading.
+    tried: Option<(Try, [f64; 3])>,
+    /// The last try and how far it went: metres or rad in the direction asked.
+    result: Option<(Try, f64)>,
+}
+
+impl RealWindow {
+    pub fn new(open: bool) -> Self {
+        Self {
+            open,
+            testing: None,
+            tested: None,
+            tried: None,
+            result: None,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.testing.is_some()
+    }
+
+    /// Runs the mission many times in the background.
+    fn test(&mut self, session: &Session, options: &Options) {
+        let arm = session.is_arm();
+        let suite = Suite {
+            name: "Your mission".into(),
+            robot: options.robot.clone(),
+            scene: options.scene.clone(),
+            runs: RUNS,
+            goals: session.mission.clone(),
+            vary: Vary {
+                start: if arm { 0.0 } else { 0.2 },
+                heading: if arm { 0.0 } else { 0.2 },
+                boxes: 0,
+                people: !arm,
+            },
+            // About what real sensors do.
+            faults: if arm {
+                Faults::default()
+            } else {
+                Faults {
+                    laser_noise: 0.01,
+                    lost_rays: 0.02,
+                    lost_messages: 0.02,
+                    delay: 0.05,
+                    drift: 0.01,
+                }
+            },
+            pass: Pass {
+                max_time: 120.0 + 180.0 * session.mission.len() as f64,
+                ..Pass::default()
+            },
+        };
+        let finished = Arc::new(AtomicU64::new(0));
+        let (send, done) = channel();
+        let (job, count) = (suite.clone(), finished.clone());
+        // The window needs some of the processor too.
+        let workers = std::thread::available_parallelism().map_or(1, usize::from) / 2;
+        std::thread::spawn(move || {
+            let _ = send.send(job.run_all(1, workers, &count));
+        });
+        self.tested = None;
+        self.testing = Some(Testing {
+            suite,
+            finished,
+            done: Mutex::new(done),
+        });
+    }
+
+    fn collect(&mut self) {
+        let Some(testing) = &self.testing else {
+            return;
+        };
+        let result = match testing.done.lock().map(|d| d.try_recv()) {
+            Ok(Ok(result)) => result,
+            Ok(Err(TryRecvError::Empty)) => return,
+            _ => Err(anyhow::anyhow!("The test stopped unexpectedly.")),
+        };
+        self.tested = self.testing.take().map(|t| (t.suite, result));
+    }
+}
+
+/// A heading with a mark that says whether the step is done.
+fn step(ui: &mut egui::Ui, number: u32, title: &str, done: bool) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let (mark, color) = if done {
+            ("✔".to_owned(), GREEN)
+        } else {
+            (number.to_string(), Color32::from_rgb(120, 180, 255))
+        };
+        ui.label(RichText::new(mark).strong().size(16.0).color(color));
+        ui.label(RichText::new(title).strong().size(16.0));
+    });
+}
+
+/// One thing to check, with its result.
+fn check(ui: &mut egui::Ui, good: Option<bool>, text: impl Into<String>) {
+    let (mark, color) = match good {
+        Some(true) => ("✔", GREEN),
+        Some(false) => ("✖", RED),
+        None => ("…", ORANGE),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(mark).color(color).strong());
+        ui.label(text.into());
+    });
+}
+
+pub fn window(
+    mut contexts: EguiContexts,
+    mut this: ResMut<RealWindow>,
+    mut session: ResMut<Session>,
+    mut options: ResMut<Options>,
+    mut files: ResMut<Files>,
+) -> Result {
+    this.collect();
+    if !this.open {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let mut open = true;
+    egui::Window::new("From the simulation to the real robot")
+        .open(&mut open)
+        .resizable(false)
+        .default_pos([PANEL_WIDTH + 20.0, 20.0])
+        .default_width(430.0)
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            let room = ctx.viewport_rect().height() - 90.0;
+            // Scroll only when the whole height is used.
+            egui::ScrollArea::vertical()
+                .max_height(room)
+                .min_scrolled_height(room)
+                .show(ui, |ui| {
+                    rehearse(ui, &mut this, &mut session, &mut options);
+                    ui.separator();
+                    connect(ui, &mut this, &mut session, &mut options, &mut files);
+                    ui.separator();
+                    let ready = inspect(ui, &mut session, &mut options, &mut files);
+                    ui.separator();
+                    drive(ui, &mut this, &mut session, &mut options, ready);
+                });
+        });
+    this.open = open;
+    Ok(())
+}
+
+// ------------------------------------------------------------ 1: rehearse
+
+fn rehearse(
+    ui: &mut egui::Ui,
+    this: &mut RealWindow,
+    session: &mut Session,
+    options: &mut Options,
+) {
+    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    step(ui, 1, "Test the mission in the simulation", passed);
+    let stops = session.mission.len();
+    if stops == 0 {
+        ui.label(if session.is_arm() {
+            "Move the tool somewhere first, in the panel on the left."
+        } else {
+            "Click on the floor to send the robot somewhere. Shift+click adds more stops."
+        });
+    } else {
+        let places = if stops == 1 { "stop" } else { "stops" };
+        ui.label(format!(
+            "The mission has {stops} {places}. The test repeats it with other starts and with sensors as bad as real ones."
+        ));
+    }
+    if let Some(testing) = &this.testing {
+        let n = testing.finished.load(Ordering::Relaxed);
+        let bar = egui::ProgressBar::new(n as f32 / RUNS as f32);
+        ui.add(bar.text(format!("{n} of {RUNS}")));
+    } else if !session.is_real() {
+        ui.horizontal(|ui| {
+            let ready = stops > 0 && options.edited.is_none();
+            let button = egui::Button::new(format!("Test it {RUNS} times"));
+            let hint = "Save the scene in the scene editor first, and give the robot a goal.";
+            if ui
+                .add_enabled(ready, button)
+                .on_disabled_hover_text(hint)
+                .clicked()
+            {
+                this.test(session, options);
+            }
+            if ui
+                .add_enabled(stops > 0, egui::Button::new("Show it"))
+                .clicked()
+            {
+                options.replay = None;
+                restart(session, options);
+                session.run_mission();
+            }
+        });
+    }
+    let mut watch = None;
+    match &this.tested {
+        Some((suite, Ok(report))) => {
+            let good = report.runs.iter().filter(|r| r.success).count();
+            check(
+                ui,
+                Some(report.passed),
+                format!("{good} of {} runs succeeded.", report.runs.len()),
+            );
+            if good > 0 {
+                ui.weak(format!(
+                    "{:.0} s on average. At most {:.0} cm beside a goal.",
+                    report.average_time,
+                    100.0 * report.largest_error
+                ));
+            }
+            for run in report.runs.iter().filter(|r| !r.success).take(3) {
+                ui.horizontal(|ui| {
+                    if !session.is_real() && ui.small_button("Watch").clicked() {
+                        watch = Some((suite.clone(), run.seed));
+                    }
+                    ui.label(run.problem.clone().unwrap_or_default());
+                });
+            }
+        }
+        Some((_, Err(e))) => check(ui, Some(false), format!("{e:#}")),
+        None => {}
+    }
+    if watch.is_some() {
+        options.replay = watch;
+        restart(session, options);
+    }
+}
+
+// ------------------------------------------------------------- 2: connect
+
+/// What to do on the robot's side, and a command to copy.
+fn instructions(connection: Connection) -> (&'static str, Option<&'static str>) {
+    const BRIDGE: &str = "docker run --rm --net host -e ROS_DISTRO=jazzy eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447";
+    match connection {
+        Connection::Ros2 => (
+            "On the robot, start its ROS 2 driver and this bridge, with the robot's ROS version. Enter the robot's address, or leave it empty to search the local network.",
+            Some(BRIDGE),
+        ),
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => (
+            "Let the robot stand in its normal walking mode. Start this bridge on a computer in its network, and enter that computer's address.",
+            Some(BRIDGE),
+        ),
+        Connection::Mavlink => (
+            "Let PX4 send MAVLink to this computer, and wait for it with udpin. Keep the remote control at hand: the pilot always wins.",
+            None,
+        ),
+        Connection::Ur => (
+            "Switch the robot on, release the brakes, and select Remote Control on the pendant. Enter the address that the pendant shows.",
+            None,
+        ),
+        Connection::Json => (
+            "Start the adapter program for your robot, and enter its address. The guide links to an example.",
+            None,
+        ),
+    }
+}
+
+fn connect(
+    ui: &mut egui::Ui,
+    this: &mut RealWindow,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) {
+    step(ui, 2, "Connect", session.is_real());
+    if session.is_real() {
+        ui.horizontal(|ui| {
+            ui.label(if session.is_practice() {
+                "Connected to a virtual robot."
+            } else {
+                "Connected."
+            });
+            if ui.button("Disconnect").clicked() {
+                restart(session, options);
+            }
+        });
+        return;
+    }
+    let connection = session.cfg.connection;
+    let (text, command) = instructions(connection);
+    ui.label(text);
+    if let Some(command) = command {
+        ui.horizontal(|ui| {
+            if ui.button("Copy").clicked() {
+                ui.ctx().copy_text(command.into());
+            }
+            ui.add(egui::Label::new(RichText::new(command).small().monospace()).truncate())
+                .on_hover_text(command);
+        });
+    }
+    let settings = &mut files.1;
+    let robot = crate::library::id(&options.robot);
+    let address = settings.addresses.entry(robot).or_default();
+    let zenoh = !matches!(
+        connection,
+        Connection::Mavlink | Connection::Ur | Connection::Json
+    );
+    let mut changed = false;
+    egui::Grid::new("real").show(ui, |ui| {
+        ui.label("Address");
+        let field = egui::TextEdit::singleline(address).hint_text(connection.example());
+        changed |= ui.add_sized([300.0, 20.0], field).lost_focus();
+        ui.end_row();
+        if zenoh {
+            ui.label("Namespace");
+            let field = egui::TextEdit::singleline(&mut settings.namespace).hint_text("none");
+            changed |= ui.add_sized([300.0, 20.0], field).lost_focus();
+            ui.end_row();
+        }
+    });
+    let address = address.trim().to_owned();
+    if changed {
+        settings.addresses.retain(|_, a| !a.trim().is_empty());
+        files.0.save_settings(&files.1);
+    }
+    ui.horizontal(|ui| {
+        let simple = !address.is_empty() || zenoh;
+        if ui
+            .add_enabled(simple, egui::Button::new("Connect"))
+            .on_disabled_hover_text("Enter the robot's address first.")
+            .clicked()
+        {
+            options.address = Address {
+                connect: (!address.is_empty()).then_some(address),
+                listen: None,
+                namespace: files.1.namespace.clone(),
+            };
+            listen(session, options);
+            this.result = None;
+        }
+        if ui
+            .button("Practise with a virtual robot")
+            .on_hover_text("Everything is the same, but the robot is simulated.")
+            .clicked()
+        {
+            let scene = options.scene();
+            match scene.and_then(|s| Session::practise(&options.robot, &s)) {
+                Ok(new) => {
+                    take_over(session, new, options);
+                    // The virtual robot lives in exactly this scene.
+                    options.real_scene = true;
+                }
+                Err(e) => session.error = Some(format!("{e:#}")),
+            }
+            this.result = None;
+        }
+    });
+    ui.weak("The app only listens at first. Nothing moves yet.");
+}
+
+fn take_over(session: &mut Session, new: Session, options: &mut Options) {
+    options.replay = None;
+    options.real_ok = false;
+    session.replace(new);
+}
+
+fn listen(session: &mut Session, options: &mut Options) {
+    // Two connections at once would both wait on the same port.
+    if session.is_real() {
+        restart(session, options);
+    }
+    let new = options
+        .scene()
+        .and_then(|s| Session::listen(&options.robot, &s, &options.address, options.at_start));
+    match new {
+        Ok(new) => take_over(session, new, options),
+        Err(e) => session.error = Some(format!("{e:#}")),
+    }
+}
+
+// ------------------------------------------------------------- 3: inspect
+
+/// Something that the robot must send.
+struct Need {
+    name: &'static str,
+    rate: f64,
+    /// The slowest rate that the brain can work with.
+    enough: f64,
+    key: &'static str,
+    topic: String,
+    kind: &'static str,
+}
+
+fn needs(cfg: &RobotConfig, rates: [f64; 3]) -> Vec<Need> {
+    let t = &cfg.topics;
+    let need = |i: usize, name, enough, key, topic: &String, kind| Need {
+        name,
+        rate: rates[i],
+        enough,
+        key,
+        topic: topic.clone(),
+        kind,
+    };
+    if matches!(cfg.kind, RobotKind::Arm(_)) {
+        return vec![need(
+            2,
+            "Joint angles",
+            4.0,
+            "joint_states",
+            &t.joint_states,
+            "JointState",
+        )];
+    }
+    let mut all = vec![need(0, "Position", 4.0, "odom", &t.odom, "Odometry")];
+    if cfg.lidar().is_some() {
+        all.push(need(1, "Laser scanner", 3.0, "scan", &t.scan, "LaserScan"));
+    }
+    all
+}
+
+/// Looks at what the robot sends. Returns whether it can be driven.
+fn inspect(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) -> bool {
+    let real = session.real_robot().cloned();
+    let Some(real) = real else {
+        step(ui, 3, "Check what the robot sends", false);
+        ui.weak("After connecting.");
+        return false;
+    };
+    let needs = needs(&session.cfg, real.rates);
+    let mut ready = real.silence.is_some_and(|s| s < 1.0);
+    ready &= needs.iter().all(|n| n.rate >= n.enough);
+    step(ui, 3, "Check what the robot sends", ready);
+    let mut change = None;
+    for n in &needs {
+        if n.rate >= n.enough {
+            check(
+                ui,
+                Some(true),
+                format!("{}: {:.0} per second", n.name, n.rate),
+            );
+            continue;
+        }
+        if n.rate > 0.0 {
+            let text = format!(
+                "{}: only {:.1} per second. At least {:.0} are needed.",
+                n.name, n.rate, n.enough
+            );
+            check(ui, Some(false), text);
+            continue;
+        }
+        check(ui, None, format!("{}: waiting for '{}'", n.name, n.topic));
+        for offer in real.offers.iter().filter(|o| !o.listens) {
+            if offer.kind.ends_with(n.kind) && offer.topic != n.topic {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("The robot has '{}' instead.", offer.topic));
+                    if ui.small_button("Use it").clicked() {
+                        change = Some((n.key, format!("{:?}", offer.topic)));
+                    }
+                });
+            }
+        }
+    }
+    if let Some((key, value, text)) = wrong_command(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(ORANGE, text);
+            if ui.small_button("Use it").clicked() {
+                change = Some((key, value));
+            }
+        });
+    }
+    if let Some(n) = sees_itself(session) {
+        check(
+            ui,
+            Some(false),
+            format!(
+                "The laser hits the robot itself at {n} points, so it would not move. Check the size and the scanner's position and min_range in the robot file."
+            ),
+        );
+    }
+    if let Some(status) = &real.status {
+        ui.colored_label(ORANGE, status);
+    }
+    if ready {
+        ui.weak(if session.is_arm() {
+            "The arm on the screen must stand exactly like the real one."
+        } else {
+            "The red laser points must match what is really around the robot: walls in front must be in front."
+        });
+    } else if real.silence.is_none() && real.offers.is_empty() {
+        ui.weak("Nothing heard yet. Check the address, and that the robot's side is running.");
+    }
+    if let Some((key, value)) = change {
+        match change_topic(options, key, &value) {
+            Ok(()) => {
+                listen(session, options);
+                files.0.refresh();
+            }
+            Err(e) => session.error = Some(format!("{e:#}")),
+        }
+    }
+    ready
+}
+
+fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(&options.robot)?;
+    std::fs::write(&options.robot, Topics::change(&text, key, value)?)?;
+    Ok(())
+}
+
+/// Whether the robot listens for commands somewhere else, or in another form.
+fn wrong_command(cfg: &RobotConfig, real: &RealRobot) -> Option<(&'static str, String, String)> {
+    let (key, topic) = match cfg.kind {
+        RobotKind::Arm(_) => ("joint_trajectory", &cfg.topics.joint_trajectory),
+        _ => ("cmd_vel", &cfg.topics.cmd_vel),
+    };
+    let kinds: &[&str] = match cfg.kind {
+        RobotKind::Arm(_) => &["/JointTrajectory"],
+        _ => &["/Twist", "/TwistStamped"],
+    };
+    let listening: Vec<_> = (real.offers.iter())
+        .filter(|o| o.listens && kinds.iter().any(|k| o.kind.ends_with(k)))
+        .collect();
+    let here: Vec<_> = listening.iter().filter(|o| o.topic == *topic).collect();
+    if here.is_empty() {
+        let other = listening.first()?;
+        let text = format!(
+            "The robot takes commands on '{}', not on '{topic}'.",
+            other.topic
+        );
+        return Some((key, format!("{:?}", other.topic), text));
+    }
+    if key != "cmd_vel" {
+        return None;
+    }
+    let stamped = cfg.topics.cmd_vel_stamped;
+    let fits = |o: &&&robo_link::Offer| o.kind.ends_with("/TwistStamped") == stamped;
+    (!here.iter().any(fits)).then(|| {
+        let text = if stamped {
+            "The robot takes commands without a time stamp."
+        } else {
+            "The robot takes commands with a time stamp."
+        };
+        ("cmd_vel_stamped", (!stamped).to_string(), text.to_owned())
+    })
+}
+
+/// How many laser points lie inside the robot's own outline.
+fn sees_itself(session: &Session) -> Option<usize> {
+    let half = match &session.cfg.kind {
+        RobotKind::Mobile(m) => [m.size[0] / 2.0, m.size[1] / 2.0],
+        RobotKind::Legged(l) => [l.size[0] / 2.0, l.size[1] / 2.0],
+        _ => return None,
+    };
+    let at = session.cfg.lidar()?.position;
+    let inside = (session.scan.as_ref()?.hits())
+        .filter(|[x, y]| (x + at[0]).abs() < half[0] && (y + at[1]).abs() < half[1])
+        .count();
+    (inside > 0).then_some(inside)
+}
+
+// --------------------------------------------------------------- 4: drive
+
+fn drive(
+    ui: &mut egui::Ui,
+    this: &mut RealWindow,
+    session: &mut Session,
+    options: &mut Options,
+    ready: bool,
+) {
+    let driving = session.real_robot().is_some_and(|r| r.driving);
+    step(ui, 4, "Let it drive, slowly at first", driving);
+    if !session.is_real() {
+        ui.weak("After the checks.");
+        return;
+    }
+    let name = scene_name(options);
+    ui.checkbox(
+        &mut options.real_scene,
+        format!("The real place looks like '{name}'"),
+    )
+    .on_hover_text("The robot then keeps clear of what is in this scene.");
+    if !session.is_arm() {
+        ui.checkbox(
+            &mut options.at_start,
+            "The robot stands at the start of the scene, and faces the same way",
+        )
+        .on_hover_text(
+            "Goals then lead to the same places as in the simulation. Without this, positions count from the robot's own origin.",
+        );
+    }
+    if session.cfg.lidar().is_none() && !options.real_scene {
+        ui.colored_label(
+            ORANGE,
+            "This robot has no laser scanner. It only avoids obstacles that are in the scene.",
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label("Max. speed");
+        ui.add(egui::Slider::new(&mut options.real_speed, 5..=100).suffix(" %"));
+    });
+    ui.checkbox(
+        &mut options.real_ok,
+        "The area is clear and I can reach the emergency stop",
+    );
+    let button = if driving {
+        "Start again with these settings"
+    } else {
+        "Let it drive"
+    };
+    if ui
+        .add_enabled(options.real_ok && ready, egui::Button::new(button))
+        .on_disabled_hover_text("First finish the checks above.")
+        .clicked()
+    {
+        let scene = options.scene().map(|scene| {
+            if options.real_scene {
+                return scene;
+            }
+            // The same floor and start, without the things on it.
+            Scene {
+                boxes: Vec::new(),
+                cylinders: Vec::new(),
+                meshes: Vec::new(),
+                ..scene
+            }
+        });
+        let speed = f64::from(options.real_speed) / 100.0;
+        let result = scene.and_then(|s| session.drive(&s, speed, options.at_start));
+        if let Err(e) = result {
+            session.error = Some(format!("{e:#}"));
+        }
+        this.result = None;
+    }
+    if !driving {
+        return;
+    }
+    let tries = matches!(
+        session.cfg.kind,
+        RobotKind::Mobile(_) | RobotKind::Legged(_)
+    );
+    if tries {
+        try_out(ui, this, session);
+    }
+    ui.horizontal(|ui| {
+        let stops = session.mission.len();
+        if ui
+            .add_enabled(
+                stops > 0,
+                egui::Button::new(RichText::new("Run the mission").strong()),
+            )
+            .clicked()
+        {
+            session.run_mission();
+        }
+        ui.label(if session.is_arm() {
+            "or move the tool with the panel."
+        } else {
+            "or click on the floor."
+        });
+    });
+}
+
+fn scene_name(options: &Options) -> String {
+    match &options.edited {
+        Some(scene) => scene.name.clone(),
+        None => crate::library::label(&options.scene),
+    }
+}
+
+/// Short, slow movements by hand, to see whether the directions are right.
+fn try_out(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) {
+    ui.label("Hold a button, and watch the robot:");
+    let (speed, turn) = match &session.cfg.kind {
+        RobotKind::Mobile(m) => (m.max_speed, m.max_turn),
+        RobotKind::Legged(l) => (l.max_speed, l.max_turn),
+        _ => return,
+    };
+    // Slow, but not so slow that the motors only hum.
+    let (speed, turn) = (speed.min(0.15), turn.min(0.4));
+    let mut held = None;
+    ui.horizontal(|ui| {
+        for (what, name) in [
+            (Try::Forward, "Forward"),
+            (Try::Back, "Back"),
+            (Try::Left, "Turn left"),
+            (Try::Right, "Turn right"),
+        ] {
+            let button = ui.add(egui::Button::new(name).sense(egui::Sense::click_and_drag()));
+            if button.is_pointer_button_down_on() {
+                held = Some(what);
+            }
+        }
+    });
+    let now = session.odom.as_ref().map(|o| {
+        let [x, y, _] = o.pose.position;
+        [x, y, o.pose.yaw()]
+    });
+    if let (Some(what), Some(now)) = (held, now) {
+        let from = match this.tried {
+            Some((tried, from)) if tried == what => from,
+            _ => now,
+        };
+        this.tried = Some((what, from));
+        this.result = Some((what, progress(what, from, now)));
+        let mut twist = Twist::default();
+        match what {
+            Try::Forward => twist.linear[0] = speed,
+            Try::Back => twist.linear[0] = -speed,
+            Try::Left => twist.angular[2] = turn,
+            Try::Right => twist.angular[2] = -turn,
+        }
+        session.manual(Some(twist));
+    } else {
+        this.tried = None;
+    }
+    let Some((what, way)) = this.result else {
+        ui.weak("It must really do what the button says.");
+        return;
+    };
+    let (name, opposite, amount, enough) = match what {
+        Try::Forward => (
+            "forward",
+            "backward",
+            format!("{:.0} cm", 100.0 * way.abs()),
+            0.02,
+        ),
+        Try::Back => (
+            "backward",
+            "forward",
+            format!("{:.0} cm", 100.0 * way.abs()),
+            0.02,
+        ),
+        Try::Left => (
+            "left",
+            "right",
+            format!("{:.0}°", way.abs().to_degrees()),
+            0.03,
+        ),
+        Try::Right => (
+            "right",
+            "left",
+            format!("{:.0}°", way.abs().to_degrees()),
+            0.03,
+        ),
+    };
+    if way > enough {
+        check(ui, Some(true), format!("It measured {amount} {name}."));
+    } else if way < -enough {
+        check(
+            ui,
+            Some(false),
+            format!(
+                "It measured {amount} {opposite}. Do not go on before this is fixed on the robot."
+            ),
+        );
+    } else {
+        check(ui, None, "It has not measured any movement yet.");
+    }
+}
+
+/// How far it moved in the direction that was asked for.
+fn progress(what: Try, from: [f64; 3], now: [f64; 3]) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let ahead = (now[0] - from[0]) * from[2].cos() + (now[1] - from[1]) * from[2].sin();
+    let turned = (now[2] - from[2] + PI).rem_euclid(TAU) - PI;
+    match what {
+        Try::Forward => ahead,
+        Try::Back => -ahead,
+        Try::Left => turned,
+        Try::Right => -turned,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robo_link::Offer;
+
+    #[test]
+    fn progress_is_measured_in_the_direction_asked_for() {
+        let from = [1.0, 1.0, std::f64::consts::FRAC_PI_2];
+        assert!((progress(Try::Forward, from, [1.0, 1.5, from[2]]) - 0.5).abs() < 1e-9);
+        assert!(progress(Try::Back, from, [1.0, 1.5, from[2]]) < 0.0);
+        // Across the jump from 180 to -180 degrees.
+        let turned = progress(Try::Left, [0.0, 0.0, 3.1], [0.0, 0.0, -3.1]);
+        assert!(turned > 0.0 && turned < 0.1);
+    }
+
+    #[test]
+    fn finds_the_right_command_topic() {
+        let text = include_str!("../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        let offer = |topic: &str, kind: &str| RealRobot {
+            offers: vec![Offer {
+                topic: topic.into(),
+                kind: format!("geometry_msgs/msg/{kind}"),
+                listens: true,
+            }],
+            ..Default::default()
+        };
+        assert!(wrong_command(&cfg, &offer("cmd_vel", "Twist")).is_none());
+        let (key, value, _) = wrong_command(&cfg, &offer("cmd_vel", "TwistStamped")).unwrap();
+        assert_eq!((key, value.as_str()), ("cmd_vel_stamped", "true"));
+        let (key, value, _) = wrong_command(&cfg, &offer("base/cmd_vel", "Twist")).unwrap();
+        assert_eq!((key, value.as_str()), ("cmd_vel", "\"base/cmd_vel\""));
+        assert!(wrong_command(&cfg, &RealRobot::default()).is_none());
+    }
+}

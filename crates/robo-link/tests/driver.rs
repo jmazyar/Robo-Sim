@@ -1,0 +1,105 @@
+//! The way to a real robot, with a virtual one at the other end.
+
+use robo_link::{Driver, Practice, Report, Terms};
+use robo_msgs::{Pose, RobotConfig, Twist};
+use robo_sim::Scene;
+use std::time::{Duration, Instant};
+
+/// Polls until `done`, as the window does.
+fn wait(driver: &Driver, seconds: u64, mut done: impl FnMut(&Report) -> bool) -> Report {
+    let start = Instant::now();
+    loop {
+        let report = driver.poll();
+        assert_eq!(report.error, None);
+        if done(&report) {
+            return report;
+        }
+        assert!(start.elapsed() < Duration::from_secs(seconds), "too slow");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn listens_first_and_then_drives_to_the_same_places() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+    let mut scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+    // The robot itself counts from 0, 0.
+    scene.start = [-2.0, 1.0, 1.0];
+    let at = scene.start.map(f64::from);
+    let (practice, mut cfg, address) = Practice::start(&cfg, &scene).unwrap();
+    let driver = Driver::listen(&cfg, &address, Some(at)).unwrap();
+    let near = |r: &Report, to: [f64; 2], d: f64| {
+        let p = r.view.pose.map(|p| p.position);
+        p.is_some_and(|p| (p[0] - to[0]).hypot(p[1] - to[1]) < d)
+    };
+    let seen = wait(&driver, 20, |r| r.rates[0] > 20.0 && r.rates[1] > 5.0);
+    assert!(near(&seen, [-2.0, 1.0], 0.05) && !seen.driving);
+
+    // Nothing moves while it only listens.
+    driver.go(vec![Pose::at([0.0, 0.0, 0.0])]);
+    driver.manual(Twist {
+        linear: [0.5, 0.0, 0.0],
+        ..Default::default()
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let still = driver.poll();
+    assert!(near(&still, [-2.0, 1.0], 0.05) && still.goal.is_none());
+
+    let terms = |cfg: &RobotConfig| Terms {
+        obstacles: scene.obstacles(cfg).unwrap(),
+        stands_at: None,
+        cfg: cfg.clone(),
+    };
+    driver.drive(Terms {
+        stands_at: Some(at),
+        ..terms(&cfg)
+    });
+    wait(&driver, 5, |r| r.driving);
+    // Two stops, one after the other, in the scene's coordinates.
+    driver.go(vec![Pose::at([-1.0, 1.5, 0.0]), Pose::at([-1.0, 0.0, 0.0])]);
+    wait(&driver, 20, |r| near(r, [-1.0, 1.5], 0.3));
+    let end = wait(&driver, 20, |r| {
+        r.goal.is_none() && near(r, [-1.0, 0.0], 0.3)
+    });
+    assert!(end.later.is_empty());
+
+    // By hand it keeps to its speed limit too.
+    cfg.slow_down(0.2);
+    driver.drive(terms(&cfg));
+    let mut fastest = 0f64;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        driver.manual(Twist {
+            linear: [1.0, 0.0, 0.0],
+            ..Default::default()
+        });
+        if let Some(odom) = driver.poll().sensors.odom {
+            fastest = fastest.max(odom.twist.linear[0]);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!((0.15..0.3).contains(&fastest), "{fastest} m/s");
+
+    // Without a window that polls, it stops by itself.
+    driver.go(vec![Pose::at([8.0, 0.0, 0.0])]);
+    std::thread::sleep(Duration::from_millis(3500));
+    let report = driver.poll();
+    assert!(report.error.unwrap().contains("did not respond"));
+    assert!(report.goal.is_none());
+
+    // When the robot falls silent, the mission ends.
+    driver.go(vec![Pose::at([8.0, 0.0, 0.0])]);
+    wait(&driver, 5, |r| r.goal.is_some());
+    drop(practice);
+    let start = Instant::now();
+    let error = loop {
+        if let Some(error) = driver.poll().error {
+            break error;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(error.contains("Nothing was heard"), "{error}");
+    assert!(driver.poll().goal.is_none());
+}

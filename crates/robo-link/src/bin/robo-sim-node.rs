@@ -1,11 +1,10 @@
 //! The simulator without a window, posing as a robot on the network.
 
 use clap::Parser;
-use robo_link::{Address, ToBrain};
+use robo_link::{Address, ToBrain, act_as_robot};
 use robo_msgs::{RobotConfig, say};
-use robo_sim::{STEPS_PER_SECOND, Scene, Simulation};
+use robo_sim::{Scene, Simulation};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 /// Simulates a robot in real time and talks to a brain over the network.
 #[derive(Parser)]
@@ -39,28 +38,13 @@ fn main() -> anyhow::Result<()> {
     )?;
     say!("{}: simulating", cfg.name);
 
-    let start = Instant::now();
     let mut reported = 0.0;
-    loop {
-        if let Some(cmd) = brain.command()
-            && let Err(e) = sim.command(&cmd)
-        {
-            eprintln!("Ignored a command: {e}");
-        }
-        if let Some(sensors) = sim.step() {
-            brain.send(&sensors)?;
-        }
+    act_as_robot(&mut sim, &brain, None, |sim| {
         if sim.time() - reported >= 2.0 {
             reported = sim.time();
             let [x, y, z] = sim.truth().pose.position;
             say!("{reported:8.1} s  x {x:6.2}  y {y:6.2}  z {z:5.2}");
         }
-        let due = Duration::from_secs_f64(sim.time());
-        // Sleeping for every step is too coarse; catch up a few at a time.
-        if let Some(wait) = due.checked_sub(start.elapsed())
-            && wait > Duration::from_millis(1000 / STEPS_PER_SECOND as u64)
-        {
-            std::thread::sleep(wait);
-        }
-    }
+        true
+    })
 }

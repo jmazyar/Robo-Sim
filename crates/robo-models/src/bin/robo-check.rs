@@ -237,6 +237,22 @@ fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result
             .wrapping_add(1442695040888963407);
         (seed >> 33) as f64 / (1u64 << 30) as f64 - 1.0
     };
+    // The app lets the tool point straight down.
+    let down = (0..30).filter(|_| {
+        let reach = chain.reach() * (0.5 + 0.3 * random());
+        let (sin, cos) = random().sin_cos();
+        let height = chain.reach() * (0.15 + 0.1 * random());
+        let target = Pose {
+            orientation: [0.0, 1.0, 0.0, 0.0],
+            ..Pose::at([reach * cos, reach * sin, height])
+        };
+        chain.solve(&target, home, |_| true).is_some()
+    });
+    let down = down.count();
+    ensure!(
+        down > 2,
+        "the tool can hardly point down. Does its z axis point out of it?"
+    );
     let (mut reached, mut worst, mut problem) = (0, 0f64, String::new());
     // Some of the poses are impossible, because the arm would touch itself.
     for _ in 0..30 {
@@ -275,7 +291,7 @@ fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result
     );
     ensure!(worst < 0.005, "the tool was {:.1} mm off", worst * 1000.0);
     Ok(format!(
-        "{reached} poses, at most {:.2} mm off",
+        "{reached} poses, at most {:.2} mm off, {down} of 30 places from above",
         worst * 1000.0
     ))
 }

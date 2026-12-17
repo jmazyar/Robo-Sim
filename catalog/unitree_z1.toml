@@ -28,5 +28,6 @@ joint_speed = 3.14
 [type.arm]
 urdf = "model.urdf"
 tool_link = "link06"
+tool_rotation = [0.0, 1.5708, 0.0]   # its tool points along x
 home = [0.0, 0.785, -0.8, -0.2, 0.0, 0.0]
 speed = 0.5

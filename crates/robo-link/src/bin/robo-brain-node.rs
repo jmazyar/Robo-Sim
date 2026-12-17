@@ -44,6 +44,9 @@ struct Args {
     /// Put before every topic name, to tell several robots apart
     #[arg(long, default_value = "")]
     namespace: String,
+    /// Only list the topics that the robot sends and receives, and quit
+    #[arg(long)]
+    topics: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -66,6 +69,14 @@ fn main() -> anyhow::Result<()> {
             namespace: args.namespace,
         },
     )?;
+    if args.topics {
+        std::thread::sleep(Duration::from_secs(3));
+        for o in robot.offers() {
+            let way = if o.listens { "receives" } else { "sends" };
+            say!("{way:9} {} ({})", o.topic, o.kind);
+        }
+        return Ok(());
+    }
     let goal = match args.goal[..] {
         [] => None,
         [x, y] => Some([x, y, 0.0]),

@@ -3,6 +3,7 @@
 use crate::editor::Editor;
 use crate::graphs::Graphs;
 use crate::library::{Library, Settings, id, label};
+use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
@@ -11,13 +12,16 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::State;
-use robo_link::Address;
 use robo_models::export::Format;
-use robo_msgs::{Connection, RobotKind};
+use robo_msgs::RobotKind;
 use robo_sim::Scene;
 use std::path::{Path, PathBuf};
 
 pub const PANEL_WIDTH: f32 = 310.0;
+
+pub const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
+pub const ORANGE: Color32 = Color32::from_rgb(255, 180, 90);
+pub const RED: Color32 = Color32::from_rgb(255, 120, 110);
 
 #[derive(Resource)]
 pub struct Files(pub Library, pub Settings);
@@ -44,9 +48,16 @@ pub fn panel(
     mut shop: ResMut<Shop>,
     mut editor: ResMut<Editor>,
     mut graphs: ResMut<Graphs>,
+    mut real: ResMut<RealWindow>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    // Space stops the robot. It must not also press the button that has the
+    // focus, which may be the one that starts it.
+    let focused = ctx.memory(|m| m.focused());
+    if focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_none()) {
+        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+    }
     let mut root = egui::Ui::new(
         ctx.clone(),
         "window".into(),
@@ -115,7 +126,9 @@ pub fn panel(
                     faults(ui, &mut session, &mut options);
                 }
                 ui.separator();
-                real_robot(ui, &mut session, &mut options, &mut files, editor.open);
+                ui.add_enabled_ui(!editor.open, |ui| {
+                    real_robot(ui, &mut session, &options, &mut real);
+                });
                 ui.separator();
                 about(ui, &mut updater, &mut files);
             });
@@ -164,6 +177,7 @@ fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: 
     if let Some(scene) = scene {
         options.scene = scene;
         options.replay = None;
+        session.mission.clear();
         restart(session, options);
     }
 }
@@ -180,6 +194,7 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
     };
     options.robot = robot;
     options.replay = None;
+    session.mission.clear();
     let scene = match (new.arm, id(&options.scene).as_str()) {
         // Large arms have no room between the tables.
         (Some(arm), "warehouse" | "workcell" | "empty") if arm.reach > 1.7 => Some("empty"),
@@ -247,7 +262,7 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
         });
     }
     if let Some(error) = session.error.clone() {
-        ui.colored_label(Color32::from_rgb(255, 120, 110), error);
+        ui.colored_label(RED, error);
         if ui.small_button("Dismiss").clicked() {
             session.error = None;
         }
@@ -255,6 +270,9 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
 }
 
 fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
+    if !session.can_move() {
+        return;
+    }
     if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
         let [x, y, z] = &mut options.tool;
@@ -266,7 +284,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         }
     } else {
         ui.label("Click on the floor to send the robot there.")
-            .on_hover_text("In the simulation, Shift+click adds another stop.");
+            .on_hover_text("Shift+click adds another stop. The arrow keys drive it by hand.");
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
         }
@@ -274,21 +292,22 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
 }
 
 fn status(ui: &mut egui::Ui, session: &Session) {
-    let green = Color32::from_rgb(120, 220, 140);
-    let orange = Color32::from_rgb(255, 180, 90);
-    let (text, color) = match session.brain().state() {
-        State::Idle => ("Ready", green),
+    let (text, color) = match session.view.state {
+        _ if !session.can_move() => ("Listening", Color32::from_rgb(120, 180, 255)),
+        State::Idle => ("Ready", GREEN),
         State::Moving => ("Moving", Color32::from_rgb(120, 180, 255)),
-        State::Reached => ("Goal reached", green),
-        State::Blocked => ("No way to the goal", orange),
-        State::NoSensors => ("No sensor data", orange),
+        State::Reached => ("Goal reached", GREEN),
+        State::Blocked => ("No way to the goal", ORANGE),
+        State::NoSensors => ("No sensor data", ORANGE),
     };
     ui.label(RichText::new(text).strong().size(17.0).color(color));
-    if let Some(reason) = session.brain().reason() {
-        ui.colored_label(orange, reason);
+    if let Some(reason) = &session.view.reason {
+        ui.colored_label(ORANGE, reason);
+    } else if session.view.state == State::Blocked {
+        ui.weak("Is the goal too close to something, or a gap too narrow for this robot?");
     }
-    if let Some(status) = session.robot_status() {
-        ui.colored_label(orange, status);
+    if let Some(status) = session.real_robot().and_then(|r| r.status.as_ref()) {
+        ui.colored_label(ORANGE, status);
     }
     egui::Grid::new("status")
         .num_columns(2)
@@ -351,101 +370,39 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     });
 }
 
-fn real_robot(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    options: &mut Options,
-    files: &mut Files,
-    editing: bool,
-) {
-    ui.label(RichText::new("Real robot").strong());
-    if session.is_real() {
-        match session.silence() {
-            None => ui.label("Connected to the network. Waiting for the robot."),
-            Some(s) if s > 0.5 => ui.colored_label(
-                Color32::from_rgb(255, 120, 110),
-                format!("Nothing heard for {s:.0} s"),
-            ),
-            Some(_) => ui.colored_label(Color32::from_rgb(120, 220, 140), "Receiving data"),
-        };
-        if ui.button("Disconnect").clicked() {
-            restart(session, options);
+fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &Options, real: &mut RealWindow) {
+    let Some(about) = session.real_robot() else {
+        let text = RichText::new("Run on the real robot").strong();
+        let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0));
+        let hint = "Step by step, or with a virtual robot to practise";
+        if ui.add(button).on_hover_text(hint).clicked() {
+            real.open = !real.open;
         }
         return;
-    }
-    let connection = session.cfg.connection;
-    ui.label(match connection {
-        Connection::Ros2 => "By ROS 2, through the Zenoh bridge",
-        Connection::Mavlink => "By MAVLink, for PX4",
-        Connection::Ur => "Directly to the robot's controller",
-        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => {
-            "By Unitree's messages, through the Zenoh bridge"
-        }
-        Connection::Json => "Through an adapter program",
-    });
-    let settings = &mut files.1;
-    let address = settings.addresses.entry(id(&options.robot)).or_default();
-    let zenoh = !matches!(
-        connection,
-        Connection::Mavlink | Connection::Ur | Connection::Json
-    );
-    let mut changed = false;
-    egui::Grid::new("real").show(ui, |ui| {
-        ui.label("Address");
-        changed |= ui
-            .add(egui::TextEdit::singleline(address).hint_text(connection.example()))
-            .lost_focus();
-        ui.end_row();
-        if zenoh {
-            ui.label("Namespace");
-            changed |= ui
-                .add(egui::TextEdit::singleline(&mut settings.namespace).hint_text("none"))
-                .lost_focus();
-            ui.end_row();
-        }
-        ui.label("Max. speed");
-        ui.add(egui::Slider::new(&mut options.real_speed, 5..=100).suffix(" %"));
-        ui.end_row();
-    });
-    let address = address.trim().to_owned();
-    if changed {
-        settings.addresses.retain(|_, a| !a.trim().is_empty());
-        files.0.save_settings(&files.1);
-    }
-    ui.checkbox(
-        &mut options.real_scene,
-        format!("The real place looks like '{}'", session.scene_name),
-    )
-    .on_hover_text("The robot then keeps clear of the obstacles in this scene.");
-    if session.cfg.lidar().is_none() {
-        let text =
-            "This robot has no laser scanner. It only avoids obstacles that are in the scene.";
-        ui.colored_label(Color32::from_rgb(255, 180, 90), text);
-    }
-    ui.checkbox(
-        &mut options.real_ok,
-        "The area is clear and I can reach the emergency stop",
-    );
-    if ui
-        .add_enabled(options.real_ok && !editing, egui::Button::new("Connect"))
-        .clicked()
-    {
-        options.real_ok = false;
-        let address = Address {
-            connect: (!address.is_empty()).then_some(address),
-            listen: None,
-            namespace: files.1.namespace.clone(),
-        };
-        let scene = if options.real_scene {
-            options.scene()
+    };
+    ui.label(
+        RichText::new(if session.is_practice() {
+            "Virtual robot"
         } else {
-            Scene::load(files.0.folder().join("scenes/empty.toml"))
-        };
-        let speed = options.real_speed as f64 / 100.0;
-        match scene.and_then(|s| Session::connect(&options.robot, &s, &address, speed)) {
-            Ok(new) => session.replace(new),
-            Err(e) => session.error = Some(format!("{e:#}")),
+            "Real robot"
+        })
+        .strong(),
+    );
+    match about.silence {
+        None => ui.label("Connected to the network. Waiting for the robot."),
+        Some(s) if s > 0.5 => ui.colored_label(RED, format!("Nothing heard for {s:.0} s")),
+        Some(_) if about.driving => ui.colored_label(GREEN, "Receiving data. It may move."),
+        Some(_) => ui.colored_label(GREEN, "Receiving data. It gets no commands yet."),
+    };
+    let mut end = false;
+    ui.horizontal(|ui| {
+        if ui.button("Show the steps").clicked() {
+            real.open = true;
         }
+        end = ui.button("Disconnect").clicked();
+    });
+    if end {
+        restart(session, options);
     }
 }
 

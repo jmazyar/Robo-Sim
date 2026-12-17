@@ -1,0 +1,14 @@
+name = "Roomba 500 to 800, Create 2"
+maker = "iRobot"
+notes = "For models with a round 7-pin socket, with a USB cable made for it and examples/serial_robot.py. It has no laser, so it avoids only what is in the scene. The shape is simplified."
+connection = "json"
+
+[type.mobile]
+drive = "differential"
+size = [0.33, 0.33, 0.092]   # length, width, height
+mass = 3.6
+wheel_radius = 0.036
+track = 0.235
+max_speed = 0.4
+max_accel = 0.6
+max_turn = 1.5

@@ -178,7 +178,7 @@ jobs:
           tools="$RUNNER_TEMP/robo-tools"
           mkdir -p "$tools"
           cp target/${{ matrix.target }}/release/{robo-brain-node,robo-sim-node,robo-run,robo-test,robo-serve,robo-check} "$tools"
-          cp -r robots scenes suites python/robosim.py "$tools"
+          cp -r robots scenes suites examples python/robosim.py "$tools"
           tar -czf "dist/robo-tools-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP" robo-tools
 
       - name: Package macOS app

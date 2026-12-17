@@ -13,7 +13,7 @@ macro_rules! built_in {
     };
 }
 
-/// Written to the folder when missing, so that the app works as a single file.
+/// Written to the folder when missing, so that nothing but the app has to be downloaded.
 const BUILT_IN: &[(&str, &str)] = built_in![
     "robots/agv_omni.toml",
     "robots/amr.toml",

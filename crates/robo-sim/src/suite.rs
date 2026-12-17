@@ -278,12 +278,16 @@ impl Suite {
         Ok(out)
     }
 
-    /// Runs the seeds from `first` on, on all processor cores.
-    pub fn run_all(&self, first: u64) -> anyhow::Result<Report> {
+    /// Runs the seeds from `first` on, several at once. Counts in `finished`.
+    pub fn run_all(
+        &self,
+        first: u64,
+        workers: usize,
+        finished: &AtomicU64,
+    ) -> anyhow::Result<Report> {
         let robot = RobotConfig::load(&self.robot)?;
         let scene = Scene::load(&self.scene)?;
         let next = AtomicU64::new(0);
-        let workers = std::thread::available_parallelism().map_or(1, usize::from);
         let work = || {
             let mut done = Vec::new();
             loop {
@@ -292,10 +296,11 @@ impl Suite {
                     return done;
                 }
                 done.push(self.run(&robot, &scene, first + i));
+                finished.fetch_add(1, Ordering::Relaxed);
             }
         };
         let results: Vec<_> = std::thread::scope(|s| {
-            let threads: Vec<_> = (0..workers.min(self.runs as usize))
+            let threads: Vec<_> = (0..workers.clamp(1, self.runs as usize))
                 .map(|_| s.spawn(work))
                 .collect();
             (threads.into_iter())

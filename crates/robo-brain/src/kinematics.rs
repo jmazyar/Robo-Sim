@@ -39,8 +39,12 @@ type Jacobian = OMatrix<f64, U6, Dyn>;
 impl Chain {
     pub fn of(arm: &Arm) -> anyhow::Result<Self> {
         let mut chain = Self::load(&arm.urdf, &arm.tool_link)?;
+        let [roll, pitch, yaw] = arm.tool_rotation;
         chain.joints.push(Joint {
-            origin: Translation3::from(Vector3::from(arm.tool_offset)).into(),
+            origin: Isometry3::from_parts(
+                Translation3::from(Vector3::from(arm.tool_offset)),
+                UnitQuaternion::from_euler_angles(roll, pitch, yaw),
+            ),
             drive: None,
         });
         Ok(chain)

@@ -19,6 +19,18 @@ Commands are what real robots accept: velocities for wheeled robots and drones, 
 
 The simulator and the brain have no clock. The caller passes the time in, so a simulated mission is repeatable and can run faster than real time. The brain never compares its clock with message stamps, so robot and computer need no synchronized clocks.
 
+## Driving a real robot
+
+A real robot is driven from a thread of its own, not from the window's. Drawing can then be slow, or stop while the window is minimized, without a gap in the commands. The other way round, the thread stops the robot if the window has not asked for news for two seconds.
+
+The thread only listens until the user lets the robot drive. "Practise with a virtual robot" starts the simulator as a separate robot behind a real network connection, so it uses the same code as a real one.
+
+## Saving power
+
+The window is drawn again only when something in it has changed: at full rate while a robot moves, and about once per second otherwise. Transforms and colours are only written when they differ, and there is one shadow map.
+
+The app is one file because splitting it would not make it faster. Its size has no effect on the frame rate, and the 3D models are separate files already.
+
 ## Walking robots
 
 The makers' controllers keep a robot dog or a humanoid on its feet and accept a velocity, so that is the boundary here too. The simulator moves the body with that velocity and limited acceleration. The leg motion is an animation with the right rhythm. Simulating the steps would need each maker's controller, which none of them publishes.

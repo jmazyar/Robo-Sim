@@ -5,13 +5,17 @@ mod editor;
 mod graphs;
 mod library;
 mod panel;
+mod real;
 mod session;
 mod shop;
 mod update;
 mod view;
 
 use bevy::prelude::*;
+use bevy::render::RenderPlugin;
+use bevy::render::settings::{MemoryHints, WgpuSettings};
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
@@ -19,11 +23,15 @@ use editor::Editor;
 use graphs::Graphs;
 use library::Library;
 use panel::Files;
+use real::RealWindow;
+use robo_link::Address;
+use robo_msgs::{RobotKind, Twist};
 use robo_sim::suite::Suite;
 use robo_sim::{Faults, Scene};
 use session::Session;
 use shop::Shop;
 use std::path::PathBuf;
+use std::time::Duration;
 use update::Updater;
 
 /// A light robot simulator that also drives real robots.
@@ -61,6 +69,9 @@ struct Args {
     /// Open the graphs
     #[arg(long)]
     graphs: bool,
+    /// Open the steps to the real robot
+    #[arg(long)]
+    real: bool,
     /// Show one run of this test suite, such as suites/warehouse.toml
     #[arg(long)]
     suite: Option<PathBuf>,
@@ -95,6 +106,10 @@ pub struct Options {
     real_ok: bool,
     /// Tell the brain of a real robot about the obstacles in the scene file.
     real_scene: bool,
+    /// The real robot stands where the simulated one starts.
+    at_start: bool,
+    /// Where the real robot was connected last.
+    address: Address,
     /// Move the camera to the robot.
     look: bool,
 }
@@ -162,6 +177,8 @@ fn main() -> anyhow::Result<()> {
         height: 1.2,
         tool: [0.5, 0.2, 0.3],
         real_scene: false,
+        at_start: true,
+        address: Address::default(),
         look: args.close_up,
         real_speed: 20,
         real_ok: false,
@@ -195,7 +212,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+    let window = WindowPlugin {
         primary_window: Some(Window {
             title: "Robo-Sim".into(),
             resolution: (1280, 800).into(),
@@ -203,66 +220,82 @@ fn main() -> anyhow::Result<()> {
             ..default()
         }),
         ..default()
-    }))
-    .add_plugins(EguiPlugin::default())
-    .insert_resource(ClearColor(Color::srgb(0.09, 0.10, 0.12)))
-    .insert_resource(GlobalAmbientLight {
-        brightness: 450.0,
+    };
+    // The scenes are small, so it need not reserve memory for large ones.
+    let graphics = RenderPlugin {
+        render_creation: WgpuSettings {
+            memory_hints: MemoryHints::MemoryUsage,
+            ..default()
+        }
+        .into(),
         ..default()
-    })
-    .insert_resource(Files(library, settings))
-    .insert_resource(Shop::new(args.library)?)
-    .insert_resource(options)
-    .insert_resource(session)
-    .insert_resource(updater)
-    .insert_resource(editor)
-    .insert_resource(Graphs::new(args.graphs))
-    .insert_resource(Show {
-        laser: true,
-        map: true,
-        path: true,
-        follow: false,
-    })
-    .init_resource::<view::Shapes>()
-    .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
-        // The panel gets its own camera in `view::setup`.
-        egui.auto_create_primary_context = false;
-    })
-    .add_systems(Startup, view::setup)
-    .add_systems(
-        Update,
-        (
-            keys,
-            shop::drop_file,
-            editor::keys,
-            editor::mouse,
-            view::click_goal,
-            advance,
-            view::rebuild,
-            ApplyDeferred,
-            view::move_shapes,
-            view::look_at_robot,
-            view::follow,
-            view::move_camera,
-            view::draw_overlays,
-            editor::outline,
+    };
+    app.add_plugins(DefaultPlugins.set(window).set(graphics))
+        .add_plugins(EguiPlugin::default())
+        .insert_resource(ClearColor(Color::srgb(0.09, 0.10, 0.12)))
+        .insert_resource(GlobalAmbientLight {
+            brightness: 450.0,
+            ..default()
+        })
+        .insert_resource(Files(library, settings))
+        .insert_resource(Shop::new(args.library)?)
+        .insert_resource(options)
+        .insert_resource(session)
+        .insert_resource(updater)
+        .insert_resource(editor)
+        .insert_resource(Graphs::new(args.graphs))
+        .insert_resource(RealWindow::new(args.real))
+        .insert_resource(Show {
+            laser: true,
+            map: true,
+            path: true,
+            follow: false,
+        })
+        .init_resource::<view::Shapes>()
+        .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
+            // The panel gets its own camera in `view::setup`.
+            egui.auto_create_primary_context = false;
+        })
+        .add_systems(Startup, view::setup)
+        .add_systems(
+            Update,
+            (
+                keys,
+                drive_by_hand,
+                shop::drop_file,
+                editor::keys,
+                editor::mouse,
+                view::click_goal,
+                advance,
+                view::rebuild,
+                ApplyDeferred,
+                view::move_shapes,
+                view::look_at_robot,
+                view::follow,
+                view::move_camera,
+                view::draw_overlays,
+                editor::outline,
+            )
+                .chain(),
         )
-            .chain(),
-    )
-    .add_systems(
-        EguiPrimaryContextPass,
-        (
-            panel::style.run_if(run_once),
-            panel::panel,
-            shop::window,
-            graphs::window,
-            editor::window,
-        )
-            .chain(),
-    );
+        .add_systems(
+            EguiPrimaryContextPass,
+            (
+                panel::style.run_if(run_once),
+                panel::panel,
+                shop::window,
+                graphs::window,
+                real::window,
+                editor::window,
+            )
+                .chain(),
+        );
     if let Some(path) = args.screenshot {
         app.insert_resource(Picture(path))
+            .insert_resource(WinitSettings::continuous())
             .add_systems(Update, take_picture);
+    } else {
+        app.add_systems(Last, save_power);
     }
     app.run();
     Ok(())
@@ -304,6 +337,62 @@ fn keys(
     if keys.just_pressed(KeyCode::KeyR) {
         restart(&mut session, &options);
     }
+}
+
+/// The arrow keys move a robot on the ground, as long as they are held.
+fn drive_by_hand(
+    mut session: ResMut<Session>,
+    editor: Res<Editor>,
+    keys: Res<ButtonInput<KeyCode>>,
+    egui: Res<EguiWantsInput>,
+    mut driving: Local<bool>,
+) {
+    let (speed, turn) = match &session.cfg.kind {
+        RobotKind::Mobile(m) => (m.max_speed, m.max_turn),
+        RobotKind::Legged(l) => (l.max_speed, l.max_turn),
+        _ => return,
+    };
+    let axis = |plus, minus| f64::from(keys.pressed(plus)) - f64::from(keys.pressed(minus));
+    let (ahead, left) = (
+        axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
+        axis(KeyCode::ArrowLeft, KeyCode::ArrowRight),
+    );
+    let wanted = (ahead != 0.0 || left != 0.0)
+        && session.can_move()
+        && !editor.open
+        && !egui.wants_any_keyboard_input();
+    if wanted {
+        let mut twist = Twist::default();
+        twist.linear[0] = 0.6 * speed * ahead;
+        twist.angular[2] = 0.5 * turn * left;
+        session.manual(Some(twist));
+    } else if *driving {
+        session.manual(None);
+    }
+    *driving = wanted;
+}
+
+/// Draws all the time only while something moves. Otherwise it waits for the
+/// mouse, the keyboard, or the next moment when something can have changed.
+fn save_power(
+    session: Res<Session>,
+    shop: Res<Shop>,
+    real: Res<RealWindow>,
+    updater: Res<Updater>,
+    mut settings: ResMut<WinitSettings>,
+) {
+    let second = |part: f64| Duration::from_secs_f64(1.0 / part);
+    let (focused, unfocused) = if session.is_lively() {
+        (UpdateMode::Continuous, second(30.0))
+    } else if !session.paused {
+        (UpdateMode::reactive_low_power(second(15.0)), second(15.0))
+    } else if shop.busy() || real.busy() || updater.busy() {
+        (UpdateMode::reactive_low_power(second(10.0)), second(5.0))
+    } else {
+        (UpdateMode::reactive_low_power(second(1.0)), second(1.0))
+    };
+    settings.focused_mode = focused;
+    settings.unfocused_mode = UpdateMode::reactive_low_power(unfocused);
 }
 
 /// Waits for everything to be loaded, takes the picture, and quits.

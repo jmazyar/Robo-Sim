@@ -1,5 +1,7 @@
 # Run on a real robot
 
+The [user guide](guide.md#5-move-to-the-real-robot) shows the way through the app, step by step. This page has the details for each kind of robot.
+
 The brain can run in the app on your computer, or on the robot itself. Either way it reads the robot's sensors and sends it commands over the network.
 
 ## Connections
@@ -12,9 +14,13 @@ The robot file says how to connect. The library's robots have the right setting 
 | `"mavlink"` | Drones with PX4 | `udpin:0.0.0.0:14540` waits for the drone, `udpout:192.168.1.20:14540` calls it |
 | `"ur"` | Universal Robots | `192.168.1.20` |
 | `"unitree"`, `"unitree_g1"`, `"unitree_h1"` | Unitree Go2 and B2, G1, H1 | `tcp/192.168.1.20:7447` |
-| `"json"` | Everything else, through a small program | `192.168.1.20:9000` |
+| `"json"` | Roomba, Arduino, and everything else, through a small program | `192.168.1.20:9000` |
 
-A robot without a laser scanner avoids only what is in the scene file. Measure the real place, write it as a scene, and tick **The real place looks like ...** before connecting. For arms, positions in the scene count from the scene's `start`, where the arm stands.
+A robot without a laser scanner avoids only what is in the scene. Measure the real place, make it in the scene editor, and tick **The real place looks like ...** in step 4. For arms, positions in the scene count from the scene's `start`, where the arm stands.
+
+A robot counts its position from where it was switched on, not from a corner of your hall. With **The robot stands at the start of the scene**, the app takes the robot's position at that moment as the scene's start, and all goals are right from then on. Without it, goals count from the robot's own zero.
+
+While it is connected, the app sends nothing before **Let it drive**. The connection runs separately from the window: if the window hangs for two seconds, the robot is stopped.
 
 ## ROS 2 robots
 
@@ -24,7 +30,7 @@ A robot without a laser scanner avoids only what is in the scene file. Measure t
 | Drone | the same, with height and full orientation in `odom` | `cmd_vel`, in the drone's own frame |
 | Arm | `joint_states` (sensor_msgs/JointState) | `joint_trajectory_controller/joint_trajectory` (trajectory_msgs/JointTrajectory) |
 
-These are the usual ROS 2 topics. If your robot uses other names, set them in its robot file:
+These are the usual ROS 2 topics. If your robot uses other names, the app finds them after connecting and offers to change the robot's file. You can also write them yourself:
 
 ```toml
 [topics]
@@ -33,7 +39,7 @@ cmd_vel = "diff_drive_controller/cmd_vel"
 cmd_vel_stamped = true   # the default of ros2_control since ROS 2 Jazzy
 ```
 
-The brain corrects small errors in `odom` with the laser scanner, as long as the robot drives on the ground. The position may still be off at the start: goals count from where `odom` is 0, unless the robot sends something better.
+The brain corrects small errors in `odom` with the laser scanner, as long as the robot drives on the ground.
 
 The robot's own controller keeps the fast loops: wheel speed, attitude, and joint position.
 
@@ -46,7 +52,7 @@ To connect:
      eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447
    ```
 
-2. Then either use the app: enter `tcp/<robot address>:7447` under **Real robot**, choose a maximum speed, and connect.
+2. Then either use the app: choose **Run on the real robot** and enter `tcp/<robot address>:7447`.
 3. Or run the brain on the robot, with the robot tools from the release page:
 
    ```sh
@@ -79,6 +85,39 @@ If you mounted a gripper, set the distance from the flange to its tip in the rob
 
 Start the same Zenoh bridge on a computer in the robot's network. The robot must stand, in its normal walking mode. Its 3D scanner must be turned into a flat `scan`, for example with [pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan). Only the EDU versions accept commands from programs.
 
+## iRobot Create 3 and TurtleBot 4
+
+Both use ROS 2, so the bridge above is all they need. The Create 3 limits itself to 0.3 m/s, and keeps its own cliff sensors and bumper on.
+
+## Roomba and Create 2
+
+Roombas of the 500, 600, 700, and 800 series have a round 7-pin socket, under a cover on top. iRobot documents it for hobby use. With a USB cable made for it, connect the Roomba to a small computer on top, such as a Raspberry Pi. Copy `adapter.py` and `serial_robot.py` from [examples/](../examples/) to it, or download the robot tools there, which include them. Then run:
+
+```sh
+python3 serial_robot.py roomba /dev/ttyUSB0
+```
+
+In the app, get **Roomba 500 to 800, Create 2** from the library, and connect to `<address of the Raspberry Pi>:9000`.
+
+- It stops by itself at stairs and when lifted. Connect again afterwards.
+- It keeps its last speed if the cable comes off, so fasten the cable well.
+- It has no laser scanner, so build the room in the scene editor first.
+- It measures its way with its wheels only, so it is some centimetres off after a few metres on carpet. Keep missions short.
+
+Other household robots, such as newer Roombas, Roborock, and Ecovacs, have no open connection for driving commands. They can only be simulated.
+
+## Your own robot with an Arduino
+
+You need two motors with encoders, a motor driver, and [this sketch](../examples/arduino_robot/arduino_robot.ino). Set the pins, the wheel's diameter, and the encoder's ticks at its top, and load it onto the Arduino. Then run this on the computer that the Arduino is plugged into:
+
+```sh
+python3 serial_robot.py arduino /dev/ttyACM0 --track 0.15
+```
+
+`--track` is the distance between the wheels in metres. In the app, get **Two-wheel robot with an Arduino** from the library, and change the sizes in its file. The motors stop when no command came for half a second, even if the cable is pulled out.
+
+If you add a laser scanner, send its measurements from the adapter as `scan`, as [adapter.py](../examples/adapter.py) explains, and add a `lidar` to the robot's file.
+
 ## Any other robot
 
 Write a small program that talks to your robot on one side and JSON on the other. [examples/adapter.py](../examples/adapter.py) is a complete example without any dependencies and explains every message. Your program must stop the robot when no command arrived for half a second.
@@ -88,9 +127,9 @@ Write a small program that talks to your robot on one side and JSON on the other
 The software stop is not an emergency stop. Work with a hardware one within reach.
 
 1. Measure the robot and put its real size, speed, and laser position in its robot file. The clearance to obstacles depends on them.
-2. Run your mission in the simulator with that file, best as a [test suite](../README.md#test-suites) with sensor errors. With ROS 2, you can also [drive it in Gazebo](other-simulators.md#drive-a-robot-in-gazebo-with-robo-sim) through the same connection.
+2. Test your mission, with **Test it 20 times** or a [test suite](../README.md#test-suites). With ROS 2, you can also [drive the robot in Gazebo](other-simulators.md#drive-a-robot-in-gazebo-with-robo-sim) through the same connection.
 3. Check that the robot stops by itself when commands end: send a slow `cmd_vel` with the wheels off the ground, then kill the sender.
-4. Start at `--speed 0.2`, with the wheels off the ground or the propellers removed. Check that forward is forward and left is left.
+4. Start at 20 % speed or `--speed 0.2`, with the wheels off the ground or the propellers removed. Check with the buttons in step 4 that forward is forward and left is left.
 5. Then run on the floor, and raise the speed in steps.
 
 When sensor data stops for half a second, the brain commands a stop. When the brain stops, the robot's own timeout must do it. An arm finishes the motion it was sent, as ROS 2 controllers do.

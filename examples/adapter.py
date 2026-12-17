@@ -31,6 +31,7 @@ This example moves an imaginary robot. Replace the class `Robot`.
 import json
 import math
 import select
+import signal
 import socket
 import sys
 import time
@@ -43,6 +44,9 @@ class Robot:
         self.x = self.y = self.yaw = 0.0
         self.v = (0.0, 0.0, 0.0)
 
+    def connected(self):
+        """Robo-Sim has just connected."""
+
     def drive(self, x, y, turn):
         self.v = (x, y, turn)
 
@@ -54,6 +58,10 @@ class Robot:
 
     def position(self):
         return {"position": [self.x, self.y, 0.0], "yaw": self.yaw, "velocity": [*self.v[:2], 0.0]}
+
+    def status(self):
+        """Anything the user should know, such as an emergency stop."""
+        return ""
 
 
 def serve(connection, robot):
@@ -81,25 +89,28 @@ def serve(connection, robot):
             robot.drive(0.0, 0.0, 0.0)
         robot.update(now - last_time)
         last_time = now
-        connection.sendall(json.dumps({"odom": robot.position()}).encode() + b"\n")
+        message = {"odom": robot.position(), "status": robot.status()}
+        connection.sendall(json.dumps(message).encode() + b"\n")
 
 
-def main():
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 9000
-    robot = Robot()
+def run(robot, port=9000):
+    # Also stop the robot when this program is told to end.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit())
     server = socket.create_server(("0.0.0.0", port))
     print(f"Waiting for Robo-Sim on port {port}", flush=True)
     while True:
         connection, address = server.accept()
         print(f"Connected to {address[0]}", flush=True)
-        try:
-            serve(connection, robot)
-        except OSError as error:
-            print(error, flush=True)
-        finally:
-            robot.drive(0.0, 0.0, 0.0)
-            connection.close()
+        with connection:
+            try:
+                robot.connected()
+                try:
+                    serve(connection, robot)
+                finally:
+                    robot.drive(0.0, 0.0, 0.0)
+            except OSError as error:
+                print(error, flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    run(Robot(), *map(int, sys.argv[1:]))

@@ -44,6 +44,8 @@ home = [0.0, -1.57, 1.57, 0.0, 0.0, 0.0]
 speed = 0.5
 ```
 
+The tool's z axis must point out of the tool. If it does not, turn it with `tool_rotation`, and move it to the tip with `tool_offset`. A robot without a public model needs no `[source]`: it is drawn as a simple shape.
+
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.

@@ -1,0 +1,45 @@
+name = "SO-101"
+maker = "TheRobotStudio"
+notes = "A printed arm with 5 joints, known from LeRobot. It cannot reach a place from every side. For the real arm, an adapter for its servo bus is needed."
+connection = "json"
+
+[source]
+files = [
+  "LICENSE",
+  "robotstudio_so101/LICENSE",
+  "robotstudio_so101/assets/base_motor_holder_so101_v1.stl",
+  "robotstudio_so101/assets/base_so101_v2.stl",
+  "robotstudio_so101/assets/motor_holder_so101_base_v1.stl",
+  "robotstudio_so101/assets/motor_holder_so101_wrist_v1.stl",
+  "robotstudio_so101/assets/moving_jaw_so101_gripper_part0_v1.stl",
+  "robotstudio_so101/assets/moving_jaw_so101_gripper_part1_v1.stl",
+  "robotstudio_so101/assets/moving_jaw_so101_v1.stl",
+  "robotstudio_so101/assets/rotation_pitch_so101_v1.stl",
+  "robotstudio_so101/assets/sts3215_03a_no_horn_v1.stl",
+  "robotstudio_so101/assets/sts3215_03a_v1.stl",
+  "robotstudio_so101/assets/under_arm_so101_v1.stl",
+  "robotstudio_so101/assets/upper_arm_so101_v1.stl",
+  "robotstudio_so101/assets/waveshare_mounting_plate_so101_v2.stl",
+  "robotstudio_so101/assets/wrist_roll_follower_so101_camera_mount.stl",
+  "robotstudio_so101/assets/wrist_roll_follower_so101_gripper_part0_v1.stl",
+  "robotstudio_so101/assets/wrist_roll_follower_so101_v1.stl",
+  "robotstudio_so101/assets/wrist_roll_pitch_so101_v2.stl",
+  "robotstudio_so101/scene.xml",
+  "robotstudio_so101/scene_box.xml",
+  "robotstudio_so101/so101.xml",
+]
+repository = "google-deepmind/mujoco_menagerie"
+commit = "c78175e250ba36b0c131b8886bdce64eb77bb22a"
+file = "robotstudio_so101/so101.xml"
+license = "Apache-2.0"
+# The model file gives no joint speeds, so this is a careful guess.
+joint_speed = 2.0
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "gripper"
+# Between the tips of the jaws.
+tool_offset = [0.012, 0.0, -0.098]
+tool_rotation = [3.14159265, 0.0, 0.0]
+home = [0.0, 0.0, 0.47, 1.1, 1.571]
+speed = 0.5

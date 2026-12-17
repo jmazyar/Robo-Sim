@@ -4,9 +4,9 @@
 use crate::graphs::History;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
-use robo_brain::{Brain, State, make_brain};
-use robo_link::{Address, RobotLink};
-use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors};
+use robo_brain::{State, View};
+use robo_link::{Address, Driver, Offer, Practice, Terms};
+use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Twist};
 use robo_sim::suite::Suite;
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 use std::path::Path;
@@ -20,13 +20,28 @@ enum Mode {
         due: f64,
     },
     Real {
-        robot: Box<dyn RobotLink>,
-        brain: Box<dyn Brain>,
+        driver: Driver,
         twin: Box<Simulation>,
         start: Instant,
-        thought_at: f64,
-        heard_at: Option<f64>,
+        about: RealRobot,
+        /// The robot is a virtual one, which ends with the session.
+        practice: Option<Practice>,
     },
+}
+
+/// What is known about the real robot.
+#[derive(Clone, Default)]
+pub struct RealRobot {
+    /// False while the app only listens.
+    pub driving: bool,
+    /// Messages per second: position, laser, and joints.
+    pub rates: [f64; 3],
+    /// Seconds since anything was heard. None if never.
+    pub silence: Option<f64>,
+    pub offers: Vec<Offer>,
+    pub status: Option<String>,
+    pub can_land: bool,
+    pub later: Vec<[f64; 3]>,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +67,9 @@ pub struct Session {
     pub scan: Option<LaserScan>,
     pub joints: Vec<(String, f64)>,
     pub goal: Option<[f64; 3]>,
+    /// Where it was sent last, one after the other.
+    pub mission: Vec<[f64; 3]>,
+    pub view: View,
     pub error: Option<String>,
     pub history: History,
 }
@@ -81,26 +99,59 @@ impl Session {
         }
     }
 
-    /// `speed` is the fraction of the robot's speed limits to use.
-    pub fn connect(
+    /// Connects to a robot and listens. Nothing moves before `drive`. The robot
+    /// stands at the start of the scene, if `at_start`.
+    pub fn listen(
         robot: &Path,
         scene: &Scene,
         address: &Address,
-        speed: f64,
+        at_start: bool,
     ) -> anyhow::Result<Self> {
-        let mut cfg = RobotConfig::load(robot)?;
-        cfg.slow_down(speed);
-        let mut brain = make_brain(&cfg)?;
-        brain.set_obstacles(&scene.obstacles(&cfg)?);
+        let cfg = RobotConfig::load(robot)?;
+        Self::real(cfg, scene, address, at_start, None)
+    }
+
+    /// The same with a virtual robot.
+    pub fn practise(robot: &Path, scene: &Scene) -> anyhow::Result<Self> {
+        let cfg = RobotConfig::load(robot)?;
+        let (practice, cfg, address) = Practice::start(&cfg, scene)?;
+        Self::real(cfg, scene, &address, true, Some(practice))
+    }
+
+    fn real(
+        cfg: RobotConfig,
+        scene: &Scene,
+        address: &Address,
+        at_start: bool,
+        practice: Option<Practice>,
+    ) -> anyhow::Result<Self> {
         let mode = Mode::Real {
-            robot: robo_link::connect(&cfg, address)?,
-            brain,
+            driver: Driver::listen(&cfg, address, stands_at(&cfg, scene, at_start))?,
             twin: Box::new(Simulation::new(&cfg, scene)?),
             start: Instant::now(),
-            thought_at: f64::NEG_INFINITY,
-            heard_at: None,
+            about: RealRobot::default(),
+            practice,
         };
         Self::new(cfg, scene.name.clone(), mode)
+    }
+
+    /// Lets the real robot move, with this share of its speed limits. It keeps
+    /// clear of what is in `scene`.
+    pub fn drive(&mut self, scene: &Scene, speed: f64, at_start: bool) -> anyhow::Result<()> {
+        let mut cfg = self.cfg.clone();
+        cfg.slow_down(speed);
+        let Mode::Real { driver, twin, .. } = &mut self.mode else {
+            return Ok(());
+        };
+        **twin = Simulation::new(&cfg, scene)?;
+        driver.drive(Terms {
+            obstacles: scene.obstacles(&cfg)?,
+            stands_at: stands_at(&cfg, scene, at_start),
+            cfg,
+        });
+        self.generation += 1;
+        self.scan = None;
+        Ok(())
     }
 
     fn new(cfg: RobotConfig, scene_name: String, mode: Mode) -> anyhow::Result<Self> {
@@ -127,6 +178,8 @@ impl Session {
             scan: None,
             joints: Vec::new(),
             goal: None,
+            mission: Vec::new(),
+            view: View::default(),
             error: None,
             history: History::default(),
         })
@@ -136,6 +189,9 @@ impl Session {
     pub fn replace(&mut self, mut new: Session) {
         new.generation = self.generation + 1;
         new.pace = self.pace;
+        if new.mission.is_empty() && new.is_arm() == self.is_arm() {
+            new.mission = std::mem::take(&mut self.mission);
+        }
         *self = new;
     }
 
@@ -143,35 +199,38 @@ impl Session {
         matches!(self.mode, Mode::Real { .. })
     }
 
-    /// Seconds since anything was heard from the real robot.
-    pub fn silence(&self) -> Option<f64> {
+    /// None in the simulation.
+    pub fn real_robot(&self) -> Option<&RealRobot> {
         match &self.mode {
-            Mode::Real {
-                start, heard_at, ..
-            } => heard_at.map(|t| start.elapsed().as_secs_f64() - t),
+            Mode::Real { about, .. } => Some(about),
             Mode::Simulated { .. } => None,
         }
     }
 
-    /// What the real robot reports about itself.
-    pub fn robot_status(&self) -> Option<String> {
-        match &self.mode {
-            Mode::Real { robot, .. } => robot.status(),
-            Mode::Simulated { .. } => None,
-        }
+    pub fn is_practice(&self) -> bool {
+        matches!(
+            &self.mode,
+            Mode::Real {
+                practice: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether goals have any effect: not while it only listens.
+    pub fn can_move(&self) -> bool {
+        self.real_robot().is_none_or(|r| r.driving)
     }
 
     pub fn can_land(&self) -> bool {
         let drone = matches!(self.cfg.kind, RobotKind::Drone(_));
-        drone && matches!(&self.mode, Mode::Real { robot, .. } if robot.can_land())
+        drone && self.real_robot().is_some_and(|r| r.can_land)
     }
 
     pub fn land(&mut self) {
-        self.stop();
-        if let Mode::Real { robot, .. } = &mut self.mode
-            && let Err(e) = robot.land()
-        {
-            self.error = Some(format!("{e:#}"));
+        self.goal = None;
+        if let Mode::Real { driver, .. } = &self.mode {
+            driver.land();
         }
     }
 
@@ -182,45 +241,58 @@ impl Session {
         }
     }
 
-    pub fn brain(&self) -> &dyn Brain {
-        match &self.mode {
-            Mode::Simulated { run, .. } => &*run.brain,
-            Mode::Real { brain, .. } => &**brain,
-        }
-    }
-
-    fn brain_mut(&mut self) -> &mut dyn Brain {
-        match &mut self.mode {
-            Mode::Simulated { run, .. } => &mut *run.brain,
-            Mode::Real { brain, .. } => &mut **brain,
-        }
-    }
-
     pub fn is_arm(&self) -> bool {
         self.arm.is_some()
     }
 
-    pub fn go(&mut self, position: [f64; 3]) {
+    fn pose_for(&self, position: [f64; 3]) -> Pose {
         let mut goal = Pose::at(position);
         if self.is_arm() {
             // The tool points straight down.
             goal.orientation = [0.0, 1.0, 0.0, 0.0];
         }
-        self.goal = Some(position);
-        if let Mode::Simulated { run, .. } = &mut self.mode {
-            run.goals.clear();
-            run.goal = None;
-        }
-        self.brain_mut().set_goal(goal);
+        goal
     }
 
-    /// Goes there after the goals it already has. Only in the simulation.
+    pub fn go(&mut self, position: [f64; 3]) {
+        if self.can_move() {
+            self.mission = vec![position];
+            self.run_mission();
+        }
+    }
+
+    /// Goes to all the places of the mission, one after the other.
+    pub fn run_mission(&mut self) {
+        let goals: Vec<Pose> = self.mission.iter().map(|g| self.pose_for(*g)).collect();
+        if goals.is_empty() || !self.can_move() {
+            return;
+        }
+        self.goal = self.mission.first().copied();
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                run.manual = None;
+                // It takes the first one as soon as it has seen something.
+                run.goals = goals.into();
+                run.goal = None;
+            }
+            Mode::Real { driver, .. } => driver.go(goals),
+        }
+    }
+
+    /// Goes there after the goals it already has.
     pub fn go_later(&mut self, position: [f64; 3]) {
-        if self.goal.is_none() || self.is_real() {
-            self.go(position);
-        } else if let Mode::Simulated { run, .. } = &mut self.mode {
-            run.goal = self.goal.map(Pose::at);
-            run.goals.push_back(Pose::at(position));
+        if self.goal.is_none() {
+            return self.go(position);
+        }
+        self.mission.push(position);
+        let goal = self.pose_for(position);
+        let now = self.goal.map(|g| self.pose_for(g));
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                run.goal = run.goal.or(now);
+                run.goals.push_back(goal);
+            }
+            Mode::Real { driver, .. } => driver.go_later(goal),
         }
     }
 
@@ -228,17 +300,43 @@ impl Session {
     pub fn later(&self) -> Vec<[f64; 3]> {
         match &self.mode {
             Mode::Simulated { run, .. } => run.goals.iter().map(|g| g.position).collect(),
-            Mode::Real { .. } => Vec::new(),
+            Mode::Real { about, .. } => about.later.clone(),
+        }
+    }
+
+    /// Moves it directly, as long as this is called again and again. `None`
+    /// ends it.
+    pub fn manual(&mut self, twist: Option<Twist>) {
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                if twist.is_some() {
+                    self.goal = None;
+                    run.goals.clear();
+                    run.goal = None;
+                    run.brain.cancel();
+                }
+                run.manual = twist;
+            }
+            Mode::Real { driver, .. } => {
+                if let Some(twist) = twist {
+                    self.goal = None;
+                    driver.manual(twist);
+                }
+            }
         }
     }
 
     pub fn stop(&mut self) {
         self.goal = None;
-        if let Mode::Simulated { run, .. } = &mut self.mode {
-            run.goals.clear();
-            run.goal = None;
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                run.goals.clear();
+                run.goal = None;
+                run.manual = None;
+                run.brain.cancel();
+            }
+            Mode::Real { driver, .. } => driver.stop(),
         }
-        self.brain_mut().cancel();
     }
 
     /// Simulates a little while it is paused.
@@ -252,10 +350,21 @@ impl Session {
         }
     }
 
+    /// Whether the picture changes all the time.
+    pub fn is_lively(&self) -> bool {
+        match &self.mode {
+            Mode::Simulated { run, .. } => {
+                let moves = self.view.state == State::Moving || run.manual.is_some();
+                !self.paused && (moves || run.sim.is_lively())
+            }
+            Mode::Real { .. } => true,
+        }
+    }
+
     /// Where the robot is, as far as its brain knows.
     pub fn pose(&self) -> Option<Pose> {
         let measured = self.odom.as_ref().map(|o| o.pose);
-        self.brain().pose().or(measured)
+        self.view.pose.or(measured)
     }
 
     /// What the graphs show.
@@ -299,7 +408,7 @@ impl Session {
                 let step = 1.0 / STEPS_PER_SECOND as f64;
                 // A slow computer simulates slower instead of freezing.
                 *due = (*due + dt * self.pace).min(0.1 * self.pace.max(1.0));
-                let limit = Instant::now() + Duration::from_millis(25);
+                let limit = Instant::now() + Duration::from_millis(14);
                 let mut result = Ok(());
                 while *due >= step && Instant::now() < limit {
                     *due -= step;
@@ -315,34 +424,37 @@ impl Session {
                 result.map(|()| seen)
             }
             Mode::Real {
-                robot,
-                brain,
+                driver,
                 twin,
-                start,
-                thought_at,
-                heard_at,
+                about,
+                ..
             } => {
-                let now = start.elapsed().as_secs_f64();
-                let seen = robot.sensors();
-                if seen.odom.is_some() || seen.joints.is_some() {
-                    *heard_at = Some(now);
-                }
-                brain.sense(&seen, now);
-                twin.mirror(&seen);
+                let report = driver.poll();
+                twin.mirror(&report.sensors);
                 twin.animate(dt as f32);
-                if now - *thought_at >= 0.045 {
-                    *thought_at = now;
-                    brain
-                        .think(now)
-                        .map_or(Ok(()), |cmd| robot.send(&cmd))
-                        .map(|()| seen)
-                } else {
-                    Ok(seen)
+                self.view = report.view;
+                self.goal = report.goal.map(|g| g.position);
+                *about = RealRobot {
+                    driving: report.driving,
+                    rates: report.rates,
+                    silence: report.silence,
+                    offers: report.offers,
+                    status: report.status,
+                    can_land: report.can_land,
+                    later: report.later.iter().map(|g| g.position).collect(),
+                };
+                if report.error.is_some() {
+                    self.error = report.error;
                 }
+                Ok(report.sensors)
             }
         };
         match result {
             Ok(seen) => {
+                if let Mode::Simulated { run, .. } = &self.mode {
+                    let map = seen.scan.is_some().then(|| View::map_of(&*run.brain));
+                    self.view.update(&*run.brain, map);
+                }
                 self.odom = seen.odom.or(self.odom.take());
                 self.scan = seen.scan.or(self.scan.take());
                 if let Some(j) = seen.joints {
@@ -351,13 +463,12 @@ impl Session {
             }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
-                // With a real robot, the next command must still go out.
-                self.paused = !self.is_real();
+                self.paused = true;
             }
         }
         self.measure();
-        let reached = self.brain().state() == State::Reached;
         if let Mode::Simulated { run, .. } = &mut self.mode {
+            let reached = run.brain.state() == State::Reached;
             let more = !run.goals.is_empty();
             if let Some(goal) = run.goal {
                 self.goal = Some(goal.position);
@@ -368,9 +479,15 @@ impl Session {
             } else if reached {
                 return;
             }
-        }
-        if reached && !self.is_arm() {
-            self.goal = None;
+            if reached && self.arm.is_none() {
+                self.goal = None;
+            }
         }
     }
+}
+
+/// Where the robot stands in the scene when it starts. Arms are bolted to it.
+fn stands_at(cfg: &RobotConfig, scene: &Scene, at_start: bool) -> Option<[f64; 3]> {
+    let moves = !matches!(cfg.kind, RobotKind::Arm(_));
+    (moves && at_start).then(|| scene.start.map(f64::from))
 }

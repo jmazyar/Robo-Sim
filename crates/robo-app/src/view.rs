@@ -7,7 +7,9 @@ use crate::session::Session;
 use crate::{Options, Show};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{CameraOutputMode, Viewport, visibility::RenderLayers};
+use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::light::CascadeShadowConfigBuilder;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
@@ -60,6 +62,13 @@ pub fn setup(mut commands: Commands) {
             shadow_maps_enabled: true,
             ..default()
         },
+        // Scenes are small, so one shadow map does.
+        CascadeShadowConfigBuilder {
+            num_cascades: 1,
+            maximum_distance: 60.0,
+            ..default()
+        }
+        .build(),
         Transform::from_xyz(6.0, 14.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
@@ -76,6 +85,9 @@ pub fn setup(mut commands: Commands) {
     commands.spawn((
         PrimaryEguiContext,
         Camera2d,
+        // Text and buttons have smooth edges already.
+        Msaa::Off,
+        Tonemapping::None,
         RenderLayers::none(),
         Camera {
             order: 1,
@@ -181,8 +193,9 @@ pub fn move_shapes(
         else {
             continue;
         };
-        at.translation = p.into();
-        at.rotation = Quat::from_array(q);
+        // Things that stand still cost nothing to draw again.
+        let new = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
+        at.set_if_neq(new);
     }
 }
 
@@ -305,11 +318,9 @@ pub fn click_goal(
 
 /// Laser points, map, path and goal.
 pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos) {
-    if show.map
-        && let Some(map) = session.brain().map()
-    {
+    if show.map {
         let color = Color::srgb(0.75, 0.45, 1.0);
-        for [x, y] in map.occupied() {
+        for &[x, y] in session.view.map.iter() {
             gizmos.line(point([x, y, 0.01]), point([x, y, 0.12]), color);
         }
     }
@@ -327,11 +338,7 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
         }
     }
     if show.path {
-        let path = session
-            .brain()
-            .path()
-            .into_iter()
-            .map(|p| point(p) + Vec3::Y * 0.02);
+        let path = (session.view.path.iter()).map(|p| point(*p) + Vec3::Y * 0.02);
         gizmos.linestrip(path, Color::srgb(0.2, 0.95, 0.5));
     }
     for goal in session.later() {

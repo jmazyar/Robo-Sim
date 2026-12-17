@@ -5,6 +5,7 @@ use robo_msgs::say;
 use robo_sim::suite::Suite;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 /// Repeats missions with other starts, obstacles and sensor errors.
@@ -28,6 +29,7 @@ struct Args {
 
 fn main() -> anyhow::Result<ExitCode> {
     let args = Args::parse();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut reports = Vec::new();
     for file in &args.suites {
         let mut suite = Suite::load(file)?;
@@ -36,7 +38,7 @@ fn main() -> anyhow::Result<ExitCode> {
             suite.runs = runs;
         }
         let clock = Instant::now();
-        let r = suite.run_all(args.seed)?;
+        let r = suite.run_all(args.seed, workers, &AtomicU64::new(0))?;
         let simulated: f64 = r.runs.iter().map(|r| r.time).sum();
         say!("{}: {} runs", r.name, r.runs.len());
         say!(

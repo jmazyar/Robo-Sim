@@ -1,0 +1,113 @@
+# User guide
+
+This guide goes from the first start to a mission on a real robot. The first half needs no robot, and even the second half can be practised without one.
+
+- [1. First start](#1-first-start)
+- [2. Choose your robot](#2-choose-your-robot)
+- [3. Make the scene](#3-make-the-scene)
+- [4. Give it a mission](#4-give-it-a-mission)
+- [5. Move to the real robot](#5-move-to-the-real-robot)
+- [If something does not work](#if-something-does-not-work)
+
+## 1. First start
+
+Put the app in a folder of its own and open it. It makes a folder named **Robo-Sim Data** beside it for robots, scenes, and settings. To move everything to another computer, copy both.
+
+You see a warehouse and a small wheeled robot. Click somewhere on the floor, and it drives there.
+
+| On the screen | Meaning |
+| --- | --- |
+| Red points | What the laser scanner hits |
+| Purple | The map that the robot draws while it drives |
+| Green line | The way it plans to go |
+
+Turn the view with the right mouse button, move it with the middle button, and zoom with the wheel. **Space** stops the robot at any time.
+
+## 2. Choose your robot
+
+Choose **Get robots**, search for yours, and choose **Get**. The app downloads the 3D model and starts the robot.
+
+| Your robot | What to do |
+| --- | --- |
+| In the library | **Get** it. |
+| Not in the library, but you have a URDF, xacro, SDF, or MuJoCo file | Drop the file on the window, say what kind of robot it is, then check the sizes and speeds in its `robot.toml`. |
+| Two wheels, built by yourself | Get **Two-wheel robot with an Arduino** and change the sizes in its file. |
+| On wheels or legs, without any model | Copy `robots/amr.toml`, and change the sizes and speeds. The robot is then drawn as a simple shape. |
+
+**Open folder** shows the files. After a change, choose **Reload files**. Length, width, speed, and the position of the laser matter most, because the robot's distance from obstacles depends on them.
+
+## 3. Make the scene
+
+Choose **Edit scene**. Add walls, shelves, tables, and people with the buttons, drag them to their places, and set exact sizes in the window. **R** turns a thing, **Ctrl+D** copies it, and **Ctrl+Z** undoes a change.
+
+Measure the real place with a tape, and build it the same way: the closer it is, the more the simulation says about the real robot. Set the robot's start where the real one will stand. Then save the scene.
+
+A robot with a laser scanner also avoids things that are not in the scene. A robot without one knows only the scene, and the same is true for arms.
+
+## 4. Give it a mission
+
+- **Wheels, legs, drones:** click on the floor. **Shift**-click adds more stops.
+- **Arms:** set the tool's position in the panel, then choose **Go**.
+- **By hand:** the arrow keys drive the robot.
+
+Open **Sensor errors** and make the sensors worse, to see whether the robot still manages. **Graphs** shows its speed and its distance from obstacles.
+
+## 5. Move to the real robot
+
+![The window with its four steps](screenshots/real.png)
+
+Choose **Run on the real robot** in the panel. A window leads through four steps and marks each with a green tick when it is done.
+
+**No robot yet?** Choose **Practise with a virtual robot** in step 2. The app then behaves as if a robot were connected, and the rest of the steps are the same.
+
+### Step 1: test the mission
+
+**Test it 20 times** repeats your mission with other starts and with sensors as bad as real ones. If a run fails, choose **Watch** beside it to see why. Usually a gap is too narrow or a goal is too close to a wall. Change the mission or the scene, and test again.
+
+### Step 2: connect
+
+The window says what to start on your robot, and shows the command to copy. Enter the robot's address, then choose **Connect**. The app only listens now: nothing moves.
+
+| Robot | How |
+| --- | --- |
+| With ROS 2, and Unitree | A [bridge program](real-robots.md#ros-2-robots) on the robot or in its network |
+| Universal Robots | Directly |
+| PX4 drones | Directly |
+| Roomba, Create 2 | [On a USB cable](real-robots.md#roomba-and-create-2) |
+| Arduino | [With a ready-made sketch](real-robots.md#your-own-robot-with-an-arduino) |
+| Everything else | [With a small program](real-robots.md#any-other-robot) |
+
+### Step 3: check what the robot sends
+
+The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed.
+
+Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
+
+### Step 4: let it drive
+
+1. Make room, and take the emergency stop in your hand. For the first try, lift the wheels off the floor, or take a drone's propellers off.
+2. If the robot stands at the start of your scene, and faces the same way, tick that box. The goals then lead to the same places as in the simulation.
+3. Leave the speed low, and choose **Let it drive**.
+4. Hold **Forward**, **Back**, **Turn left**, and **Turn right**, one after the other. The app says how far the robot believes it went. If the direction is wrong, stop here and fix that on the robot.
+5. Choose **Run the mission**.
+
+**STOP** and the **Space** key stop the robot. They go over the network, so they do not replace the emergency stop.
+
+Raise the speed in small steps. Read [Run on a real robot](real-robots.md) for the details of your kind of robot.
+
+## If something does not work
+
+| What you see | What to do |
+| --- | --- |
+| The app does not start | Update the graphics driver. On Linux, it must support Vulkan. |
+| "Cannot write to ..." | Move the app to a folder you may write to, such as one in your home folder. |
+| "No way to the goal" | The goal is inside or beside an obstacle, or a gap is narrower than the robot. The robot needs its own width plus some room. |
+| The robot never moves, though the goal is free | Its laser may be seeing the robot itself. Raise `min_range` in its file, or correct the laser's position. |
+| An arm says it cannot reach the goal | Try a place closer to the arm and above the table. The tool points straight down. |
+| "No sensor data" on a real robot | Check the address. Is the bridge or the adapter program running? Does a firewall block the port? |
+| A measurement never arrives | Look for **Use it** in step 3. If nothing is offered, the robot's driver is not running, or the namespace is wrong. |
+| The laser points are turned or mirrored | The laser is mounted in another direction than the robot's driver says. Correct it there. |
+| The robot drives, but ends beside the goal | It did not stand exactly at the scene's start. A few centimetres are normal. |
+| "Nothing heard for ..." | The network was interrupted, and the robot has stopped. After two seconds its mission ends, so it does not move by itself when the network is back. |
+
+Something else? [Open an issue](https://github.com/jmazyar/Robo-Sim/issues), and add the robot's file and the text from the app.

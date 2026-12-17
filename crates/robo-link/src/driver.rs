@@ -1,0 +1,482 @@
+//! Drives a real robot on a thread of its own, so that nothing else the
+//! program does, such as drawing, can delay a command.
+
+use crate::{Address, Offer, RobotLink, connect};
+use nalgebra::{Isometry2, UnitQuaternion, Vector2};
+use robo_brain::{Brain, State, View, make_brain};
+use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors, Twist};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// The robot stops when the program above did not call `poll` for this long:
+/// then nobody can press STOP any more.
+const UNATTENDED: f64 = 2.0;
+/// After this long without any measurement, the robot must not go on by itself
+/// when the connection is back: nobody expects it to move then.
+const UNHEARD: f64 = 2.0;
+/// A direct command counts for this long. Hold the button to keep moving.
+const MANUAL: f64 = 0.3;
+
+/// Turns and shifts positions from the robot's own origin, which is often where
+/// it was switched on, to the one of the scene.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame(Isometry2<f64>);
+
+impl Frame {
+    pub fn same() -> Self {
+        Self(Isometry2::identity())
+    }
+
+    /// For a robot that reports `pose` while it stands at x, y and heading.
+    pub fn standing_at([x, y, yaw]: [f64; 3], pose: &Pose) -> Self {
+        Self(Isometry2::new(Vector2::new(x, y), yaw) * flat(pose).inverse())
+    }
+
+    pub fn place(&self, pose: &Pose) -> Pose {
+        let at = self.0 * flat(pose);
+        let mut out = Pose::at([at.translation.x, at.translation.y, pose.position[2]]);
+        if pose.has_orientation() {
+            let [x, y, z, w] = pose.orientation;
+            let q = UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(w, x, y, z));
+            let q = UnitQuaternion::from_euler_angles(0.0, 0.0, self.0.rotation.angle()) * q;
+            out.orientation = [q.i, q.j, q.k, q.w];
+        }
+        out
+    }
+}
+
+fn flat(pose: &Pose) -> Isometry2<f64> {
+    let [x, y, _] = pose.position;
+    Isometry2::new(Vector2::new(x, y), pose.yaw())
+}
+
+/// What the program above needs to know.
+#[derive(Clone, Default)]
+pub struct Report {
+    /// What arrived since the last report.
+    pub sensors: Sensors,
+    /// Messages per second: position, laser, and joints.
+    pub rates: [f64; 3],
+    /// Seconds since anything was heard. None if never.
+    pub silence: Option<f64>,
+    /// False while it only listens.
+    pub driving: bool,
+    pub view: View,
+    pub goal: Option<Pose>,
+    pub later: Vec<Pose>,
+    pub status: Option<String>,
+    pub can_land: bool,
+    pub error: Option<String>,
+    pub offers: Vec<Offer>,
+}
+
+/// How to drive.
+pub struct Terms {
+    /// With the speed limits to keep.
+    pub cfg: RobotConfig,
+    pub obstacles: Vec<Obstacle>,
+    /// Where in the scene the robot stands now: x, y and heading. None if the
+    /// positions that it reports are right already.
+    pub stands_at: Option<[f64; 3]>,
+}
+
+enum Order {
+    Drive(Box<Terms>),
+    Go(Vec<Pose>),
+    Later(Pose),
+    Manual(Twist),
+    Stop,
+    Land,
+}
+
+struct Shared {
+    report: Report,
+    polled_at: Instant,
+}
+
+/// A connection to a robot, and the brain that drives it.
+pub struct Driver {
+    orders: Option<Sender<Order>>,
+    shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Driver {
+    /// Connects and listens. The robot gets no commands before `drive`.
+    pub fn listen(
+        cfg: &RobotConfig,
+        address: &Address,
+        stands_at: Option<[f64; 3]>,
+    ) -> anyhow::Result<Self> {
+        let robot = connect(cfg, address)?;
+        let shared = Arc::new(Mutex::new(Shared {
+            report: Report::default(),
+            polled_at: Instant::now(),
+        }));
+        let (send, orders) = channel();
+        let work = Work {
+            arm: matches!(cfg.kind, RobotKind::Arm(_)),
+            brain: make_brain(cfg)?,
+            robot,
+            orders,
+            shared: shared.clone(),
+            start: Instant::now(),
+            driving: false,
+            stands_at,
+            frame: None,
+            raw: None,
+            goal: None,
+            later: VecDeque::new(),
+            manual: None,
+            limits: [0.0; 2],
+            moving: false,
+        };
+        let thread = std::thread::Builder::new().name("robot".into());
+        Ok(Self {
+            orders: Some(send),
+            shared,
+            thread: Some(thread.spawn(move || work.run())?),
+        })
+    }
+
+    /// From now on, the brain may move the robot.
+    pub fn drive(&self, terms: Terms) {
+        self.order(Order::Drive(Box::new(terms)));
+    }
+
+    /// Goes there, one after the other, instead of where it is going now.
+    pub fn go(&self, goals: Vec<Pose>) {
+        self.order(Order::Go(goals));
+    }
+
+    pub fn go_later(&self, goal: Pose) {
+        self.order(Order::Later(goal));
+    }
+
+    /// Moves the robot directly. Repeat it at least five times per second.
+    pub fn manual(&self, twist: Twist) {
+        self.order(Order::Manual(twist));
+    }
+
+    pub fn stop(&self) {
+        self.order(Order::Stop);
+    }
+
+    pub fn land(&self) {
+        self.order(Order::Land);
+    }
+
+    fn order(&self, order: Order) {
+        if let Some(orders) = &self.orders {
+            // The thread only ends when it is told to.
+            let _ = orders.send(order);
+        }
+    }
+
+    /// Call this all the time: without it, the robot stops.
+    pub fn poll(&self) -> Report {
+        let mut shared = crate::lock(&self.shared);
+        shared.polled_at = Instant::now();
+        let sensors = std::mem::take(&mut shared.report.sensors);
+        let error = shared.report.error.take();
+        Report {
+            sensors,
+            error,
+            ..shared.report.clone()
+        }
+    }
+}
+
+impl Drop for Driver {
+    /// Stops the robot and ends the connection.
+    fn drop(&mut self) {
+        self.orders = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct Work {
+    arm: bool,
+    brain: Box<dyn Brain>,
+    robot: Box<dyn RobotLink>,
+    orders: Receiver<Order>,
+    shared: Arc<Mutex<Shared>>,
+    start: Instant,
+    driving: bool,
+    stands_at: Option<[f64; 3]>,
+    /// Known once the robot has reported where it thinks it is.
+    frame: Option<Frame>,
+    /// The last position in the robot's own frame.
+    raw: Option<Pose>,
+    goal: Option<Pose>,
+    later: VecDeque<Pose>,
+    manual: Option<(Twist, f64)>,
+    /// The fastest it may drive and turn when moved directly.
+    limits: [f64; 2],
+    /// Whether the last velocity was not zero.
+    moving: bool,
+}
+
+enum Next {
+    GoOn,
+    /// What was decided before does not count any more.
+    Stopped,
+    End,
+}
+
+impl Work {
+    fn run(mut self) {
+        let mut next = Instant::now();
+        let mut counts = [0u32; 3];
+        let (mut counted_at, mut heard_at) = (0.0, None);
+        for tick in 0u64.. {
+            let now = self.start.elapsed().as_secs_f64();
+            if matches!(self.take_orders(now), Next::End) {
+                return self.halt();
+            }
+            let mut seen = self.robot.sensors();
+            let arrived = [
+                seen.odom.is_some(),
+                seen.scan.is_some(),
+                seen.joints.is_some(),
+            ];
+            for (n, a) in counts.iter_mut().zip(arrived) {
+                *n += u32::from(a);
+            }
+            if arrived.contains(&true) {
+                heard_at = Some(now);
+            }
+            self.align(&mut seen);
+            self.brain.sense(&seen, now);
+            if let Some(goal) = self.robot.goal()
+                && self.driving
+            {
+                let frame = self.frame.unwrap_or(Frame::same());
+                self.set_goals(vec![frame.place(&goal.pose)]);
+            }
+            let mut error = None;
+            // Sense at 100 Hz, think at 20 Hz.
+            if self.driving && tick.is_multiple_of(5) {
+                let unattended = {
+                    let shared = crate::lock(&self.shared);
+                    shared.polled_at.elapsed().as_secs_f64() > UNATTENDED
+                };
+                if unattended && (self.goal.is_some() || self.manual.is_some()) {
+                    self.stop();
+                    error = Some("The window did not respond, so the robot was stopped.".into());
+                }
+                let silent = heard_at.is_none_or(|t| now - t > UNHEARD);
+                if silent && self.goal.is_some() {
+                    self.stop();
+                    error =
+                        Some("Nothing was heard from the robot, so its mission was ended.".into());
+                }
+                let mut command = self.brain.think(now);
+                if let Some((twist, at)) = self.manual {
+                    if now - at < MANUAL && self.brain.state() != State::NoSensors {
+                        command = Some(Command::Velocity(twist));
+                    } else {
+                        self.manual = None;
+                    }
+                }
+                // An arm may have been planning for a while.
+                match self.take_orders(now) {
+                    Next::GoOn => {}
+                    Next::Stopped => command = None,
+                    Next::End => return self.halt(),
+                }
+                if let Some(command) = command {
+                    if let Command::Velocity(t) = &command {
+                        self.moving = *t != Twist::default();
+                    }
+                    if let Err(e) = self.robot.send(&command) {
+                        error = Some(format!("{e:#}"));
+                    }
+                }
+                if self.goal.is_some() && self.brain.state() == State::Reached {
+                    if let Some(goal) = self.later.pop_front() {
+                        self.brain.set_goal(goal);
+                        self.goal = Some(goal);
+                    } else if !self.arm {
+                        self.goal = None;
+                    }
+                }
+            }
+            let new_rates = (now - counted_at >= 1.0).then(|| {
+                let rates = counts.map(|n| f64::from(n) / (now - counted_at));
+                (counts, counted_at) = ([0; 3], now);
+                rates
+            });
+            self.report(
+                seen,
+                error,
+                new_rates,
+                heard_at.map(|t| now - t),
+                arrived[1],
+            );
+            next = (next + Duration::from_millis(10)).max(Instant::now());
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn take_orders(&mut self, now: f64) -> Next {
+        let mut result = Next::GoOn;
+        loop {
+            match self.orders.try_recv() {
+                Ok(Order::Drive(terms)) => {
+                    let Terms {
+                        cfg,
+                        obstacles,
+                        stands_at,
+                    } = *terms;
+                    match make_brain(&cfg) {
+                        Ok(mut brain) => {
+                            brain.set_obstacles(&obstacles);
+                            self.limits = match &cfg.kind {
+                                RobotKind::Mobile(m) => [m.max_speed, m.max_turn],
+                                RobotKind::Legged(l) => [l.max_speed, l.max_turn],
+                                RobotKind::Drone(_) | RobotKind::Arm(_) => [0.0; 2],
+                            };
+                            self.brain = brain;
+                            self.stop();
+                            self.stands_at = stands_at;
+                            self.frame = self.raw.map(|raw| self.frame_for(&raw));
+                            self.driving = true;
+                        }
+                        Err(e) => {
+                            crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+                Ok(Order::Go(goals)) if self.driving => self.set_goals(goals),
+                Ok(Order::Later(goal)) if self.driving => {
+                    if self.goal.is_some() {
+                        self.later.push_back(goal);
+                    } else {
+                        self.set_goals(vec![goal]);
+                    }
+                }
+                Ok(Order::Manual(mut twist)) if self.driving && !self.arm => {
+                    if self.goal.is_some() {
+                        self.stop();
+                    }
+                    let [speed, turn] = self.limits;
+                    twist.linear = twist.linear.map(|v| v.clamp(-speed, speed));
+                    twist.angular = twist.angular.map(|v| v.clamp(-turn, turn));
+                    self.manual = Some((twist, now));
+                }
+                Ok(Order::Go(_) | Order::Later(_) | Order::Manual(_)) => {}
+                Ok(Order::Stop) => {
+                    self.stop();
+                    result = Next::Stopped;
+                }
+                Ok(Order::Land) => {
+                    self.stop();
+                    result = Next::Stopped;
+                    if let Err(e) = self.robot.land() {
+                        crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
+                    }
+                }
+                Err(TryRecvError::Empty) => return result,
+                Err(TryRecvError::Disconnected) => return Next::End,
+            }
+        }
+    }
+
+    fn set_goals(&mut self, goals: Vec<Pose>) {
+        self.manual = None;
+        self.later = goals.into();
+        self.goal = self.later.pop_front();
+        match self.goal {
+            Some(goal) => self.brain.set_goal(goal),
+            None => self.brain.cancel(),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.goal = None;
+        self.later.clear();
+        self.manual = None;
+        self.brain.cancel();
+    }
+
+    /// The last thing it does. Robots also stop by themselves, but later.
+    fn halt(mut self) {
+        if self.moving {
+            let _ = self.robot.send(&Command::Velocity(Twist::default()));
+        }
+    }
+
+    fn frame_for(&self, raw: &Pose) -> Frame {
+        match self.stands_at {
+            Some(at) => Frame::standing_at(at, raw),
+            None => Frame::same(),
+        }
+    }
+
+    /// Moves what the robot measured into the scene.
+    fn align(&mut self, seen: &mut Sensors) {
+        if let Some(odom) = &mut seen.odom {
+            self.raw = Some(odom.pose);
+            let frame = match self.frame {
+                Some(f) => f,
+                None => *self.frame.insert(self.frame_for(&odom.pose)),
+            };
+            odom.pose = frame.place(&odom.pose);
+        }
+    }
+
+    fn report(
+        &self,
+        seen: Sensors,
+        error: Option<String>,
+        rates: Option<[f64; 3]>,
+        silence: Option<f64>,
+        new_map: bool,
+    ) {
+        // Outside of the lock, because the map is large.
+        let map = new_map.then(|| View::map_of(&*self.brain));
+        let (status, can_land) = (self.robot.status(), self.robot.can_land());
+        let offers = rates.map(|_| self.robot.offers());
+        let mut shared = crate::lock(&self.shared);
+        let r = &mut shared.report;
+        r.sensors.update(seen);
+        r.error = error.or(r.error.take());
+        r.rates = rates.unwrap_or(r.rates);
+        r.offers = offers.unwrap_or(std::mem::take(&mut r.offers));
+        r.silence = silence;
+        r.driving = self.driving;
+        r.view.update(&*self.brain, map);
+        r.goal = self.goal;
+        r.later.clear();
+        r.later.extend(&self.later);
+        (r.status, r.can_land) = (status, can_land);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_origin_moves_to_where_the_robot_stands() {
+        let turned = |x: f64, y: f64, yaw: f64| {
+            let mut p = Pose::at([x, y, 0.1]);
+            p.orientation = [0.0, 0.0, (yaw / 2.0).sin(), (yaw / 2.0).cos()];
+            p
+        };
+        let frame = Frame::standing_at([-10.0, -6.0, 1.0], &turned(3.0, 4.0, 0.5));
+        let here = frame.place(&turned(3.0, 4.0, 0.5));
+        assert!((here.position[0] + 10.0).abs() < 1e-9 && (here.position[1] + 6.0).abs() < 1e-9);
+        assert!((here.yaw() - 1.0).abs() < 1e-9 && here.position[2] == 0.1);
+        // One metre ahead stays one metre ahead.
+        let ahead = frame.place(&turned(3.0 + 0.5f64.cos(), 4.0 + 0.5f64.sin(), 0.5));
+        assert!((ahead.position[0] + 10.0 - 1f64.cos()).abs() < 1e-9);
+        assert!((ahead.position[1] + 6.0 - 1f64.sin()).abs() < 1e-9);
+    }
+}

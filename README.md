@@ -1,6 +1,6 @@
 # <img src="assets/app_icon.png" alt="" width="36" height="36" align="absmiddle"> Robo-Sim
 
-A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robots, robot dogs, humanoids, drones, and robot arms from many makers, and drives real ones with the same control program. It ships as a single file with no installer. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
+A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robots, robot dogs, humanoids, drones, robot arms, and small educational robots from many makers, and drives real ones with the same control program. It needs no installer: download it, open it, and click where the robot should go. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
 
 [![Latest release](https://img.shields.io/github/v/release/jmazyar/Robo-Sim?label=latest%20release&logo=github&sort=semver)](https://github.com/jmazyar/Robo-Sim/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/jmazyar/Robo-Sim/total?logo=github)](https://github.com/jmazyar/Robo-Sim/releases)
@@ -23,7 +23,9 @@ A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robo
 | --- | --- |
 | ![The scene editor, with buttons to add walls, shelves, tables, crates, pillars, and people](docs/screenshots/editor.png) | ![Graphs of speed, turning, and the distance to the nearest obstacle](docs/screenshots/graphs.png) |
 
-![The robot library, with a search box and a button for every robot](docs/screenshots/library.png)
+| From the simulation to the real robot | The robot library |
+| --- | --- |
+| ![A window with four steps: test the mission, connect, check what the robot sends, and let it drive](docs/screenshots/real.png) | ![The robot library, with a search box and a button for every robot](docs/screenshots/library.png) |
 
 - **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
 - **Works with other simulators.** Import robots and scenes from Gazebo and MuJoCo files, and [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
@@ -31,8 +33,9 @@ A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robo
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
 - **Robot arms** that plan around obstacles and around themselves.
+- **From the simulation to the real robot** in four steps in one window: test the mission, connect, check the sensors, and drive. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
-- **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, and to anything else through a [small adapter program](examples/adapter.py) in any language.
+- **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
 - **A scene editor**, and scenes and robots in short text files, with STL, OBJ, and DAE models.
 - **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail. Any run can be watched again.
 - **[Python](docs/python.md)** for your own experiments and robot brains.
@@ -69,6 +72,8 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 
 ## Using the app
 
+The **[user guide](docs/guide.md)** goes from the first start to a real robot, step by step. In short:
+
 - **Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
 - To import a robot or a scene, drop its file on the window and say what it is. For a robot, then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there, and **Shift**-click to add more stops. For an arm, set the tool position and choose **Go**.
@@ -76,12 +81,13 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 - **Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
 - **Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
 - **Sensor errors** makes the simulated sensors worse, to see what the robot makes of it.
-- **Real robot** connects to a robot on the network. Read [Run on a real robot](docs/real-robots.md) first.
+- **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
 - **Check for updates**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
 
 | | |
 | --- | --- |
 | Right mouse button, middle button, wheel | Turn, move, and zoom the view |
+| Arrow keys | Drive by hand |
 | **Space** | Stop the robot |
 | **P**, **.** | Pause, and go on by one step |
 | **R** | Start again |
@@ -94,9 +100,10 @@ The app keeps everything in **Robo-Sim Data** beside it: `robots/`, `scenes/`, a
 
 | Kind | Robots |
 | --- | --- |
-| Arms | ABB IRB 120, IRB 1200, IRB 6700, GoFa; AgileX PiPER; FANUC CRX-5iA; Franka FR3; KUKA KR 10, KR 210, LBR iiwa 14; UFACTORY Lite 6, xArm 7; Unitree Z1; Universal Robots UR5e, UR10e |
+| Arms | ABB IRB 120, IRB 1200, IRB 6700, GoFa; AgileX PiPER; FANUC CRX-5iA; Franka FR3; KUKA KR 10, KR 210, LBR iiwa 14; TheRobotStudio SO-101; UFACTORY Lite 6, xArm 7; Unitree Z1; Universal Robots UR5e, UR10e |
 | Walking | ANYbotics ANYmal C; Booster T1; Boston Dynamics Spot; Unitree Go2, G1, H1 |
-| Wheels | MiR100; TurtleBot3 Burger, Waffle Pi |
+| Wheels | MiR100; TurtleBot3 Burger, Waffle Pi; TurtleBot 4 Lite |
+| Cleaning and learning | iRobot Create 3; iRobot Roomba 500 to 800 and Create 2; your own two-wheel robot with an Arduino |
 | Drones | Bitcraze Crazyflie 2; DJI Matrice 350 RTK, Mavic 3 Enterprise; Holybro X500 V2; Skydio X2 |
 
 The names belong to their makers, who are not connected with this project. The models are public ones, and each robot's folder names its source and license. DJI publishes no models, so its drones have simplified shapes.
@@ -109,6 +116,7 @@ How far each kind of connection has been tested:
 | PX4 drones | PX4's simulator, which runs the real flight software |
 | Unitree Go2, G1, H1 | Unitree's own message definitions, without a robot or a simulator behind them |
 | ROS 2 robots | Plain ROS 2 nodes. The ABB, KUKA, and other makers' drivers have not been tried. |
+| Roomba, Arduino | A stand-in for the Roomba that follows iRobot's document, and the Arduino sketch running on a PC |
 | DJI, Skydio | Simulation only: the makers offer no open connection |
 
 Nothing has been tested on physical hardware yet. If you have one of these robots, a report is welcome.
@@ -184,6 +192,7 @@ tests/px4/run.sh                      # PX4's simulator,
 tests/ur/run.sh                       # Universal Robots' simulator,
 tests/unitree/run.sh                  # Unitree's messages,
 tests/json/run.sh                     # the example adapter,
+tests/serial/run.sh                   # the adapter for Roomba and Arduino,
 tests/python/run.sh                   # Python,
 tests/simulators/run.sh               # and exports in Gazebo and MuJoCo
 ```
@@ -199,6 +208,7 @@ Builds use at most 4 processor cores and 8 GB of memory, to leave room for other
 | [crates/robo-link](crates/robo-link/) | The connections to robots, `robo-brain-node`, and `robo-sim-node` |
 | [crates/robo-app](crates/robo-app/) | The desktop app |
 | [catalog](catalog/) | The robots of the library |
+| [examples](examples/) | Adapters for robots without ROS, and an Arduino sketch |
 | [suites](suites/) | Test suites |
 | [python](python/) | The Python module |
-| [docs](docs/) | [Other simulators](docs/other-simulators.md), [Python](docs/python.md), [adding robots](docs/add-a-robot.md), [design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |
+| [docs](docs/) | [User guide](docs/guide.md), [other simulators](docs/other-simulators.md), [Python](docs/python.md), [adding robots](docs/add-a-robot.md), [design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |
