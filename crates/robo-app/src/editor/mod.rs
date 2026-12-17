@@ -3,7 +3,7 @@
 mod changes;
 mod fields;
 
-use crate::panel::{Files, PANEL_WIDTH};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
 use crate::view::{self, Orbit};
 use crate::{Options, restart};
@@ -260,7 +260,7 @@ pub fn window(
     egui::Window::new("Scene editor")
         .open(&mut open)
         .resizable(false)
-        .default_pos([PANEL_WIDTH + 20.0, 20.0])
+        .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
         .default_width(260.0)
         .show(ctx, |ui| {
             ui.label(RichText::new("Add").strong());

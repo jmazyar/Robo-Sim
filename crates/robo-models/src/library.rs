@@ -130,15 +130,41 @@ fn package_root(file: &Path) -> PathBuf {
     inside.parent().unwrap_or(inside).to_owned()
 }
 
+/// The link at the end of the arm. Of several equally long branches, the last
+/// is usually the tool. But when they split off from one link, as the fingers
+/// of a gripper do, the tool is that link, or a link fixed to it.
+fn tool_of(model: &Model) -> Option<&str> {
+    let tips = model.tips();
+    let longest = tips.iter().map(|t| model.chain(t).len()).max()?;
+    let last = *tips.iter().rfind(|t| model.chain(t).len() == longest)?;
+    let chain = model.chain(last);
+    let Some((finger, arm)) = chain.split_last() else {
+        return Some(last);
+    };
+    let same_arm = |t: &&&str| {
+        let c = model.chain(t);
+        c.len() == longest
+            && c[..c.len() - 1]
+                .iter()
+                .map(|j| &j.name)
+                .eq(arm.iter().map(|j| &j.name))
+    };
+    let fingers = tips.iter().filter(same_arm).count();
+    if fingers < 2 {
+        return Some(last);
+    }
+    // A tip fixed to the hand, such as `tool0`, or the hand itself.
+    let fixed = tips.iter().find(|t| {
+        let c = model.chain(t);
+        c.len() == arm.len() && c.iter().map(|j| &j.name).eq(arm.iter().map(|j| &j.name))
+    });
+    Some(fixed.copied().unwrap_or(finger.parent.as_str()))
+}
+
 fn draft(model: &Model, name: &str, kind: Kind) -> anyhow::Result<String> {
     let mut t = format!("name = {name:?}\nnotes = \"Imported. Check the values in this file.\"\n");
     if kind == Kind::Arm {
-        // Of several equally long branches, the last is usually the tool.
-        let tool = model
-            .tips()
-            .into_iter()
-            .max_by_key(|t| model.chain(t).len());
-        let tool = tool.context("the model has no links")?;
+        let tool = tool_of(model).context("the model has no links")?;
         let chain = model.chain(tool);
         ensure!(
             !chain.is_empty(),

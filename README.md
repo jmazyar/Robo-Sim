@@ -78,15 +78,16 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 
 The **[user guide](docs/guide.md)** goes from the first start to a real robot, step by step. In short:
 
-- **Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
+- The menus hold everything; the panel on the left holds what you need while the robot runs; the line at the bottom shows where it is and how it is doing.
+- **File → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
 - To import a robot or a scene, drop its file on the window and say what it is. For a robot, then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there, and **Shift**-click to add more stops. For an arm, set the tool position and choose **Go**.
-- **Edit scene** opens the scene editor. Drag things to move them, and change sizes and weights in its window.
-- **Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
-- **Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
-- **Sensor errors** makes the simulated sensors worse, to see what the robot makes of it.
+- Above the view, **Look**, **Drive**, **Map**, and **Edit scene** decide what a click does. **Edit scene** opens the scene editor: drag things to move them, and change sizes and weights in its window.
+- **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
+- **View → Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
+- **Robot → Sensor errors** makes the simulated sensors worse, to see what the robot makes of it.
 - **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
-- **Check for updates**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
+- **Help → Check for updates**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
 
 | | |
 | --- | --- |
@@ -98,7 +99,9 @@ The **[user guide](docs/guide.md)** goes from the first start to a real robot, s
 | **F** | Follow the robot with the camera |
 | In the editor: **R**, **Ctrl+D**, **Delete**, **Ctrl+Z** | Turn, copy, remove, and undo |
 
-The app keeps everything in **Robo-Sim Data** beside it: `robots/`, `scenes/`, and `settings.toml`. **Open folder** shows it.
+**Help → Keyboard shortcuts** shows them all in the app.
+
+The app keeps everything in **Robo-Sim Data** beside it: `robots/`, `scenes/`, `maps/`, and `settings.toml`. **File → Open data folder** shows it.
 
 ## Robots in the library
 
@@ -129,7 +132,7 @@ Nothing has been tested on physical hardware yet. If you have one of these robot
 
 ## Add a robot or a scene of your own
 
-Import a file or use the scene editor in the app. Or copy a file in `robots/` or `scenes/`, change it, and choose **Reload files**. The [included files](robots/) explain each value.
+Import a file or use the scene editor in the app. Or copy a file in `robots/` or `scenes/`, change it, and choose **File → Reload files**. The [included files](robots/) explain each value.
 
 A 3D model of a building or machine becomes an obstacle in a scene:
 

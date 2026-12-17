@@ -4,7 +4,7 @@ Robo-Sim is for quick work: driving, flying, reaching, and the program that does
 
 ## Export
 
-Choose a robot and a scene in the app, then **Export** and the format. The result is a folder in `exports/` with everything in it, and a `README.txt` that says how to open it.
+Choose a robot and a scene in the app, then **File → Export** and the format. The result is a folder in `exports/` with everything in it, and a `README.txt` that says how to open it.
 
 | Format | Opens in | What moves |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ The exported robot has the same connections as a real ROS 2 robot, so Robo-Sim c
 
 ## Import
 
-Choose **Get robots → Import a robot or a scene**, or drop the file on the window.
+Choose **File → Get robots → Import a robot or a scene**, or drop the file on the window.
 
 | | Formats |
 | --- | --- |

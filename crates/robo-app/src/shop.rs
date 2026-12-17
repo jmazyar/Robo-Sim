@@ -2,7 +2,7 @@
 //! simulators.
 
 use crate::library::id;
-use crate::panel::{Files, PANEL_WIDTH, use_robot};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, use_robot};
 use crate::session::Session;
 use crate::{Options, restart, update};
 use bevy::prelude::*;
@@ -218,7 +218,7 @@ pub fn window(
     let mut open = shop.open;
     egui::Window::new("Robots")
         .open(&mut open)
-        .default_pos([PANEL_WIDTH + 20.0, 20.0])
+        .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
         .default_size([480.0, 560.0])
         .show(ctx, |ui| {
             if let Some(work) = &shop.work {

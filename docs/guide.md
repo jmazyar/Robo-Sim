@@ -15,6 +15,8 @@ Put the app in a folder of its own and open it. It makes a folder named **Robo-S
 
 You see a warehouse and a small wheeled robot. Click somewhere on the floor, and it drives there.
 
+The menus at the top hold everything. The panel on the left holds what you need while the robot runs: **STOP**, the robot and the scene, its goals, and how it is doing. The line at the bottom shows whether it is a simulation or the real robot, the time, and where the robot is and how fast it goes.
+
 | On the screen | Meaning |
 | --- | --- |
 | Red points | What the laser scanner hits |
@@ -34,7 +36,7 @@ Above the view, choose what a click does:
 
 ## 2. Choose your robot
 
-Choose **Get robots**, search for yours, and choose **Get**. The app downloads the 3D model and starts the robot.
+Choose **File → Get robots**, search for yours, and choose **Get**. The app downloads the 3D model and starts the robot.
 
 | Your robot | What to do |
 | --- | --- |
@@ -43,7 +45,7 @@ Choose **Get robots**, search for yours, and choose **Get**. The app downloads t
 | Two wheels, built by yourself | Get **Two-wheel robot with an Arduino** and change the sizes in its file. |
 | On wheels or legs, without any model | Copy `robots/amr.toml`, and change the sizes and speeds. The robot is then drawn as a simple shape. |
 
-**Open folder** shows the files. After a change, choose **Reload files**. Length, width, speed, and the position of the laser matter most, because the robot's distance from obstacles depends on them.
+**File → Open data folder** shows the files. After a change, choose **File → Reload files**. Length, width, speed, and the position of the laser matter most, because the robot's distance from obstacles depends on them.
 
 ## 3. Make the scene
 
@@ -67,13 +69,13 @@ A map made with ROS, such as with slam_toolbox, works too: drop its `.yaml` file
 
 A robot with a laser scanner draws a map while it drives. **Save map**, under **Map**, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
 
-Open **Sensor errors** and make the sensors worse, to see whether the robot still manages. **Graphs** shows its speed and its distance from obstacles.
+Open **Robot → Sensor errors** and make the sensors worse, to see whether the robot still manages. **View → Graphs** shows its speed and its distance from obstacles.
 
 ## 5. Move to the real robot
 
 ![The window with its four steps](screenshots/real.png)
 
-Choose **Run on the real robot** in the panel. A window leads through four steps and marks each with a green tick when it is done.
+Choose **Run on the real robot** in the panel, or in the **Robot** menu. A window leads through four steps and marks each with a green tick when it is done.
 
 **No robot yet?** Choose **Practise with a virtual robot** in step 2. The app then behaves as if a robot were connected, and the rest of the steps are the same.
 

@@ -1,6 +1,6 @@
 //! The window that leads from the simulation to the real robot, step by step.
 
-use crate::panel::{Files, GREEN, ORANGE, PANEL_WIDTH, RED};
+use crate::panel::{Files, GREEN, MENU_HEIGHT, ORANGE, PANEL_WIDTH, RED, STATUS_HEIGHT};
 use crate::session::{RealRobot, Session};
 use crate::{Options, restart};
 use bevy::prelude::*;
@@ -162,11 +162,11 @@ pub fn window(
     egui::Window::new("From the simulation to the real robot")
         .open(&mut open)
         .resizable(false)
-        .default_pos([PANEL_WIDTH + 20.0, 20.0])
+        .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
         .default_width(430.0)
         .show(ctx, |ui| {
             ui.set_width(430.0);
-            let room = ctx.viewport_rect().height() - 90.0;
+            let room = ctx.viewport_rect().height() - 90.0 - MENU_HEIGHT - STATUS_HEIGHT;
             // Scroll only when the whole height is used.
             egui::ScrollArea::vertical()
                 .max_height(room)

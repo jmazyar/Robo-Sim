@@ -173,6 +173,9 @@ pub struct Show {
     path: bool,
     /// The camera moves along with the robot.
     follow: bool,
+    /// The windows for sensor errors and for the keys.
+    faults: bool,
+    keys: bool,
 }
 
 #[derive(Resource)]
@@ -278,6 +281,8 @@ fn main() -> anyhow::Result<()> {
             map: true,
             path: true,
             follow: false,
+            faults: false,
+            keys: false,
         })
         .init_resource::<view::Shapes>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {

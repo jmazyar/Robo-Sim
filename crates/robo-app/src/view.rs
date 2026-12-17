@@ -2,7 +2,7 @@
 //! one root that is turned by 90 degrees.
 
 use crate::editor::Editor;
-use crate::panel::PANEL_WIDTH;
+use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
 use crate::session::Session;
 use crate::{Options, Show, ViewMode};
 use bevy::asset::RenderAssetUsages;
@@ -275,11 +275,14 @@ pub fn move_camera(
     *at = Transform::from_translation(orbit.target + turn * Vec3::Z * orbit.distance)
         .with_rotation(turn);
 
-    let left = (PANEL_WIDTH * window.scale_factor()) as u32;
+    // Between the panel, the menu bar and the status bar.
+    let scale = window.scale_factor();
+    let left = (PANEL_WIDTH * scale) as u32;
+    let (top, bottom) = ((MENU_HEIGHT * scale) as u32, (STATUS_HEIGHT * scale) as u32);
     let (w, h) = (window.physical_width(), window.physical_height());
-    camera.viewport = (w > left + 50 && h > 50).then(|| Viewport {
-        physical_position: UVec2::new(left, 0),
-        physical_size: UVec2::new(w - left, h),
+    camera.viewport = (w > left + 50 && h > top + bottom + 50).then(|| Viewport {
+        physical_position: UVec2::new(left, top),
+        physical_size: UVec2::new(w - left, h - top - bottom),
         ..default()
     });
 }

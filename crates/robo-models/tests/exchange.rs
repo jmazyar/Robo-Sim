@@ -44,11 +44,15 @@ fn an_arm_survives_the_way_there_and_back() {
     let dir = folder("arm");
     let robot = RobotConfig::load(root().join("robots/arm6.toml")).unwrap();
     let scene = Scene::load(root().join("scenes/workcell.toml")).unwrap();
+    // Without `tool_offset`, which is in the robot file, not in the model.
     let tool = |robot: &RobotConfig, q: &[f64]| {
         let RobotKind::Arm(arm) = &robot.kind else {
             panic!("not an arm")
         };
-        Chain::of(arm).unwrap().tool(q).translation.vector
+        // The gripper's fingers must not be taken for the tool.
+        assert_eq!(arm.tool_link, "tool0");
+        let chain = Chain::load(&arm.urdf, &arm.tool_link).unwrap();
+        chain.tool(q).translation.vector
     };
     let q = [0.4, 0.3, 1.1, -0.5, 0.7, 0.2];
     for (format, file) in [(Format::Mujoco, "scene.xml"), (Format::Urdf, "robot.urdf")] {

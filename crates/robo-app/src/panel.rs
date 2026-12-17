@@ -19,6 +19,9 @@ use robo_sim::suite::{Goal, Hand};
 use std::path::{Path, PathBuf};
 
 pub const PANEL_WIDTH: f32 = 310.0;
+/// Of the menu bar above everything, and the status bar below.
+pub const MENU_HEIGHT: f32 = 30.0;
+pub const STATUS_HEIGHT: f32 = 28.0;
 
 pub const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
 pub const ORANGE: Color32 = Color32::from_rgb(255, 180, 90);
@@ -54,14 +57,6 @@ pub fn panel(
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    mode_bar(
-        ctx,
-        &mut mode,
-        &mut session,
-        &mut options,
-        &mut editor,
-        &mut show,
-    );
     // Space stops the robot. It must not also press the button that has the
     // focus, which may be the one that starts it.
     let focused = ctx.memory(|m| m.focused());
@@ -75,6 +70,40 @@ pub fn panel(
             .layer_id(egui::LayerId::background())
             .max_rect(ctx.viewport_rect()),
     );
+    let mut quit = false;
+    egui::Panel::top("menu")
+        .exact_size(MENU_HEIGHT)
+        .show(&mut root, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                let mut menus = Menus {
+                    session: &mut session,
+                    options: &mut options,
+                    show: &mut show,
+                    files: &mut files,
+                    updater: &mut updater,
+                    shop: &mut shop,
+                    editor: &mut editor,
+                    graphs: &mut graphs,
+                    real: &mut real,
+                    mode: &mut mode,
+                };
+                quit = menus.ui(ui);
+            });
+        });
+    if quit {
+        exit.write(AppExit::Success);
+    }
+    egui::Panel::bottom("status bar")
+        .exact_size(STATUS_HEIGHT)
+        .show(&mut root, |ui| status_bar(ui, &session));
+    mode_bar(
+        ctx,
+        &mut mode,
+        &mut session,
+        &mut options,
+        &mut editor,
+        &mut show,
+    );
     egui::Panel::left("panel")
         .exact_size(PANEL_WIDTH)
         .resizable(false)
@@ -83,32 +112,6 @@ pub fn panel(
                 ui.add_space(6.0);
                 update_banner(ui, &mut updater, &files.0, &mut exit);
                 what(ui, &mut session, &mut options, &mut files);
-                ui.horizontal(|ui| {
-                    let wide = egui::vec2((ui.available_width() - 16.0) / 3.0, 0.0);
-                    let library = egui::Button::new("Get robots").min_size(wide);
-                    let hint = "Download robots, or import robots and scenes";
-                    if ui.add(library).on_hover_text(hint).clicked() {
-                        shop.open = !shop.open;
-                    }
-                    let edit = egui::Button::new("Edit scene").min_size(wide);
-                    let free = !session.is_real() && !editor.open;
-                    if ui.add_enabled(free, edit).clicked() {
-                        editor.start(&mut session, &mut options);
-                    }
-                    ui.add_enabled_ui(!shop.busy(), |ui| {
-                        let button = egui::Button::new("Export").min_size(wide);
-                        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
-                            for format in Format::ALL {
-                                if ui.button(format.name()).clicked() {
-                                    shop.export(&options, &files, format);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    })
-                    .response
-                    .on_hover_text("Open this robot and scene in another simulator");
-                });
                 ui.separator();
                 controls(ui, &mut session, &options, editor.open);
                 if *mode == ViewMode::Map {
@@ -119,33 +122,318 @@ pub fn panel(
                 ui.separator();
                 status(ui, &session);
                 ui.separator();
-                ui.label(RichText::new("Show").strong());
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut show.laser, "Laser");
-                    ui.checkbox(&mut show.map, "Map");
-                    ui.checkbox(&mut show.path, "Path");
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Zoom to robot").clicked() {
-                        options.look = true;
-                    }
-                    ui.checkbox(&mut show.follow, "Follow").on_hover_text("F");
-                    if ui.button("Graphs").clicked() {
-                        graphs.open = !graphs.open;
-                    }
-                });
-                if !session.is_real() {
-                    faults(ui, &mut session, &mut options);
-                }
-                ui.separator();
                 ui.add_enabled_ui(!editor.open, |ui| {
                     real_robot(ui, &mut session, &options, &mut real);
                 });
-                ui.separator();
-                about(ui, &mut updater, &mut files);
             });
         });
+    if show.faults && !session.is_real() {
+        let mut open = true;
+        egui::Window::new("Sensor errors")
+            .open(&mut open)
+            .resizable(false)
+            .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
+            .show(ctx, |ui| faults(ui, &mut session, &mut options));
+        show.faults = open;
+    }
+    if show.keys {
+        let mut open = true;
+        egui::Window::new("Keyboard shortcuts")
+            .open(&mut open)
+            .resizable(false)
+            .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
+            .show(ctx, shortcuts);
+        show.keys = open;
+    }
     Ok(())
+}
+
+/// Everything the menus change.
+struct Menus<'a> {
+    session: &'a mut Session,
+    options: &'a mut Options,
+    show: &'a mut Show,
+    files: &'a mut Files,
+    updater: &'a mut Updater,
+    shop: &'a mut Shop,
+    editor: &'a mut Editor,
+    graphs: &'a mut Graphs,
+    real: &'a mut RealWindow,
+    mode: &'a mut ViewMode,
+}
+
+/// A menu entry with its key.
+fn entry(ui: &mut egui::Ui, enabled: bool, text: &str, key: &str) -> bool {
+    let button = egui::Button::new(text).shortcut_text(key);
+    let clicked = ui.add_enabled(enabled, button).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+impl Menus<'_> {
+    /// Returns whether to quit.
+    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut quit = false;
+        let real = self.session.is_real();
+        let editing = self.editor.open;
+        ui.menu_button("File", |ui| {
+            let free = !real && !editing;
+            ui.add_enabled_ui(free, |ui| {
+                ui.menu_button("Robot", |ui| {
+                    let robots = self.files.0.robots.clone();
+                    for file in robots {
+                        if ui
+                            .selectable_label(file == self.options.robot, label(&file))
+                            .clicked()
+                        {
+                            use_robot(file, self.session, self.options, &self.files.0);
+                            ui.close();
+                        }
+                    }
+                });
+                ui.add_enabled_ui(self.options.edited.is_none(), |ui| {
+                    ui.menu_button("Scene", |ui| {
+                        let scenes = self.files.0.scenes.clone();
+                        for file in scenes {
+                            if ui
+                                .selectable_label(file == self.options.scene, label(&file))
+                                .clicked()
+                            {
+                                self.options.scene = file;
+                                self.options.replay = None;
+                                self.session.mission.clear();
+                                restart(self.session, self.options);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            });
+            ui.separator();
+            if entry(ui, true, "Get robots…", "") {
+                self.shop.open = true;
+            }
+            ui.add_enabled_ui(!self.shop.busy(), |ui| {
+                ui.menu_button("Export", |ui| {
+                    for format in Format::ALL {
+                        if ui.button(format.name()).clicked() {
+                            self.shop.export(self.options, self.files, format);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.weak("To import a model or a map, drop its file on the window.");
+            ui.separator();
+            if entry(ui, true, "Open data folder", "") {
+                update::open_page(&self.files.0.folder().to_string_lossy());
+            }
+            if entry(ui, true, "Reload files", "") {
+                self.files.0.refresh();
+            }
+            ui.separator();
+            quit = entry(ui, true, "Quit", "");
+        });
+        ui.menu_button("Robot", |ui| {
+            if real {
+                if entry(ui, true, "Show the steps…", "") {
+                    self.real.open = true;
+                }
+                if entry(ui, true, "Disconnect", "") {
+                    restart(self.session, self.options);
+                }
+            } else if entry(ui, !editing, "Run on the real robot…", "") {
+                self.real.open = true;
+            }
+            ui.separator();
+            if entry(ui, true, "Stop", "Space") {
+                self.session.stop();
+            }
+            if entry(ui, !real, "Sensor errors…", "") {
+                self.show.faults = true;
+            }
+            if entry(ui, true, "Graphs…", "") {
+                self.graphs.open = true;
+            }
+            ui.separator();
+            if entry(ui, true, "Get robots…", "") {
+                self.shop.open = true;
+            }
+        });
+        ui.menu_button("Scene", |ui| {
+            let sim = !real && !editing;
+            if entry(ui, !real, "Edit scene", "") && !editing {
+                *self.mode = ViewMode::Edit;
+                self.editor.start(self.session, self.options);
+            }
+            let maps = !self.session.is_arm() && self.session.cfg.lidar().is_some();
+            if entry(ui, maps && !editing, "Map and make a scene from it", "") {
+                set_mode(ViewMode::Map, self.mode, self.show);
+            }
+            ui.separator();
+            let paused = self.session.paused;
+            if entry(ui, sim, if paused { "Continue" } else { "Pause" }, "P") {
+                self.session.paused = !paused;
+            }
+            if entry(ui, sim && paused, "Step 0.05 s", ".") {
+                self.session.step();
+            }
+            if entry(ui, sim, "Restart", "R") {
+                restart(self.session, self.options);
+            }
+            ui.menu_button("Speed", |ui| {
+                for pace in [0.5, 1.0, 2.0, 5.0] {
+                    if ui
+                        .selectable_label(self.session.pace == pace, format!("{pace}x"))
+                        .clicked()
+                    {
+                        self.session.pace = pace;
+                        ui.close();
+                    }
+                }
+            });
+        });
+        ui.menu_button("View", |ui| {
+            for (this, name) in [
+                (ViewMode::Look, "Look"),
+                (ViewMode::Drive, "Drive"),
+                (ViewMode::Map, "Map"),
+            ] {
+                let allowed = !editing
+                    && (this != ViewMode::Map
+                        || (!self.session.is_arm() && self.session.cfg.lidar().is_some()));
+                let chosen = *self.mode == this;
+                if ui
+                    .add_enabled(allowed, egui::Button::selectable(chosen, name))
+                    .clicked()
+                {
+                    set_mode(this, self.mode, self.show);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.checkbox(&mut self.show.laser, "Laser");
+            ui.checkbox(&mut self.show.map, "Map");
+            ui.checkbox(&mut self.show.path, "Path");
+            ui.separator();
+            if entry(ui, true, "Zoom to robot", "") {
+                self.options.look = true;
+            }
+            let follow =
+                egui::Button::selectable(self.show.follow, "Follow the robot").shortcut_text("F");
+            if ui.add(follow).clicked() {
+                self.show.follow = !self.show.follow;
+                ui.close();
+            }
+            if entry(ui, true, "Graphs…", "") {
+                self.graphs.open = true;
+            }
+        });
+        ui.menu_button("Help", |ui| {
+            if entry(ui, true, "User guide", "") {
+                update::open_page("https://github.com/jmazyar/Robo-Sim/blob/main/docs/guide.md");
+            }
+            if entry(ui, true, "Keyboard shortcuts", "") {
+                self.show.keys = true;
+            }
+            ui.separator();
+            about(ui, self.updater, self.files);
+        });
+        quit
+    }
+}
+
+/// Switches what a click does, from the menu.
+fn set_mode(this: ViewMode, mode: &mut ViewMode, show: &mut Show) {
+    *mode = this;
+    if this == ViewMode::Map {
+        show.map = true;
+        show.laser = true;
+    }
+}
+
+fn shortcuts(ui: &mut egui::Ui) {
+    // A row without a key is a heading.
+    let keys = [
+        ("Space", "Stop the robot"),
+        ("Arrow keys", "Drive it by hand"),
+        ("Click", "Send it there, in Drive and Map"),
+        ("Shift+click", "Add another stop"),
+        ("P", "Pause or continue"),
+        (".", "One small step while paused"),
+        ("R", "Restart"),
+        ("F", "Follow the robot with the camera"),
+        ("Right drag", "Turn the view"),
+        ("Middle drag", "Move the view"),
+        ("Wheel", "Zoom"),
+        ("Left drag", "Turn the view, in Look. With Shift: move it"),
+        ("", "In the scene editor"),
+        ("R", "Turn the chosen thing"),
+        ("Ctrl+D", "Copy it"),
+        ("Delete", "Remove it"),
+        ("Ctrl+Z", "Undo"),
+    ];
+    egui::Grid::new("keys")
+        .num_columns(2)
+        .spacing([24.0, 6.0])
+        .show(ui, |ui| {
+            for (key, what) in keys {
+                if key.is_empty() {
+                    ui.label(RichText::new(what).strong());
+                } else {
+                    ui.label(RichText::new(key).monospace().strong());
+                    ui.label(what);
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// One line at the bottom: where it runs, the time, and how the robot is.
+fn status_bar(ui: &mut egui::Ui, session: &Session) {
+    ui.horizontal_centered(|ui| {
+        let (state, color) = state_text(session);
+        ui.label(RichText::new(state).strong().color(color));
+        ui.separator();
+        let place = match session.real_robot() {
+            Some(_) if session.is_practice() => "Virtual robot".to_owned(),
+            Some(r) => match r.silence {
+                None => "Real robot, waiting for it".into(),
+                Some(s) if s > 0.5 => format!("Real robot, nothing heard for {s:.0} s"),
+                Some(_) => "Real robot".into(),
+            },
+            None if session.paused => {
+                format!("Simulation, paused at {:.1} s", session.sim().time())
+            }
+            None => format!(
+                "Simulation, {:.1} s at {}x",
+                session.sim().time(),
+                session.pace
+            ),
+        };
+        ui.label(place);
+        if let (Some(odom), Some(pose)) = (&session.odom, session.pose()) {
+            let [x, y, z] = pose.position.map(|v| tidy(v, 2));
+            let [vx, vy, vz] = odom.twist.linear;
+            ui.separator();
+            ui.label(RichText::new(format!("x {x:.2}  y {y:.2}  z {z:.2} m")).monospace())
+                .on_hover_text("Where the robot is, as far as its brain knows");
+            ui.separator();
+            ui.label(
+                RichText::new(format!("{:.0}°", tidy(pose.yaw().to_degrees(), 0))).monospace(),
+            )
+            .on_hover_text("Heading");
+            ui.separator();
+            let speed = (vx * vx + vy * vy + vz * vz).sqrt();
+            ui.label(RichText::new(format!("{speed:.2} m/s")).monospace());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let name = format!("{} in {}", session.cfg.name, session.scene_name);
+            ui.add(egui::Label::new(RichText::new(name).weak()).truncate());
+        });
+    });
 }
 
 fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
@@ -383,7 +671,7 @@ fn mode_bar(
         ),
     ];
     egui::Area::new("modes".into())
-        .fixed_pos(egui::pos2(PANEL_WIDTH + 12.0, 10.0))
+        .fixed_pos(egui::pos2(PANEL_WIDTH + 12.0, MENU_HEIGHT + 10.0))
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -530,16 +818,21 @@ fn mission(ui: &mut egui::Ui, session: &mut Session) {
     });
 }
 
-fn status(ui: &mut egui::Ui, session: &Session) {
-    let (text, color) = match session.view.state {
-        _ if !session.can_move() => ("Listening", Color32::from_rgb(120, 180, 255)),
+fn state_text(session: &Session) -> (&'static str, Color32) {
+    let blue = Color32::from_rgb(120, 180, 255);
+    match session.view.state {
+        _ if !session.can_move() => ("Listening", blue),
         State::Idle => ("Ready", GREEN),
-        State::Moving => ("Moving", Color32::from_rgb(120, 180, 255)),
+        State::Moving => ("Moving", blue),
         State::Reached => ("Goal reached", GREEN),
         State::Blocked => ("No way to the goal", ORANGE),
         State::NoSensors => ("No sensor data", ORANGE),
-        State::Locating => ("Finding where it stands", Color32::from_rgb(120, 180, 255)),
-    };
+        State::Locating => ("Finding where it stands", blue),
+    }
+}
+
+fn status(ui: &mut egui::Ui, session: &Session) {
+    let (text, color) = state_text(session);
     ui.label(RichText::new(text).strong().size(17.0).color(color));
     if let Some(reason) = &session.view.reason {
         ui.colored_label(ORANGE, reason);
@@ -549,32 +842,17 @@ fn status(ui: &mut egui::Ui, session: &Session) {
     if let Some(status) = session.real_robot().and_then(|r| r.status.as_ref()) {
         ui.colored_label(ORANGE, status);
     }
-    egui::Grid::new("status")
+    if session.joints.is_empty() {
+        return;
+    }
+    egui::Grid::new("joints")
         .num_columns(2)
         .spacing([24.0, 4.0])
         .show(ui, |ui| {
-            let mut row = |name: &str, value: String| {
-                ui.label(name);
-                ui.add(egui::Label::new(egui::RichText::new(value).monospace()).truncate());
-                ui.end_row();
-            };
-            row("Robot", session.cfg.name.clone());
-            row("Scene", session.scene_name.clone());
-            if let (Some(odom), Some(pose)) = (&session.odom, session.pose()) {
-                let [x, y, z] = pose.position;
-                let [vx, vy, vz] = odom.twist.linear;
-                row("Position", format!("{x:6.2} {y:6.2} {z:5.2} m"));
-                row("Heading", format!("{:6.1} deg", pose.yaw().to_degrees()));
-                row(
-                    "Speed",
-                    format!("{:6.2} m/s", (vx * vx + vy * vy + vz * vz).sqrt()),
-                );
-            }
             for (name, angle) in session.joints.iter().take(8) {
-                row(name, format!("{:7.1} deg", angle.to_degrees()));
-            }
-            if !session.is_real() {
-                row("Time", format!("{:6.1} s", session.sim().time()));
+                ui.label(name);
+                ui.label(RichText::new(format!("{:7.1} deg", angle.to_degrees())).monospace());
+                ui.end_row();
             }
         });
 }
@@ -592,7 +870,7 @@ fn percent(v: &mut f64, max: f64) -> egui::Slider<'_> {
 
 /// Makes the simulated sensors as bad as real ones, or worse.
 fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
-    egui::CollapsingHeader::new("Sensor errors").show(ui, |ui| {
+    {
         let before = options.faults;
         let f = &mut options.faults;
         ui.add(egui::Slider::new(&mut f.laser_noise, 0.0..=0.1).text("laser noise  m"));
@@ -607,7 +885,7 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         if *f != before {
             session.set_faults(*f);
         }
-    });
+    }
 }
 
 fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &Options, real: &mut RealWindow) {
@@ -687,40 +965,32 @@ fn update_banner(
 }
 
 fn about(ui: &mut egui::Ui, updater: &mut Updater, files: &mut Files) {
-    ui.horizontal(|ui| {
-        if ui
-            .button("Open folder")
-            .on_hover_text("Add your own robots and scenes here")
-            .clicked()
-        {
-            update::open_page(&files.0.folder().to_string_lossy());
-        }
-        if ui.button("Reload files").clicked() {
-            files.0.refresh();
-        }
-    });
     ui.label(if update::enabled() {
-        format!("Version {}", env!("CARGO_PKG_VERSION"))
+        format!("Robo-Sim {}", env!("CARGO_PKG_VERSION"))
     } else {
-        "Development build".into()
+        "Robo-Sim, development build".into()
     });
     if update::enabled() {
-        ui.horizontal(|ui| {
-            if ui
-                .checkbox(&mut files.1.check_for_updates, "Check for updates")
-                .changed()
-            {
-                files.0.save_settings(&files.1);
-            }
-            if ui
-                .add_enabled(!updater.busy(), egui::Button::new("Check now"))
-                .clicked()
-            {
-                updater.check(false);
-            }
-        });
+        if ui
+            .checkbox(&mut files.1.check_for_updates, "Check for updates")
+            .changed()
+        {
+            files.0.save_settings(&files.1);
+        }
+        if ui
+            .add_enabled(!updater.busy(), egui::Button::new("Check now"))
+            .clicked()
+        {
+            updater.check(false);
+        }
         if !updater.status.is_empty() {
             ui.label(&updater.status);
         }
     }
+}
+
+/// Rounds to `places` decimals without ever showing "-0".
+fn tidy(v: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (v * scale).round() / scale + 0.0
 }
