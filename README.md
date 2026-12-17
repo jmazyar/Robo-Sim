@@ -1,6 +1,6 @@
 # <img src="assets/app_icon.png" alt="" width="36" height="36" align="absmiddle"> Robo-Sim
 
-A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robots, robot dogs, humanoids, drones, robot arms, and small educational robots from many makers, and drives real ones with the same control program. It needs no installer: download it, open it, and click where the robot should go. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
+A light robot simulator for Windows, Linux, and macOS, made to take a mission from the simulation straight to the real robot. Try it on wheeled robots, robot dogs, humanoids, drones, robot arms, and small educational robots from many makers. When it works, the same control program drives the real one. It needs no installer: download it, open it, and click where the robot should go. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
 
 [![Latest release](https://img.shields.io/github/v/release/jmazyar/Robo-Sim?label=latest%20release&logo=github&sort=semver)](https://github.com/jmazyar/Robo-Sim/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/jmazyar/Robo-Sim/total?logo=github)](https://github.com/jmazyar/Robo-Sim/releases)
@@ -10,7 +10,7 @@ A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robo
 <p align="center">
   <a href="#download"><img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-2563EB?style=for-the-badge&logo=github&logoColor=white&labelColor=EE7F1F" alt="Download for Windows, Linux, and macOS" height="52"></a>
   <br>
-  <sub>Free · One file, no installer · <a href="https://github.com/jmazyar/Robo-Sim/releases/latest">Latest release</a></sub>
+  <sub>Simulate your robot, then run the same mission on the real one.</sub>
 </p>
 
 ![A warehouse robot drives around shelves to its goal. Laser hits are red, the map it draws is purple, and its planned path is green](docs/screenshots/amr.png)
