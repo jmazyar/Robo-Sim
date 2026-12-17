@@ -2,7 +2,7 @@
 
 use crate::collision::ArmBody;
 use crate::kinematics::Chain;
-use crate::planner;
+use crate::planner::{self, blend};
 use crate::{Brain, SENSOR_TIMEOUT, State};
 use anyhow::ensure;
 use robo_msgs::{
@@ -237,8 +237,4 @@ impl Brain for ArmBrain {
     fn path(&self) -> Vec<[f64; 3]> {
         self.motion.as_ref().map_or(Vec::new(), |m| m.path.clone())
     }
-}
-
-fn blend(a: &[f64], b: &[f64], f: f64) -> Vec<f64> {
-    a.iter().zip(b).map(|(a, b)| a + (b - a) * f).collect()
 }

@@ -23,6 +23,7 @@ parry3d = "0.31.1" # same version as rapier3d
 rapier3d = "0.36.1"
 rapier3d-urdf = { version = "0.36.1", features = ["stl", "wavefront"] }
 rapier3d-meshloader = { version = "0.36.1", features = ["stl", "wavefront", "collada"] }
+roxmltree = "0.20" # same version as rapier3d-urdf
 serde = { version = "1", features = ["derive"] }
 cdr-encoding = "0.11"
 clap = { version = "4", features = ["derive"] }

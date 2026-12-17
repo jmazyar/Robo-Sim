@@ -1,0 +1,20 @@
+# Run it with: robo-test suites/warehouse.toml
+name = "Warehouse"
+robot = "../robots/amr.toml"
+scene = "../scenes/warehouse.toml"
+runs = 50
+goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]   # x, y, z, one after the other
+
+# What is different in every run
+[vary]
+start = 0.5       # metres
+heading = 3.0     # rad
+boxes = 4         # more boxes in the way
+people = true     # start elsewhere on their way
+
+# A run is a success if:
+[pass]
+max_time = 180.0    # simulated seconds
+tolerance = 0.2     # metres from every goal
+max_collisions = 0
+rate = 1.0          # the share of runs that must succeed

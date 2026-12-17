@@ -10,6 +10,7 @@ mod ur;
 pub use ros::{ToBrain, ToRobot};
 
 use robo_msgs::{Command, Connection, PoseStamped, RobotConfig, Sensors};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Where to find the other side.
 #[derive(Clone, Debug, Default)]
@@ -62,4 +63,9 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
         Connection::Ur => Box::new(ur::Ur::connect(address)?),
         Connection::Json => Box::new(json::Json::connect(address)?),
     })
+}
+
+/// A thread that failed must not take the connection down with it.
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }

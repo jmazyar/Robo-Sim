@@ -1,0 +1,23 @@
+# The same warehouse with worse sensors than usual.
+name = "Warehouse with bad sensors"
+robot = "../robots/amr.toml"
+scene = "../scenes/warehouse.toml"
+runs = 50
+goals = [[10.0, 6.0, 0.0]]
+
+[vary]
+start = 0.5
+heading = 3.0
+people = true
+
+[faults]
+laser_noise = 0.03     # metres
+lost_rays = 0.1        # share of the laser's rays
+lost_messages = 0.1    # share of all sensor messages
+delay = 0.1            # seconds
+drift = 0.005          # 5 mm and 0.3 degrees per metre
+
+[pass]
+max_time = 120.0
+tolerance = 0.5
+rate = 0.9

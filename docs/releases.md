@@ -34,7 +34,7 @@ The release page text comes from [release-notes.sh](../.github/scripts/release-n
 | Windows x64 | `robo-sim-windows-x64.exe` | Single executable with the C runtime linked in. |
 | Windows ARM64 | `robo-sim-windows-arm64.exe` | As above, for ARM devices. |
 | Linux x64 and ARM64 | `robo-sim-linux-<arch>.tar.gz` | One executable, built on Ubuntu 22.04 for compatibility with older distributions. Needs a Vulkan driver at runtime. |
-| Linux x64 and ARM64 | `robo-tools-linux-<arch>.tar.gz` | `robo-brain-node`, `robo-sim-node`, `robo-run`, and `robo-check`, with the robot and scene files. For robots and servers. The app's updater does not touch these. |
+| Linux x64 and ARM64 | `robo-tools-linux-<arch>.tar.gz` | `robo-brain-node`, `robo-sim-node`, `robo-run`, `robo-test`, `robo-serve`, and `robo-check`, with `robosim.py` and the robot, scene, and suite files. For robots and servers. The app's updater does not touch these. |
 | macOS Intel and Apple silicon | `robo-sim-macos-universal.zip` | Universal `.app`, ad-hoc signed. Developer ID signing and notarization are separate from this workflow. |
 
 The app's updater looks for these exact file names, and for `SHA256SUMS.txt`, in the latest published release, so keep them unchanged. It ignores prereleases, because GitHub's "latest release" never points at one. A build with an older version than the latest release offers to update to it.

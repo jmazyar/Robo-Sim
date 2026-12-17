@@ -18,4 +18,6 @@ shot drone --robot quadcopter --scene warehouse --goal 10,6,1.5 --skip 12
 shot arm --robot arm6 --scene workcell --goal 0.5,-0.3,0.25 --skip 1.1
 shot walking --robot unitree_go2 --scene warehouse --goal 10,6,0 --skip 4.2 --close-up
 shot market-arm --robot abb_irb120 --scene empty --goal 0.35,-0.25,0.35 --skip 1.1
+shot editor --robot amr --scene warehouse --edit
+shot graphs --robot amr --scene warehouse --goal 10,6,0 --skip 25 --graphs
 shot library --library

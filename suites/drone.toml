@@ -1,0 +1,14 @@
+name = "Drone in the warehouse"
+robot = "../robots/quadcopter.toml"
+scene = "../scenes/warehouse.toml"
+runs = 50
+goals = [[10.0, 6.0, 1.5]]
+
+[vary]
+start = 0.5
+boxes = 4
+people = true
+
+[pass]
+max_time = 120.0
+tolerance = 0.3

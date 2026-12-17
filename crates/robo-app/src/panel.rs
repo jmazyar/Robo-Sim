@@ -1,16 +1,20 @@
 //! The control panel on the left.
 
+use crate::editor::Editor;
+use crate::graphs::Graphs;
 use crate::library::{Library, Settings, id, label};
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
-use crate::{Options, Show};
+use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::State;
 use robo_link::Address;
+use robo_models::export::Format;
 use robo_msgs::{Connection, RobotKind};
+use robo_sim::Scene;
 use std::path::{Path, PathBuf};
 
 pub const PANEL_WIDTH: f32 = 310.0;
@@ -38,6 +42,8 @@ pub fn panel(
     mut files: ResMut<Files>,
     mut updater: ResMut<Updater>,
     mut shop: ResMut<Shop>,
+    mut editor: ResMut<Editor>,
+    mut graphs: ResMut<Graphs>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -56,14 +62,37 @@ pub fn panel(
                 ui.add_space(6.0);
                 update_banner(ui, &mut updater, &files.0, &mut exit);
                 what(ui, &mut session, &mut options, &mut files);
-                let library = egui::Button::new("Get or import robots")
-                    .min_size(egui::vec2(ui.available_width(), 0.0));
-                if ui.add(library).clicked() {
-                    shop.open = !shop.open;
-                }
+                ui.horizontal(|ui| {
+                    let wide = egui::vec2((ui.available_width() - 16.0) / 3.0, 0.0);
+                    let library = egui::Button::new("Get robots").min_size(wide);
+                    let hint = "Download robots, or import robots and scenes";
+                    if ui.add(library).on_hover_text(hint).clicked() {
+                        shop.open = !shop.open;
+                    }
+                    let edit = egui::Button::new("Edit scene").min_size(wide);
+                    let free = !session.is_real() && !editor.open;
+                    if ui.add_enabled(free, edit).clicked() {
+                        editor.start(&mut session, &mut options);
+                    }
+                    ui.add_enabled_ui(!shop.busy(), |ui| {
+                        let button = egui::Button::new("Export").min_size(wide);
+                        egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
+                            for format in Format::ALL {
+                                if ui.button(format.name()).clicked() {
+                                    shop.export(&options, &files, format);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    })
+                    .response
+                    .on_hover_text("Open this robot and scene in another simulator");
+                });
                 ui.separator();
-                controls(ui, &mut session);
-                goal(ui, &mut session, &mut options);
+                controls(ui, &mut session, &options, editor.open);
+                if !editor.open {
+                    goal(ui, &mut session, &mut options);
+                }
                 ui.separator();
                 status(ui, &session);
                 ui.separator();
@@ -73,11 +102,20 @@ pub fn panel(
                     ui.checkbox(&mut show.map, "Map");
                     ui.checkbox(&mut show.path, "Path");
                 });
-                if ui.button("Zoom to robot").clicked() {
-                    options.look = true;
+                ui.horizontal(|ui| {
+                    if ui.button("Zoom to robot").clicked() {
+                        options.look = true;
+                    }
+                    ui.checkbox(&mut show.follow, "Follow").on_hover_text("F");
+                    if ui.button("Graphs").clicked() {
+                        graphs.open = !graphs.open;
+                    }
+                });
+                if !session.is_real() {
+                    faults(ui, &mut session, &mut options);
                 }
                 ui.separator();
-                real_robot(ui, &mut session, &mut options, &mut files);
+                real_robot(ui, &mut session, &mut options, &mut files, editor.open);
                 ui.separator();
                 about(ui, &mut updater, &mut files);
             });
@@ -87,10 +125,9 @@ pub fn panel(
 
 fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
     let (mut robot, mut scene) = (None, None);
-    let choose = |ui: &mut egui::Ui, name: &str, all: &[PathBuf], chosen: &Path| {
+    let choose = |ui: &mut egui::Ui, all: &[PathBuf], chosen: &Path| {
         let mut new = None;
-        ui.label(name);
-        egui::ComboBox::from_id_salt(name)
+        egui::ComboBox::from_id_salt(all.first())
             .width(200.0)
             .selected_text(label(chosen))
             .show_ui(ui, |ui| {
@@ -100,27 +137,41 @@ fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: 
                     }
                 }
             });
-        ui.end_row();
         new
     };
     ui.add_enabled_ui(!session.is_real(), |ui| {
         egui::Grid::new("what").show(ui, |ui| {
-            robot = choose(ui, "Robot", &files.0.robots, &options.robot);
-            scene = choose(ui, "Scene", &files.0.scenes, &options.scene);
+            ui.label("Robot");
+            robot = choose(ui, &files.0.robots, &options.robot);
+            ui.end_row();
+            let saved = options.edited.is_none();
+            ui.add_enabled_ui(saved, |ui| ui.label("Scene"));
+            let hint = "The scene has changes. Save or discard them in the scene editor.";
+            ui.add_enabled_ui(saved, |ui| {
+                scene = choose(ui, &files.0.scenes, &options.scene);
+            })
+            .response
+            .on_disabled_hover_text(hint);
+            ui.end_row();
         });
     });
+    if let Some((suite, seed)) = &options.replay {
+        ui.weak(format!("Run {seed} of '{}'", suite.name));
+    }
     if let Some(robot) = robot {
         use_robot(robot, session, options, &files.0);
     }
     if let Some(scene) = scene {
         options.scene = scene;
+        options.replay = None;
         restart(session, options);
     }
 }
 
 /// Simulates another robot, in a scene that suits it.
 pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, library: &Library) {
-    let new = match Session::simulate(&robot, &library.folder().join("scenes/empty.toml")) {
+    let empty = Scene::load(library.folder().join("scenes/empty.toml"));
+    let new = match empty.and_then(|scene| Session::simulate(&robot, &scene)) {
         Ok(new) => new,
         Err(e) => {
             session.error = Some(format!("{e:#}"));
@@ -128,13 +179,15 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
         }
     };
     options.robot = robot;
+    options.replay = None;
     let scene = match (new.arm, id(&options.scene).as_str()) {
         // Large arms have no room between the tables.
         (Some(arm), "warehouse" | "workcell" | "empty") if arm.reach > 1.7 => Some("empty"),
         (Some(_), "warehouse" | "empty") => Some("workcell"),
         (None, "workcell") => Some("warehouse"),
         _ => None,
-    };
+    }
+    .filter(|_| options.edited.is_none());
     let found = library
         .scenes
         .iter()
@@ -148,15 +201,7 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
     restart(session, options);
 }
 
-/// Starts the chosen simulation from the beginning.
-fn restart(session: &mut Session, options: &Options) {
-    match Session::simulate(&options.robot, &options.scene) {
-        Ok(new) => session.replace(new),
-        Err(e) => session.error = Some(format!("{e:#}")),
-    }
-}
-
-fn controls(ui: &mut egui::Ui, session: &mut Session) {
+fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing: bool) {
     let stop = egui::Button::new(
         RichText::new("STOP")
             .strong()
@@ -171,7 +216,9 @@ fn controls(ui: &mut egui::Ui, session: &mut Session) {
     if session.can_land() && ui.button("Land").clicked() {
         session.land();
     }
-    if !session.is_real() {
+    if editing {
+        ui.label("Close the scene editor to let the robot drive.");
+    } else if !session.is_real() {
         ui.horizontal(|ui| {
             if ui
                 .button(if session.paused { "Continue" } else { "Pause" })
@@ -179,6 +226,20 @@ fn controls(ui: &mut egui::Ui, session: &mut Session) {
             {
                 session.paused = !session.paused;
             }
+            let step = egui::Button::new("Step");
+            let hint = "0.05 seconds. Key: .";
+            if ui
+                .add_enabled(session.paused, step)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                session.step();
+            }
+            if ui.button("Restart").on_hover_text("R").clicked() {
+                restart(session, options);
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label("Speed");
             for pace in [0.5, 1.0, 2.0, 5.0] {
                 ui.selectable_value(&mut session.pace, pace, format!("{pace}x"));
@@ -204,7 +265,8 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
             session.go(options.tool);
         }
     } else {
-        ui.label("Click on the floor to send the robot there.");
+        ui.label("Click on the floor to send the robot there.")
+            .on_hover_text("In the simulation, Shift+click adds another stop.");
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
         }
@@ -234,19 +296,16 @@ fn status(ui: &mut egui::Ui, session: &Session) {
         .show(ui, |ui| {
             let mut row = |name: &str, value: String| {
                 ui.label(name);
-                ui.monospace(value);
+                ui.add(egui::Label::new(egui::RichText::new(value).monospace()).truncate());
                 ui.end_row();
             };
             row("Robot", session.cfg.name.clone());
             row("Scene", session.scene_name.clone());
-            if let Some(odom) = &session.odom {
-                let [x, y, z] = odom.pose.position;
+            if let (Some(odom), Some(pose)) = (&session.odom, session.pose()) {
+                let [x, y, z] = pose.position;
                 let [vx, vy, vz] = odom.twist.linear;
                 row("Position", format!("{x:6.2} {y:6.2} {z:5.2} m"));
-                row(
-                    "Heading",
-                    format!("{:6.1} deg", odom.pose.yaw().to_degrees()),
-                );
+                row("Heading", format!("{:6.1} deg", pose.yaw().to_degrees()));
                 row(
                     "Speed",
                     format!("{:6.2} m/s", (vx * vx + vy * vy + vz * vz).sqrt()),
@@ -261,7 +320,44 @@ fn status(ui: &mut egui::Ui, session: &Session) {
         });
 }
 
-fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
+/// Shows a share as percent.
+fn percent(v: &mut f64, max: f64) -> egui::Slider<'_> {
+    egui::Slider::from_get_set(0.0..=max, |new| {
+        if let Some(new) = new {
+            *v = new / 100.0;
+        }
+        *v * 100.0
+    })
+    .max_decimals(1)
+}
+
+/// Makes the simulated sensors as bad as real ones, or worse.
+fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
+    egui::CollapsingHeader::new("Sensor errors").show(ui, |ui| {
+        let before = options.faults;
+        let f = &mut options.faults;
+        ui.add(egui::Slider::new(&mut f.laser_noise, 0.0..=0.1).text("laser noise  m"));
+        ui.add(percent(&mut f.lost_rays, 50.0).text("lost rays  %"));
+        ui.add(percent(&mut f.lost_messages, 50.0).text("lost data  %"));
+        ui.add(egui::Slider::new(&mut f.delay, 0.0..=0.4).text("delay  s"));
+        ui.add(percent(&mut f.drift, 5.0).text("drift  %"))
+            .on_hover_text("How wrong the wheels or feet measure the way");
+        if ui.button("None").clicked() {
+            *f = Default::default();
+        }
+        if *f != before {
+            session.set_faults(*f);
+        }
+    });
+}
+
+fn real_robot(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+    editing: bool,
+) {
     ui.label(RichText::new("Real robot").strong());
     if session.is_real() {
         match session.silence() {
@@ -331,7 +427,7 @@ fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, f
         "The area is clear and I can reach the emergency stop",
     );
     if ui
-        .add_enabled(options.real_ok, egui::Button::new("Connect"))
+        .add_enabled(options.real_ok && !editing, egui::Button::new("Connect"))
         .clicked()
     {
         options.real_ok = false;
@@ -341,16 +437,12 @@ fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, f
             namespace: files.1.namespace.clone(),
         };
         let scene = if options.real_scene {
-            options.scene.clone()
+            options.scene()
         } else {
-            files.0.folder().join("scenes/empty.toml")
+            Scene::load(files.0.folder().join("scenes/empty.toml"))
         };
-        match Session::connect(
-            &options.robot,
-            &scene,
-            &address,
-            options.real_speed as f64 / 100.0,
-        ) {
+        let speed = options.real_speed as f64 / 100.0;
+        match scene.and_then(|s| Session::connect(&options.robot, &s, &address, speed)) {
             Ok(new) => session.replace(new),
             Err(e) => session.error = Some(format!("{e:#}")),
         }

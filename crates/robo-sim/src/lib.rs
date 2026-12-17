@@ -2,12 +2,16 @@
 //! caller decides when time passes, so runs are repeatable and can go much
 //! faster than real time.
 
+mod faults;
 mod robots;
-mod scene;
+pub mod scene;
 mod skin;
+pub mod suite;
 
+pub use faults::Faults;
 pub use scene::Scene;
 
+use faults::FaultySensors;
 use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
@@ -16,6 +20,7 @@ use robo_msgs::{
 };
 use robots::{ArmSim, DroneSim, LeggedSim, MobileSim, ROBOT, Robot};
 use skin::Skin;
+use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
 /// Physics steps per second.
@@ -37,6 +42,7 @@ pub struct Simulation {
     scenery: usize,
     steps: u64,
     noise: Noise,
+    sensors: FaultySensors,
 }
 
 /// Something to draw: a triangle mesh attached to a moving frame.
@@ -65,12 +71,6 @@ impl Simulation {
                 Robot::Legged(LeggedSim::new(l, &mut world, scene.start, &mut colors))
             }
         };
-        let radius = match &cfg.kind {
-            RobotKind::Mobile(m) => m.radius(),
-            RobotKind::Drone(d) => d.radius(),
-            RobotKind::Legged(l) => l.radius(),
-            RobotKind::Arm(_) => 0.5,
-        };
         let skin = Skin::of(cfg)?;
         world
             .bodies
@@ -79,13 +79,27 @@ impl Simulation {
             world,
             robot,
             walkers,
-            radius: radius as f32,
+            radius: suite::radius(cfg),
             colors,
             skin,
             scenery,
             steps: 0,
             noise: Noise(1),
+            sensors: FaultySensors::new(1),
         })
+    }
+
+    /// Call it before the first step. The same seed gives the same run.
+    pub fn set_seed(&mut self, seed: u64) {
+        self.noise = Noise::new(seed);
+        let faults = self.sensors.faults;
+        self.sensors = FaultySensors::new(seed);
+        self.sensors.faults = faults;
+    }
+
+    /// What the sensors do wrong from now on.
+    pub fn set_faults(&mut self, faults: Faults) {
+        self.sensors.faults = faults;
     }
 
     /// Simulated seconds since the start.
@@ -117,18 +131,22 @@ impl Simulation {
         let mut out = Sensors::default();
         if let Robot::Arm(arm) = &self.robot {
             out.joints = Some(arm.state(&self.world, header("")));
-            return Some(out);
+            return Some(self.sensors.deliver(out, self.time()));
         }
-        out.odom = Some(Odometry {
+        let mut odom = Odometry {
             header: header("odom"),
             ..self.truth()
-        });
+        };
+        self.sensors.disturb_odom(&mut odom);
+        out.odom = Some(odom);
         if self.steps.is_multiple_of(SCAN_EVERY)
             && let Some(lidar) = self.robot.lidar().cloned()
         {
-            out.scan = Some(self.scan(&lidar));
+            let mut scan = self.scan(&lidar);
+            self.sensors.disturb_scan(&mut scan);
+            out.scan = Some(scan);
         }
-        Some(out)
+        Some(self.sensors.deliver(out, self.time()))
     }
 
     /// Moves the simulated robot to where a real one says it is, without any
@@ -317,10 +335,22 @@ fn triangulate(
 }
 
 /// Repeatable sensor noise.
-struct Noise(u64);
+pub(crate) struct Noise(u64);
 
 impl Noise {
-    fn uniform(&mut self) -> f32 {
+    /// Similar seeds give entirely different numbers.
+    pub fn new(seed: u64) -> Self {
+        let z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Self(z ^ (z >> 31))
+    }
+
+    pub fn chance(&mut self, share: f64) -> bool {
+        f64::from(self.uniform()) < share
+    }
+
+    pub fn uniform(&mut self) -> f32 {
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
@@ -328,7 +358,7 @@ impl Noise {
         ((self.0 >> 40) as f32 + 0.5) / (1u64 << 24) as f32
     }
 
-    fn gauss(&mut self) -> f32 {
+    pub fn gauss(&mut self) -> f32 {
         (-2.0 * self.uniform().ln()).sqrt() * (TAU * self.uniform()).cos()
     }
 }
@@ -337,6 +367,12 @@ impl Noise {
 pub struct Runner {
     pub sim: Simulation,
     pub brain: Box<dyn Brain>,
+    /// Drives the robot with this velocity, instead of the brain.
+    pub manual: Option<Twist>,
+    /// Where to go next, one after the other.
+    pub goals: VecDeque<robo_msgs::Pose>,
+    /// Where it is going, if the goal came from `goals`.
+    pub goal: Option<robo_msgs::Pose>,
 }
 
 /// The brain thinks at 20 Hz.
@@ -349,17 +385,32 @@ impl Runner {
         Ok(Self {
             sim: Simulation::new(cfg, scene)?,
             brain,
+            manual: None,
+            goals: VecDeque::new(),
+            goal: None,
         })
     }
 
     pub fn step(&mut self) -> anyhow::Result<Option<Sensors>> {
+        // The robot must have seen something before it can plan.
+        let ready = match self.goal {
+            None => self.sim.steps >= u64::from(STEPS_PER_SECOND / 2),
+            Some(_) => self.brain.state() == State::Reached,
+        };
+        if ready && let Some(goal) = self.goals.pop_front() {
+            self.brain.set_goal(goal);
+            self.goal = Some(goal);
+        }
         let sensors = self.sim.step();
         let now = self.sim.time();
         if let Some(s) = &sensors {
             self.brain.sense(s, now);
         }
         if self.sim.steps.is_multiple_of(THINK_EVERY)
-            && let Some(cmd) = self.brain.think(now)
+            && let Some(cmd) = match self.manual {
+                Some(twist) => Some(Command::Velocity(twist)),
+                None => self.brain.think(now),
+            }
         {
             self.sim.command(&cmd)?;
         }

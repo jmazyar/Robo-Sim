@@ -1,6 +1,8 @@
 // No console window beside the app on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod editor;
+mod graphs;
 mod library;
 mod panel;
 mod session;
@@ -13,8 +15,12 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use bevy_egui::input::EguiWantsInput;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass};
 use clap::Parser;
+use editor::Editor;
+use graphs::Graphs;
 use library::Library;
 use panel::Files;
+use robo_sim::suite::Suite;
+use robo_sim::{Faults, Scene};
 use session::Session;
 use shop::Shop;
 use std::path::PathBuf;
@@ -49,6 +55,21 @@ struct Args {
     /// Open the robot library
     #[arg(long)]
     library: bool,
+    /// Open the scene editor
+    #[arg(long)]
+    edit: bool,
+    /// Open the graphs
+    #[arg(long)]
+    graphs: bool,
+    /// Show one run of this test suite, such as suites/warehouse.toml
+    #[arg(long)]
+    suite: Option<PathBuf>,
+    /// Which run of the suite
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Run without a window for another program, such as a Python script
+    #[arg(long)]
+    serve: bool,
     /// Save a picture of the window to this PNG file and quit
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -59,6 +80,12 @@ struct Args {
 pub struct Options {
     robot: PathBuf,
     scene: PathBuf,
+    /// The scene with changes that are not saved yet.
+    edited: Option<Scene>,
+    /// Show this run of a test suite instead of the robot and scene.
+    replay: Option<(Suite, u64)>,
+    /// What the simulated sensors do wrong.
+    faults: Faults,
     /// Flight height for clicked goals.
     height: f64,
     /// Goal of an arm's tool.
@@ -72,12 +99,41 @@ pub struct Options {
     look: bool,
 }
 
+impl Options {
+    fn scene(&self) -> anyhow::Result<Scene> {
+        match &self.edited {
+            Some(scene) => Ok(scene.clone()),
+            None => Scene::load(&self.scene),
+        }
+    }
+
+    /// A new simulation of what is chosen.
+    fn simulate(&self) -> anyhow::Result<Session> {
+        if let Some((suite, seed)) = &self.replay {
+            return Session::replay(suite, *seed);
+        }
+        let mut session = Session::simulate(&self.robot, &self.scene()?)?;
+        session.set_faults(self.faults);
+        Ok(session)
+    }
+}
+
+/// Starts the chosen simulation from the beginning.
+fn restart(session: &mut Session, options: &Options) {
+    match options.simulate() {
+        Ok(new) => session.replace(new),
+        Err(e) => session.error = Some(format!("{e:#}")),
+    }
+}
+
 /// What the 3D view shows on top of the scene.
 #[derive(Resource)]
 pub struct Show {
     laser: bool,
     map: bool,
     path: bool,
+    /// The camera moves along with the robot.
+    follow: bool,
 }
 
 #[derive(Resource)]
@@ -86,6 +142,10 @@ struct Picture(PathBuf);
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let library = Library::open(args.data)?;
+    if args.serve {
+        let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
+        return robo_models::serve::serve(library.folder(), input, output);
+    }
     let settings = library.settings();
     update::clean_up(&library.update_dir());
     let find = |files: &[PathBuf], name: &str| {
@@ -96,6 +156,9 @@ fn main() -> anyhow::Result<()> {
     let mut options = Options {
         robot: find(&library.robots, &args.robot)?,
         scene: find(&library.scenes, &args.scene)?,
+        edited: None,
+        replay: None,
+        faults: Faults::default(),
         height: 1.2,
         tool: [0.5, 0.2, 0.3],
         real_scene: false,
@@ -103,7 +166,14 @@ fn main() -> anyhow::Result<()> {
         real_speed: 20,
         real_ok: false,
     };
-    let mut session = Session::simulate(&options.robot, &options.scene)?;
+    if let Some(file) = &args.suite {
+        let suite = Suite::load(file)?;
+        options.robot = suite.robot.clone();
+        options.scene = suite.scene.clone();
+        options.faults = suite.faults;
+        options.replay = Some((suite, args.seed));
+    }
+    let mut session = options.simulate()?;
     if let Some(arm) = session.arm {
         options.tool = arm.tool;
     }
@@ -114,6 +184,10 @@ fn main() -> anyhow::Result<()> {
     }
     while session.sim().time() < args.skip && session.error.is_none() {
         session.advance(0.05);
+    }
+    let mut editor = Editor::default();
+    if args.edit {
+        editor.start(&mut session, &mut options);
     }
     let mut updater = Updater::default();
     if settings.check_for_updates && update::enabled() && args.screenshot.is_none() {
@@ -141,10 +215,13 @@ fn main() -> anyhow::Result<()> {
     .insert_resource(options)
     .insert_resource(session)
     .insert_resource(updater)
+    .insert_resource(editor)
+    .insert_resource(Graphs::new(args.graphs))
     .insert_resource(Show {
         laser: true,
         map: true,
         path: true,
+        follow: false,
     })
     .init_resource::<view::Shapes>()
     .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
@@ -157,20 +234,31 @@ fn main() -> anyhow::Result<()> {
         (
             keys,
             shop::drop_file,
+            editor::keys,
+            editor::mouse,
             view::click_goal,
             advance,
             view::rebuild,
             ApplyDeferred,
             view::move_shapes,
             view::look_at_robot,
+            view::follow,
             view::move_camera,
             view::draw_overlays,
+            editor::outline,
         )
             .chain(),
     )
     .add_systems(
         EguiPrimaryContextPass,
-        (panel::style.run_if(run_once), panel::panel, shop::window).chain(),
+        (
+            panel::style.run_if(run_once),
+            panel::panel,
+            shop::window,
+            graphs::window,
+            editor::window,
+        )
+            .chain(),
     );
     if let Some(path) = args.screenshot {
         app.insert_resource(Picture(path))
@@ -186,13 +274,35 @@ fn advance(mut session: ResMut<Session>, time: Res<Time<Real>>, picture: Option<
     }
 }
 
-fn keys(mut session: ResMut<Session>, keys: Res<ButtonInput<KeyCode>>, egui: Res<EguiWantsInput>) {
+fn keys(
+    mut session: ResMut<Session>,
+    mut show: ResMut<Show>,
+    options: Res<Options>,
+    editor: Res<Editor>,
+    keys: Res<ButtonInput<KeyCode>>,
+    egui: Res<EguiWantsInput>,
+) {
     // Stopping works even while typing.
     if keys.just_pressed(KeyCode::Space) {
         session.stop();
     }
-    if keys.just_pressed(KeyCode::KeyP) && !egui.wants_any_keyboard_input() {
+    if egui.wants_any_keyboard_input() || editor.open {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        show.follow = !show.follow;
+    }
+    if session.is_real() {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyP) {
         session.paused = !session.paused;
+    }
+    if keys.just_pressed(KeyCode::Period) {
+        session.step();
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        restart(&mut session, &options);
     }
 }
 

@@ -2,14 +2,14 @@
 //! next to the robot, in any language, that speaks JSON over TCP. One message
 //! per line. `examples/adapter.py` explains the messages and is a start.
 
-use crate::{Address, RobotLink};
+use crate::{Address, RobotLink, lock};
 use anyhow::{Context, bail};
 use robo_msgs::{Command, Header, JointState, LaserScan, Odometry, Pose, Sensors, Twist};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Longer lines are not from an adapter.
@@ -60,10 +60,6 @@ struct Shared {
 pub struct Json {
     stream: TcpStream,
     shared: Arc<Mutex<Shared>>,
-}
-
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Json {

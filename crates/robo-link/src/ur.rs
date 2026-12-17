@@ -3,13 +3,13 @@
 //! programs. The robot must be in remote control mode.
 
 use crate::json::dial;
-use crate::{Address, RobotLink};
+use crate::{Address, RobotLink, lock};
 use anyhow::{Context, bail, ensure};
 use robo_msgs::{Command, Header, JointState, JointTrajectory, Sensors};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RTDE_PORT: u16 = 30004;
@@ -38,10 +38,6 @@ pub(crate) struct Ur {
     script: TcpStream,
     shared: Arc<Mutex<Shared>>,
     moving: bool,
-}
-
-fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Ur {

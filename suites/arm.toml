@@ -1,0 +1,13 @@
+name = "Arm over the table"
+robot = "../robots/arm6.toml"
+scene = "../scenes/workcell.toml"
+runs = 5
+goals = [[0.5, 0.3, 0.3], [0.5, -0.3, 0.25], [0.3, 0.0, 0.5]]   # from the arm's base
+
+[faults]
+delay = 0.05
+lost_messages = 0.1
+
+[pass]
+max_time = 30.0
+tolerance = 0.005

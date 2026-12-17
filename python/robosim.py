@@ -1,0 +1,291 @@
+"""Run robots in Robo-Sim from Python.
+
+    import robosim
+
+    with robosim.Simulation("turtlebot3_burger", "warehouse") as sim:
+        sim.robot.navigate_to(-6, -6)
+        while sim.step() and not sim.robot.reached:
+            print(sim.robot.position, min(sim.robot.lidar().ranges))
+
+Needs only the standard library, and the Robo-Sim app or `robo-serve`.
+Distances are in metres, angles in radians, times in seconds. x points
+forward, y to the left, and z up.
+"""
+
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+__all__ = ["Simulation", "Robot", "Scan", "RoboSimError"]
+
+
+class RoboSimError(Exception):
+    """The simulator could not do what was asked."""
+
+
+class Scan:
+    """One turn of the laser scanner."""
+
+    def __init__(self, data):
+        self.time = data["time"]
+        #: Distances. inf: nothing in range. nan: the measurement got lost.
+        self.ranges = [
+            math.nan if r is None else math.inf if r < 0 else r for r in data["ranges"]
+        ]
+        #: The direction of every ray. 0 is straight ahead, positive is left.
+        self.angles = [data["start"] + i * data["step"] for i in range(len(self.ranges))]
+
+    def nearest(self, direction=0.0, width=2 * math.pi):
+        """The shortest distance within `width` around `direction`."""
+        hits = [
+            r
+            for a, r in zip(self.angles, self.ranges)
+            if not math.isnan(r)
+            and abs(math.remainder(a - direction, 2 * math.pi)) <= width / 2
+        ]
+        return min(hits, default=math.inf)
+
+
+class Robot:
+    """The robot of a simulation. Commands take effect with the next step."""
+
+    def __init__(self, sim):
+        self._sim = sim
+
+    @property
+    def name(self):
+        return self._sim._state["robot"]
+
+    @property
+    def position(self):
+        """Where it really is: x, y, z. A real robot cannot know this exactly."""
+        return tuple(self._sim._state["position"])
+
+    @property
+    def heading(self):
+        return self._sim._state["heading"]
+
+    @property
+    def estimate(self):
+        """Where its own program thinks it is: ((x, y, z), heading), or None."""
+        e = self._sim._state["estimate"]
+        return e and (tuple(e["position"]), e["heading"])
+
+    @property
+    def odometry(self):
+        """What its wheels or feet measured: ((x, y, z), heading), or None."""
+        o = self._sim._state["odom"]
+        return o and (tuple(o["position"]), o["heading"])
+
+    @property
+    def speed(self):
+        """Forward, left, up, and turning."""
+        o = self._sim._state["odom"]
+        return (*o["linear"], o["turn"]) if o else (0.0, 0.0, 0.0, 0.0)
+
+    @property
+    def joints(self):
+        """The angle of every joint of an arm, by name."""
+        return dict(self._sim._state["joints"] or {})
+
+    @property
+    def tool(self):
+        """Where an arm's tool is, from the arm's base. None for other robots."""
+        t = self._sim._state["tool"]
+        return t and tuple(t)
+
+    @property
+    def status(self):
+        """idle, moving, reached, blocked, driving, or no sensors."""
+        return self._sim._state["status"]
+
+    @property
+    def reason(self):
+        """Why it is blocked, if that is known."""
+        return self._sim._state["reason"]
+
+    @property
+    def reached(self):
+        return self.status == "reached"
+
+    @property
+    def touching(self):
+        """Whether it touched something during the last step."""
+        return self._sim._state["touching"]
+
+    def lidar(self):
+        """The latest laser scan, or None without a scanner."""
+        s = self._sim._state["scan"]
+        return Scan(s) if s else None
+
+    def navigate_to(self, x, y, z=0.0, heading=None):
+        """Plans a way there and drives, walks or flies it.
+
+        For drones, z is the flight height. 0 means the usual one.
+        """
+        self._sim._ask("go", to=[x, y, z], heading=heading)
+
+    def move_tool(self, x, y, z, down=True):
+        """Moves an arm's tool there, around obstacles. `down`: pointing down."""
+        self._sim._ask("go", to=[x, y, z], down=down)
+
+    def move_joints(self, positions, seconds=2.0):
+        """Moves joints to these angles, by name. Does not avoid obstacles."""
+        self._sim._ask("joints", positions=dict(positions), seconds=seconds)
+
+    def drive(self, forward=0.0, left=0.0, up=0.0, turn=0.0):
+        """Keeps this speed until another command. Does not avoid obstacles."""
+        self._sim._ask("drive", linear=[forward, left, up], turn=turn)
+
+    def stop(self):
+        self._sim._ask("stop")
+
+
+class Simulation:
+    """A robot in a scene.
+
+    robot    a robot file, a name such as "amr", or a robot of the library such
+             as "unitree_go2", which is then downloaded once
+    scene    a scene file, a name such as "warehouse", or the text of one
+    seed     the same seed gives exactly the same run
+    faults   what the sensors do wrong, such as {"drift": 0.01, "delay": 0.1}.
+             See the suites folder for all of them.
+    time_limit  `step` returns False after this many seconds
+    data     the folder with robots/ and scenes/
+    program  robo-serve or the Robo-Sim app. Found by itself if it is beside
+             this file, in the current folder, or in PATH, or if the
+             environment variable ROBO_SIM names it.
+    """
+
+    def __init__(
+        self,
+        robot="amr",
+        scene="warehouse",
+        *,
+        seed=1,
+        faults=None,
+        time_limit=None,
+        data=None,
+        program=None,
+    ):
+        self._start = {
+            "robot": str(robot),
+            "scene": str(scene),
+            "seed": seed,
+            "faults": dict(faults or {}),
+        }
+        self.time_limit = time_limit
+        self.robot = Robot(self)
+        self._process = None
+        command = _command(program, data)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            creationflags=flags,
+        )
+        try:
+            self._ask("start", **self._start)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def time(self):
+        return self._state["time"]
+
+    def step(self, seconds=0.05):
+        """Lets this much time pass. Returns False once the time limit is over."""
+        self._ask("step", seconds=seconds)
+        return self.time_limit is None or self.time < self.time_limit
+
+    def run_until_done(self, timeout=120.0):
+        """Steps until the robot reached its goal. Returns whether it did."""
+        end = self.time + timeout
+        while self.time < end:
+            self.step(0.1)
+            if self.robot.reached:
+                return True
+        return False
+
+    def set_faults(self, **faults):
+        self._start["faults"] = faults
+        self._ask("faults", faults=faults)
+
+    def reset(self, seed=None):
+        """Starts again from the beginning, with another seed if given."""
+        if seed is not None:
+            self._start["seed"] = seed
+        self._ask("start", **self._start)
+
+    def close(self):
+        if self._process is not None:
+            self._process.stdin.close()
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+            self._process.stdout.close()
+            self._process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        if getattr(self, "_process", None) is not None:
+            self.close()
+
+    def _ask(self, what, **values):
+        if self._process is None:
+            raise RoboSimError("the simulation is closed")
+        try:
+            self._process.stdin.write(json.dumps({"do": what, **values}) + "\n")
+            self._process.stdin.flush()
+            line = self._process.stdout.readline()
+        except OSError as e:
+            raise RoboSimError("the simulator has quit") from e
+        if not line:
+            raise RoboSimError("the simulator has quit")
+        answer = json.loads(line)
+        if not answer["ok"]:
+            raise RoboSimError(answer["error"])
+        self._state = answer["state"]
+
+
+def _command(program, data):
+    here = Path(__file__).resolve().parent
+    program = program or os.environ.get("ROBO_SIM")
+    if program is None:
+        exe = ".exe" if sys.platform == "win32" else ""
+        folders = [here, here.parent, Path.cwd(), here.parent / "target/release"]
+        for name in ("robo-serve", "robo-sim"):
+            found = [f / (name + exe) for f in folders if (f / (name + exe)).is_file()]
+            program = str(found[0]) if found else shutil.which(name)
+            if program:
+                break
+        else:
+            raise RoboSimError(
+                "Robo-Sim was not found. Pass its path as `program`, or set ROBO_SIM."
+            )
+    program = Path(program)
+    command = [str(program)]
+    if not program.name.startswith("robo-serve"):
+        # The app keeps its own folder beside it.
+        command.append("--serve")
+    elif data is None:
+        near = [Path.cwd(), program.resolve().parent, here.parent]
+        data = next((f for f in near if (f / "scenes").is_dir()), None)
+    if data is not None:
+        command += ["--data", str(data)]
+    return command

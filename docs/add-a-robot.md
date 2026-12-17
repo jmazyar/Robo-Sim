@@ -4,7 +4,7 @@ A library robot is one text file in [catalog/](../catalog/). The 3D model stays 
 
 ## 1. Find a model
 
-You need a URDF, xacro, or MJCF file in a public GitHub repository, with a license that allows sharing. Good places to look:
+You need a URDF, xacro, SDF, or MJCF file in a public GitHub repository, with a license that allows sharing. Good places to look:
 
 - the maker's own ROS repositories
 - [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie)

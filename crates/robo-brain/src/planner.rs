@@ -167,7 +167,8 @@ fn distance(a: &[f64], b: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn blend(a: &[f64], b: &[f64], f: f64) -> Joints {
+/// The share `f` of the way from `a` to `b`.
+pub fn blend(a: &[f64], b: &[f64], f: f64) -> Joints {
     a.iter().zip(b).map(|(a, b)| a + (b - a) * f).collect()
 }
 

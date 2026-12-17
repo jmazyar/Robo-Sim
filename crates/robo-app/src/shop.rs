@@ -1,21 +1,31 @@
-//! The window with the robot library and the import of model files.
+//! The window with the robot library, and the exchange of files with other
+//! simulators.
 
-use crate::Options;
 use crate::library::id;
 use crate::panel::{Files, PANEL_WIDTH, use_robot};
 use crate::session::Session;
+use crate::{Options, restart, update};
 use bevy::prelude::*;
 use bevy::window::FileDragAndDrop;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_models::Warnings;
+use robo_models::export::{Format, export};
+use robo_models::import::world;
 use robo_models::library::{self, Entry, Kind};
-use robo_msgs::{RobotKind, Support};
+use robo_msgs::{RobotConfig, RobotKind, Support};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
-type Finished = anyhow::Result<(PathBuf, Warnings)>;
+type Finished = anyhow::Result<(Made, Warnings)>;
+
+enum Made {
+    Robot(PathBuf),
+    Scene(PathBuf),
+    /// A folder for another simulator.
+    Export(PathBuf),
+}
 
 struct Work {
     progress: Arc<Mutex<String>>,
@@ -32,7 +42,8 @@ pub struct Shop {
     message: String,
     failed: bool,
     file: String,
-    kind: Kind,
+    /// None for a scene.
+    kind: Option<Kind>,
 }
 
 impl Shop {
@@ -47,8 +58,37 @@ impl Shop {
             message: String::new(),
             failed: false,
             file: String::new(),
-            kind: Kind::Arm,
+            kind: Some(Kind::Arm),
         })
+    }
+
+    pub fn busy(&self) -> bool {
+        self.work.is_some()
+    }
+
+    /// Writes the robot and the scene into a new folder in `exports/`.
+    pub fn export(&mut self, options: &Options, files: &Files, format: Format) {
+        let robot = options.robot.clone();
+        let name = format!(
+            "{}_{}_{}",
+            id(&robot),
+            id(&options.scene),
+            format.name().to_lowercase()
+        );
+        let folder = files.0.folder().join("exports");
+        let to = (1..)
+            .map(|i| match i {
+                1 => folder.join(&name),
+                i => folder.join(format!("{name}_{i}")),
+            })
+            .find(|f| !f.exists())
+            .expect("numbers do not run out");
+        let scene = options.scene();
+        self.open = true;
+        self.start("Exporting", move |_| {
+            let warnings = export(&RobotConfig::load(&robot)?, &scene?, format, &to)?;
+            Ok((Made::Export(to), warnings))
+        });
     }
 
     /// Runs something slow without stopping the simulation.
@@ -85,6 +125,11 @@ pub fn drop_file(mut shop: ResMut<Shop>, mut dropped: MessageReader<FileDragAndD
     for event in dropped.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
             shop.file = path_buf.display().to_string();
+            let world = path_buf.extension().is_some_and(|e| e == "world")
+                || std::fs::read_to_string(path_buf).is_ok_and(|t| t.contains("<world"));
+            if world {
+                shop.kind = None;
+            }
             shop.open = true;
         }
     }
@@ -110,12 +155,28 @@ pub fn window(
         shop.work = None;
         shop.failed = result.is_err();
         match result {
-            Ok((robot, warnings)) => {
+            Ok((made, warnings)) => {
                 files.0.refresh();
                 shop.message = warnings.join("\n");
-                if !session.is_real() {
-                    use_robot(robot, &mut session, &mut options, &files.0);
-                    options.look = session.arm.is_none();
+                match made {
+                    Made::Robot(robot) if !session.is_real() => {
+                        use_robot(robot, &mut session, &mut options, &files.0);
+                        options.look = session.arm.is_none();
+                    }
+                    Made::Scene(scene) if !session.is_real() && options.edited.is_none() => {
+                        options.scene = scene;
+                        options.replay = None;
+                        restart(&mut session, &options);
+                    }
+                    Made::Export(folder) => {
+                        let name = folder.file_name().unwrap_or_default().to_string_lossy();
+                        let text = format!(
+                            "Exported to exports/{name}. Its README.txt says how to open it."
+                        );
+                        shop.message = format!("{text}\n{}", shop.message).trim().to_owned();
+                        update::open_page(&folder.to_string_lossy());
+                    }
+                    _ => {}
                 }
             }
             Err(e) => shop.message = format!("{e:#}"),
@@ -225,43 +286,61 @@ fn list(
             let catalog = library::catalog()?;
             let entry = catalog.iter().find(|e| e.id == id);
             let entry = entry.ok_or_else(|| anyhow::anyhow!("it is not in the library"))?;
-            library::install(entry, &robots, progress)
+            let (robot, warnings) = library::install(entry, &robots, progress)?;
+            Ok((Made::Robot(robot), warnings))
         });
     }
 }
 
 fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files) {
-    egui::CollapsingHeader::new("Import your own model")
+    egui::CollapsingHeader::new("Import a robot or a scene")
         .default_open(!shop.file.is_empty())
         .show(ui, |ui| {
-            ui.label("Drop a URDF, xacro or MJCF file on this window, or enter its path:");
+            ui.label("Drop a file on this window, or enter its path. Robots: URDF, xacro, SDF or MJCF. Scenes: Gazebo worlds (SDF) or MJCF.");
             ui.add(egui::TextEdit::singleline(&mut shop.file).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
                 ui.label("It is a");
                 egui::ComboBox::from_id_salt("kind")
                     .selected_text(name(shop.kind))
                     .show_ui(ui, |ui| {
-                        for k in [Kind::Arm, Kind::Legged, Kind::Mobile, Kind::Drone] {
+                        for k in [
+                            Some(Kind::Arm),
+                            Some(Kind::Legged),
+                            Some(Kind::Mobile),
+                            Some(Kind::Drone),
+                            None,
+                        ] {
                             ui.selectable_value(&mut shop.kind, k, name(k));
                         }
                     });
                 let file = shop.file.trim().trim_matches('"').to_owned();
                 let ready = !file.is_empty() && shop.work.is_none();
                 if ui.add_enabled(ready, egui::Button::new("Import")).clicked() {
-                    let (kind, robots) = (shop.kind, files.0.robots_folder());
+                    let (kind, folder) = (shop.kind, files.0.folder().to_owned());
                     shop.start("Importing", move |_| {
-                        library::import(Path::new(&file), kind, &robots)
+                        let file = Path::new(&file);
+                        Ok(match kind {
+                            Some(kind) => {
+                                let (robot, w) = library::import(file, kind, &folder.join("robots"))?;
+                                (Made::Robot(robot), w)
+                            }
+                            None => {
+                                let (scene, w) = world::import(file, &folder.join("scenes"))?;
+                                (Made::Scene(scene), w)
+                            }
+                        })
                     });
                 }
             });
         });
 }
 
-fn name(kind: Kind) -> &'static str {
+fn name(kind: Option<Kind>) -> &'static str {
     match kind {
-        Kind::Arm => "robot arm",
-        Kind::Legged => "walking robot",
-        Kind::Mobile => "robot on wheels",
-        Kind::Drone => "drone",
+        Some(Kind::Arm) => "robot arm",
+        Some(Kind::Legged) => "walking robot",
+        Some(Kind::Mobile) => "robot on wheels",
+        Some(Kind::Drone) => "drone",
+        None => "scene",
     }
 }

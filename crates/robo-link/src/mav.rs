@@ -13,7 +13,7 @@ use nalgebra::{Matrix3, Quaternion, Rotation3, UnitQuaternion, Vector3};
 use robo_msgs::{Command, Header, Odometry, Pose, Sensors, Twist};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// PX4's number for offboard, in the third byte of `custom_mode`.
@@ -44,7 +44,7 @@ struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Vehicle> {
-        self.vehicle.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.vehicle)
     }
 }
 

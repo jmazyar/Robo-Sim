@@ -5470,6 +5470,9 @@ dependencies = [
  "robo-brain",
  "robo-msgs",
  "robo-sim",
+ "roxmltree",
+ "serde",
+ "serde_json",
  "toml",
  "urdf-rs",
  "xacro",
@@ -5500,6 +5503,7 @@ dependencies = [
  "robo-brain",
  "robo-msgs",
  "serde",
+ "serde_json",
  "toml",
  "urdf-rs",
 ]

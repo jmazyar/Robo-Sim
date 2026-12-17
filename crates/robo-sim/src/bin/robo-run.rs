@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use robo_brain::State;
-use robo_msgs::{Pose, RobotConfig};
+use robo_msgs::{Pose, RobotConfig, say};
 use robo_sim::{Runner, Scene};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -44,12 +44,12 @@ fn main() -> anyhow::Result<ExitCode> {
     let (state, hit) = run.run_to(Pose::at(goal), args.timeout)?;
     let (took, t) = (clock.elapsed().as_secs_f64(), run.sim.time());
     let [x, y, z] = run.sim.truth().pose.position;
-    println!(
+    say!(
         "{}: {state:?} after {t:.1} s, at {x:.2}, {y:.2}, {z:.2}",
         cfg.name
     );
-    println!("Touched an obstacle: {}", if hit { "yes" } else { "no" });
-    println!("Simulated in {took:.2} s, {:.0} times real time", t / took);
+    say!("Touched an obstacle: {}", if hit { "yes" } else { "no" });
+    say!("Simulated in {took:.2} s, {:.0} times real time", t / took);
     Ok(if state == State::Reached && !hit {
         ExitCode::SUCCESS
     } else {

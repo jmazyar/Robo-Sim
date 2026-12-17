@@ -3,7 +3,7 @@
 use clap::Parser;
 use robo_brain::{State, make_brain};
 use robo_link::Address;
-use robo_msgs::{Pose, RobotConfig, RobotKind};
+use robo_msgs::{Pose, RobotConfig, RobotKind, say};
 use robo_sim::Scene;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -80,7 +80,7 @@ fn main() -> anyhow::Result<()> {
         }
         brain.set_goal(goal);
     }
-    println!("{}: waiting for sensor data", cfg.name);
+    say!("{}: waiting for sensor data", cfg.name);
 
     let start = Instant::now();
     let (mut state, mut status) = (None, None);
@@ -94,15 +94,15 @@ fn main() -> anyhow::Result<()> {
         {
             reported = now;
             let [x, y, z] = odom.pose.position;
-            println!("{now:8.1} s  x {x:6.2}  y {y:6.2}  z {z:5.2}");
+            say!("{now:8.1} s  x {x:6.2}  y {y:6.2}  z {z:5.2}");
             if landing && z < 0.15 {
-                println!("{now:8.1} s  Landed");
+                say!("{now:8.1} s  Landed");
                 return Ok(());
             }
         }
         brain.sense(&sensors, now);
         if let Some(goal) = robot.goal() {
-            println!("New goal: {:?}", goal.pose.position);
+            say!("New goal: {:?}", goal.pose.position);
             brain.set_goal(goal.pose);
         }
         // Sense at 100 Hz, think at 20 Hz.
@@ -113,7 +113,7 @@ fn main() -> anyhow::Result<()> {
             if state != Some(brain.state()) {
                 state = Some(brain.state());
                 let why = brain.reason().unwrap_or_default();
-                println!("{now:8.1} s  {:?} {why}", brain.state());
+                say!("{now:8.1} s  {:?} {why}", brain.state());
                 if args.once && brain.state() == State::Reached && !landing {
                     landing = matches!(cfg.kind, RobotKind::Drone(_)) && robot.can_land();
                     if !landing {
@@ -125,7 +125,7 @@ fn main() -> anyhow::Result<()> {
             }
             if status != robot.status() {
                 status = robot.status();
-                println!("{now:8.1} s  {}", status.as_deref().unwrap_or("All clear"));
+                say!("{now:8.1} s  {}", status.as_deref().unwrap_or("All clear"));
             }
         }
         next += Duration::from_millis(10);

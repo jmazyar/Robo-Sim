@@ -33,6 +33,8 @@ cmd_vel = "diff_drive_controller/cmd_vel"
 cmd_vel_stamped = true   # the default of ros2_control since ROS 2 Jazzy
 ```
 
+The brain corrects small errors in `odom` with the laser scanner, as long as the robot drives on the ground. The position may still be off at the start: goals count from where `odom` is 0, unless the robot sends something better.
+
 The robot's own controller keeps the fast loops: wheel speed, attitude, and joint position.
 
 To connect:
@@ -86,7 +88,7 @@ Write a small program that talks to your robot on one side and JSON on the other
 The software stop is not an emergency stop. Work with a hardware one within reach.
 
 1. Measure the robot and put its real size, speed, and laser position in its robot file. The clearance to obstacles depends on them.
-2. Run your mission in the simulator with that file.
+2. Run your mission in the simulator with that file, best as a [test suite](../README.md#test-suites) with sensor errors. With ROS 2, you can also [drive it in Gazebo](other-simulators.md#drive-a-robot-in-gazebo-with-robo-sim) through the same connection.
 3. Check that the robot stops by itself when commands end: send a slow `cmd_vel` with the wheels off the ground, then kill the sender.
 4. Start at `--speed 0.2`, with the wheels off the ground or the propellers removed. Check that forward is forward and left is left.
 5. Then run on the floor, and raise the speed in steps.

@@ -6,6 +6,7 @@ mod arm;
 mod collision;
 mod grid;
 pub mod kinematics;
+mod localize;
 mod navigator;
 mod planner;
 
@@ -46,6 +47,10 @@ pub trait Brain: Send + Sync {
     /// The planned path, for display.
     fn path(&self) -> Vec<[f64; 3]>;
     fn map(&self) -> Option<&GridMap> {
+        None
+    }
+    /// Where the robot is on the map. Better than its own `odom`, which drifts.
+    fn pose(&self) -> Option<Pose> {
         None
     }
 }

@@ -180,6 +180,15 @@ pub struct Sensors {
     pub joints: Option<JointState>,
 }
 
+impl Sensors {
+    /// Takes over everything that is in `new`.
+    pub fn update(&mut self, new: Sensors) {
+        self.odom = new.odom.or(self.odom.take());
+        self.scan = new.scan.or(self.scan.take());
+        self.joints = new.joints.or(self.joints.take());
+    }
+}
+
 /// What a robot can be told to do. The fast inner loops (motor current, wheel
 /// speed, attitude) belong to the robot: on real hardware the vendor's
 /// controller runs them, in simulation the simulator does.
@@ -204,6 +213,16 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
         "not a little-endian CDR message"
     );
     Ok(cdr_encoding::from_bytes::<T, LittleEndian>(&bytes[4..])?.0)
+}
+
+/// Like `println!`, but goes on when nobody reads the output any more. A
+/// program that drives a robot must not end because its log was closed.
+#[macro_export]
+macro_rules! say {
+    ($($text:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
 }
 
 #[cfg(test)]

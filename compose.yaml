@@ -10,6 +10,13 @@ x-rust: &rust
   image: robo-sim-dev
   user: "${UID:-1000}:${GID:-1000}"
   working_dir: /work
+  # Leave room for the rest of the computer. More: CPUS=8 MEMORY=12g docker compose ...
+  cpus: ${CPUS:-4}
+  mem_limit: ${MEMORY:-8g}
+  memswap_limit: ${MEMORY:-8g}
+  # No crash dumps in the project folder.
+  ulimits:
+    core: 0
   volumes:
     - .:/work
   environment:

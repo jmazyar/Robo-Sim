@@ -1,0 +1,346 @@
+//! Test suites (`suites/*.toml`): the same mission many times, each time a
+//! little different. Every run follows from its seed, so a failed one can be
+//! repeated exactly.
+
+use crate::scene::{BoxItem, Scene};
+use crate::{Faults, Noise, Runner};
+use anyhow::{Context, ensure};
+use robo_brain::{State, kinematics::Chain};
+use robo_msgs::{Pose, RobotConfig, RobotKind};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suite {
+    pub name: String,
+    /// Relative to the suite file.
+    pub robot: PathBuf,
+    pub scene: PathBuf,
+    #[serde(default = "runs")]
+    pub runs: u64,
+    /// Where to go, one after the other: x, y, z in metres. For an arm, where
+    /// to move the tool, from the arm's base.
+    pub goals: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub vary: Vary,
+    #[serde(default)]
+    pub faults: Faults,
+    #[serde(default)]
+    pub pass: Pass,
+}
+
+fn runs() -> u64 {
+    20
+}
+
+/// What is different in every run.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Vary {
+    /// Moves the start up to this far, in metres.
+    pub start: f32,
+    /// Turns the start up to this far, in rad.
+    pub heading: f32,
+    /// Loose boxes that stand in the way. There is always a way around them.
+    pub boxes: u32,
+    /// People start somewhere else on their way.
+    pub people: bool,
+}
+
+/// What counts as a success.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Pass {
+    /// Simulated seconds for the whole mission.
+    pub max_time: f64,
+    /// Metres between every goal and where the robot really stopped.
+    pub tolerance: f64,
+    /// How often it may touch something.
+    pub max_collisions: u32,
+    /// The share of runs that must succeed, from 0 to 1.
+    pub rate: f64,
+}
+
+impl Default for Pass {
+    fn default() -> Self {
+        Self {
+            max_time: 120.0,
+            tolerance: 0.3,
+            max_collisions: 0,
+            rate: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Outcome {
+    pub seed: u64,
+    pub success: bool,
+    /// Why it failed.
+    pub problem: Option<String>,
+    /// In simulated seconds.
+    pub time: f64,
+    pub goals_reached: usize,
+    pub collisions: u32,
+    /// How far it moved, in metres. 0 for arms.
+    pub distance: f64,
+    /// The largest distance between a goal and where the robot really was when
+    /// it reported to have arrived, in metres.
+    pub error: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub name: String,
+    pub passed: bool,
+    pub success_rate: f64,
+    /// Over the successful runs.
+    pub average_time: f64,
+    pub longest_time: f64,
+    pub average_distance: f64,
+    pub largest_error: f64,
+    pub runs: Vec<Outcome>,
+}
+
+/// One run, ready to start.
+pub struct Run {
+    pub scene: Scene,
+    pub runner: Runner,
+}
+
+impl Suite {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read suite file {}", path.display()))?;
+        let mut suite: Self =
+            toml::from_str(&text).with_context(|| format!("in suite file {}", path.display()))?;
+        let folder = path.parent().unwrap_or(Path::new("."));
+        suite.robot = folder.join(&suite.robot);
+        suite.scene = folder.join(&suite.scene);
+        ensure!(suite.runs > 0, "a suite needs at least one run");
+        ensure!(!suite.goals.is_empty(), "a suite needs at least one goal");
+        ensure!(
+            (0.0..=1.0).contains(&suite.pass.rate),
+            "rate must be between 0 and 1"
+        );
+        suite.faults.check()?;
+        Ok(suite)
+    }
+
+    /// Sets up the run with this seed.
+    pub fn prepare(&self, robot: &RobotConfig, scene: &Scene, seed: u64) -> anyhow::Result<Run> {
+        let mut random = Noise::new(seed);
+        let mut scene = scene.clone();
+        let arm = matches!(robot.kind, RobotKind::Arm(_));
+        ensure!(
+            !arm || self.vary.boxes == 0,
+            "boxes in the way only work for robots that drive, walk or fly"
+        );
+        let mut spread = |max: f32| max * (2.0 * random.uniform() - 1.0);
+        scene.start[0] += spread(self.vary.start);
+        scene.start[1] += spread(self.vary.start);
+        scene.start[2] += spread(self.vary.heading);
+        let width = 2.0 * radius(robot);
+        if self.vary.people {
+            let start = [scene.start[0], scene.start[1]];
+            let boxes = (scene.boxes.iter_mut()).map(|b| (b.pos, b.walk_to, &mut b.walked));
+            let round = (scene.cylinders.iter_mut()).map(|c| (c.pos, c.walk_to, &mut c.walked));
+            for (from, to, walked) in boxes.chain(round) {
+                let Some(to) = to else { continue };
+                let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+                for _ in 0..20 {
+                    *walked = 2.0 * length * random.uniform();
+                    let s = (if *walked > length {
+                        2.0 * length - *walked
+                    } else {
+                        *walked
+                    }) / length.max(1e-3);
+                    let at = [0, 1].map(|i| from[i] + s * (to[i] - from[i]));
+                    if (at[0] - start[0]).hypot(at[1] - start[1]) > width / 2.0 + 1.0 {
+                        break;
+                    }
+                }
+            }
+        }
+        self.add_boxes(&mut scene, width, &mut random);
+        let mut runner = Runner::new(robot, &scene)?;
+        runner.sim.set_seed(seed);
+        runner.sim.set_faults(self.faults);
+        runner.goals = self.goals.iter().map(|g| Pose::at(*g)).collect();
+        Ok(Run { scene, runner })
+    }
+
+    fn add_boxes(&self, scene: &mut Scene, width: f32, random: &mut Noise) {
+        const SIZE: f32 = 0.4;
+        let keep: Vec<[f32; 2]> = std::iter::once([scene.start[0], scene.start[1]])
+            .chain(self.goals.iter().map(|g| [g[0] as f32, g[1] as f32]))
+            .collect();
+        // Wide enough to pass on every side, even when the map is not exact.
+        let gap = width + 0.8;
+        let height = (self.goals.iter())
+            .map(|g| g[2] as f32)
+            .fold(SIZE, f32::max)
+            + SIZE;
+        let mut left = self.vary.boxes;
+        for _ in 0..self.vary.boxes * 200 {
+            if left == 0 {
+                break;
+            }
+            let at = scene.floor.map(|f| (random.uniform() - 0.5) * (f - SIZE));
+            let far = |p: &[f32; 2]| (p[0] - at[0]).hypot(p[1] - at[1]) > gap + 0.5;
+            if keep.iter().all(far) && scene.clearance(at) > gap + SIZE * 0.7 {
+                scene.boxes.push(BoxItem {
+                    pos: [at[0], at[1], height / 2.0],
+                    size: [SIZE, SIZE, height],
+                    yaw: random.uniform(),
+                    mass: None,
+                    color: Some([0.80, 0.66, 0.25]),
+                    walk_to: None,
+                    speed: 1.0,
+                    walked: 0.0,
+                });
+                left -= 1;
+            }
+        }
+    }
+
+    pub fn run(&self, robot: &RobotConfig, scene: &Scene, seed: u64) -> anyhow::Result<Outcome> {
+        let mut run = self.prepare(robot, scene, seed)?.runner;
+        let chain = match &robot.kind {
+            RobotKind::Arm(a) => Some(Chain::of(a)?),
+            _ => None,
+        };
+        let mut out = Outcome {
+            seed,
+            success: false,
+            problem: None,
+            time: 0.0,
+            goals_reached: 0,
+            collisions: 0,
+            distance: 0.0,
+            error: 0.0,
+        };
+        let mut joints = None;
+        let mut touching = false;
+        let mut at = run.sim.truth().pose.position;
+        'goals: for (i, goal) in self.goals.iter().enumerate() {
+            loop {
+                if run.sim.time() >= self.pass.max_time {
+                    let why = run.brain.reason().unwrap_or(match run.brain.state() {
+                        State::Blocked => "no way to the goal",
+                        State::NoSensors => "no sensor data",
+                        _ => "too slow",
+                    });
+                    out.problem = Some(format!("goal {} not reached in time: {why}", i + 1));
+                    break 'goals;
+                }
+                // Takes the next goal by itself.
+                joints = run.step()?.and_then(|s| s.joints).or(joints);
+                let touches = run.sim.robot_touches_obstacle();
+                out.collisions += u32::from(touches && !touching);
+                touching = touches;
+                let now = run.sim.truth().pose.position;
+                out.distance += distance(now, at);
+                at = now;
+                if out.collisions > self.pass.max_collisions {
+                    out.problem = Some("touched something".into());
+                    break 'goals;
+                }
+                if run.brain.state() == State::Reached {
+                    break;
+                }
+            }
+            let reached = match (&chain, &joints) {
+                (Some(chain), Some(j)) => {
+                    let q: Vec<f64> = (chain.limits.iter())
+                        .filter_map(|l| Some(j.position[j.name.iter().position(|n| *n == l.name)?]))
+                        .collect();
+                    ensure!(q.len() == chain.limits.len(), "joints are missing");
+                    chain.tool(&q).translation.vector.into()
+                }
+                (Some(_), None) => anyhow::bail!("the arm reports no joints"),
+                // On the ground, height means nothing.
+                _ if !matches!(robot.kind, RobotKind::Drone(_)) => [at[0], at[1], goal[2]],
+                _ => at,
+            };
+            let error = distance(reached, *goal);
+            out.error = out.error.max(error);
+            out.goals_reached += 1;
+            if error > self.pass.tolerance {
+                out.problem = Some(format!("stopped {error:.2} m from goal {}", i + 1));
+                break;
+            }
+        }
+        out.time = run.sim.time();
+        out.success = out.problem.is_none();
+        Ok(out)
+    }
+
+    /// Runs the seeds from `first` on, on all processor cores.
+    pub fn run_all(&self, first: u64) -> anyhow::Result<Report> {
+        let robot = RobotConfig::load(&self.robot)?;
+        let scene = Scene::load(&self.scene)?;
+        let next = AtomicU64::new(0);
+        let workers = std::thread::available_parallelism().map_or(1, usize::from);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= self.runs {
+                    return done;
+                }
+                done.push(self.run(&robot, &scene, first + i));
+            }
+        };
+        let results: Vec<_> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..workers.min(self.runs as usize))
+                .map(|_| s.spawn(work))
+                .collect();
+            (threads.into_iter())
+                .flat_map(|t| t.join().expect("a run panicked"))
+                .collect()
+        });
+        let mut runs = results.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        runs.sort_by_key(|r| r.seed);
+        Ok(self.report(runs))
+    }
+
+    fn report(&self, runs: Vec<Outcome>) -> Report {
+        let good: Vec<_> = runs.iter().filter(|r| r.success).collect();
+        let average = |value: fn(&Outcome) -> f64| {
+            good.iter().map(|r| value(r)).sum::<f64>() / good.len().max(1) as f64
+        };
+        let success_rate = good.len() as f64 / runs.len() as f64;
+        Report {
+            name: self.name.clone(),
+            passed: success_rate >= self.pass.rate,
+            success_rate,
+            average_time: average(|r| r.time),
+            longest_time: good.iter().map(|r| r.time).fold(0.0, f64::max),
+            average_distance: average(|r| r.distance),
+            largest_error: good.iter().map(|r| r.error).fold(0.0, f64::max),
+            runs,
+        }
+    }
+}
+
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// Of the circle around a robot.
+pub(crate) fn radius(robot: &RobotConfig) -> f32 {
+    let r = match &robot.kind {
+        RobotKind::Mobile(m) => m.radius(),
+        RobotKind::Drone(d) => d.radius(),
+        RobotKind::Legged(l) => l.radius(),
+        RobotKind::Arm(_) => 0.5,
+    };
+    r as f32
+}

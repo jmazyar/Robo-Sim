@@ -1,0 +1,279 @@
+//! The changes themselves, without a window.
+
+use bevy::math::{Quat, Vec2, Vec3};
+use robo_sim::Scene;
+use robo_sim::scene::{BoxItem, CylinderItem};
+use std::path::Path;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Box(usize),
+    Cylinder(usize),
+    /// Where the robot starts.
+    Start,
+}
+
+const CRATE: [f32; 3] = [0.76, 0.58, 0.36];
+const SHELF: [f32; 3] = [0.25, 0.42, 0.68];
+const PERSON: [f32; 3] = [0.90, 0.45, 0.20];
+
+pub fn new_box(at: Vec2, size: [f32; 3]) -> BoxItem {
+    BoxItem {
+        pos: [at.x, at.y, size[2] / 2.0],
+        size,
+        yaw: 0.0,
+        mass: None,
+        color: None,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    }
+}
+
+pub fn new_cylinder(at: Vec2, radius: f32, height: f32) -> CylinderItem {
+    CylinderItem {
+        pos: [at.x, at.y, height / 2.0],
+        radius,
+        height,
+        mass: None,
+        color: None,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    }
+}
+
+/// Adds one of the ready-made things.
+pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
+    let colored = |size, color| BoxItem {
+        color: Some(color),
+        ..new_box(at, size)
+    };
+    match what {
+        "Pillar" => scene.cylinders.push(new_cylinder(at, 0.3, 2.0)),
+        "Person" => scene.cylinders.push(CylinderItem {
+            color: Some(PERSON),
+            walk_to: Some([at.x + 3.0, at.y]),
+            speed: 0.7,
+            ..new_cylinder(at, 0.25, 1.8)
+        }),
+        "Wall" => scene.boxes.push(new_box(at, [4.0, 0.2, 2.0])),
+        "Shelf" => scene.boxes.push(colored([4.0, 1.0, 2.0], SHELF)),
+        "Table" => scene.boxes.push(new_box(at, [1.2, 0.8, 0.75])),
+        _ => scene.boxes.push(BoxItem {
+            mass: Some(8.0),
+            ..colored([0.5; 3], CRATE)
+        }),
+    }
+    let item = match what {
+        "Pillar" | "Person" => Item::Cylinder(scene.cylinders.len() - 1),
+        _ => Item::Box(scene.boxes.len() - 1),
+    };
+    if let Some(free) = free_place(scene, item, at) {
+        place(scene, item, free);
+    }
+    item
+}
+
+/// The closest place to `near` where an item does not stand in another one.
+pub fn free_place(scene: &Scene, item: Item, near: Vec2) -> Option<Vec2> {
+    let (_, size, _) = bounds(scene, item)?;
+    let mut others = scene.clone();
+    remove(&mut others, item);
+    let radius = size[0].hypot(size[1]) / 2.0;
+    (0..20)
+        .flat_map(|ring| {
+            let far = 0.5 * ring as f32;
+            (0..8)
+                .map(move |i| near + far * Vec2::from_angle(i as f32 * std::f32::consts::FRAC_PI_4))
+        })
+        .map(|p| rounded(p, 0.1))
+        .find(|p| others.clearance(p.to_array()) > radius)
+}
+
+/// The box around an item: centre, size and yaw. None if it is gone.
+pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
+    Some(match item {
+        Item::Box(i) => {
+            let b = scene.boxes.get(i)?;
+            (b.pos, b.size, b.yaw)
+        }
+        Item::Cylinder(i) => {
+            let c = scene.cylinders.get(i)?;
+            let d = 2.0 * c.radius;
+            (c.pos, [d, d, c.height], 0.0)
+        }
+        Item::Start => {
+            let [x, y, yaw] = scene.start;
+            ([x, y, 0.2], [0.8, 0.8, 0.4], yaw)
+        }
+    })
+}
+
+/// What a ray hits first, and how far away.
+pub fn pick(scene: &Scene, from: Vec3, dir: Vec3) -> Option<(Item, f32)> {
+    let boxes = (0..scene.boxes.len()).map(Item::Box);
+    let cylinders = (0..scene.cylinders.len()).map(Item::Cylinder);
+    boxes
+        .chain(cylinders)
+        .chain([Item::Start])
+        .filter_map(|item| {
+            let (pos, size, yaw) = bounds(scene, item)?;
+            let turn = Quat::from_rotation_z(-yaw);
+            let (from, dir) = (turn * (from - Vec3::from(pos)), turn * dir);
+            let half = Vec3::from(size) / 2.0;
+            let (a, b) = ((-half - from) / dir, (half - from) / dir);
+            let near = a.min(b).max_element();
+            let far = a.max(b).min_element();
+            (near <= far && near > 0.0).then_some((item, near))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Moves an item to a place on the floor. People keep the same way to walk.
+pub fn place(scene: &mut Scene, item: Item, to: Vec2) {
+    let shift = |pos: &mut [f32; 3], walk: &mut Option<[f32; 2]>| {
+        let by = to - Vec2::new(pos[0], pos[1]);
+        (pos[0], pos[1]) = (to.x, to.y);
+        if let Some(w) = walk {
+            *w = [w[0] + by.x, w[1] + by.y];
+        }
+    };
+    match item {
+        Item::Box(i) => {
+            if let Some(b) = scene.boxes.get_mut(i) {
+                shift(&mut b.pos, &mut b.walk_to);
+            }
+        }
+        Item::Cylinder(i) => {
+            if let Some(c) = scene.cylinders.get_mut(i) {
+                shift(&mut c.pos, &mut c.walk_to);
+            }
+        }
+        Item::Start => (scene.start[0], scene.start[1]) = (to.x, to.y),
+    }
+}
+
+pub fn turn(scene: &mut Scene, item: Item, by: f32) {
+    match item {
+        Item::Box(i) => {
+            if let Some(b) = scene.boxes.get_mut(i) {
+                b.yaw += by;
+            }
+        }
+        Item::Cylinder(_) => {}
+        Item::Start => scene.start[2] += by,
+    }
+}
+
+pub fn remove(scene: &mut Scene, item: Item) {
+    match item {
+        Item::Box(i) if i < scene.boxes.len() => {
+            scene.boxes.remove(i);
+        }
+        Item::Cylinder(i) if i < scene.cylinders.len() => {
+            scene.cylinders.remove(i);
+        }
+        _ => {}
+    }
+}
+
+/// Adds a copy beside the original.
+pub fn duplicate(scene: &mut Scene, item: Item) -> Option<Item> {
+    let (pos, size, _) = bounds(scene, item)?;
+    let copy = match item {
+        Item::Box(i) => {
+            scene.boxes.push(scene.boxes[i].clone());
+            Item::Box(scene.boxes.len() - 1)
+        }
+        Item::Cylinder(i) => {
+            scene.cylinders.push(scene.cylinders[i].clone());
+            Item::Cylinder(scene.cylinders.len() - 1)
+        }
+        Item::Start => return None,
+    };
+    place(scene, copy, Vec2::new(pos[0], pos[1] - size[1] - 0.5));
+    Some(copy)
+}
+
+pub fn rounded(v: Vec2, snap: f32) -> Vec2 {
+    if snap <= 0.0 {
+        return v;
+    }
+    // Through f64, so that 0.3 does not become 0.30000001.
+    let round = |v: f32| {
+        let per_metre = (1.0 / f64::from(snap)).round();
+        ((f64::from(v) * per_metre).round() / per_metre) as f32
+    };
+    Vec2::new(round(v.x), round(v.y))
+}
+
+/// The file name for a scene name.
+pub fn file_name(name: &str) -> String {
+    let plain: String = (name.trim().to_lowercase().chars())
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+    plain.trim_matches('_').to_owned()
+}
+
+pub fn save(scene: &Scene, file: &Path) -> anyhow::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    scene.save(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene() -> Scene {
+        Scene::parse("name = \"Test\"\nfloor = [10.0, 10.0]\nstart = [-4.0, 0.0, 0.0]\n").unwrap()
+    }
+
+    #[test]
+    fn picks_the_first_thing_in_the_way() {
+        let mut s = scene();
+        let shelf = add(&mut s, "Shelf", Vec2::new(0.0, 2.0));
+        let pillar = add(&mut s, "Pillar", Vec2::new(0.0, 0.0));
+        place(&mut s, pillar, Vec2::ZERO);
+        let from = Vec3::new(0.0, -5.0, 1.0);
+        assert_eq!(pick(&s, from, Vec3::Y).unwrap().0, pillar);
+        assert_eq!(pick(&s, from + Vec3::X, Vec3::Y).unwrap().0, shelf);
+        // Turned by 90 degrees, the shelf is not there any more.
+        turn(&mut s, shelf, std::f32::consts::FRAC_PI_2);
+        assert!(pick(&s, from + Vec3::X, Vec3::Y).is_none());
+        let above = Vec3::new(-4.0, 0.0, 5.0);
+        assert_eq!(pick(&s, above, -Vec3::Z).unwrap().0, Item::Start);
+    }
+
+    #[test]
+    fn changes_survive_the_file() {
+        let mut s = scene();
+        let person = add(&mut s, "Person", Vec2::new(1.0, 1.0));
+        place(&mut s, person, rounded(Vec2::new(2.313, -0.48), 0.1));
+        assert_eq!(s.cylinders[0].pos, [2.3, -0.5, 0.9]);
+        assert_eq!(s.cylinders[0].walk_to, Some([5.3, -0.5]));
+        let crate_ = add(&mut s, "Crate", Vec2::ZERO);
+        let copy = duplicate(&mut s, crate_).unwrap();
+        remove(&mut s, crate_);
+        assert_eq!((copy, s.boxes.len()), (Item::Box(1), 1));
+        // Not inside the one that is there.
+        let [x, y, _] = s.boxes[0].pos;
+        let next = add(&mut s, "Crate", Vec2::new(x, y));
+        let gap = Vec3::from(bounds(&s, next).unwrap().0).distance(s.boxes[0].pos.into());
+        assert!(gap > 0.5, "{gap}");
+        let file = std::env::temp_dir().join(format!("robo-scene-{}.toml", std::process::id()));
+        save(&s, &file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(Scene::load(&file).unwrap(), s, "{text}");
+        std::fs::remove_file(file).unwrap();
+        assert!(text.contains("2.3") && !text.contains("2.2999"), "{text}");
+    }
+
+    #[test]
+    fn file_names_are_plain() {
+        assert_eq!(file_name("  My warehouse / 2 "), "my_warehouse___2");
+        assert_eq!(file_name("../.."), "");
+    }
+}

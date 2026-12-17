@@ -3,7 +3,7 @@
 use crate::{Warnings, mesh};
 use anyhow::{Context, bail, ensure};
 use nalgebra::{Isometry3, Matrix3, Vector3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -29,6 +29,26 @@ pub struct Inertial {
     pub pose: Pose,
     pub mass: f64,
     pub inertia: Matrix3<f64>,
+}
+
+impl Inertial {
+    /// Both together as one solid body.
+    pub fn with(&self, other: &Self) -> Self {
+        let mass = self.mass + other.mass;
+        let point = |i: &Self| i.pose.translation.vector;
+        let middle = (point(self) * self.mass + point(other) * other.mass) / mass.max(1e-9);
+        let part = |i: &Self| {
+            let r = i.pose.rotation.to_rotation_matrix();
+            let d = point(i) - middle;
+            let away = Matrix3::identity() * d.norm_squared() - d * d.transpose();
+            r.matrix() * i.inertia * r.matrix().transpose() + away * i.mass
+        };
+        Self {
+            pose: Pose::translation(middle.x, middle.y, middle.z),
+            mass,
+            inertia: part(self) + part(other),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -64,7 +84,7 @@ pub enum JointKind {
     Prismatic,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Joint {
     pub name: String,
     pub kind: JointKind,
@@ -78,7 +98,7 @@ pub struct Joint {
     pub effort: Option<f64>,
 }
 
-const GREY: [f64; 4] = [0.7, 0.72, 0.75, 1.0];
+pub(crate) const GREY: [f64; 4] = [0.7, 0.72, 0.75, 1.0];
 
 impl Model {
     /// The link that is not a child of any joint.
@@ -136,8 +156,9 @@ impl Model {
             .sum()
     }
 
-    /// The corners of the box around the model when all joints are at 0.
-    pub fn bounds(&self) -> anyhow::Result<([f64; 3], [f64; 3])> {
+    /// Where every link is for these joint positions. Joints that are not named
+    /// are at 0.
+    pub fn poses(&self, joints: &BTreeMap<String, f64>) -> anyhow::Result<HashMap<&str, Pose>> {
         let mut at: HashMap<&str, Pose> = HashMap::new();
         at.insert(
             self.root().context("the model has no root")?,
@@ -146,7 +167,15 @@ impl Model {
         for _ in &self.joints {
             for j in &self.joints {
                 if let Some(parent) = at.get(j.parent.as_str()) {
-                    let child = parent * j.origin;
+                    let q = joints.get(&j.name).copied().unwrap_or(0.0);
+                    let moved = match j.kind {
+                        JointKind::Fixed => Pose::identity(),
+                        JointKind::Prismatic => {
+                            Pose::translation(q * j.axis.x, q * j.axis.y, q * j.axis.z)
+                        }
+                        _ => Pose::rotation(j.axis * q),
+                    };
+                    let child = parent * j.origin * moved;
                     at.insert(&j.child, child);
                 }
             }
@@ -154,9 +183,22 @@ impl Model {
                 break;
             }
         }
+        Ok(at)
+    }
+
+    /// The corners of the box around the model when all joints are at 0.
+    pub fn bounds(&self) -> anyhow::Result<([f64; 3], [f64; 3])> {
+        self.bounds_of(|l| &l.visuals)
+    }
+
+    pub(crate) fn bounds_of(
+        &self,
+        shapes: impl Fn(&Link) -> &Vec<Shape>,
+    ) -> anyhow::Result<([f64; 3], [f64; 3])> {
+        let at = self.poses(&BTreeMap::new())?;
         let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for l in &self.links {
-            for s in &l.visuals {
+            for s in shapes(l) {
                 let pose = at[l.name.as_str()] * s.pose;
                 let [x, y, z] = match &s.geometry {
                     Geometry::Box(size) => size.map(|s| s / 2.0),
@@ -254,6 +296,15 @@ impl Model {
         let mut simple = 0;
         let mut no_mass = Vec::new();
         for l in &mut self.links {
+            // Some makers leave placeholders without a size.
+            let real = |s: &Shape| match &s.geometry {
+                Geometry::Box(size) => size.iter().all(|v| *v > 0.0),
+                Geometry::Cylinder { radius, length } => *radius > 0.0 && *length > 0.0,
+                Geometry::Sphere(r) => *r > 0.0,
+                Geometry::Mesh { .. } => true,
+            };
+            l.visuals.retain(real);
+            l.collisions.retain(real);
             let solid = !l.visuals.is_empty() || !l.collisions.is_empty();
             let valid = l.inertial.as_ref().is_some_and(|i| i.mass > 0.0);
             if solid && !valid {
@@ -299,13 +350,12 @@ impl Model {
 
     /// Writes `model.urdf` and `meshes/` into `folder`.
     pub fn write(&self, folder: &Path) -> anyhow::Result<()> {
-        let mesh_dir = folder.join("meshes");
-        std::fs::create_dir_all(&mesh_dir)?;
-        let mut meshes = MeshWriter {
-            dir: mesh_dir,
-            done: HashMap::new(),
-            names: HashSet::new(),
-        };
+        let xml = self.urdf(&mut MeshWriter::new(folder)?)?;
+        std::fs::write(folder.join("model.urdf"), xml)?;
+        Ok(())
+    }
+
+    pub(crate) fn urdf(&self, meshes: &mut MeshWriter) -> anyhow::Result<String> {
         let mut xml = format!(
             "<?xml version=\"1.0\"?>\n<robot name=\"{}\">\n",
             escape(&self.name)
@@ -381,64 +431,82 @@ impl Model {
             writeln!(xml, "  </joint>")?;
         }
         xml.push_str("</robot>\n");
-        std::fs::write(folder.join("model.urdf"), xml)?;
-        Ok(())
+        Ok(xml)
     }
 }
 
-/// A shape in URDF, and its colour.
-type Painted = (String, Option<[f64; 4]>);
-
-struct MeshWriter {
+/// Writes the 3D files that a model needs, each one once.
+pub(crate) struct MeshWriter {
     dir: PathBuf,
     done: HashMap<String, Vec<Painted>>,
     names: HashSet<String>,
 }
 
+/// The name of a file, and its colour if it has one.
+pub(crate) type Painted = (String, Option<[f64; 4]>);
+
 impl MeshWriter {
-    fn geometry(&mut self, g: &Geometry) -> anyhow::Result<Vec<Painted>> {
-        Ok(match g {
-            Geometry::Box([x, y, z]) => vec![(format!("<box size=\"{x} {y} {z}\"/>"), None)],
-            Geometry::Cylinder { radius, length } => {
-                vec![(
-                    format!("<cylinder radius=\"{radius}\" length=\"{length}\"/>"),
-                    None,
-                )]
-            }
-            Geometry::Sphere(r) => vec![(format!("<sphere radius=\"{r}\"/>"), None)],
-            Geometry::Mesh { file, scale, pose } => {
-                let key = format!("{}{scale:?}{pose:?}", file.display());
-                if let Some(done) = self.done.get(&key) {
-                    return Ok(done.clone());
-                }
-                let parts = mesh::load(file, *scale, pose)
-                    .with_context(|| format!("cannot read the mesh {}", file.display()))?;
-                if parts.is_empty() {
-                    bail!("the mesh {} is empty", file.display());
-                }
-                let stem = file
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .replace(' ', "_");
-                let mut out = Vec::new();
-                for part in parts {
-                    let mut name = stem.clone();
-                    let mut n = 1;
-                    while !self.names.insert(name.to_lowercase()) {
-                        n += 1;
-                        name = format!("{stem}_{n}");
-                    }
-                    mesh::write_stl(&self.dir.join(format!("{name}.stl")), &part.triangles)?;
-                    out.push((
-                        format!("<mesh filename=\"meshes/{}.stl\"/>", escape(&name)),
-                        part.color,
-                    ));
-                }
-                self.done.insert(key, out.clone());
-                out
-            }
+    pub fn new(folder: &Path) -> anyhow::Result<Self> {
+        let dir = folder.join("meshes");
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self {
+            dir,
+            done: HashMap::new(),
+            names: HashSet::new(),
         })
+    }
+
+    /// A shape in URDF, and its colour.
+    fn geometry(&mut self, g: &Geometry) -> anyhow::Result<Vec<Painted>> {
+        let plain = match g {
+            Geometry::Box([x, y, z]) => format!("<box size=\"{x} {y} {z}\"/>"),
+            Geometry::Cylinder { radius, length } => {
+                format!("<cylinder radius=\"{radius}\" length=\"{length}\"/>")
+            }
+            Geometry::Sphere(r) => format!("<sphere radius=\"{r}\"/>"),
+            Geometry::Mesh { file, scale, pose } => {
+                let files = self.files(file, *scale, pose)?.into_iter();
+                let tag = |name: &str| format!("<mesh filename=\"meshes/{}.stl\"/>", escape(name));
+                return Ok(files.map(|(name, color)| (tag(&name), color)).collect());
+            }
+        };
+        Ok(vec![(plain, None)])
+    }
+
+    /// One STL file per colour. Returns their names without folder and ending.
+    pub fn files(
+        &mut self,
+        file: &Path,
+        scale: [f64; 3],
+        pose: &Pose,
+    ) -> anyhow::Result<Vec<Painted>> {
+        let key = format!("{}{scale:?}{pose:?}", file.display());
+        if let Some(done) = self.done.get(&key) {
+            return Ok(done.clone());
+        }
+        let parts = mesh::load(file, scale, pose)
+            .with_context(|| format!("cannot read the mesh {}", file.display()))?;
+        if parts.is_empty() {
+            bail!("the mesh {} is empty", file.display());
+        }
+        let stem = file
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .replace(' ', "_");
+        let mut out = Vec::new();
+        for part in parts {
+            let mut name = stem.clone();
+            let mut n = 1;
+            while !self.names.insert(name.to_lowercase()) {
+                n += 1;
+                name = format!("{stem}_{n}");
+            }
+            mesh::write_stl(&self.dir.join(format!("{name}.stl")), &part.triangles)?;
+            out.push((name, part.color));
+        }
+        self.done.insert(key, out.clone());
+        Ok(out)
     }
 }
 
@@ -451,7 +519,7 @@ fn origin(p: &Pose) -> String {
     )
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('"', "&quot;")

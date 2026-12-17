@@ -1,8 +1,13 @@
-# Robo-Sim
+# <img src="assets/app_icon.png" alt="" width="36" height="36" align="absmiddle"> Robo-Sim
 
 A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robots, robot dogs, humanoids, drones, and robot arms from many makers, and drives real ones with the same control program. It ships as a single file with no installer. It is written in [Rust](https://www.rust-lang.org/), with [Bevy](https://bevy.org/) for 3D and [Rapier](https://rapier.rs/) for physics.
 
-**[Download the latest release](#download)**
+[![Latest release](https://img.shields.io/github/v/release/jmazyar/Robo-Sim?label=latest%20release&logo=github&sort=semver)](https://github.com/jmazyar/Robo-Sim/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/jmazyar/Robo-Sim/total?logo=github)](https://github.com/jmazyar/Robo-Sim/releases)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Built with Bevy](https://img.shields.io/badge/built%20with-Bevy-232326?logo=bevy&logoColor=white)](https://bevy.org/)
+
+[![Download](https://img.shields.io/badge/Download-2563EB?style=for-the-badge&logo=github&logoColor=white)](#download)
 
 ![A warehouse robot drives around shelves to its goal. Laser hits are red, the map it draws is purple, and its planned path is green](docs/screenshots/amr.png)
 
@@ -14,34 +19,47 @@ A light robot simulator for Windows, Linux, and macOS. It simulates wheeled robo
 | --- | --- |
 | ![A Unitree Go2 walks through the warehouse](docs/screenshots/walking.png) | ![An ABB IRB 120 arm on an empty floor](docs/screenshots/market-arm.png) |
 
+| The scene editor | Live graphs |
+| --- | --- |
+| ![The scene editor, with buttons to add walls, shelves, tables, crates, pillars, and people](docs/screenshots/editor.png) | ![Graphs of speed, turning, and the distance to the nearest obstacle](docs/screenshots/graphs.png) |
+
 ![The robot library, with a search box and a button for every robot](docs/screenshots/library.png)
 
 - **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
-- **Import your own** from a URDF, xacro, or MJCF file.
+- **Works with other simulators.** Import robots and scenes from Gazebo and MuJoCo files, and [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
 - **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, plan a path, and go around obstacles, moving ones included.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
 - **Robot arms** that plan around obstacles and around themselves.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, and to anything else through a [small adapter program](examples/adapter.py) in any language.
-- **Your own robots and scenes** in short text files, with STL, OBJ, and DAE models.
-- **Runs without a window** too, many times faster than real time, for automated tests.
+- **A scene editor**, and scenes and robots in short text files, with STL, OBJ, and DAE models.
+- **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail. Any run can be watched again.
+- **[Python](docs/python.md)** for your own experiments and robot brains.
+- **Runs without a window** too, many times faster than real time.
+
+## Contents
+
+- [Download](#download)
+- [Using the app](#using-the-app)
+- [Robots in the library](#robots-in-the-library)
+- [Add a robot or a scene of your own](#add-a-robot-or-a-scene-of-your-own)
+- [Run without a window](#run-without-a-window)
+- [Test suites](#test-suites)
+- [Limits](#limits)
+- [Build from source](#build-from-source)
 
 ## Download
 
-[![Latest release](https://img.shields.io/github/v/release/jmazyar/Robo-Sim?label=latest%20release&logo=github&sort=semver)](https://github.com/jmazyar/Robo-Sim/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/jmazyar/Robo-Sim/total?logo=github)](https://github.com/jmazyar/Robo-Sim/releases)
-[![Made with Rust](https://img.shields.io/badge/made%20with-Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Made with Bevy](https://img.shields.io/badge/made%20with-Bevy-232326?logo=bevy&logoColor=white)](https://bevy.org/)
+| Platform | App | Robot tools, without a window |
+| --- | --- | --- |
+| **Windows** | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-windows-x64.exe) · [ARM64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-windows-arm64.exe) | |
+| **Linux** | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-linux-x64.tar.gz) · [ARM64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-linux-arm64.tar.gz) | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-tools-linux-x64.tar.gz) · [ARM64 (Jetson, Raspberry Pi)](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-tools-linux-arm64.tar.gz) |
+| **macOS** | [Apple Silicon and Intel](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-macos-universal.zip) | |
 
-Download the file for your computer from the [latest release](https://github.com/jmazyar/Robo-Sim/releases/latest):
+Direct links always download the newest version. The app needs Windows 10 or macOS 11 at least. Checksums and older versions are on the [releases page](https://github.com/jmazyar/Robo-Sim/releases).
 
-| Platform | File |
-| --- | --- |
-| Windows 10 and 11 | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-windows-x64.exe) or [ARM64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-windows-arm64.exe) |
-| Linux | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-linux-x64.tar.gz) or [ARM64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-linux-arm64.tar.gz) |
-| macOS 11 and later | [Universal](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-macos-universal.zip) |
-| Robot tools for Linux, without a window | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-tools-linux-x64.tar.gz) or [ARM64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-tools-linux-arm64.tar.gz) (Jetson, Raspberry Pi) |
+### Installation notes
 
 Put the file in a folder you can write to, then open it. The files are unsigned:
 
@@ -51,13 +69,24 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 
 ## Using the app
 
-- **Get or import robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
-- To import a model, drop its file on the window and say what kind of robot it is. Then check the sizes and speeds in its `robot.toml`.
-- Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there. For an arm, set the tool position and choose **Go**.
-- Right mouse button turns the view, middle button moves it, and the wheel zooms.
-- **STOP** or **Space** cancels the goal. **P** pauses the simulation.
+- **Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
+- To import a robot or a scene, drop its file on the window and say what it is. For a robot, then check the sizes and speeds in its `robot.toml`.
+- Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there, and **Shift**-click to add more stops. For an arm, set the tool position and choose **Go**.
+- **Edit scene** opens the scene editor. Drag things to move them, and change sizes and weights in its window.
+- **Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
+- **Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
+- **Sensor errors** makes the simulated sensors worse, to see what the robot makes of it.
 - **Real robot** connects to a robot on the network. Read [Run on a real robot](docs/real-robots.md) first.
 - **Check for updates**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
+
+| | |
+| --- | --- |
+| Right mouse button, middle button, wheel | Turn, move, and zoom the view |
+| **Space** | Stop the robot |
+| **P**, **.** | Pause, and go on by one step |
+| **R** | Start again |
+| **F** | Follow the robot with the camera |
+| In the editor: **R**, **Ctrl+D**, **Delete**, **Ctrl+Z** | Turn, copy, remove, and undo |
 
 The app keeps everything in **Robo-Sim Data** beside it: `robots/`, `scenes/`, and `settings.toml`. **Open folder** shows it.
 
@@ -88,7 +117,7 @@ Nothing has been tested on physical hardware yet. If you have one of these robot
 
 ## Add a robot or a scene of your own
 
-Import a model in the app, or copy a file in `robots/` or `scenes/`, change it, and choose **Reload files**. The [included files](robots/) explain each value.
+Import a file or use the scene editor in the app. Or copy a file in `robots/` or `scenes/`, change it, and choose **Reload files**. The [included files](robots/) explain each value.
 
 A 3D model of a building or machine becomes an obstacle in a scene:
 
@@ -104,15 +133,40 @@ scale = 0.001   # for models in millimetres
 robo-run robots/amr.toml scenes/warehouse.toml --goal 10,6
 ```
 
-This runs one mission at full speed and exits with 0 only if the robot arrived without touching anything.
+This runs one mission at full speed and exits with 0 only if the robot arrived without touching anything. `robo-run` and the other programs below are in the robot tools.
+
+## Test suites
+
+One good run proves little. A suite repeats a mission many times, each time a little different:
+
+```sh
+robo-test suites/bad-sensors.toml
+```
+
+```text
+Warehouse with bad sensors: 50 runs
+  Success rate      100.0 %, 90.0 % needed
+  Time              52.5 s on average, 81.3 s at most
+  Way               33.1 m on average
+  Error at a goal   0.145 m at most
+  PASSED
+```
+
+It exits with 0 only if enough runs succeeded, so it can guard your own project. `--json` writes all results to a file. Every run has a number, and the same number gives the same run. To watch one:
+
+```sh
+robo-sim --suite suites/bad-sensors.toml --seed 7
+```
+
+The [included suites](suites/) explain every setting.
 
 ## Limits
 
-- The brain trusts the robot's own position (`odom`). Wheel odometry drifts, so for longer drives a real robot must supply a corrected position. The brain does not localize yet.
+- The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. It must start where you say it does, and it does not recognize a place after a long way around. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
 - Arms avoid the obstacles in the scene file. They have no camera, so they don't notice anything else.
 - Robots without a laser scanner also know only the scene file.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
-- Grippers don't move yet.
+- Grippers don't move yet, there are no cameras, and there is only one robot at a time.
 - Drones map one horizontal layer at their flight height.
 
 ## Build from source
@@ -129,16 +183,22 @@ tests/ros2/run.sh                     # these need a build first: plain ROS 2 ro
 tests/px4/run.sh                      # PX4's simulator,
 tests/ur/run.sh                       # Universal Robots' simulator,
 tests/unitree/run.sh                  # Unitree's messages,
-tests/json/run.sh                     # and the example adapter
+tests/json/run.sh                     # the example adapter,
+tests/python/run.sh                   # Python,
+tests/simulators/run.sh               # and exports in Gazebo and MuJoCo
 ```
+
+Builds use at most 4 processor cores and 8 GB of memory, to leave room for other programs. To give them more: `CPUS=8 MEMORY=12g docker compose run --rm build`.
 
 | Folder | Contents |
 | --- | --- |
 | [crates/robo-msgs](crates/robo-msgs/) | Messages in the ROS 2 format, and the robot file |
 | [crates/robo-brain](crates/robo-brain/) | Mapping, planning, driving, and arm kinematics. Does not know the simulator. |
-| [crates/robo-sim](crates/robo-sim/) | Physics, sensors, and scenes, without a window. Includes `robo-run`. |
-| [crates/robo-models](crates/robo-models/) | Model import, the robot library, and `robo-check` |
+| [crates/robo-sim](crates/robo-sim/) | Physics, sensors, scenes, and test suites, without a window. Includes `robo-run` and `robo-test`. |
+| [crates/robo-models](crates/robo-models/) | Import and export, the robot library, `robo-check`, and `robo-serve` for Python |
 | [crates/robo-link](crates/robo-link/) | The connections to robots, `robo-brain-node`, and `robo-sim-node` |
 | [crates/robo-app](crates/robo-app/) | The desktop app |
 | [catalog](catalog/) | The robots of the library |
-| [docs](docs/) | [Adding robots](docs/add-a-robot.md), [design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |
+| [suites](suites/) | Test suites |
+| [python](python/) | The Python module |
+| [docs](docs/) | [Other simulators](docs/other-simulators.md), [Python](docs/python.md), [adding robots](docs/add-a-robot.md), [design](docs/design.md), [real robots](docs/real-robots.md), and [releasing](docs/releases.md) |

@@ -1,0 +1,132 @@
+//! The numbers of the selected item.
+
+use super::changes::Item;
+use bevy_egui::egui;
+use robo_sim::Scene;
+
+/// A number to drag or type. Returns whether it is still changing.
+pub fn number(
+    ui: &mut egui::Ui,
+    v: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    unit: &str,
+) -> bool {
+    let shown = ui.add(
+        egui::DragValue::new(v)
+            .speed(0.02)
+            .range(range)
+            .max_decimals(2)
+            .suffix(unit),
+    );
+    shown.dragged() || shown.has_focus()
+}
+
+/// Everything about the selected item. Returns whether a value is still
+/// changing, and whether the item should go.
+pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) {
+    let (mut busy, mut gone) = (false, false);
+    let place = -200.0..=200.0;
+    egui::Grid::new("fields").num_columns(4).show(ui, |ui| {
+        let mut row = |ui: &mut egui::Ui, name: &str, values: &mut [&mut f32], range, unit| {
+            ui.label(name);
+            for v in values {
+                let range: std::ops::RangeInclusive<f32> = Clone::clone(&range);
+                busy |= number(ui, v, range, unit);
+            }
+            ui.end_row();
+        };
+        let mut degrees = |ui: &mut egui::Ui, yaw: &mut f32| {
+            let before = yaw.to_degrees();
+            let mut value = before;
+            row(ui, "Turn", &mut [&mut value], -360.0..=360.0, "°");
+            if value != before {
+                *yaw = value.to_radians();
+            }
+        };
+        match item {
+            Item::Start => {
+                let [x, y, yaw] = &mut scene.start;
+                degrees(ui, yaw);
+                row(ui, "Start", &mut [x, y], place, " m");
+            }
+            Item::Box(i) => {
+                let Some(b) = scene.boxes.get_mut(i) else {
+                    return;
+                };
+                degrees(ui, &mut b.yaw);
+                let [x, y, z] = &mut b.pos;
+                row(ui, "Centre", &mut [x, y, z], place.clone(), " m");
+                let (height, stands) = (b.size[2], on_floor(b.pos[2], b.size[2]));
+                let [l, w, h] = &mut b.size;
+                row(ui, "Size", &mut [l, w, h], 0.02..=100.0, " m");
+                if stands && b.size[2] != height {
+                    b.pos[2] = b.size[2] / 2.0;
+                }
+                let target = (&mut b.walk_to, &mut b.speed);
+                busy |= motion(ui, b.pos, &mut b.mass, target);
+            }
+            Item::Cylinder(i) => {
+                let Some(c) = scene.cylinders.get_mut(i) else {
+                    return;
+                };
+                let [x, y, z] = &mut c.pos;
+                row(ui, "Centre", &mut [x, y, z], place.clone(), " m");
+                let (height, stands) = (c.height, on_floor(c.pos[2], c.height));
+                row(ui, "Radius", &mut [&mut c.radius], 0.02..=50.0, " m");
+                row(ui, "Height", &mut [&mut c.height], 0.02..=100.0, " m");
+                if stands && c.height != height {
+                    c.pos[2] = c.height / 2.0;
+                }
+                let target = (&mut c.walk_to, &mut c.speed);
+                busy |= motion(ui, c.pos, &mut c.mass, target);
+            }
+        }
+    });
+    if item != Item::Start {
+        gone = ui.button("Remove").clicked();
+    }
+    (busy, gone)
+}
+
+/// Things on the floor stay on it when they grow.
+fn on_floor(centre: f32, height: f32) -> bool {
+    (centre - height / 2.0).abs() < 1e-3
+}
+
+/// Whether it stands still, can be pushed, or walks.
+fn motion(
+    ui: &mut egui::Ui,
+    pos: [f32; 3],
+    mass: &mut Option<f32>,
+    (walk_to, speed): (&mut Option<[f32; 2]>, &mut f32),
+) -> bool {
+    let mut busy = false;
+    ui.label("It");
+    let (fixed, loose, walks) = (
+        mass.is_none() && walk_to.is_none(),
+        mass.is_some() && walk_to.is_none(),
+        walk_to.is_some(),
+    );
+    if ui.selectable_label(fixed, "is fixed").clicked() {
+        (*mass, *walk_to) = (None, None);
+    }
+    if ui.selectable_label(loose, "is loose").clicked() && !loose {
+        (*mass, *walk_to) = (Some(8.0), None);
+    }
+    if ui.selectable_label(walks, "walks").clicked() && !walks {
+        (*mass, *walk_to) = (None, Some([pos[0] + 2.0, pos[1]]));
+    }
+    ui.end_row();
+    if let Some([x, y]) = walk_to {
+        ui.label("Walks to");
+        busy |= number(ui, x, -200.0..=200.0, " m");
+        busy |= number(ui, y, -200.0..=200.0, " m");
+        busy |= number(ui, speed, 0.05..=5.0, " m/s");
+        ui.end_row();
+    } else if let Some(m) = mass {
+        ui.label("Mass");
+        busy |= number(ui, m, 0.01..=10_000.0, " kg");
+        ui.end_row();
+    }
+    busy
+}

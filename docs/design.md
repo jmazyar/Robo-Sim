@@ -1,7 +1,7 @@
 # Design
 
 ```text
-        robo-app (window)              robo-run (no window)
+        robo-app (window)              robo-run, robo-test, robo-serve (no window)
                |                              |
                +--------- robo-sim -----------+      physics and sensors
                |                              |
@@ -40,13 +40,27 @@ Versions were checked in December 2026.
 | Model import | `urdf-rs`, `xacro`, `mjcf-rs`, `mesh-loader` | Everything becomes plain URDF with STL meshes, so the rest of the program knows one format. |
 | Robot library | Files pinned to a commit, downloaded from the makers' or other public repositories | Packing the models into the app would make it hundreds of megabytes larger. A pinned list needs no GitHub account and no API, and always gives the same model. |
 
+## Finding the way
+
 Planning and mapping are plain A* on a 10 cm grid that the robot fills in as it drives. Unknown space counts as free, and the path is planned again three times per second. Where something appears in space that was free before, such as a person, the path keeps a larger distance. Below that, a separate check on the latest scan limits the speed, so the robot brakes even if the map is wrong.
+
+Every scan is laid over the map to correct the robot's own measurement of its position. The points are matched to the walls in the map by least squares, with the measurement as a starting point that counts more where the scan says little, such as along a plain corridor. How far it may be wrong grows with the distance driven. The map cannot drift along: the position of a wall is fixed after its first hits.
+
+The planner stays on its current path unless another one is clearly shorter. Otherwise it can change its mind in front of an obstacle again and again.
+
+## Test suites
+
+The suites vary a mission and count successes. They found most of the mistakes in the driving so far, none of which showed in a single run: corners cut by small robots, a drone that slid in a direction nobody had checked, and a robot that took the edge of a wall for a person. So a change in the brain should be followed by all suites, with a new `--seed`.
+
+## Exchange with other simulators
+
+Every imported model first becomes the same simple form, and every export starts from it. Robots on wheels or legs move in Gazebo by a given velocity, as they do here, because a wheel's grip and a maker's walking controller can't be exported. The exported topics are the ones of a real ROS 2 robot, so the brain can drive it there.
 
 ## Next steps
 
-1. Localization: correct the drift of wheel odometry by matching scans to the map. This comes first, because real wheeled robots need it.
-2. Odometry errors, sensor delay, and wheel slip in the simulator, to test the above.
-3. ArduPilot.
-4. Grippers and tools as part of the collision check.
-5. Ackermann steering, cameras, glTF models, and several robots at once.
+1. Grippers and tools, also as part of the collision check.
+2. Several robots at once.
+3. Saved maps, and finding the starting position on one.
+4. ArduPilot.
+5. Ackermann steering, cameras, and glTF models.
 6. VDA 5050 for fleets of AGVs. Version 3.0 came out in 2026.

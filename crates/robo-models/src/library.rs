@@ -79,29 +79,43 @@ pub fn import(file: &Path, kind: Kind, robots: &Path) -> anyhow::Result<(PathBuf
         .canonicalize()
         .with_context(|| format!("cannot find {}", file.display()))?;
     let (model, mut warnings) = read(&file, &package_root(&file), None)?;
-    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
-    let stem = stem.split('.').next().unwrap_or_default();
-    let id: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    ensure!(!id.is_empty(), "the file has no usable name");
+    let stem = given_name(&file);
+    let id = file_id(&stem)?;
     ensure!(
         !robots.join(&id).exists(),
         "there already is a robot called '{id}'"
     );
     let package = Package::new(robots, &id)?;
     model.write(&package.new)?;
-    fs::write(package.new.join("robot.toml"), draft(&model, stem, kind)?)?;
+    fs::write(package.new.join("robot.toml"), draft(&model, &stem, kind)?)?;
     RobotConfig::load(package.new.join("robot.toml"))?;
     warnings.push("The speeds and sizes in robot.toml are estimates. Please check them.".into());
     Ok((package.finish()?, warnings))
+}
+
+/// What a file is called, or its folder if its own name says nothing.
+pub(crate) fn given_name(file: &Path) -> String {
+    let name = |p: &Path| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.split('.').next().unwrap_or_default().to_owned()
+    };
+    let own = name(file);
+    match own.as_str() {
+        "model" | "robot" | "scene" | "world" => (file.parent().map(name))
+            .filter(|n| !n.is_empty())
+            .unwrap_or(own),
+        _ => own,
+    }
+}
+
+/// A name for files, in plain letters.
+pub(crate) fn file_id(name: &str) -> anyhow::Result<String> {
+    let words = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let id = words.collect::<Vec<_>>().join("_").to_ascii_lowercase();
+    ensure!(!id.is_empty(), "the file has no usable name");
+    Ok(id)
 }
 
 /// The folder where the file's package and its neighbours are.

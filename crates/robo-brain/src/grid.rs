@@ -1,7 +1,9 @@
 //! A map that the robot draws itself from laser scans, and A* on top of it.
 
+use nalgebra::{Matrix2, SymmetricEigen, Vector2};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
 
 pub const CELL: f64 = 0.1;
 /// Cells per side: the map covers 80 m x 80 m around the starting point.
@@ -20,15 +22,28 @@ const MOVING_SCANS: u32 = 10;
 /// Evidence of a cell that is certainly free.
 const FREE: i8 = -90;
 
+/// How much longer the current path may be than the best one.
+const KEEP: f64 = 1.2;
+/// How many hits are enough to know exactly where a wall is.
+const WALL_HITS: u32 = 30;
+
 type Cell = (usize, usize);
 
 pub struct GridMap {
     origin: [f64; 2],
     /// Evidence per cell: above `OCCUPIED` is a wall, 0 is unknown.
     cells: Vec<i8>,
+    /// The rows that walls were ever seen in, to skip the rest of the map.
+    rows: Range<usize>,
     scans: u32,
+    step: f64,
     /// Cells where something appeared in free space, and in which scan.
     moving: Vec<(Cell, u32)>,
+    /// The average of the first laser hits in a cell, and how many there were.
+    /// Much finer than the cells. It stops changing, so the map cannot drift.
+    /// Cells with negative evidence are never in here. Looking something up is
+    /// slow, so check `cells` first.
+    walls: HashMap<Cell, (Vector2<f64>, u32)>,
 }
 
 impl GridMap {
@@ -37,21 +52,26 @@ impl GridMap {
         Self {
             origin: [center[0] - half, center[1] - half],
             cells: vec![0; N * N],
+            rows: 0..0,
             scans: 0,
+            step: 0.02,
             moving: Vec::new(),
+            walls: HashMap::new(),
         }
     }
 
-    /// Call this before adding the rays of a scan.
-    pub fn begin_scan(&mut self) {
+    /// Call this before adding the rays of a scan. `step` is the angle between
+    /// two rays.
+    pub fn begin_scan(&mut self, step: f64) {
+        self.step = step;
         self.scans += 1;
         let now = self.scans;
         self.moving.retain(|(_, seen)| now - seen < MOVING_SCANS);
     }
 
     pub fn cell(&self, p: [f64; 2]) -> Option<Cell> {
-        let x = ((p[0] - self.origin[0]) / CELL).floor();
-        let y = ((p[1] - self.origin[1]) / CELL).floor();
+        let x = (p[0] - self.origin[0]) / CELL;
+        let y = (p[1] - self.origin[1]) / CELL;
         let ok = |v: f64| v >= 0.0 && v < N as f64;
         (ok(x) && ok(y)).then_some((x as usize, y as usize))
     }
@@ -65,7 +85,11 @@ impl GridMap {
 
     fn add(&mut self, (x, y): Cell, delta: i8) {
         let c = &mut self.cells[y * N + x];
+        let before = *c;
         *c = c.saturating_add(delta).clamp(-LIMIT, LIMIT);
+        if before >= 0 && *c < 0 {
+            self.walls.remove(&(x, y));
+        }
     }
 
     /// Adds one laser ray: free space up to `to`, and a wall there if it hit.
@@ -81,7 +105,19 @@ impl GridMap {
                 && c != end
                 && let Some(c) = c
             {
-                self.add(c, MISS);
+                // A wall may be in another part of the cell. Only a ray that
+                // would have hit it shows that it is gone.
+                let free = self.cells[c.1 * N + c.0] < 0;
+                let gone = free
+                    || self.walls.get(&c).is_none_or(|(wall, _)| {
+                        let to_wall = wall - Vector2::from(from);
+                        let way = to_wall.norm();
+                        let beside = Vector2::new(dx, dy).perp(&to_wall).abs() / dx.hypot(dy);
+                        beside < 0.01 + 0.6 * self.step * way
+                    });
+                if gone {
+                    self.add(c, MISS);
+                }
             }
             last = c;
         }
@@ -90,31 +126,98 @@ impl GridMap {
             if before <= FREE {
                 self.moving.push((c, self.scans));
             }
+            let (mean, hits) = self.walls.entry(c).or_insert((Vector2::zeros(), 0));
+            if *hits < WALL_HITS {
+                *hits += 1;
+                *mean += (Vector2::from(to) - *mean) / f64::from(*hits);
+            }
             self.add(c, HIT);
             // Whatever is there now counts at once.
             let cell = &mut self.cells[c.1 * N + c.0];
             *cell = (*cell).max(OCCUPIED);
+            self.use_row(c.1);
         }
+    }
+
+    /// The closest known wall: a point on it, and its direction if it is flat.
+    pub fn surface(&self, p: Vector2<f64>) -> Option<(Vector2<f64>, Option<Vector2<f64>>)> {
+        let around = |(x, y): Cell| {
+            let side = |v: usize| v.saturating_sub(2)..(v + 3).min(N);
+            side(x).flat_map(move |x| side(y).map(move |y| (x, y)))
+        };
+        let known = |c: Cell| {
+            if self.cells[c.1 * N + c.0] < OCCUPIED {
+                return None;
+            }
+            let (mean, hits) = self.walls.get(&c)?;
+            (*hits >= 2).then_some((c, *mean))
+        };
+        let (cell, wall) = around(self.cell(p.into())?)
+            .filter_map(known)
+            .min_by(|a, b| (a.1 - p).norm().total_cmp(&(b.1 - p).norm()))?;
+        let near: Vec<_> = around(cell).filter_map(known).map(|(_, m)| m).collect();
+        if near.len() < 3 {
+            return Some((wall, None));
+        }
+        let centre = near.iter().sum::<Vector2<f64>>() / near.len() as f64;
+        let spread: Matrix2<f64> = (near.iter())
+            .map(|m| (m - centre) * (m - centre).transpose())
+            .sum();
+        let eigen = SymmetricEigen::new(spread);
+        let (thin, wide) = if eigen.eigenvalues[0] < eigen.eigenvalues[1] {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        let flat = eigen.eigenvalues[thin] < 0.1 * eigen.eigenvalues[wide];
+        Some(if flat {
+            (centre, Some(eigen.eigenvectors.column(thin).into()))
+        } else {
+            (wall, None)
+        })
     }
 
     /// Marks a place as occupied for good.
     pub fn block(&mut self, p: [f64; 2]) {
         if let Some((x, y)) = self.cell(p) {
             self.cells[y * N + x] = LIMIT;
+            self.use_row(y);
         }
     }
 
+    fn use_row(&mut self, y: usize) {
+        self.rows = if self.rows.is_empty() {
+            y..y + 1
+        } else {
+            self.rows.start.min(y)..self.rows.end.max(y + 1)
+        };
+    }
+
+    fn occupied_cells(&self) -> impl Iterator<Item = Cell> + '_ {
+        self.rows.clone().flat_map(|y| {
+            let row = self.cells[y * N..][..N].iter().enumerate();
+            row.filter(|(_, c)| **c >= OCCUPIED)
+                .map(move |(x, _)| (x, y))
+        })
+    }
+
     pub fn occupied(&self) -> impl Iterator<Item = [f64; 2]> + '_ {
-        self.cells
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c >= OCCUPIED)
-            .map(|(i, _)| self.center((i % N, i / N)))
+        self.occupied_cells().map(|c| self.center(c))
     }
 
     /// Finds a path that keeps `radius` away from every known wall. Unknown
     /// space counts as free: the robot looks while it drives and plans again.
-    pub fn plan(&self, from: [f64; 2], to: [f64; 2], radius: f64) -> Option<Vec<[f64; 2]>> {
+    ///
+    /// Keeps to `current`, the path it is on, unless that is blocked or another
+    /// one is clearly better. Otherwise it could change its mind in front of an
+    /// obstacle again and again.
+    pub fn plan(
+        &self,
+        from: [f64; 2],
+        to: [f64; 2],
+        radius: f64,
+        current: &[[f64; 2]],
+    ) -> Option<Vec<[f64; 2]>> {
         let (start, goal) = (self.cell(from)?, self.cell(to)?);
         let cost = self.cost_map(radius, start);
         if cost[goal.1 * N + goal.0] == u8::MAX {
@@ -136,6 +239,12 @@ impl GridMap {
                 continue;
             }
             if c == goal {
+                if self
+                    .length(current, from, to, &cost)
+                    .is_some_and(|l| f64::from(l) < KEEP * f64::from(g))
+                {
+                    return Some(current.to_vec());
+                }
                 let mut path = vec![to];
                 let mut at = parent[i];
                 while at != u32::MAX {
@@ -175,14 +284,33 @@ impl GridMap {
         None
     }
 
+    /// How long a path is, in the units of `plan`. None if it is not usable.
+    fn length(&self, path: &[[f64; 2]], from: [f64; 2], to: [f64; 2], cost: &[u8]) -> Option<u32> {
+        let apart = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        if apart(path.first()?, &from) > 0.3 || apart(path.last()?, &to) > CELL {
+            return None;
+        }
+        let mut sum = 0;
+        for pair in path.windows(2) {
+            let (x, y) = self.cell(pair[1])?;
+            let c = cost[y * N + x];
+            if c == u8::MAX {
+                return None;
+            }
+            sum += (10.0 * apart(&pair[0], &pair[1]) / CELL).round() as u32 + u32::from(c);
+        }
+        Some(sum)
+    }
+
     /// 255 is forbidden; lower values make cells close to walls less attractive.
     fn cost_map(&self, radius: f64, start: Cell) -> Vec<u8> {
-        let stamp = |comfort: f64, top: f64| {
+        // `at` is where the wall is within its cell.
+        let stamp = |comfort: f64, top: f64, at: [f64; 2]| {
             let reach = ((radius + comfort) / CELL).ceil() as i32;
             let mut stamp = Vec::new();
             for dy in -reach..=reach {
                 for dx in -reach..=reach {
-                    let d = (dx as f64).hypot(dy as f64) * CELL;
+                    let d = (f64::from(dx) * CELL - at[0]).hypot(f64::from(dy) * CELL - at[1]);
                     if d <= radius {
                         stamp.push((dx, dy, u8::MAX));
                     } else if d < radius + comfort {
@@ -203,13 +331,28 @@ impl GridMap {
                 }
             }
         };
-        let walls = stamp(COMFORT, 30.0);
-        for (i, _) in (self.cells.iter().enumerate()).filter(|(_, c)| **c >= OCCUPIED) {
-            apply((i % N, i / N), &walls);
+        // A wall near the border of two cells is seen now in one and now in the
+        // other. From the middle of those, a door would open and close. So use
+        // where the wall really is, to a third of a cell.
+        let third = |i: usize| (i as f64 - 1.0) * CELL / 3.0;
+        let walls: Vec<_> = (0..9)
+            .map(|i| stamp(COMFORT, 30.0, [third(i % 3), third(i / 3)]))
+            .collect();
+        for cell in self.occupied_cells() {
+            let part = self.walls.get(&cell).map_or(4, |(mean, _)| {
+                let middle = self.center(cell);
+                let third = |i: usize| ((mean[i] - middle[i]) / CELL * 3.0 + 1.5) as usize;
+                third(0).min(2) + 3 * third(1).min(2)
+            });
+            apply(cell, &walls[part]);
         }
-        let people = stamp(MOVING_COMFORT, 60.0);
+        let people = stamp(MOVING_COMFORT, 60.0, [0.0; 2]);
         for (c, _) in &self.moving {
-            if self.cells[c.1 * N + c.0] >= OCCUPIED {
+            // The edge of a wall can also come and go, but only as one or two
+            // cells. People are wider.
+            let close = |o: &&(Cell, u32)| o.0.0.abs_diff(c.0) <= 3 && o.0.1.abs_diff(c.1) <= 3;
+            let group: HashSet<Cell> = self.moving.iter().filter(close).map(|o| o.0).collect();
+            if group.len() >= 3 && self.cells[c.1 * N + c.0] >= OCCUPIED {
                 apply(*c, &people);
             }
         }
@@ -242,7 +385,7 @@ mod tests {
     fn plans_around_a_wall_with_clearance() {
         let mut map = GridMap::around([0.0, 0.0]);
         wall(&mut map, 2.0, -20..20);
-        let path = map.plan([0.0, 0.0], [4.0, 0.0], 0.3).unwrap();
+        let path = map.plan([0.0, 0.0], [4.0, 0.0], 0.3, &[]).unwrap();
         assert!(path.iter().any(|p| p[1].abs() > 2.2));
         for p in &path {
             for w in map.occupied() {
@@ -255,8 +398,18 @@ mod tests {
     fn says_so_when_there_is_no_way() {
         let mut map = GridMap::around([0.0, 0.0]);
         wall(&mut map, 2.0, -400..400);
-        assert!(map.plan([0.0, 0.0], [4.0, 0.0], 0.3).is_none());
-        assert!(map.plan([0.0, 0.0], [400.0, 0.0], 0.3).is_none());
+        assert!(map.plan([0.0, 0.0], [4.0, 0.0], 0.3, &[]).is_none());
+        assert!(map.plan([0.0, 0.0], [400.0, 0.0], 0.3, &[]).is_none());
+    }
+
+    #[test]
+    fn remembers_a_doorpost_when_rays_pass_beside_it() {
+        let mut map = GridMap::around([0.0, 0.0]);
+        map.add_ray([0.0, 0.0], [2.0, 0.02], true);
+        for _ in 0..50 {
+            map.add_ray([0.0, 0.0], [4.0, 0.16], false);
+        }
+        assert_eq!(map.occupied().count(), 1);
     }
 
     #[test]

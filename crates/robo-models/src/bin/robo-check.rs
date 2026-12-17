@@ -3,14 +3,16 @@
 use anyhow::{Context, bail, ensure};
 use clap::{Parser, Subcommand};
 use robo_brain::{State, kinematics::Chain};
+use robo_models::export::{self, Format};
+use robo_models::import::world;
 use robo_models::library::{self, Kind};
-use robo_msgs::{Pose, RobotConfig, RobotKind};
+use robo_msgs::{Pose, RobotConfig, RobotKind, say};
 use robo_sim::{Runner, Scene};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
-#[command(about = "Checks, downloads and imports robots.")]
+#[command(about = "Checks, downloads, imports and exports robots and scenes.")]
 struct Args {
     #[command(subcommand)]
     what: What,
@@ -40,6 +42,22 @@ enum What {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Make a scene from a Gazebo world or a MuJoCo file
+    ImportScene {
+        file: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Write a robot and a scene for another simulator
+    Export {
+        robot: PathBuf,
+        scene: PathBuf,
+        #[arg(long = "for")]
+        format: Format,
+        /// A new folder
+        #[arg(long)]
+        to: PathBuf,
+    },
     /// List the files a catalog entry needs, from a clone of its repository
     Pin { entry: PathBuf, clone: PathBuf },
     /// Show what is in a URDF, xacro or MJCF file
@@ -49,10 +67,10 @@ enum What {
 fn main() -> anyhow::Result<ExitCode> {
     let mut failed = 0;
     let mut report = |name: &str, result: anyhow::Result<String>| match result {
-        Ok(text) => println!("ok      {name}: {text}"),
+        Ok(text) => say!("ok      {name}: {text}"),
         Err(e) => {
             failed += 1;
-            println!("FAILED  {name}: {e:#}");
+            say!("FAILED  {name}: {e:#}");
         }
     };
     match Args::parse().what {
@@ -63,7 +81,7 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         What::List => {
             for e in library::catalog()? {
-                println!("{:24} {} {}", e.id, e.robot.maker, e.robot.name);
+                say!("{:24} {} {}", e.id, e.robot.maker, e.robot.name);
             }
         }
         What::Install { ids, to } => {
@@ -76,7 +94,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 .filter(|e| ids.is_empty() || ids.iter().any(|i| i == e.id))
             {
                 let result = library::install(e, &to, |_| {}).and_then(|(file, warnings)| {
-                    warnings.iter().for_each(|w| println!("        {w}"));
+                    warnings.iter().for_each(|w| say!("        {w}"));
                     check(&file)
                 });
                 report(e.id, result);
@@ -84,8 +102,24 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         What::Import { file, kind, to } => {
             let (robot, warnings) = library::import(&file, kind, &to)?;
-            warnings.iter().for_each(|w| println!("        {w}"));
+            warnings.iter().for_each(|w| say!("        {w}"));
             report(&robot.display().to_string(), check(&robot));
+        }
+        What::ImportScene { file, to } => {
+            let (scene, warnings) = world::import(&file, &to)?;
+            warnings.iter().for_each(|w| say!("        {w}"));
+            say!("ok      {}", scene.display());
+        }
+        What::Export {
+            robot,
+            scene,
+            format,
+            to,
+        } => {
+            let (robot, scene) = (RobotConfig::load(robot)?, Scene::load(scene)?);
+            let warnings = export::export(&robot, &scene, format, &to)?;
+            warnings.iter().for_each(|w| say!("        {w}"));
+            say!("ok      {}", to.display());
         }
         What::Pin { entry, clone } => {
             let text = std::fs::read_to_string(&entry)?;
@@ -102,7 +136,7 @@ fn main() -> anyhow::Result<ExitCode> {
                 }
             };
             std::fs::write(&entry, format!("{before}files = [\n{list}]\n{after}"))?;
-            println!("{}: {} files", entry.display(), files.len());
+            say!("{}: {} files", entry.display(), files.len());
         }
         What::Inspect { file } => inspect(&file)?,
     }
@@ -117,13 +151,13 @@ fn inspect(file: &Path) -> anyhow::Result<()> {
     let root = file.ancestors().nth(3).unwrap_or(Path::new("."));
     let (model, warnings) = robo_models::read(file, root, None)?;
     let (low, high) = model.bounds()?;
-    println!(
+    say!(
         "{}: {:.2} kg, from {low:.3?} to {high:.3?}",
         model.name,
         model.mass()
     );
     for j in &model.joints {
-        println!(
+        say!(
             "  {:?} {} ({} -> {}) {:.2}..{:.2} axis {:.0?}",
             j.kind,
             j.name,
@@ -134,8 +168,8 @@ fn inspect(file: &Path) -> anyhow::Result<()> {
             j.axis.as_slice()
         );
     }
-    println!("tips: {}", model.tips().join(", "));
-    warnings.iter().for_each(|w| println!("{w}"));
+    say!("tips: {}", model.tips().join(", "));
+    warnings.iter().for_each(|w| say!("{w}"));
     Ok(())
 }
 

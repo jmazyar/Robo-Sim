@@ -1,5 +1,6 @@
 //! MuJoCo's MJCF files.
 
+use super::world::{Thing, World};
 use crate::Warnings;
 use crate::model::{Geometry, Inertial, Joint, JointKind, Link, Model, Pose, Shape};
 use anyhow::{Context, bail};
@@ -7,39 +8,164 @@ use mjcf_rs::assets::Mesh;
 use mjcf_rs::body::{Geom, GeomType, InertiaSpec, JointType};
 use nalgebra::{Matrix3, Quaternion, Rotation3, Translation3, UnitQuaternion, Vector3};
 use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 
-pub fn read(file: &Path, warnings: &mut Warnings) -> anyhow::Result<Model> {
-    let source = mjcf_rs::Model::from_file(file).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let folder = file.parent().unwrap_or(Path::new("."));
-    let mesh_dir = match source
-        .compiler
-        .mesh_dir
-        .as_ref()
-        .or(source.compiler.asset_dir.as_ref())
-    {
-        Some(dir) => folder.join(dir),
-        None => folder.to_owned(),
+/// The 3D files and colours of a MuJoCo file.
+struct Assets<'a> {
+    folder: PathBuf,
+    meshes: HashMap<String, &'a Mesh>,
+    colors: HashMap<&'a str, [f64; 4]>,
+}
+
+impl<'a> Assets<'a> {
+    fn of(source: &'a mjcf_rs::Model, file: &Path) -> Self {
+        let folder = file.parent().unwrap_or(Path::new("."));
+        let c = &source.compiler;
+        Self {
+            folder: match c.mesh_dir.as_ref().or(c.asset_dir.as_ref()) {
+                Some(dir) => folder.join(dir),
+                None => folder.to_owned(),
+            },
+            meshes: (source.assets.meshes.iter())
+                .filter_map(|m| Some((mesh_name(m)?, m)))
+                .collect(),
+            colors: (source.assets.materials.iter())
+                .filter_map(|m| Some((m.name.as_deref()?, m.rgba?)))
+                .collect(),
+        }
+    }
+
+    fn color(&self, g: &Geom) -> Option<[f64; 4]> {
+        (g.rgba).or_else(|| self.colors.get(g.material.as_deref()?).copied())
+    }
+}
+
+fn load(file: &Path) -> anyhow::Result<mjcf_rs::Model> {
+    mjcf_rs::Model::from_file(file).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// Reads the objects around a robot.
+pub fn read_world(file: &Path) -> anyhow::Result<World> {
+    let source = load(file)?;
+    let assets = Assets::of(&source, file);
+    let mut world = World {
+        name: source.name.clone().unwrap_or_else(|| "MuJoCo scene".into()),
+        ..Default::default()
     };
-    let meshes: HashMap<String, &Mesh> = source
-        .assets
-        .meshes
-        .iter()
-        .filter_map(|m| Some((mesh_name(m)?, m)))
-        .collect();
-    let colors: HashMap<&str, [f64; 4]> = (source.assets.materials.iter())
-        .filter_map(|m| Some((m.name.as_deref()?, m.rgba?)))
-        .collect();
+    // Every body belongs to the outermost body that contains it.
+    let mut outer: Vec<(usize, Pose)> = Vec::new();
+    for (id, entry) in source.bodies.iter().enumerate() {
+        let at = match entry.parent {
+            None => (0, Pose::identity()),
+            Some(0) => (id, pose(&entry.body.pose)),
+            Some(p) => {
+                let (top, at) = *outer.get(p).context("a body comes before its parent")?;
+                (top, at * pose(&entry.body.pose))
+            }
+        };
+        outer.push(at);
+    }
+    for (top, entry) in source.bodies.iter().enumerate() {
+        if top != 0 && entry.parent != Some(0) {
+            continue;
+        }
+        let parts = || (source.bodies.iter().zip(&outer)).filter(|(_, (t, _))| *t == top);
+        let moving = parts().any(|(b, _)| {
+            let hinge = |t| matches!(t, JointType::Hinge | JointType::Slide | JointType::Ball);
+            b.body.joints.iter().any(|j| hinge(j.type_))
+        });
+        if moving {
+            let name = entry.body.name.clone().unwrap_or_else(|| "robot".into());
+            world.robots.push((name, outer[top].1));
+            continue;
+        }
+        let (mut shapes, mut mass) = (Vec::new(), 0.0);
+        for (b, (_, at)) in parts() {
+            let mut of_shapes = 0.0;
+            for g in &b.body.geoms {
+                let Some((geometry, inner)) = geometry(g, &assets)? else {
+                    continue;
+                };
+                of_shapes +=
+                    (g.mass).unwrap_or_else(|| g.density.unwrap_or(1000.0) * volume(&geometry));
+                // Shapes that only decorate another one.
+                let solid = g.contype != 0 || g.conaffinity != 0;
+                let other = (b.body.geoms.iter()).any(|g| g.contype != 0 || g.conaffinity != 0);
+                let color = assets.color(g);
+                if (solid || !other) && color.is_none_or(|c| solid || c[3] > 0.0) {
+                    shapes.push(Shape {
+                        pose: at * inner,
+                        geometry,
+                        color,
+                    });
+                }
+            }
+            mass += b.body.inertial.as_ref().map_or(of_shapes, |i| i.mass);
+        }
+        let free = !entry.body.joints.is_empty();
+        if top == 0 {
+            // Separate objects, not one with many parts.
+            let alone = |s| Thing {
+                mass: None,
+                shapes: vec![s],
+            };
+            world.things.extend(shapes.into_iter().map(alone));
+        } else {
+            world.things.push(Thing {
+                mass: free.then_some(mass),
+                shapes,
+            });
+        }
+    }
+    Ok(world)
+}
+
+fn volume(g: &Geometry) -> f64 {
+    match g {
+        Geometry::Box([x, y, z]) => x * y * z,
+        Geometry::Cylinder { radius, length } => PI * radius * radius * length,
+        Geometry::Sphere(r) => 4.0 / 3.0 * PI * r.powi(3),
+        // A guess: as heavy as a small box of wood.
+        Geometry::Mesh { .. } => 0.001,
+    }
+}
+
+pub fn read(file: &Path, warnings: &mut Warnings) -> anyhow::Result<Model> {
+    let source = load(file)?;
+    let assets = Assets::of(&source, file);
 
     let mut model = Model {
         name: source.name.clone().unwrap_or_else(|| "robot".into()),
         ..Default::default()
     };
-    let roots: Vec<usize> = source
+    let mut roots: Vec<usize> = source
         .bodies_iter()
         .filter(|(_, b)| b.parent == Some(0))
         .map(|(i, _)| i)
         .collect();
+    // Of several things in a scene, take the robot: whatever has joints, or
+    // else the first one.
+    let mut outer = vec![0; source.bodies.len()];
+    for (id, entry) in source.bodies_iter() {
+        outer[id] = match entry.parent {
+            Some(p) if p != 0 => outer[p],
+            _ => id,
+        };
+    }
+    let mut jointed = HashSet::new();
+    for (id, entry) in source.bodies_iter() {
+        let moves =
+            |j: &mjcf_rs::body::Joint| matches!(j.type_, JointType::Hinge | JointType::Slide);
+        if entry.body.joints.iter().any(moves) {
+            jointed.insert(outer[id]);
+        }
+    }
+    if jointed.is_empty() {
+        roots.truncate(1);
+    } else {
+        roots.retain(|r| jointed.contains(r));
+    }
     if roots.is_empty() {
         bail!("the file describes no robot");
     }
@@ -68,6 +194,9 @@ pub fn read(file: &Path, warnings: &mut Warnings) -> anyhow::Result<Model> {
     let mut placed: HashMap<usize, (String, Vector3<f64>)> = HashMap::new();
     let mut skipped = 0;
     for (id, entry) in source.bodies_iter() {
+        if !roots.contains(&outer[id]) {
+            continue;
+        }
         let body = &entry.body;
         let name = unique(body.name.as_deref(), format!("body_{id}"));
         let mut parent = match entry.parent {
@@ -181,12 +310,10 @@ pub fn read(file: &Path, warnings: &mut Warnings) -> anyhow::Result<Model> {
             });
         }
         for g in &body.geoms {
-            let Some((geometry, at)) = geometry(g, &meshes, &mesh_dir)? else {
+            let Some((geometry, at)) = geometry(g, &assets)? else {
                 continue;
             };
-            let color = g
-                .rgba
-                .or_else(|| colors.get(g.material.as_deref()?).copied());
+            let color = assets.color(g);
             // Such shapes only carry mass.
             let shown = color.is_none_or(|c| c[3] > 0.0);
             if !shown && g.contype == 0 && g.conaffinity == 0 {
@@ -248,11 +375,7 @@ fn mesh_name(m: &Mesh) -> Option<String> {
     })
 }
 
-fn geometry(
-    g: &Geom,
-    meshes: &HashMap<String, &Mesh>,
-    mesh_dir: &Path,
-) -> anyhow::Result<Option<(Geometry, Pose)>> {
+fn geometry(g: &Geom, assets: &Assets) -> anyhow::Result<Option<(Geometry, Pose)>> {
     let mut at = pose(&g.pose);
     let [a, b, c] = g.size;
     let mut half = b;
@@ -279,10 +402,10 @@ fn geometry(
         GeomType::Ellipsoid => Geometry::Sphere(a.max(b).max(c)),
         GeomType::Mesh => {
             let name = g.mesh.as_deref().context("a shape names no mesh")?;
-            let mesh = meshes
+            let mesh = (assets.meshes)
                 .get(name)
                 .with_context(|| format!("the mesh '{name}' is missing"))?;
-            let file: PathBuf = mesh_dir.join(
+            let file: PathBuf = assets.folder.join(
                 mesh.file
                     .as_deref()
                     .with_context(|| format!("the mesh '{name}' has no file"))?,

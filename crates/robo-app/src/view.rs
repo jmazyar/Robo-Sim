@@ -1,6 +1,7 @@
 //! The 3D view. Robots use z up and Bevy uses y up, so everything hangs under
 //! one root that is turned by 90 degrees.
 
+use crate::editor::Editor;
 use crate::panel::PANEL_WIDTH;
 use crate::session::Session;
 use crate::{Options, Show};
@@ -16,7 +17,7 @@ use robo_msgs::RobotKind;
 use std::f32::consts::FRAC_PI_2;
 
 /// From robot coordinates to Bevy's.
-fn to_bevy() -> Quat {
+pub fn to_bevy() -> Quat {
     Quat::from_rotation_x(-FRAC_PI_2)
 }
 
@@ -208,6 +209,23 @@ pub fn look_at_robot(
     orbit.distance = 4.5 * size as f32;
 }
 
+/// Keeps the robot where it is on the screen.
+pub fn follow(
+    session: Res<Session>,
+    show: Res<Show>,
+    mut last: Local<Option<(u32, Vec3)>>,
+    mut orbit: Single<&mut Orbit>,
+) {
+    let now = point(session.sim().truth().pose.position);
+    let before = last.replace((session.generation, now));
+    if let Some((generation, before)) = before
+        && show.follow
+        && generation == session.generation
+    {
+        orbit.target += now - before;
+    }
+}
+
 /// Right button turns, middle button moves, wheel zooms.
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &mut Camera), With<Camera3d>>,
@@ -248,17 +266,21 @@ pub fn move_camera(
 }
 
 /// A left click on the floor sends a wheeled robot or drone there.
+#[allow(clippy::too_many_arguments)]
 pub fn click_goal(
     mut session: ResMut<Session>,
     options: Res<Options>,
+    editor: Res<Editor>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
 ) {
     if !buttons.just_pressed(MouseButton::Left)
         || egui.wants_any_pointer_input()
         || session.is_arm()
+        || editor.open
     {
         return;
     }
@@ -272,7 +294,12 @@ pub fn click_goal(
             RobotKind::Drone(_) => options.height,
             _ => 0.0,
         };
-        session.go([p.x as f64, p.y as f64, height]);
+        let goal = [p.x as f64, p.y as f64, height];
+        if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+            session.go_later(goal);
+        } else {
+            session.go(goal);
+        }
     }
 }
 
@@ -288,10 +315,10 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
     }
     let lidar = session.cfg.lidar().map(|l| l.position);
     if show.laser
-        && let (Some(scan), Some(odom), Some(lidar)) = (&session.scan, &session.odom, lidar)
+        && let (Some(scan), Some(pose), Some(lidar)) = (&session.scan, session.pose(), lidar)
     {
-        let rot = Quat::from_array(odom.pose.orientation.map(|v| v as f32));
-        let base = Vec3::from(odom.pose.position.map(|v| v as f32));
+        let rot = Quat::from_array(pose.orientation.map(|v| v as f32));
+        let base = Vec3::from(pose.position.map(|v| v as f32));
         let place = |p: Vec3| to_bevy() * (base + rot * (Vec3::from(lidar.map(|v| v as f32)) + p));
         let color = Color::srgb(1.0, 0.25, 0.25);
         for [x, y] in scan.hits() {
@@ -306,6 +333,13 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
             .into_iter()
             .map(|p| point(p) + Vec3::Y * 0.02);
         gizmos.linestrip(path, Color::srgb(0.2, 0.95, 0.5));
+    }
+    for goal in session.later() {
+        let at = Isometry3d::new(
+            point(goal) + Vec3::Y * 0.02,
+            Quat::from_rotation_x(FRAC_PI_2),
+        );
+        gizmos.circle(at, 0.2, Color::srgb(0.5, 0.8, 0.6));
     }
     if let Some(goal) = session.goal {
         let color = Color::srgb(0.2, 0.95, 0.5);

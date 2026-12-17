@@ -6,10 +6,10 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use rapier3d_meshloader::load_from_path;
 use robo_msgs::{Obstacle, ObstacleShape, RobotConfig, RobotKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub name: String,
@@ -17,58 +17,64 @@ pub struct Scene {
     /// Where the robot starts: x, y and heading.
     #[serde(default)]
     pub start: [f32; 3],
-    #[serde(default, rename = "box")]
-    boxes: Vec<BoxItem>,
-    #[serde(default, rename = "cylinder")]
-    cylinders: Vec<CylinderItem>,
-    #[serde(default, rename = "mesh")]
-    meshes: Vec<MeshItem>,
+    #[serde(default, rename = "box", skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<BoxItem>,
+    #[serde(default, rename = "cylinder", skip_serializing_if = "Vec::is_empty")]
+    pub cylinders: Vec<CylinderItem>,
+    #[serde(default, rename = "mesh", skip_serializing_if = "Vec::is_empty")]
+    pub meshes: Vec<MeshItem>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct BoxItem {
+pub struct BoxItem {
     /// The centre.
-    pos: [f32; 3],
-    size: [f32; 3],
-    #[serde(default)]
-    yaw: f32,
+    pub pos: [f32; 3],
+    pub size: [f32; 3],
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub yaw: f32,
     /// In kg. Without it the object cannot be moved.
-    mass: Option<f32>,
-    color: Option<[f32; 3]>,
+    pub mass: Option<f32>,
+    pub color: Option<[f32; 3]>,
     /// The object travels back and forth between `pos` and this x, y.
-    walk_to: Option<[f32; 2]>,
-    #[serde(default = "walking_speed")]
-    speed: f32,
+    pub walk_to: Option<[f32; 2]>,
+    #[serde(default = "walking_speed", skip_serializing_if = "is_walking_speed")]
+    pub speed: f32,
+    /// Where on its way it starts, in metres. The way back counts too.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub walked: f32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct CylinderItem {
-    pos: [f32; 3],
-    radius: f32,
-    height: f32,
-    mass: Option<f32>,
-    color: Option<[f32; 3]>,
-    walk_to: Option<[f32; 2]>,
-    #[serde(default = "walking_speed")]
-    speed: f32,
+pub struct CylinderItem {
+    pub pos: [f32; 3],
+    pub radius: f32,
+    pub height: f32,
+    pub mass: Option<f32>,
+    pub color: Option<[f32; 3]>,
+    pub walk_to: Option<[f32; 2]>,
+    #[serde(default = "walking_speed", skip_serializing_if = "is_walking_speed")]
+    pub speed: f32,
+    /// Where on its way it starts, in metres. The way back counts too.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub walked: f32,
 }
 
 /// A 3D model of a building or machine: STL, OBJ or DAE, with z up.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct MeshItem {
+pub struct MeshItem {
     /// Relative to the scene file.
-    file: PathBuf,
+    pub file: PathBuf,
     #[serde(default)]
-    pos: [f32; 3],
-    #[serde(default)]
-    yaw: f32,
+    pub pos: [f32; 3],
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub yaw: f32,
     /// 0.001 for models in millimetres.
-    #[serde(default = "one")]
-    scale: f32,
-    color: Option<[f32; 3]>,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f32,
+    pub color: Option<[f32; 3]>,
 }
 
 impl MeshItem {
@@ -94,6 +100,19 @@ fn walking_speed() -> f32 {
 
 fn one() -> f32 {
     1.0
+}
+
+// Keep saved files short.
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+fn is_walking_speed(v: &f32) -> bool {
+    *v == walking_speed()
 }
 
 const GREY: [f32; 3] = [0.62, 0.64, 0.68];
@@ -127,9 +146,18 @@ impl Walker {
             return;
         }
         self.walked += self.speed * dt;
+        bodies[self.body].set_next_kinematic_translation(self.at());
+    }
+
+    fn at(&self) -> Vector {
+        let way = self.to - self.from;
+        let length = way.length();
+        if length < 1e-3 {
+            return self.from;
+        }
         let s = self.walked.rem_euclid(2.0 * length);
         let s = if s > length { 2.0 * length - s } else { s };
-        bodies[self.body].set_next_kinematic_translation(self.from + way * (s / length));
+        self.from + way * (s / length)
     }
 }
 
@@ -144,6 +172,20 @@ impl Scene {
             m.file = path.parent().unwrap_or(Path::new(".")).join(&m.file);
         }
         Ok(scene)
+    }
+
+    /// Writes a scene file that `load` can read.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let mut scene = self.clone();
+        let folder = path.parent().unwrap_or(Path::new("."));
+        for m in &mut scene.meshes {
+            m.file = match m.file.strip_prefix(folder) {
+                Ok(inside) => inside.to_owned(),
+                Err(_) => std::path::absolute(&m.file)?,
+            };
+        }
+        std::fs::write(path, toml::to_string(&scene)?)
+            .with_context(|| format!("cannot write {}", path.display()))
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
@@ -217,6 +259,25 @@ impl Scene {
         Ok(out)
     }
 
+    /// How far a point is from the nearest object, and from the way of every
+    /// walking one. Leaves out 3D models.
+    pub fn clearance(&self, p: [f32; 2]) -> f32 {
+        let boxes = self.boxes.iter().map(|b| {
+            let (sin, cos) = b.yaw.sin_cos();
+            let ends = [Some([b.pos[0], b.pos[1]]), b.walk_to];
+            let near = nearest(ends, p);
+            let (x, y) = (p[0] - near[0], p[1] - near[1]);
+            let (x, y) = (x * cos + y * sin, y * cos - x * sin);
+            let dx = (x.abs() - b.size[0] / 2.0).max(0.0);
+            dx.hypot((y.abs() - b.size[1] / 2.0).max(0.0))
+        });
+        let cylinders = self.cylinders.iter().map(|c| {
+            let near = nearest([Some([c.pos[0], c.pos[1]]), c.walk_to], p);
+            (p[0] - near[0]).hypot(p[1] - near[1]) - c.radius
+        });
+        boxes.chain(cylinders).fold(f32::INFINITY, f32::min)
+    }
+
     /// Returns the walkers, and the colour of every object.
     pub(crate) fn build(&self, world: &mut PhysicsWorld) -> anyhow::Result<(Vec<Walker>, Colors)> {
         let mut walkers = Vec::new();
@@ -241,14 +302,22 @@ impl Scene {
                 b.mass,
                 b.color,
                 b.walk_to,
-                b.speed,
+                (b.speed, b.walked),
             )
         });
         let cylinders = self.cylinders.iter().map(|c| {
             let shape = upright_cylinder(c.radius, c.height);
-            (c.pos, 0.0, shape, c.mass, c.color, c.walk_to, c.speed)
+            (
+                c.pos,
+                0.0,
+                shape,
+                c.mass,
+                c.color,
+                c.walk_to,
+                (c.speed, c.walked),
+            )
         });
-        for (pos, yaw, shape, mass, color, walk_to, speed) in boxes.chain(cylinders) {
+        for (pos, yaw, shape, mass, color, walk_to, (speed, walked)) in boxes.chain(cylinders) {
             ensure!(mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
             let pos = Vector::from(pos);
             let radius = shape.compute_local_bounding_sphere().radius;
@@ -272,14 +341,16 @@ impl Scene {
             );
             colors.push((collider, color.unwrap_or(GREY)));
             if let Some([x, y]) = walk_to {
-                walkers.push(Walker {
+                let walker = Walker {
                     body,
                     from: pos,
                     to: Vector::new(x, y, pos.z),
                     speed,
                     radius,
-                    walked: 0.0,
-                });
+                    walked,
+                };
+                world.bodies[body].set_translation(walker.at(), true);
+                walkers.push(walker);
             }
         }
 
@@ -299,6 +370,20 @@ impl Scene {
         }
         Ok((walkers, colors))
     }
+}
+
+/// The point closest to `p` on the line between two ends.
+fn nearest(ends: [Option<[f32; 2]>; 2], p: [f32; 2]) -> [f32; 2] {
+    let a = ends[0].unwrap_or_default();
+    let b = ends[1].unwrap_or(a);
+    let way = [b[0] - a[0], b[1] - a[1]];
+    let length = way[0] * way[0] + way[1] * way[1];
+    let s = if length > 0.0 {
+        (((p[0] - a[0]) * way[0] + (p[1] - a[1]) * way[1]) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [a[0] + s * way[0], a[1] + s * way[1]]
 }
 
 /// Rapier's cylinders lie along y; in a z-up world they must be turned.

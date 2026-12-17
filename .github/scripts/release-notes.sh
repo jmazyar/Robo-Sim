@@ -20,7 +20,7 @@ row() {
 }
 
 cat <<EOF
-Robo-Sim simulates wheeled robots, drones and robot arms, and drives real ones with the same control program. The app is a single file with no installer.
+Robo-Sim simulates wheeled and walking robots, drones, and robot arms, and drives real ones with the same control program. The app is a single file with no installer.
 
 ## Downloads
 

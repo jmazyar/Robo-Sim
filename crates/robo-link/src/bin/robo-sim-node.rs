@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use robo_link::{Address, ToBrain};
-use robo_msgs::RobotConfig;
+use robo_msgs::{RobotConfig, say};
 use robo_sim::{STEPS_PER_SECOND, Scene, Simulation};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ fn main() -> anyhow::Result<()> {
             namespace: args.namespace,
         },
     )?;
-    println!("{}: simulating", cfg.name);
+    say!("{}: simulating", cfg.name);
 
     let start = Instant::now();
     let mut reported = 0.0;
@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         if sim.time() - reported >= 2.0 {
             reported = sim.time();
             let [x, y, z] = sim.truth().pose.position;
-            println!("{reported:8.1} s  x {x:6.2}  y {y:6.2}  z {z:5.2}");
+            say!("{reported:8.1} s  x {x:6.2}  y {y:6.2}  z {z:5.2}");
         }
         let due = Duration::from_secs_f64(sim.time());
         // Sleeping for every step is too coarse; catch up a few at a time.

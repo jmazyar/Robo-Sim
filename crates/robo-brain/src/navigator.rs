@@ -1,8 +1,9 @@
 //! Drives wheeled robots and drones to a goal: maps with the laser scanner,
 //! plans with A*, follows the path, and brakes for anything in the way.
 
+use crate::localize::align;
 use crate::{Brain, GridMap, SENSOR_TIMEOUT, State};
-use nalgebra::{Quaternion, UnitQuaternion, Vector2, Vector3};
+use nalgebra::{Isometry2, Quaternion, Rotation2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
     Pose, Sensors, Twist,
@@ -15,8 +16,17 @@ const GOAL_TOLERANCE: f64 = 0.08;
 const YAW_TOLERANCE: f64 = 0.04;
 /// Distance kept to obstacles beyond the robot's own radius when braking.
 const BRAKE_MARGIN: f64 = 0.08;
-/// How far along the path the robot aims.
-const LOOKAHEAD: f64 = 0.6;
+/// Seconds from a change in front of the robot until it brakes: a laser scan
+/// takes 0.1 s, and the network and the motors need some time as well.
+const REACTION: f64 = 0.2;
+/// Added to the robot's radius when planning, because neither the map nor the
+/// driving is exact.
+const PLAN_MARGIN: f64 = 0.05;
+/// How fast it backs out of a place that is too tight to turn.
+const BACK_OFF: f64 = 0.15;
+/// How far along the path the robot aims. Small robots aim closer, because they
+/// also pass closer to corners.
+const LOOKAHEAD: [f64; 2] = [0.2, 0.6];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Motion {
@@ -29,6 +39,8 @@ enum Motion {
 pub struct Navigator {
     motion: Motion,
     radius: f64,
+    /// Half the length and width, for robots that are not round.
+    half: Option<[f64; 2]>,
     max_speed: f64,
     max_accel: f64,
     max_turn: f64,
@@ -46,6 +58,10 @@ pub struct Navigator {
     odom_at: f64,
     scan_at: f64,
     map: Option<GridMap>,
+    /// From where the robot says it is to where it is on the map.
+    correction: Isometry2<f64>,
+    /// Where the robot said it was at the last correction.
+    corrected_at: Option<Isometry2<f64>>,
 
     goal: Option<Pose>,
     path: Vec<[f64; 2]>,
@@ -64,6 +80,7 @@ impl Navigator {
         };
         Self {
             height: m.size[2] + 0.4 * m.wheel_radius,
+            half: Some([m.size[0] / 2.0, m.size[1] / 2.0]),
             ..Self::new(
                 motion,
                 m.radius(),
@@ -78,6 +95,7 @@ impl Navigator {
     pub fn for_legged(l: &Legged) -> Self {
         Self {
             height: l.size[2],
+            half: Some([l.size[0] / 2.0, l.size[1] / 2.0]),
             ..Self::new(
                 Motion::Omni,
                 l.radius(),
@@ -115,6 +133,7 @@ impl Navigator {
         Self {
             motion,
             radius,
+            half: None,
             max_speed: speed,
             max_accel: accel,
             max_turn: turn,
@@ -128,6 +147,8 @@ impl Navigator {
             odom_at: f64::NEG_INFINITY,
             scan_at: f64::NEG_INFINITY,
             map: None,
+            correction: Isometry2::identity(),
+            corrected_at: None,
             goal: None,
             path: Vec::new(),
             planned_at: f64::NEG_INFINITY,
@@ -146,12 +167,37 @@ impl Navigator {
         let Some(odom) = self.odoms.iter().min_by(|a, b| off(a).total_cmp(&off(b))) else {
             return;
         };
-        let rot = rotation(&odom.pose);
-        let sensor = Vector3::from(odom.pose.position) + rot * Vector3::from(lidar.position);
+        let measured = odom.pose;
+        if self.motion != Motion::Flying
+            && let Some(map) = &self.map
+        {
+            // Drones have satellites or cameras for this.
+            let tilt = rotation(&measured);
+            let level = UnitQuaternion::from_euler_angles(0.0, 0.0, measured.yaw());
+            let points: Vec<_> = (scan.hits())
+                .map(|[x, y]| Vector3::new(x, y, 0.0) + Vector3::from(lidar.position))
+                .map(|p| (level.inverse() * (tilt * p)).xy())
+                .collect();
+            let few: Vec<_> = (points.iter())
+                .step_by(points.len() / 180 + 1)
+                .copied()
+                .collect();
+            let odom = flat(&measured);
+            let last = self.corrected_at.unwrap_or(odom);
+            let moved = last.inverse() * odom;
+            if let Some(at) = align(map, &few, self.correction * odom, moved) {
+                self.correction = at * odom.inverse();
+                self.corrected_at = Some(odom);
+            }
+            self.corrected_at.get_or_insert(odom);
+        }
+        let pose = self.corrected(&measured);
+        let rot = rotation(&pose);
+        let sensor = Vector3::from(pose.position) + rot * Vector3::from(lidar.position);
         let map = self
             .map
-            .get_or_insert_with(|| GridMap::around([odom.pose.position[0], odom.pose.position[1]]));
-        map.begin_scan();
+            .get_or_insert_with(|| GridMap::around([pose.position[0], pose.position[1]]));
+        map.begin_scan(f64::from(scan.angle_increment).abs());
         for (angle, range, hit) in scan.rays() {
             let end = sensor + rot * Vector3::new(angle.cos(), angle.sin(), 0.0) * range;
             // A tilted drone sees the floor or looks over obstacles. Those rays
@@ -162,6 +208,39 @@ impl Navigator {
         }
     }
 
+    fn corrected(&self, pose: &Pose) -> Pose {
+        let at = self.correction * flat(pose);
+        let turn = UnitQuaternion::from_euler_angles(0.0, 0.0, self.correction.rotation.angle());
+        let q = turn * rotation(pose);
+        Pose {
+            position: [at.translation.x, at.translation.y, pose.position[2]],
+            orientation: [q.i, q.j, q.k, q.w],
+        }
+    }
+
+    /// Whether the corners stay clear of everything when it turns a little.
+    fn can_turn(&self, turn: f64) -> bool {
+        let (Some([l, w]), Some(scan), Some(lidar)) = (self.half, &self.scan, &self.lidar) else {
+            return true;
+        };
+        let inside = |x: f64, y: f64, margin: f64| x.abs() < l + margin && y.abs() < w + margin;
+        !scan.hits().any(|[x, y]| {
+            let (x, y) = (x + lidar.position[0], y + lidar.position[1]);
+            // Nothing outside the circle of its corners can be in the way.
+            x.hypot(y) < self.radius + 0.02
+                && (1..=3).any(|i| {
+                    let (sin, cos) = (-turn.signum() * 0.1 * i as f64).sin_cos();
+                    let (tx, ty) = (x * cos - y * sin, x * sin + y * cos);
+                    // Turning away from something close is fine.
+                    let margin = 0.04;
+                    inside(tx, ty, margin) && {
+                        let depth = |x: f64, y: f64| (x.abs() - l).max(y.abs() - w);
+                        depth(tx, ty) < depth(x, y)
+                    }
+                })
+        })
+    }
+
     /// The fastest safe speed in direction `dir` (robot frame), judged from the
     /// latest scan alone. Works even if the map or the plan is wrong.
     fn speed_limit(&self, dir: Vector2<f64>, tilt: &UnitQuaternion<f64>) -> f64 {
@@ -169,6 +248,11 @@ impl Navigator {
             return f64::INFINITY;
         };
         let Some(scan) = &self.scan else { return 0.0 };
+        let (shrink, margin) = match self.motion {
+            // It stops less exactly.
+            Motion::Flying => (0.0, 2.0 * BRAKE_MARGIN),
+            _ => ((0.1 * self.radius).min(0.03), BRAKE_MARGIN),
+        };
         let mut free = f64::INFINITY;
         for [x, y] in scan.hits() {
             let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
@@ -176,14 +260,21 @@ impl Navigator {
                 continue;
             }
             let p = p.xy();
+            if let (Motion::Omni, Some(half)) = (self.motion, self.half) {
+                free = free.min(free_way(p, dir, half.map(|h| h + 0.03)));
+                continue;
+            }
             let ahead = p.dot(&dir);
             let side = p.perp(&dir).abs();
-            let r = self.radius - 0.03;
+            let r = self.radius - shrink;
             if ahead > 0.0 && side < r {
                 free = free.min(ahead - (r * r - side * side).sqrt());
             }
         }
-        (2.0 * self.max_accel * (free - BRAKE_MARGIN).max(0.0)).sqrt()
+        let free = (free - margin).max(0.0);
+        // It drives on until it reacts, and only then starts to brake.
+        let lost = self.max_accel * REACTION;
+        (lost * lost + 2.0 * self.max_accel * free).sqrt() - lost
     }
 
     /// Without a laser scanner, the map holds the obstacles that were given.
@@ -217,6 +308,10 @@ impl Navigator {
         self.map = Some(map);
     }
 
+    fn lookahead(&self) -> f64 {
+        (1.7 * self.radius).clamp(LOOKAHEAD[0], LOOKAHEAD[1])
+    }
+
     /// The point on the path to steer for.
     fn aim(&mut self, at: Vector2<f64>) -> Vector2<f64> {
         let dist = |p: &[f64; 2]| (Vector2::from(*p) - at).norm();
@@ -224,10 +319,11 @@ impl Navigator {
             .min_by(|&a, &b| dist(&self.path[a]).total_cmp(&dist(&self.path[b])))
             .unwrap_or(0);
         self.path.drain(..nearest);
+        let lookahead = self.lookahead();
         let ahead = self
             .path
             .iter()
-            .find(|p| dist(p) > LOOKAHEAD)
+            .find(|p| dist(p) > lookahead)
             .or(self.path.last());
         ahead.map_or(at, |p| Vector2::from(*p))
     }
@@ -235,13 +331,15 @@ impl Navigator {
     /// How fast it can go now and still slow down for the next bend.
     fn corner_speed(&self, at: Vector2<f64>) -> f64 {
         // Speed at which a bend of about the lookahead's size is safe.
-        let in_bend = (0.5 * self.max_accel * LOOKAHEAD).sqrt();
+        let in_bend = (0.5 * self.max_accel * self.lookahead()).sqrt();
         let mut last = at;
         let mut first: Option<Vector2<f64>> = None;
         let mut straight = 0.0;
         for p in &self.path {
             let p = Vector2::from(*p);
-            let Some(dir) = (p - last).try_normalize(0.02) else {
+            // Paths follow the map's cells. Over a shorter distance, every step
+            // sideways would look like a bend.
+            let Some(dir) = (p - last).try_normalize(0.4) else {
                 continue;
             };
             if first.is_some_and(|f| f.dot(&dir) < 0.94) {
@@ -262,7 +360,7 @@ impl Navigator {
             self.velocity = Vector2::zeros();
             return Twist::default();
         };
-        let pose = odom.pose;
+        let pose = self.corrected(&odom.pose);
         let Some(goal) = self.goal else {
             if self.state != State::Reached {
                 self.state = State::Idle;
@@ -276,6 +374,7 @@ impl Navigator {
         let yaw = pose.yaw();
         let heading = UnitQuaternion::from_euler_angles(0.0, 0.0, yaw);
         let tilt = heading.inverse() * rotation(&pose);
+        let moving = (tilt * Vector3::from(odom.twist.linear)).xy();
         let mut out = Twist::default();
 
         // Flying: hold the height, and climb before flying anywhere.
@@ -312,7 +411,9 @@ impl Navigator {
             self.velocity = Vector2::zeros();
             if yaw_error.abs() > YAW_TOLERANCE {
                 self.state = State::Moving;
-                out.angular[2] = (1.5 * yaw_error).clamp(-self.max_turn, self.max_turn);
+                if self.can_turn(yaw_error) {
+                    out.angular[2] = (1.5 * yaw_error).clamp(-self.max_turn, self.max_turn);
+                }
             } else {
                 self.state = State::Reached;
                 // Keep correcting the height, but a wheeled robot is done.
@@ -325,10 +426,14 @@ impl Navigator {
 
         if now - self.planned_at > REPLAN_EVERY || self.path.is_empty() {
             self.planned_at = now;
+            let margin = match self.motion {
+                Motion::Flying => 3.0 * PLAN_MARGIN,
+                _ => PLAN_MARGIN,
+            };
             let plan = self
                 .map
                 .as_ref()
-                .and_then(|m| m.plan(at.into(), target.into(), self.radius));
+                .and_then(|m| m.plan(at.into(), target.into(), self.radius + margin, &self.path));
             self.state = if plan.is_some() {
                 State::Moving
             } else {
@@ -354,20 +459,62 @@ impl Navigator {
             out.angular[2] = (2.5 * turn).clamp(-self.max_turn, self.max_turn);
             // Slow down in curves, and turn on the spot for sharp ones.
             speed *= ((0.9 - turn.abs()) / 0.9).max(0.0);
-            Vector2::x() * speed.min(self.speed_limit(Vector2::x(), &tilt))
+            if turn.abs() > 0.1 && !self.can_turn(turn) {
+                // Too tight to turn here.
+                out.angular[2] = 0.0;
+                let back = self.speed_limit(-Vector2::x(), &tilt);
+                let ahead = self.speed_limit(Vector2::x(), &tilt);
+                if back > 0.02 || ahead <= 0.02 {
+                    -Vector2::x() * back.min(BACK_OFF)
+                } else {
+                    Vector2::x() * ahead.min(BACK_OFF)
+                }
+            } else {
+                let limit = self.speed_limit(Vector2::x(), &tilt);
+                if limit < 0.02 && turn.abs() < 0.1 {
+                    // The path passes too close to something. From a little
+                    // farther back, there is room to turn.
+                    let back = self.speed_limit(-Vector2::x(), &tilt);
+                    -Vector2::x() * back.min(BACK_OFF)
+                } else {
+                    Vector2::x() * speed.min(limit)
+                }
+            }
         } else {
             // Turn to the final heading on the way.
             out.angular[2] = (1.5 * yaw_error).clamp(-self.max_turn, self.max_turn);
-            dir * speed.min(self.speed_limit(dir, &tilt))
+            if yaw_error.abs() > YAW_TOLERANCE && !self.can_turn(yaw_error) {
+                out.angular[2] = 0.0;
+            }
+            // It may still slide in another direction than it wants to go.
+            if let Some(slide) = moving.try_normalize(0.2) {
+                speed = speed.min(self.speed_limit(slide, &tilt));
+            }
+            let limit = self.speed_limit(dir, &tilt);
+            // Too close to something to go straight for the path: step aside,
+            // as little as possible.
+            let aside = (limit < 0.02)
+                .then(|| {
+                    [0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0]
+                        .map(|a| Rotation2::new(a) * dir)
+                        .into_iter()
+                        .find(|d| self.speed_limit(*d, &tilt) > BACK_OFF)
+                })
+                .flatten();
+            match aside {
+                Some(aside) => aside * BACK_OFF,
+                None => dir * speed.min(limit),
+            }
         };
 
-        // Speed up gently; braking is always allowed at once.
-        let change = want - self.velocity;
-        let limit = self.max_accel * dt;
-        self.velocity = if want.norm() > self.velocity.norm() && change.norm() > limit {
-            self.velocity + change.normalize() * limit
-        } else {
-            want
+        // Speed up gently; braking is always allowed at once. The robot never
+        // keeps speed in another direction than the one that was checked.
+        self.velocity = match want.try_normalize(1e-6) {
+            Some(dir) => {
+                let now = self.velocity.dot(&dir).max(0.0);
+                dir * want.norm().min(now + self.max_accel * dt)
+            }
+            None => Vector2::zeros(),
         };
         out.linear[0] = self.velocity.x;
         out.linear[1] = self.velocity.y;
@@ -432,11 +579,47 @@ impl Brain for Navigator {
     fn map(&self) -> Option<&GridMap> {
         self.map.as_ref()
     }
+
+    fn pose(&self) -> Option<Pose> {
+        self.odoms.back().map(|o| self.corrected(&o.pose))
+    }
+}
+
+/// How far a box around the origin can move along `dir` until it meets `p`.
+fn free_way(p: Vector2<f64>, dir: Vector2<f64>, half: [f64; 2]) -> f64 {
+    let [x, y] = [p.x.abs() - half[0], p.y.abs() - half[1]];
+    if x < 0.0 && y < 0.0 {
+        // Too close already: it may only move away.
+        let closer = if x > y { p.x * dir.x } else { p.y * dir.y };
+        return if closer > 0.0 { 0.0 } else { f64::INFINITY };
+    }
+    let (mut enter, mut leave) = (f64::NEG_INFINITY, f64::INFINITY);
+    for i in 0..2 {
+        if dir[i].abs() < 1e-9 {
+            if p[i].abs() >= half[i] {
+                return f64::INFINITY;
+            }
+            continue;
+        }
+        let a = (p[i] - half[i]) / dir[i];
+        let b = (p[i] + half[i]) / dir[i];
+        enter = enter.max(a.min(b));
+        leave = leave.min(a.max(b));
+    }
+    if enter <= leave && leave > 0.0 {
+        enter.max(0.0)
+    } else {
+        f64::INFINITY
+    }
 }
 
 fn rotation(pose: &Pose) -> UnitQuaternion<f64> {
     let [x, y, z, w] = pose.orientation;
     UnitQuaternion::try_new(Quaternion::new(w, x, y, z), 1e-6).unwrap_or_default()
+}
+
+fn flat(pose: &Pose) -> Isometry2<f64> {
+    Isometry2::new(Vector2::new(pose.position[0], pose.position[1]), pose.yaw())
 }
 
 fn wrap(angle: f64) -> f64 {
@@ -497,6 +680,21 @@ mod tests {
             Some(Command::Velocity(t)) => t.linear[0],
             c => panic!("unexpected {c:?}"),
         }
+    }
+
+    #[test]
+    fn a_long_robot_fits_where_its_outline_fits() {
+        let half = [0.4, 0.2];
+        let way = |p: [f64; 2], d: [f64; 2]| free_way(p.into(), Vector2::from(d).normalize(), half);
+        assert!((way([1.0, 0.0], [1.0, 0.0]) - 0.6).abs() < 1e-9);
+        assert!((way([0.0, 1.0], [0.0, 1.0]) - 0.8).abs() < 1e-9);
+        assert_eq!(way([1.0, 0.3], [1.0, 0.0]), f64::INFINITY);
+        assert_eq!(way([-1.0, 0.0], [1.0, 0.0]), f64::INFINITY);
+        // Its corner meets this one.
+        assert!((way([0.7, 0.5], [1.0, 1.0]) - 0.3 * 2f64.sqrt()).abs() < 1e-9);
+        // Already too close: away is fine, closer is not.
+        assert_eq!(way([0.39, 0.0], [1.0, 0.0]), 0.0);
+        assert_eq!(way([0.39, 0.0], [-1.0, 0.0]), f64::INFINITY);
     }
 
     #[test]
