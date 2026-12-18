@@ -153,3 +153,60 @@ fn the_robots_own_map_lies_where_the_robot_says_it_is() {
         assert!((x + 2.0).abs() < 0.15 && (-4.15..2.15).contains(&y), "{x} {y}");
     }
 }
+
+/// What a ROS 2 robot tells about itself: its description and its topics, as
+/// the Zenoh bridge on it passes them on.
+#[test]
+fn a_robot_tells_what_it_is() {
+    use robo_link::Offer;
+    use robo_msgs::{Text, encode};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zenoh::Wait;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("listen/endpoints", &format!("[{at:?}]"))
+        .unwrap();
+    let robot = zenoh::open(config).wait().unwrap();
+    // The bridge says so when the robot listens to a topic.
+    let _token = robot
+        .liveliness()
+        .declare_token("@/robot/@ros2_lv/MS/cmd_vel/geometry_msgs§msg§Twist/default")
+        .wait()
+        .unwrap();
+    let urdf = r#"<robot name="little_one"><link name="base_link"/></robot>"#;
+    let description = encode(&Text { data: urdf.into() }).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, done) = (robot.clone(), stop.clone());
+    let talking = std::thread::spawn(move || {
+        while !done.load(Ordering::Relaxed) {
+            sender
+                .put("robot_description", description.clone())
+                .wait()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let address = Address {
+        connect: Some(at),
+        ..Default::default()
+    };
+    let wait = Duration::from_secs(10);
+    let told = robo_link::describe(&address, wait).unwrap();
+    stop.store(true, Ordering::Relaxed);
+    talking.join().unwrap();
+    assert_eq!(told.urdf.as_deref(), Some(urdf));
+    let listens = Offer {
+        topic: "cmd_vel".into(),
+        kind: "geometry_msgs/msg/Twist".into(),
+        listens: true,
+    };
+    assert!(told.offers.contains(&listens), "{:?}", told.offers);
+}

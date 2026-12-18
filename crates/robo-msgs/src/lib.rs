@@ -100,6 +100,12 @@ pub struct MapMetaData {
     pub origin: Pose,
 }
 
+/// `std_msgs/String`, such as the robot's description in URDF.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Text {
+    pub data: String,
+}
+
 /// `nav_msgs/OccupancyGrid`: a robot's own map, such as `map` from
 /// slam_toolbox or Nav2's map_server. The cells go row by row from the
 /// origin; -1 is unknown, 0 free and 100 certainly occupied.
@@ -266,6 +272,9 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Step {
     Go(Pose),
+    /// An arm's tool goes there along a straight line. Other robots go there
+    /// as with `Go`.
+    Line(Pose),
     /// Closes the gripper if true, opens it if false.
     Grip(bool),
 }
@@ -273,7 +282,7 @@ pub enum Step {
 impl Step {
     pub fn pose(&self) -> Option<&Pose> {
         match self {
-            Step::Go(p) => Some(p),
+            Step::Go(p) | Step::Line(p) => Some(p),
             Step::Grip(_) => None,
         }
     }

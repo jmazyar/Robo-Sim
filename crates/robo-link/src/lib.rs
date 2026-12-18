@@ -13,7 +13,7 @@ mod ur;
 pub use camera::Picture;
 pub use driver::{Driver, Frame, Report, Terms};
 pub use practice::{Practice, act_as_robot};
-pub use ros::{ToBrain, ToRobot};
+pub use ros::{Description, ToBrain, ToRobot, describe};
 
 use robo_msgs::{Command, Connection, PoseStamped, RobotConfig, Sensors};
 use std::sync::{Mutex, MutexGuard, PoisonError};

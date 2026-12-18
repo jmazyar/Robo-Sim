@@ -14,6 +14,10 @@ const POINTS_PER_SECOND: f64 = 20.0;
 const ARRIVED: f64 = 0.005;
 /// How long a gripper takes to open or close, in seconds.
 const GRIP_TIME: f64 = 0.8;
+/// The tool's steps along a straight line, in metres.
+const LINE_STEP: f64 = 0.01;
+/// The most that a joint may turn from one step of a line to the next, in rad.
+const LINE_JUMP: f64 = 0.2;
 
 struct Motion {
     target: Vec<f64>,
@@ -29,6 +33,8 @@ pub struct ArmBrain {
     joints: Option<Vec<f64>>,
     joints_at: f64,
     goal: Option<Pose>,
+    /// The goal is reached along a straight line.
+    straight: bool,
     stop: bool,
     motion: Option<Motion>,
     state: State,
@@ -63,6 +69,7 @@ impl ArmBrain {
             joints: None,
             joints_at: f64::NEG_INFINITY,
             goal: None,
+            straight: false,
             stop: false,
             motion: None,
             state: State::NoSensors,
@@ -139,6 +146,68 @@ impl ArmBrain {
         self.trajectory(points)
     }
 
+    /// The tool along a straight line to `goal`, like MoveL in ABB's RAPID.
+    /// Every point on the way must be within reach and free.
+    fn straight(&mut self, from: &[f64], goal: &Pose, now: f64) -> Result<Command, String> {
+        let a: [f64; 3] = self.chain.tool(from).translation.vector.into();
+        let b = goal.position;
+        let length = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt();
+        let n = (length / LINE_STEP).ceil().max(1.0) as usize;
+        let mut stops = vec![from.to_vec()];
+        for i in 1..=n {
+            let s = i as f64 / n as f64;
+            let mut pose = *goal;
+            pose.position = [0, 1, 2].map(|k| a[k] + s * (b[k] - a[k]));
+            let last = &stops[i - 1];
+            let Some(q) = self.chain.solve_near(&pose, last) else {
+                return Err("The arm cannot reach every point of this line.".into());
+            };
+            let jump = (q.iter().zip(last))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0, f64::max);
+            if jump > LINE_JUMP {
+                return Err("The arm would turn over on the way. Use a normal move.".into());
+            }
+            if !self.body.is_free(&q) {
+                let contact = self.body.contact(&q, 1.0).unwrap_or_default();
+                return Err(format!("Something is in the way of the line: {contact}."));
+            }
+            stops.push(q);
+        }
+        // As fast as the slowest joint allows over the whole way.
+        let joints = self.chain.limits.iter().enumerate();
+        let duration = joints
+            .map(|(j, l)| {
+                let travel: f64 = stops.windows(2).map(|w| (w[1][j] - w[0][j]).abs()).sum();
+                1.875 * travel / (l.speed * self.speed)
+            })
+            .fold(0.2, f64::max);
+        let count = (duration * POINTS_PER_SECOND).ceil() as usize;
+        let (mut points, mut path) = (Vec::new(), Vec::new());
+        for i in 1..=count {
+            let s = i as f64 / count as f64;
+            // Minimum jerk along the line, as in `start`.
+            let along = n as f64 * s * s * s * (10.0 + s * (6.0 * s - 15.0));
+            let k = (along.floor() as usize).min(n - 1);
+            let positions = blend(&stops[k], &stops[k + 1], along - k as f64);
+            path.push(self.chain.tool(&positions).translation.vector.into());
+            points.push(JointTrajectoryPoint {
+                positions,
+                time_from_start: Time::from_secs(s * duration),
+                ..Default::default()
+            });
+        }
+        let target = stops.last().expect("a line has stops").clone();
+        self.motion = Some(Motion {
+            target,
+            started: now,
+            duration,
+            path,
+        });
+        self.state = State::Moving;
+        Ok(self.trajectory(points))
+    }
+
     /// A zero stamp in the header means "start now" to ROS controllers.
     fn trajectory(&self, points: Vec<JointTrajectoryPoint>) -> Command {
         Command::Trajectory(JointTrajectory {
@@ -165,7 +234,13 @@ impl Brain for ArmBrain {
 
     fn set_goal(&mut self, goal: Pose) {
         self.goal = Some(goal);
+        self.straight = false;
         self.state = State::Moving;
+    }
+
+    fn set_line(&mut self, goal: Pose) {
+        self.set_goal(goal);
+        self.straight = true;
     }
 
     fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
@@ -231,10 +306,15 @@ impl Brain for ArmBrain {
             return Some(Command::Gripper(close));
         }
         if let Some(goal) = self.goal.take() {
-            return match self.plan(&q, &goal) {
-                Ok(stops) => {
+            let planned = if std::mem::take(&mut self.straight) {
+                self.straight(&q, &goal, now)
+            } else {
+                self.plan(&q, &goal).map(|stops| self.start(stops, now))
+            };
+            return match planned {
+                Ok(command) => {
                     self.reason = None;
-                    Some(self.start(stops, now))
+                    Some(command)
                 }
                 Err(reason) => {
                     self.reason = Some(reason);

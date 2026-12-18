@@ -292,7 +292,7 @@ pub fn move_camera(
 #[allow(clippy::too_many_arguments)]
 pub fn click_goal(
     mut session: ResMut<Session>,
-    options: Res<Options>,
+    mut options: ResMut<Options>,
     editor: Res<Editor>,
     mode: Res<ViewMode>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
@@ -303,23 +303,29 @@ pub fn click_goal(
 ) {
     if !buttons.just_pressed(MouseButton::Left)
         || egui.wants_any_pointer_input()
-        || session.is_arm()
         || editor.open
         || !matches!(*mode, ViewMode::Drive | ViewMode::Map)
     {
         return;
     }
+    // An arm's tool goes to the point under the mouse at the height it has.
+    let height = match session.cfg.kind {
+        RobotKind::Drone(_) => options.height,
+        RobotKind::Arm(_) => options.tool[2],
+        _ => 0.0,
+    };
+    let level = if session.is_arm() { height } else { 0.0 };
+    let flat = InfinitePlane3d::new(Vec3::Y);
     let (camera, at) = *camera;
     if let Some(cursor) = window.cursor_position()
         && let Ok(ray) = camera.viewport_to_world(at, cursor)
-        && let Some(hit) = ray.plane_intersection_point(Vec3::ZERO, InfinitePlane3d::new(Vec3::Y))
+        && let Some(hit) = ray.plane_intersection_point(Vec3::Y * level as f32, flat)
     {
         let p = to_bevy().inverse() * hit;
-        let height = match session.cfg.kind {
-            RobotKind::Drone(_) => options.height,
-            _ => 0.0,
-        };
         let goal = [p.x as f64, p.y as f64, height];
+        if session.is_arm() {
+            options.tool = goal;
+        }
         if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
             session.go_later(goal);
         } else {

@@ -293,7 +293,7 @@ impl Model {
             ));
         }
 
-        let mut simple = 0;
+        let (mut simple, mut boxes) = (0, 0);
         let mut no_mass = Vec::new();
         for l in &mut self.links {
             // Some makers leave placeholders without a size.
@@ -330,6 +330,18 @@ impl Model {
             if l.collisions.is_empty() {
                 l.collisions = l.visuals.clone();
             }
+            // A mesh that is still missing becomes a small box.
+            for s in l.visuals.iter_mut().chain(l.collisions.iter_mut()) {
+                if matches!(&s.geometry, Geometry::Mesh { file, .. } if !file.is_file()) {
+                    s.geometry = Geometry::Box([0.05; 3]);
+                    boxes += 1;
+                }
+            }
+        }
+        if boxes > 0 {
+            warnings.push(format!(
+                "{boxes} shapes have a 3D file that was not found. Small boxes stand in for them."
+            ));
         }
         if simple > 0 {
             warnings.push(format!(

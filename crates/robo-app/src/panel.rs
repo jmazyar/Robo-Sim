@@ -2,8 +2,9 @@
 
 use crate::editor::Editor;
 use crate::graphs::Graphs;
+use crate::importer::Importer;
 use crate::library::{Library, Settings, id, label};
-use crate::real::RealWindow;
+use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
@@ -26,6 +27,9 @@ pub const STATUS_HEIGHT: f32 = 28.0;
 pub const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
 pub const ORANGE: Color32 = Color32::from_rgb(255, 180, 90);
 pub const RED: Color32 = Color32::from_rgb(255, 120, 110);
+/// The colours of the "built with" badges, as on the project page.
+const RUST: Color32 = Color32::from_rgb(0xCE, 0x42, 0x2B);
+const BEVY: Color32 = Color32::from_rgb(0x23, 0x23, 0x26);
 
 #[derive(Resource)]
 pub struct Files(pub Library, pub Settings);
@@ -54,6 +58,7 @@ pub fn panel(
     mut graphs: ResMut<Graphs>,
     mut real: ResMut<RealWindow>,
     mut mode: ResMut<ViewMode>,
+    mut importer: ResMut<Importer>,
     mut exit: MessageWriter<AppExit>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -86,6 +91,7 @@ pub fn panel(
                     graphs: &mut graphs,
                     real: &mut real,
                     mode: &mut mode,
+                    importer: &mut importer,
                 };
                 quit = menus.ui(ui);
             });
@@ -154,6 +160,16 @@ pub fn panel(
             .show(ctx, |ui| crate::real::camera(ui, &session, &mut real));
         show.camera = open;
     }
+    if show.about {
+        let mut open = true;
+        egui::Window::new("About Robo-Sim")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [PANEL_WIDTH / 2.0, 0.0])
+            .show(ctx, credits);
+        show.about = open;
+    }
     if show.welcome {
         let mut open = true;
         let mut start = false;
@@ -212,6 +228,51 @@ fn welcome(ui: &mut egui::Ui) -> bool {
     ui.button("Start").clicked()
 }
 
+/// Who made the app and with what, from Help > About Robo-Sim.
+fn credits(ui: &mut egui::Ui) {
+    ui.heading(version());
+    ui.label("Simulate your robot, then run the same mission on the real one.");
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        badge(ui, "Rust", RUST, "https://www.rust-lang.org/");
+        badge(ui, "Bevy", BEVY, "https://bevy.org/");
+    });
+    ui.add_space(8.0);
+    ui.label("By Javad Mazyar");
+    ui.hyperlink("https://github.com/jmazyar/Robo-Sim");
+}
+
+/// A "built with" sign like the badges on the project page, which opens `url`.
+fn badge(ui: &mut egui::Ui, name: &str, colour: Color32, url: &str) {
+    let font = egui::FontId::proportional(12.0);
+    let white = Color32::WHITE;
+    let painter = ui.painter();
+    let head = painter.layout_no_wrap("built with".into(), font.clone(), white);
+    let tail = painter.layout_no_wrap(name.into(), font, white);
+    let pad = egui::vec2(6.0, 3.0);
+    let split = head.size().x + 2.0 * pad.x;
+    let width = split + tail.size().x + 2.0 * pad.x;
+    let size = egui::vec2(width, head.size().y + 2.0 * pad.y);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter();
+    let round = egui::CornerRadius::same(3);
+    painter.rect_filled(rect, round, Color32::from_gray(85));
+    let right = rect.with_min_x(rect.min.x + split);
+    painter.rect_filled(right, round, colour);
+    // Square where the two halves meet.
+    let seam = right.with_max_x(right.min.x + 3.0);
+    painter.rect_filled(seam, egui::CornerRadius::ZERO, colour);
+    painter.galley(rect.min + pad, head, white);
+    painter.galley(right.min + pad, tail, white);
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(url)
+        .clicked()
+    {
+        update::open_page(url);
+    }
+}
+
 /// Everything the menus change.
 struct Menus<'a> {
     session: &'a mut Session,
@@ -224,6 +285,7 @@ struct Menus<'a> {
     graphs: &'a mut Graphs,
     real: &'a mut RealWindow,
     mode: &'a mut ViewMode,
+    importer: &'a mut Importer,
 }
 
 /// A menu entry with its key.
@@ -279,6 +341,9 @@ impl Menus<'_> {
             if entry(ui, true, "Get robots…", "") {
                 self.shop.open = true;
             }
+            if entry(ui, true, "Import…", "") {
+                self.importer.open = true;
+            }
             ui.add_enabled_ui(!self.shop.busy(), |ui| {
                 ui.menu_button("Export", |ui| {
                     for format in Format::ALL {
@@ -289,7 +354,6 @@ impl Menus<'_> {
                     }
                 });
             });
-            ui.weak("To import a model or a map, drop its file on the window.");
             ui.separator();
             if entry(ui, true, "Open data folder", "") {
                 update::open_page(&self.files.0.folder().to_string_lossy());
@@ -301,15 +365,17 @@ impl Menus<'_> {
             quit = entry(ui, true, "Quit", "");
         });
         ui.menu_button("Robot", |ui| {
-            if real {
-                if entry(ui, true, "Show the steps…", "") {
-                    self.real.open = true;
-                }
-                if entry(ui, true, "Disconnect", "") {
-                    restart(self.session, self.options);
-                }
-            } else if entry(ui, !editing, "Run on the real robot…", "") {
-                self.real.open = true;
+            if entry(ui, !editing, "Connect to a real robot…", "") {
+                self.real.show(Purpose::Watch);
+            }
+            if entry(ui, !editing, "Run on the real robot…", "") {
+                self.real.show(Purpose::Drive);
+            }
+            if entry(ui, !real, "Read from a real robot…", "") {
+                self.importer.read_robot();
+            }
+            if real && entry(ui, true, "Disconnect", "") {
+                restart(self.session, self.options);
             }
             ui.separator();
             if entry(ui, true, "Stop", "Space") {
@@ -409,6 +475,9 @@ impl Menus<'_> {
                 self.show.keys = true;
             }
             ui.separator();
+            if entry(ui, true, "About Robo-Sim", "") {
+                self.show.about = true;
+            }
             about(ui, self.updater, self.files);
         });
         quit
@@ -651,6 +720,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: V
     }
     if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
+        ui.weak("Or click in the view: the tool goes there at the height set here.");
         let [x, y, z] = &mut options.tool;
         ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
         ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
@@ -661,10 +731,18 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: V
             }
             if ui
                 .button("Then go")
-                .on_hover_text("After what it does now, as the next step of the mission")
+                .on_hover_text("After what it does now, as the next step of the program")
                 .clicked()
             {
                 session.go_later(options.tool);
+            }
+            if ui
+                .button("Then straight")
+                .on_hover_text("The next step, with the tool along a straight line")
+                .clicked()
+            {
+                let line = options.tool;
+                session.then(Goal::Line { line });
             }
         });
         let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.gripper.is_some());
@@ -681,7 +759,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: V
             .response
             .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
-        mission(ui, session);
+        program(ui, session);
     } else if mode == ViewMode::Look {
         ui.label(
             "Clicks do not move the robot now. Choose Drive above the view to send it somewhere.",
@@ -885,14 +963,8 @@ fn mission(ui: &mut egui::Ui, session: &mut Session) {
     if session.mission.len() < 2 {
         return;
     }
-    let text: Vec<String> = (session.mission.iter())
-        .map(|g| match g {
-            Goal::At([x, y, z]) if session.is_arm() => format!("{x:.2} {y:.2} {z:.2}"),
-            Goal::At([x, y, _]) => format!("{x:.1} {y:.1}"),
-            Goal::Hand(Hand::Close) => "close".into(),
-            Goal::Hand(Hand::Open) => "open".into(),
-        })
-        .collect();
+    let arm = session.is_arm();
+    let text: Vec<String> = session.mission.iter().map(|g| step_text(g, arm)).collect();
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Mission: {} steps", text.len()))
             .on_hover_text(text.join(" → "));
@@ -900,6 +972,49 @@ fn mission(ui: &mut egui::Ui, session: &mut Session) {
             session.run_mission();
         }
         if ui.small_button("Clear").clicked() {
+            session.stop();
+            session.mission.clear();
+        }
+    });
+}
+
+fn step_text(goal: &Goal, arm: bool) -> String {
+    match goal {
+        Goal::At([x, y, z]) if arm => format!("Go to {x:.2} {y:.2} {z:.2}"),
+        Goal::Line { line: [x, y, z] } => format!("Straight to {x:.2} {y:.2} {z:.2}"),
+        Goal::At([x, y, _]) => format!("{x:.1} {y:.1}"),
+        Goal::Hand(Hand::Close) => "Close the gripper".into(),
+        Goal::Hand(Hand::Open) => "Open the gripper".into(),
+    }
+}
+
+/// An arm's steps, like the lines of a robot program. Each can be removed.
+fn program(ui: &mut egui::Ui, session: &mut Session) {
+    if session.mission.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new("Program").strong());
+    let mut remove = None;
+    egui::Grid::new("program").show(ui, |ui| {
+        for (i, goal) in session.mission.iter().enumerate() {
+            ui.label(format!("{}", i + 1));
+            ui.label(step_text(goal, true));
+            if ui.small_button("✖").on_hover_text("Remove this step").clicked() {
+                remove = Some(i);
+            }
+            ui.end_row();
+        }
+    });
+    if let Some(i) = remove {
+        session.stop();
+        session.mission.remove(i);
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Run it").clicked() {
+            session.run_mission();
+        }
+        if ui.button("Clear").clicked() {
             session.stop();
             session.mission.clear();
         }
@@ -982,7 +1097,7 @@ fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &Options, real:
         let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0));
         let hint = "Step by step, or with a virtual robot to practise";
         if ui.add(button).on_hover_text(hint).clicked() {
-            real.open = !real.open;
+            real.show(Purpose::Drive);
         }
         return;
     };
@@ -1053,11 +1168,7 @@ fn update_banner(
 }
 
 fn about(ui: &mut egui::Ui, updater: &mut Updater, files: &mut Files) {
-    ui.label(if update::enabled() {
-        format!("Robo-Sim {}", env!("CARGO_PKG_VERSION"))
-    } else {
-        "Robo-Sim, development build".into()
-    });
+    ui.label(version());
     if update::enabled() {
         if ui
             .checkbox(&mut files.1.check_for_updates, "Check for updates")
@@ -1074,6 +1185,15 @@ fn about(ui: &mut egui::Ui, updater: &mut Updater, files: &mut Files) {
         if !updater.status.is_empty() {
             ui.label(&updater.status);
         }
+    }
+}
+
+/// The app's name and version, or that it is a development build.
+fn version() -> String {
+    if update::enabled() {
+        format!("Robo-Sim {}", env!("CARGO_PKG_VERSION"))
+    } else {
+        "Robo-Sim, development build".into()
     }
 }
 

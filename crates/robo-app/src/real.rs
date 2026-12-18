@@ -1,4 +1,5 @@
-//! The window that leads from the simulation to the real robot, step by step.
+//! The window that leads to the real robot, page by page: to see what it
+//! senses, or to take a mission from the simulation to it.
 
 use crate::panel::{Files, GREEN, MENU_HEIGHT, ORANGE, PANEL_WIDTH, RED, STATUS_HEIGHT};
 use crate::session::{RealRobot, Session};
@@ -8,7 +9,7 @@ use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::GridMap;
 use robo_link::{Address, Offer, Picture};
-use robo_msgs::{Connection, RobotConfig, RobotKind, Topics, Twist};
+use robo_msgs::{Connection, LaserScan, RobotConfig, RobotKind, Topics, Twist};
 use robo_sim::suite::{Pass, Report, Suite, Vary};
 use robo_sim::{Faults, Scene};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,9 +33,21 @@ enum Try {
     Right,
 }
 
+/// What the window leads to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    /// Connect, and see what the robot senses.
+    Watch,
+    /// Test the mission, connect, and let the robot do it.
+    Drive,
+}
+
 #[derive(Resource)]
 pub struct RealWindow {
     pub open: bool,
+    purpose: Purpose,
+    /// The page that the window shows, from 0.
+    page: usize,
     testing: Option<Testing>,
     tested: Option<(Suite, anyhow::Result<Report>)>,
     /// The movement, and where it began: x, y and heading.
@@ -49,6 +62,8 @@ impl RealWindow {
     pub fn new(open: bool) -> Self {
         Self {
             open,
+            purpose: Purpose::Drive,
+            page: 0,
             testing: None,
             tested: None,
             tried: None,
@@ -59,6 +74,21 @@ impl RealWindow {
 
     pub fn busy(&self) -> bool {
         self.testing.is_some()
+    }
+
+    /// Opens the window at its Connect page, to see what the robot senses.
+    pub fn connect_to(&mut self) {
+        self.show(Purpose::Watch);
+        self.page = 1;
+    }
+
+    /// Opens the window, at the first page if it led somewhere else before.
+    pub fn show(&mut self, purpose: Purpose) {
+        if self.purpose != purpose {
+            self.page = 0;
+        }
+        self.purpose = purpose;
+        self.open = true;
     }
 
     /// Runs the mission many times in the background.
@@ -161,31 +191,119 @@ pub fn window(
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
+    let real = session.real_robot();
+    let live = real.is_some_and(|r| r.silence.is_some_and(|s| s < 1.0));
+    let driving = real.is_some_and(|r| r.driving);
+    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    let (title, pages) = match this.purpose {
+        Purpose::Watch => (
+            "Connect to a real robot",
+            ["The robot", "Connect", "Check", "What it senses"],
+        ),
+        Purpose::Drive => (
+            "From the simulation to the real robot",
+            ["Test", "Connect", "Check", "Drive"],
+        ),
+    };
+    let first = match this.purpose {
+        Purpose::Watch => session.is_real(),
+        Purpose::Drive => passed,
+    };
+    let last = match this.purpose {
+        Purpose::Watch => live,
+        Purpose::Drive => driving,
+    };
+    let done = [first, session.is_real(), ready(&session), last];
     let mut open = true;
-    egui::Window::new("From the simulation to the real robot")
+    egui::Window::new(title)
+        .id(egui::Id::new("real robot"))
         .open(&mut open)
         .resizable(false)
         .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
         .default_width(430.0)
         .show(ctx, |ui| {
             ui.set_width(430.0);
-            let room = ctx.viewport_rect().height() - 90.0 - MENU_HEIGHT - STATUS_HEIGHT;
-            // Scroll only when the whole height is used.
+            // Every page, with a tick when it is done. A click goes there.
+            ui.horizontal_wrapped(|ui| {
+                for (i, name) in pages.iter().enumerate() {
+                    let mut text = RichText::new(format!("{} {name}", i + 1));
+                    if done[i] {
+                        text = RichText::new(format!("✔ {} {name}", i + 1)).color(GREEN);
+                    }
+                    if ui.selectable_label(this.page == i, text).clicked() {
+                        this.page = i;
+                    }
+                }
+            });
+            ui.separator();
+            let room = ctx.viewport_rect().height() - 160.0 - MENU_HEIGHT - STATUS_HEIGHT;
             egui::ScrollArea::vertical()
                 .max_height(room)
-                .min_scrolled_height(room)
-                .show(ui, |ui| {
-                    rehearse(ui, &mut this, &mut session, &mut options);
-                    ui.separator();
-                    connect(ui, &mut this, &mut session, &mut options, &mut files);
-                    ui.separator();
-                    let ready = inspect(ui, &mut session, &mut options, &mut files);
-                    ui.separator();
-                    drive(ui, &mut this, &mut session, &mut options, ready);
+                .show(ui, |ui| match (this.purpose, this.page) {
+                    (Purpose::Watch, 0) => choose_robot(ui, &mut session, &mut options, &files),
+                    (Purpose::Drive, 0) => rehearse(ui, &mut this, &mut session, &mut options),
+                    (_, 1) => connect(ui, &mut this, &mut session, &mut options, &mut files),
+                    (_, 2) => inspect(ui, &mut session, &mut options, &mut files),
+                    (Purpose::Watch, _) => readings(ui, &session, &mut this),
+                    (Purpose::Drive, _) => {
+                        let ready = ready(&session);
+                        drive(ui, &mut this, &mut session, &mut options, ready);
+                    }
                 });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(this.page > 0, egui::Button::new("Back"))
+                    .clicked()
+                {
+                    this.page -= 1;
+                }
+                if let Some(next) = pages.get(this.page + 1)
+                    && ui.button(format!("Next: {next}")).clicked()
+                {
+                    this.page += 1;
+                }
+                if this.purpose == Purpose::Watch
+                    && this.page + 1 == pages.len()
+                    && ui.button("Give it a mission…").clicked()
+                {
+                    this.show(Purpose::Drive);
+                }
+            });
         });
     this.open = open;
     Ok(())
+}
+
+// ------------------------------------------------------- 1: choose the robot
+
+fn choose_robot(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &Files) {
+    step(ui, 1, "Choose the robot", session.is_real());
+    let name = crate::library::label(&options.robot);
+    if session.is_real() {
+        ui.label(format!("Connected to it as {name}."));
+        return;
+    }
+    let text = "Choose the kind of robot it is. That tells the app how to talk to it, and what it can sense.";
+    ui.label(text);
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("robot to connect")
+        .selected_text(name)
+        .width(300.0)
+        .show_ui(ui, |ui| {
+            for file in &files.0.robots {
+                let text = crate::library::label(file);
+                if ui.selectable_label(*file == options.robot, text).clicked() {
+                    chosen = Some(file.clone());
+                }
+            }
+        });
+    if let Some(file) = chosen {
+        crate::panel::use_robot(file, session, options, &files.0);
+        options.look = session.arm.is_none();
+    }
+    let more = "Not in the list? File > Get robots… has many more, and Robot > Read from a real robot… makes one from what a ROS 2 robot tells about itself.";
+    ui.weak(more);
 }
 
 // ------------------------------------------------------------ 1: rehearse
@@ -453,22 +571,25 @@ fn needs(cfg: &RobotConfig, rates: [f64; 3]) -> Vec<Need> {
     all
 }
 
-/// Looks at what the robot sends. Returns whether it can be driven.
-fn inspect(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    options: &mut Options,
-    files: &mut Files,
-) -> bool {
+/// Whether everything that the brain needs arrives often enough.
+fn ready(session: &Session) -> bool {
+    let Some(real) = session.real_robot() else {
+        return false;
+    };
+    let needs = needs(&session.cfg, real.rates);
+    real.silence.is_some_and(|s| s < 1.0) && needs.iter().all(|n| n.rate >= n.enough)
+}
+
+/// Looks at what the robot sends.
+fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
     let real = session.real_robot().cloned();
     let Some(real) = real else {
         step(ui, 3, "Check what the robot sends", false);
         ui.weak("After connecting.");
-        return false;
+        return;
     };
     let needs = needs(&session.cfg, real.rates);
-    let mut ready = real.silence.is_some_and(|s| s < 1.0);
-    ready &= needs.iter().all(|n| n.rate >= n.enough);
+    let ready = ready(session);
     step(ui, 3, "Check what the robot sends", ready);
     let mut change = Vec::new();
     for n in &needs {
@@ -576,7 +697,6 @@ fn inspect(
             Err(e) => session.error = Some(format!("{e:#}")),
         }
     }
-    ready
 }
 
 /// The settings under `[topics]` that the app uses with this robot.
@@ -612,7 +732,7 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
 }
 
 /// The topic that a setting under `[topics]` names now.
-fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
+pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
     match key {
         "odom" => &t.odom,
         "scan" => &t.scan,
@@ -738,6 +858,110 @@ fn own_camera<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
     picked.map(|o| o.topic.as_str())
 }
 
+// -------------------------------------------------- 4: what the robot senses
+
+/// What the robot senses now: numbers, the laser seen from above, and the camera.
+fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
+    let Some(real) = session.real_robot() else {
+        step(ui, 4, "See what the robot senses", false);
+        ui.weak("After connecting.");
+        return;
+    };
+    let live = real.silence.is_some_and(|s| s < 1.0);
+    step(ui, 4, "See what the robot senses", live);
+    match real.silence {
+        None => check(ui, None, "Nothing heard yet."),
+        Some(s) if s < 1.0 => check(ui, Some(true), "Receiving data."),
+        Some(s) => check(ui, Some(false), format!("Nothing heard for {s:.0} s.")),
+    }
+    egui::Grid::new("readings").show(ui, |ui| {
+        if let Some(odom) = &session.odom {
+            let [x, y, _] = odom.pose.position;
+            let heading = odom.pose.yaw().to_degrees();
+            ui.label("Position");
+            ui.label(format!("x {x:.2} m, y {y:.2} m, facing {heading:.0}°"));
+            ui.end_row();
+            let [ahead, aside, _] = odom.twist.linear;
+            let speed = ahead.hypot(aside);
+            let turning = odom.twist.angular[2].to_degrees();
+            ui.label("Speed");
+            ui.label(format!("{speed:.2} m/s, turning {turning:.0}°/s"));
+            ui.end_row();
+        }
+        if let Some(scan) = &session.scan {
+            let rays = scan.ranges.len();
+            let nearest = (scan.ranges.iter())
+                .filter(|r| r.is_finite())
+                .fold(f32::INFINITY, |a, &r| a.min(r));
+            let text = if nearest.is_finite() {
+                format!("{rays} rays, the nearest hit {nearest:.2} m away")
+            } else {
+                format!("{rays} rays, nothing in range")
+            };
+            ui.label("Laser");
+            ui.label(text);
+            ui.end_row();
+        }
+        if let Some(used) = real.robot_map {
+            ui.label("Its map");
+            ui.label(if used {
+                "In use"
+            } else {
+                "Arrived. Waiting to hear where the robot is on it."
+            });
+            ui.end_row();
+        }
+        let [position, laser, joints] = real.rates;
+        let text = format!(
+            "{position:.0} positions, {laser:.0} laser scans and {joints:.0} joint readings a second"
+        );
+        ui.label("Messages");
+        ui.label(text);
+        ui.end_row();
+    });
+    if let Some(scan) = &session.scan {
+        laser_view(ui, scan);
+    }
+    if !session.joints.is_empty() {
+        let title = format!("Joint angles ({})", session.joints.len());
+        egui::CollapsingHeader::new(title).show(ui, |ui| {
+            egui::Grid::new("joints").show(ui, |ui| {
+                for (name, angle) in &session.joints {
+                    ui.label(name.as_str());
+                    ui.label(format!("{:.1}°", angle.to_degrees()));
+                    ui.end_row();
+                }
+            });
+        });
+    }
+    if !session.cfg.topics.camera.is_empty() {
+        ui.label(RichText::new("Camera").strong());
+        camera(ui, session, this);
+    }
+}
+
+/// The laser's hits seen from above, with the robot in the middle facing up.
+fn laser_view(ui: &mut egui::Ui, scan: &LaserScan) {
+    let side = ui.available_width().min(260.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, egui::CornerRadius::same(4), Color32::from_gray(20));
+    let hits: Vec<(f32, f32)> = (scan.ranges.iter().enumerate())
+        .filter(|(_, r)| r.is_finite() && **r >= scan.range_min)
+        .map(|(i, r)| (scan.angle_min + i as f32 * scan.angle_increment, *r))
+        .collect();
+    let reach = hits.iter().map(|h| h.1).fold(1.0, f32::max);
+    let scale = side / 2.0 / reach;
+    let centre = rect.center();
+    for (angle, range) in hits {
+        // Ahead is up on the screen, and left is left.
+        let offset = egui::vec2(-angle.sin(), -angle.cos()) * range * scale;
+        painter.circle_filled(centre + offset, 1.5, RED);
+    }
+    painter.circle_filled(centre, 4.0, GREEN);
+    ui.weak(format!("Up is ahead. The edge is {reach:.1} m away."));
+}
+
 /// The real robot's camera, in a window of its own.
 pub fn camera(ui: &mut egui::Ui, session: &Session, window: &mut RealWindow) {
     let topic = &session.cfg.topics.camera;
@@ -746,7 +970,7 @@ pub fn camera(ui: &mut egui::Ui, session: &Session, window: &mut RealWindow) {
         return;
     };
     if topic.is_empty() {
-        ui.label("Choose the robot's camera under Topics, in step 3 of Run on the real robot.");
+        ui.label("Choose the robot's camera under Topics, on the Check page of Connect.");
         return;
     }
     let picture = match &robot.picture {

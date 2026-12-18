@@ -40,6 +40,10 @@ pub trait Brain: Send + Sync {
     fn sense(&mut self, sensors: &Sensors, now: f64);
     /// For wheeled robots and drones a point on the map, for arms a tool pose.
     fn set_goal(&mut self, goal: Pose);
+    /// Like `set_goal`, but an arm's tool goes along a straight line.
+    fn set_line(&mut self, goal: Pose) {
+        self.set_goal(goal);
+    }
     /// Fixed objects around the robot. Arms keep clear of them, and so do
     /// robots without a laser scanner. For arms, relative to the arm's base.
     fn set_obstacles(&mut self, obstacles: &[Obstacle]);

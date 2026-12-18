@@ -414,6 +414,7 @@ impl Runner {
         if ready && let Some(step) = self.goals.pop_front() {
             match step {
                 Step::Go(pose) => self.brain.set_goal(pose),
+                Step::Line(pose) => self.brain.set_line(pose),
                 Step::Grip(close) => self.brain.grip(close),
             }
             self.goal = Some(step);

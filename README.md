@@ -32,12 +32,12 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 | ![A window with four steps: test the mission, connect, check what the robot sends, and let it drive](docs/screenshots/real.png) | ![The robot library, with a search box and a button for every robot](docs/screenshots/library.png) |
 
 - **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
-- **Works with other simulators.** Import robots and scenes from Gazebo and MuJoCo files, and [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
+- **Works with other simulators.** A wizard imports robots and scenes from Gazebo, MuJoCo, and everything that writes URDF, and ROS maps. It can also read a robot from a real ROS 2 robot, from what it tells about itself. You can [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
 - **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
 - **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.
-- **From the simulation to the real robot** in four steps in one window: test the mission, connect, check the sensors, and drive, while you watch the robot's camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
+- **From the simulation to the real robot** in four steps: test the mission, connect, check the sensors, and drive. Or just connect and watch what the robot senses: its position and speed, its laser, its joints, and its camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
 - **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself. A ROS robot's own map, such as from slam_toolbox, can be used live.
@@ -80,7 +80,7 @@ The **[user guide](docs/guide.md)** goes from the first start to a real robot, s
 
 - The menus hold everything; the panel on the left holds what you need while the robot runs; the line at the bottom shows where it is and how it is doing.
 - **File → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
-- To import a robot or a scene, drop its file on the window and say what it is. For a robot, then check the sizes and speeds in its `robot.toml`.
+- To import a robot, a scene, or a map, choose **File → Import…**, or drop its file on the window. For a robot, then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there, and **Shift**-click to add more stops. For an arm, set the tool position and choose **Go**.
 - Above the view, **Look**, **Drive**, **Map**, and **Edit scene** decide what a click does. **Edit scene** opens the scene editor: drag things to move them, and change sizes and weights in its window.
 - **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).

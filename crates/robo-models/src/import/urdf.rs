@@ -63,10 +63,12 @@ fn parse(xml: &str, file: &Path, root: &Path, warnings: &mut Warnings) -> anyhow
             let (package, rest) = rest
                 .split_once('/')
                 .context("a mesh has an invalid address")?;
-            let dir = packages
-                .get(package)
-                .with_context(|| format!("the folder of the package '{package}' is missing"))?;
-            dir.join(rest)
+            // A package that is not here, such as one that stayed on the
+            // robot, leaves the mesh missing. A simple shape stands in for it.
+            match packages.get(package) {
+                Some(dir) => dir.join(rest),
+                None => folder.join("missing").join(package).join(rest),
+            }
         } else {
             folder.join(name.strip_prefix("file://").unwrap_or(name))
         };

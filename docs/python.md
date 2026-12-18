@@ -1,6 +1,6 @@
 # Python
 
-[robosim.py](../python/robosim.py) runs simulations from a Python program. It needs Python 3.8 or newer and no other packages. The simulation runs in the Robo-Sim app without a window, or in `robo-serve` from the robot tools.
+[robosim.py](../python/robosim.py) runs simulations from a Python program, and the same program on the real robot. It needs Python 3.8 or newer and no other packages. The simulation runs in the Robo-Sim app without a window, or in `robo-serve` from the robot tools.
 
 ```sh
 pip install "git+https://github.com/jmazyar/Robo-Sim#subdirectory=python"
@@ -28,6 +28,8 @@ Robots of the library are downloaded when they are first used.
 
 [examples/wander.py](../examples/wander.py) is a small robot brain of its own that uses only the laser scanner.
 
+`robot.move_tool(x, y, z, straight=True)` moves the tool along a straight line, as MoveL does in ABB's RAPID. Without it the tool takes any free path, as MoveJ does.
+
 ## Time
 
 Time passes only in `sim.step(seconds)`. So a program may think as long as it likes, and a run can be many times faster than real time. The same `seed` gives exactly the same run. `sim.reset(seed=2)` starts again.
@@ -39,3 +41,25 @@ robosim.Simulation("amr", faults={"drift": 0.01, "lost_messages": 0.1, "delay": 
 ```
 
 [suites/bad-sensors.toml](../suites/bad-sensors.toml) lists all of them. `robot.position` is where the robot really is, `robot.odometry` what it measured, and `robot.estimate` where its own program thinks it is.
+
+## On the real robot
+
+Change one line, and the same program drives the real robot:
+
+```python
+with robosim.Connection("turtlebot3_burger", "tcp/192.168.1.20:7447", speed=0.3) as sim:
+    sim.robot.navigate_to(1, 0)
+    while sim.step() and not sim.robot.reached:
+        print(sim.robot.position, sim.robot.lidar().nearest())
+```
+
+It connects the way the app does, so it works with every robot that the app can drive: ROS 2 robots through the Zenoh bridge, Unitree, Universal Robots, PX4 drones, and robots with an adapter. The robot file says which. The address is the one that you enter in the app, and [Run on a real robot](real-robots.md) says what to start on the robot's side.
+
+What is different from a simulation:
+
+- `sim.step(seconds)` waits until the time has really passed.
+- The robot moves only when your program tells it to, at `speed` times its speed limits. Start low.
+- It stops by itself when no command and no `step` comes for two seconds, such as when the program ends or fails. Keep the emergency stop at hand all the same.
+- `robot.position` is where the robot believes it is, counted from where it was switched on, or on its own map. Nobody knows where it really is.
+- Arms move with `move_tool`, which avoids obstacles, and not with `move_joints`. Sensor errors cannot be added, and `reset` does not exist.
+- `sim.silence` says how long the robot has not been heard, and `sim.problem` what went wrong, such as a lost connection.

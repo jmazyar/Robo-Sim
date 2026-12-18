@@ -104,6 +104,23 @@ fn xacro_with_packages_and_meshes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Such as the description of a robot whose meshes stayed on it.
+#[test]
+fn missing_meshes_become_boxes() {
+    let dir = folder("missing");
+    let file = dir.join("far.urdf");
+    fs::write(
+        &file,
+        "<robot name='far'><link name='a'><visual><geometry><mesh filename='package://far_away/meshes/a.stl'/></geometry></visual></link></robot>",
+    )
+    .unwrap();
+    let robots = dir.join("robots");
+    let (robot, warnings) = library::import(&file, Kind::Mobile, &robots).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("boxes")), "{warnings:?}");
+    RobotConfig::load(&robot).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn bad_files_leave_nothing_behind() {
     let dir = folder("bad");
@@ -111,10 +128,6 @@ fn bad_files_leave_nothing_behind() {
     for (name, text) in [
         ("empty.urdf", "<robot name='x'></robot>"),
         ("broken.urdf", "<robot name='x'><link name="),
-        (
-            "missing.urdf",
-            "<robot name='x'><link name='a'><visual><geometry><mesh filename='no.stl'/></geometry></visual></link></robot>",
-        ),
         ("picture.png", "not a robot"),
     ] {
         fs::write(dir.join(name), text).unwrap();

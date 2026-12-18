@@ -11,6 +11,7 @@ mesh-loader.workspace = true
 mjcf-rs.workspace = true
 nalgebra.workspace = true
 robo-brain.workspace = true
+robo-link.workspace = true
 robo-msgs.workspace = true
 robo-sim.workspace = true
 roxmltree.workspace = true

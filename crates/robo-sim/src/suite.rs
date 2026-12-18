@@ -36,6 +36,8 @@ pub struct Suite {
 #[serde(untagged)]
 pub enum Goal {
     At([f64; 3]),
+    /// An arm's tool along a straight line, written `{ line = [x, y, z] }`.
+    Line { line: [f64; 3] },
     Hand(Hand),
 }
 
@@ -50,13 +52,14 @@ impl Goal {
     pub fn step(&self) -> Step {
         match self {
             Goal::At(p) => Step::Go(Pose::at(*p)),
+            Goal::Line { line } => Step::Line(Pose::at(*line)),
             Goal::Hand(h) => Step::Grip(matches!(h, Hand::Close)),
         }
     }
 
     pub fn point(&self) -> Option<[f64; 3]> {
         match self {
-            Goal::At(p) => Some(*p),
+            Goal::At(p) | Goal::Line { line: p } => Some(*p),
             Goal::Hand(_) => None,
         }
     }

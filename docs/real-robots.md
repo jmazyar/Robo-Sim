@@ -67,7 +67,7 @@ To connect:
      eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447
    ```
 
-2. Then either use the app: choose **Run on the real robot** and enter `tcp/<robot address>:7447`.
+2. Then either use the app: choose **Robot → Connect to a real robot…** or **Run on the real robot…**, and enter `tcp/<robot address>:7447`.
 3. Or run the brain on the robot, with the robot tools from the release page:
 
    ```sh
@@ -75,6 +75,8 @@ To connect:
    ```
 
    Give it goals with `--goal x,y`, or publish them on `goal_pose`, for example from RViz.
+
+A robot that is not in the library can make its own robot file: **Robot → Read from a real robot…** listens for a few seconds to `robot_description`, which robot_state_publisher sends, and to the robot's topics. Its shape and joints become the new robot, and its topics are written into the file: the position, laser scanner, camera, and commands that it has. 3D files that stay on the robot are drawn as small boxes. Check the sizes and speeds in the new `robot.toml` afterwards.
 
 Never connect two brains to one robot. None of these connections has a password, so keep them inside a trusted network.
 

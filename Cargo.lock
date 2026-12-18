@@ -5470,6 +5470,7 @@ dependencies = [
  "mjcf-rs",
  "nalgebra",
  "robo-brain",
+ "robo-link",
  "robo-msgs",
  "robo-sim",
  "roxmltree",

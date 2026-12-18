@@ -321,6 +321,35 @@ fn arm_moves_a_box_with_its_gripper() {
 }
 
 #[test]
+fn an_arm_moves_its_tool_in_a_straight_line() {
+    let (cfg, scene) = load("arm6", "workcell");
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let down = |p: [f64; 3]| Pose {
+        position: p,
+        orientation: [0.0, 1.0, 0.0, 0.0],
+    };
+    run_steps(&mut run, vec![Step::Go(down([0.4, -0.2, 0.35]))], 30.0);
+    run.goals = vec![Step::Line(down([0.4, 0.2, 0.35]))].into();
+    let mut path = Vec::new();
+    for _ in 0..STEPS_PER_SECOND {
+        run.step().unwrap();
+        path = run.brain.path();
+        if !path.is_empty() {
+            break;
+        }
+    }
+    assert!(!path.is_empty(), "{:?}", run.brain.reason());
+    for &[x, y, z] in &path {
+        let off = (x - 0.4).abs().max((z - 0.35).abs());
+        assert!(off < 0.005 && (-0.205..0.205).contains(&y), "{x} {y} {z}");
+    }
+    for _ in 0..10 * STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    assert_eq!(run.brain.state(), State::Reached, "{:?}", run.brain.reason());
+}
+
+#[test]
 fn an_arm_without_a_gripper_says_so() {
     let (mut cfg, scene) = load("arm6", "workcell");
     if let RobotKind::Arm(a) = &mut cfg.kind {

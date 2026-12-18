@@ -225,6 +225,12 @@ impl Chain {
         best
     }
 
+    /// Joint values near `from` that bring the tool to `goal`, searched from
+    /// `from` only: for small steps, such as along a straight line.
+    pub fn solve_near(&self, goal: &Pose, from: &[f64]) -> Option<Vec<f64>> {
+        self.descend(goal, from.to_vec())
+    }
+
     /// Damped least squares from one starting point.
     fn descend(&self, goal: &Pose, mut q: Vec<f64>) -> Option<Vec<f64>> {
         let [x, y, z, w] = goal.orientation;

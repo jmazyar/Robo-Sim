@@ -1,6 +1,7 @@
 //! The window with the robot library, and the exchange of files with other
 //! simulators.
 
+use crate::importer::Importer;
 use crate::library::id;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, use_robot};
 use crate::session::Session;
@@ -9,6 +10,7 @@ use bevy::prelude::*;
 use bevy::window::FileDragAndDrop;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
+use robo_link::Description;
 use robo_models::Warnings;
 use robo_models::export::{Format, export};
 use robo_models::import::world;
@@ -18,13 +20,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
-type Finished = anyhow::Result<(Made, Warnings)>;
+pub(crate) type Finished = anyhow::Result<(Made, Warnings)>;
 
-enum Made {
+pub(crate) enum Made {
     Robot(PathBuf),
     Scene(PathBuf),
     /// A folder for another simulator.
     Export(PathBuf),
+    /// What a ROS 2 robot told about itself.
+    Told(Box<Description>),
 }
 
 struct Work {
@@ -39,11 +43,15 @@ pub struct Shop {
     search: String,
     work: Option<Work>,
     /// The result of the last download or import.
-    message: String,
-    failed: bool,
-    file: String,
+    pub(crate) message: String,
+    pub(crate) failed: bool,
+    pub(crate) file: String,
     /// None for a scene.
     kind: Option<Kind>,
+    /// The robot or the scene that was made last.
+    pub(crate) made: Option<PathBuf>,
+    /// What a ROS 2 robot told about itself, for the import wizard.
+    pub(crate) told: Option<Box<Description>>,
 }
 
 impl Shop {
@@ -59,11 +67,19 @@ impl Shop {
             failed: false,
             file: String::new(),
             kind: Some(Kind::Arm),
+            made: None,
+            told: None,
         })
     }
 
     pub fn busy(&self) -> bool {
         self.work.is_some()
+    }
+
+    /// What the work in the background does now, if there is any.
+    pub(crate) fn progress(&self) -> Option<String> {
+        let work = self.work.as_ref()?;
+        work.progress.lock().ok().map(|p| p.clone())
     }
 
     /// Writes the robot and the scene into a new folder in `exports/`.
@@ -92,7 +108,11 @@ impl Shop {
     }
 
     /// Runs something slow without stopping the simulation.
-    fn start(&mut self, what: &str, job: impl FnOnce(&dyn Fn(&str)) -> Finished + Send + 'static) {
+    pub(crate) fn start(
+        &mut self,
+        what: &str,
+        job: impl FnOnce(&dyn Fn(&str)) -> Finished + Send + 'static,
+    ) {
         let progress = Arc::new(Mutex::new(what.to_owned()));
         let (send, done) = channel();
         let write = progress.clone();
@@ -120,8 +140,29 @@ fn kind_of(kind: &RobotKind) -> &'static str {
     }
 }
 
+/// Whether a file is a ROS map: a .yaml file that names its picture.
+pub(crate) fn is_map(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "yaml" || e == "yml")
+        && std::fs::read_to_string(path).is_ok_and(|t| t.contains("image:"))
+}
+
+/// Makes a scene from a ROS map, and uses it.
+pub(crate) fn import_map(
+    path: &Path,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) -> anyhow::Result<()> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = format!("Map {name}");
+    let map = robo_brain::GridMap::load(path)?;
+    // ROS robots usually start a map where they stand.
+    crate::panel::scene_from_map(&map, &name, [0.0; 3], session, options, files)
+}
+
 /// A model file that is dropped on the window can be imported. A map from ROS
-/// (its .yaml file) becomes a scene.
+/// (its .yaml file) becomes a scene. The import wizard takes any file while it
+/// is open.
 pub fn drop_file(
     mut shop: ResMut<Shop>,
     mut dropped: MessageReader<FileDragAndDrop>,
@@ -129,28 +170,16 @@ pub fn drop_file(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut mode: ResMut<crate::ViewMode>,
+    importer: Res<Importer>,
 ) {
     for event in dropped.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
-            let is_map = path_buf
-                .extension()
-                .is_some_and(|e| e == "yaml" || e == "yml")
-                && std::fs::read_to_string(path_buf).is_ok_and(|t| t.contains("image:"));
-            if is_map {
-                let name = path_buf.file_stem().unwrap_or_default().to_string_lossy();
-                let name = format!("Map {name}");
-                // ROS robots usually start a map where they stand.
-                let result = robo_brain::GridMap::load(path_buf).and_then(|map| {
-                    crate::panel::scene_from_map(
-                        &map,
-                        &name,
-                        [0.0; 3],
-                        &mut session,
-                        &mut options,
-                        &mut files,
-                    )
-                });
-                match result {
+            if importer.open {
+                shop.file = path_buf.display().to_string();
+                continue;
+            }
+            if is_map(path_buf) {
+                match import_map(path_buf, &mut session, &mut options, &mut files) {
                     Ok(()) => *mode = crate::ViewMode::Drive,
                     Err(e) => session.error = Some(format!("No scene was made: {e:#}")),
                 }
@@ -190,6 +219,10 @@ pub fn window(
             Ok((made, warnings)) => {
                 files.0.refresh();
                 shop.message = warnings.join("\n");
+                shop.made = match &made {
+                    Made::Robot(file) | Made::Scene(file) => Some(file.clone()),
+                    _ => None,
+                };
                 match made {
                     Made::Robot(robot) if !session.is_real() => {
                         use_robot(robot, &mut session, &mut options, &files.0);
@@ -208,6 +241,7 @@ pub fn window(
                         shop.message = format!("{text}\n{}", shop.message).trim().to_owned();
                         update::open_page(&folder.to_string_lossy());
                     }
+                    Made::Told(told) => shop.told = Some(told),
                     _ => {}
                 }
             }

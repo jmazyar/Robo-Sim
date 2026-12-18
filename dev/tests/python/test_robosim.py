@@ -1,8 +1,10 @@
 """Run by dev/tests/python/run.sh, in a container with nothing but Python."""
 
 import math
+import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, "python")
 import robosim
@@ -38,6 +40,9 @@ class Test(unittest.TestCase):
             self.assertTrue(sim.run_until_done(20))
             for got, want in zip(sim.robot.tool, (0.4, 0.2, 0.4)):
                 self.assertAlmostEqual(got, want, delta=0.005)
+            sim.robot.move_tool(0.4, -0.1, 0.4, straight=True)
+            self.assertTrue(sim.run_until_done(20))
+            self.assertAlmostEqual(sim.robot.tool[1], -0.1, delta=0.005)
             sim.robot.move_joints({"joint_1": 1.0}, seconds=1)
             sim.step(1.5)
             self.assertAlmostEqual(sim.robot.joints["joint_1"], 1.0, delta=0.01)
@@ -56,6 +61,27 @@ class Test(unittest.TestCase):
                 sim.robot.drive(1)
             # And it goes on after a mistake.
             self.assertTrue(sim.step())
+
+    def test_real_robot(self):
+        """robo-sim-node plays the real robot, behind a network connection."""
+        node = Path("target/release/robo-sim-node")
+        if not node.is_file():
+            self.skipTest("robo-sim-node is not built")
+        at = "tcp/127.0.0.1:7448"
+        command = [str(node), "robots/amr.toml", "scenes/empty.toml", "--listen", at]
+        robot = subprocess.Popen(command)
+        try:
+            with robosim.Connection("amr", at, speed=1.0) as real:
+                self.assertTrue(real.robot.real)
+                real.robot.navigate_to(1, 0)
+                self.assertTrue(real.run_until_done(20))
+                x, y, _ = real.robot.position
+                self.assertLess(math.hypot(x - 1, y), 0.2)
+                with self.assertRaisesRegex(robosim.RoboSimError, "real arm"):
+                    real.robot.move_joints({"joint_1": 0})
+        finally:
+            robot.terminate()
+            robot.wait()
 
 
 if __name__ == "__main__":

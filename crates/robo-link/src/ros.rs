@@ -5,13 +5,13 @@ use crate::{Address, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
     Command, CompressedImage, Gripper, Header, Image, JointTrajectory, JointTrajectoryPoint,
-    OccupancyGrid, PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Time,
-    Topics, TwistStamped, decode, encode,
+    OccupancyGrid, PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Text,
+    Time, Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zenoh::qos::{CongestionControl, Priority};
 use zenoh::query::{ConsolidationMode, ReplyKeyExpr};
 use zenoh::sample::SampleKind;
@@ -169,6 +169,32 @@ impl Offers {
             .map_err(|e| anyhow!("cannot look for topics: {e}"))?;
         Ok(Self(all))
     }
+}
+
+/// What a ROS 2 robot tells about itself.
+pub struct Description {
+    /// Its shape and joints in URDF, from `robot_description`, if it sends it.
+    pub urdf: Option<String>,
+    /// Its topics.
+    pub offers: Vec<Offer>,
+}
+
+/// Listens to a ROS 2 robot behind the Zenoh bridge for at most `wait`: for
+/// its description, which robot_state_publisher sends once and ROS keeps for
+/// latecomers, and for its topics.
+pub fn describe(address: &Address, wait: Duration) -> anyhow::Result<Description> {
+    let link = Link::open(address)?;
+    let offers = Offers::listen(&link)?;
+    let description = link.latest_kept::<Text>("robot_description")?;
+    let start = Instant::now();
+    let mut urdf = None;
+    // The topics come in a moment after the connection is made.
+    while start.elapsed() < wait && (urdf.is_none() || start.elapsed().as_secs_f64() < 2.0) {
+        std::thread::sleep(Duration::from_millis(100));
+        urdf = urdf.or_else(|| description.take().map(|t| t.data));
+    }
+    let offers = crate::lock(&offers.0).iter().cloned().collect();
+    Ok(Description { urdf, offers })
 }
 
 /// Reads the bridge's `@/<id>/@ros2_lv/MP/<topic>/<type>/<settings>`, where

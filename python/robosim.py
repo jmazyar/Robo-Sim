@@ -1,4 +1,4 @@
-"""Run robots in Robo-Sim from Python.
+"""Run robots in Robo-Sim from Python, and the same script on the real robot.
 
     import robosim
 
@@ -6,6 +6,13 @@
         sim.robot.navigate_to(-6, -6)
         while sim.step() and not sim.robot.reached:
             print(sim.robot.position, min(sim.robot.lidar().ranges))
+
+For the real robot, only the first line changes:
+
+    with robosim.Connection("turtlebot3_burger", "tcp/192.168.1.20:7447") as sim:
+
+The connection is the same as in the app, so it works with every robot that
+the app can drive: ROS 2, Unitree, Universal Robots, PX4, and the rest.
 
 Needs only the standard library, and the Robo-Sim app or `robo-serve`.
 Distances are in metres, angles in radians, times in seconds. x points
@@ -20,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-__all__ = ["Simulation", "Robot", "Scan", "RoboSimError"]
+__all__ = ["Simulation", "Connection", "Robot", "Scan", "RoboSimError"]
 
 
 class RoboSimError(Exception):
@@ -51,7 +58,8 @@ class Scan:
 
 
 class Robot:
-    """The robot of a simulation. Commands take effect with the next step."""
+    """The robot of a simulation or a connection. Commands take effect with
+    the next step."""
 
     def __init__(self, sim):
         self._sim = sim
@@ -62,12 +70,19 @@ class Robot:
 
     @property
     def position(self):
-        """Where it really is: x, y, z. A real robot cannot know this exactly."""
-        return tuple(self._sim._state["position"])
+        """Where it really is: x, y, z. For a real robot, where it believes it
+        is, or None before it has said so."""
+        p = self._sim._state["position"]
+        return p and tuple(p)
 
     @property
     def heading(self):
         return self._sim._state["heading"]
+
+    @property
+    def real(self):
+        """Whether this is a real robot."""
+        return self._sim._state["real"]
 
     @property
     def estimate(self):
@@ -129,9 +144,10 @@ class Robot:
         """
         self._sim._ask("go", to=[x, y, z], heading=heading)
 
-    def move_tool(self, x, y, z, down=True):
-        """Moves an arm's tool there, around obstacles. `down`: pointing down."""
-        self._sim._ask("go", to=[x, y, z], down=down)
+    def move_tool(self, x, y, z, down=True, straight=False):
+        """Moves an arm's tool there, around obstacles. `down`: pointing down.
+        `straight`: along a straight line, like MoveL in ABB's RAPID."""
+        self._sim._ask("go", to=[x, y, z], down=down, straight=straight)
 
     def grip(self, close=True):
         """Closes an arm's gripper, or opens it with close=False. It takes what
@@ -139,7 +155,8 @@ class Robot:
         self._sim._ask("grip", close=close)
 
     def move_joints(self, positions, seconds=2.0):
-        """Moves joints to these angles, by name. Does not avoid obstacles."""
+        """Moves joints to these angles, by name. Does not avoid obstacles, so
+        only in a simulation: real arms move with `move_tool`."""
         self._sim._ask("joints", positions=dict(positions), seconds=seconds)
 
     def drive(self, forward=0.0, left=0.0, up=0.0, turn=0.0):
@@ -150,7 +167,88 @@ class Robot:
         self._sim._ask("stop")
 
 
-class Simulation:
+class _Program:
+    """Talks to robo-serve or the app, which runs the robot."""
+
+    def __init__(self, time_limit, data, program):
+        self.time_limit = time_limit
+        self.robot = Robot(self)
+        self._process = None
+        command = _command(program, data)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            creationflags=flags,
+        )
+
+    @property
+    def time(self):
+        return self._state["time"]
+
+    def step(self, seconds=0.05):
+        """Lets this much time pass. Returns False once the time limit is over."""
+        self._ask("step", seconds=seconds)
+        return self.time_limit is None or self.time < self.time_limit
+
+    def run_until_done(self, timeout=120.0):
+        """Steps until the robot reached its goal. Returns whether it did."""
+        end = self.time + timeout
+        while self.time < end:
+            self.step(0.1)
+            if self.robot.reached:
+                return True
+        return False
+
+    def close(self):
+        if self._process is not None:
+            self._process.stdin.close()
+            try:
+                self._process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+            self._process.stdout.close()
+            self._process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __del__(self):
+        if getattr(self, "_process", None) is not None:
+            self.close()
+
+    def _begin(self, what, **values):
+        try:
+            self._ask(what, **values)
+        except BaseException:
+            self.close()
+            raise
+
+    def _ask(self, what, **values):
+        if self._process is None:
+            raise RoboSimError("the connection is closed")
+        try:
+            self._process.stdin.write(json.dumps({"do": what, **values}) + "\n")
+            self._process.stdin.flush()
+            line = self._process.stdout.readline()
+        except OSError as e:
+            raise RoboSimError("robo-serve has quit") from e
+        if not line:
+            raise RoboSimError("robo-serve has quit")
+        answer = json.loads(line)
+        if not answer["ok"]:
+            raise RoboSimError(answer["error"])
+        self._state = answer["state"]
+
+
+class Simulation(_Program):
     """A robot in a scene.
 
     robot    a robot file, a name such as "amr", or a robot of the library such
@@ -183,42 +281,8 @@ class Simulation:
             "seed": seed,
             "faults": dict(faults or {}),
         }
-        self.time_limit = time_limit
-        self.robot = Robot(self)
-        self._process = None
-        command = _command(program, data)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            creationflags=flags,
-        )
-        try:
-            self._ask("start", **self._start)
-        except BaseException:
-            self.close()
-            raise
-
-    @property
-    def time(self):
-        return self._state["time"]
-
-    def step(self, seconds=0.05):
-        """Lets this much time pass. Returns False once the time limit is over."""
-        self._ask("step", seconds=seconds)
-        return self.time_limit is None or self.time < self.time_limit
-
-    def run_until_done(self, timeout=120.0):
-        """Steps until the robot reached its goal. Returns whether it did."""
-        end = self.time + timeout
-        while self.time < end:
-            self.step(0.1)
-            if self.robot.reached:
-                return True
-        return False
+        super().__init__(time_limit, data, program)
+        self._begin("start", **self._start)
 
     def set_faults(self, **faults):
         self._start["faults"] = faults
@@ -230,42 +294,56 @@ class Simulation:
             self._start["seed"] = seed
         self._ask("start", **self._start)
 
-    def close(self):
-        if self._process is not None:
-            self._process.stdin.close()
-            try:
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait()
-            self._process.stdout.close()
-            self._process = None
 
-    def __enter__(self):
-        return self
+class Connection(_Program):
+    """A real robot, with the same commands as in a simulation.
 
-    def __exit__(self, *_):
-        self.close()
+    robot      the robot file or name, as for Simulation. Its connection
+               decides how to talk to the robot.
+    address    where the robot is, as in the app: such as
+               "tcp/192.168.1.20:7447" for ROS 2 and Unitree, or the address
+               that the pendant of a Universal Robots arm shows. Empty: look
+               on the local network.
+    namespace  ROS 2 only: put before every topic, to tell robots apart
+    speed      the part of the robot's speed limits to use, up to 1. Start low.
+    time_limit, data, program  as for Simulation
 
-    def __del__(self):
-        if getattr(self, "_process", None) is not None:
-            self.close()
+    `step` waits until the time has really passed. The robot moves only when
+    it is told to, and stops by itself when `step` or another command does not
+    come for two seconds, such as when the script ends or fails. Positions
+    count from where the robot was switched on, or from its own map. Keep the
+    emergency stop at hand.
+    """
 
-    def _ask(self, what, **values):
-        if self._process is None:
-            raise RoboSimError("the simulation is closed")
-        try:
-            self._process.stdin.write(json.dumps({"do": what, **values}) + "\n")
-            self._process.stdin.flush()
-            line = self._process.stdout.readline()
-        except OSError as e:
-            raise RoboSimError("the simulator has quit") from e
-        if not line:
-            raise RoboSimError("the simulator has quit")
-        answer = json.loads(line)
-        if not answer["ok"]:
-            raise RoboSimError(answer["error"])
-        self._state = answer["state"]
+    def __init__(
+        self,
+        robot,
+        address="",
+        *,
+        namespace="",
+        speed=0.2,
+        time_limit=None,
+        data=None,
+        program=None,
+    ):
+        super().__init__(time_limit, data, program)
+        self._begin(
+            "connect",
+            robot=str(robot),
+            address=str(address),
+            namespace=str(namespace),
+            speed=speed,
+        )
+
+    @property
+    def silence(self):
+        """Seconds since the robot was last heard, or None if never."""
+        return self._state["silence"]
+
+    @property
+    def problem(self):
+        """What went wrong with the robot lately, such as a lost connection."""
+        return self._state["error"]
 
 
 def _command(program, data):

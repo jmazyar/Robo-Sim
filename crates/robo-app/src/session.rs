@@ -275,9 +275,12 @@ impl Session {
     }
 
     fn step_for(&self, goal: &Goal) -> Step {
-        match goal.point() {
-            Some(p) => Step::Go(self.pose_for(p)),
-            None => goal.step(),
+        match goal {
+            Goal::Line { line } => Step::Line(self.pose_for(*line)),
+            _ => match goal.point() {
+                Some(p) => Step::Go(self.pose_for(p)),
+                None => goal.step(),
+            },
         }
     }
 
@@ -492,7 +495,7 @@ impl Session {
                 twin.animate(dt as f32);
                 self.view = report.view;
                 self.goal = match report.goal {
-                    Some(Step::Go(p)) => Some(p.position),
+                    Some(Step::Go(p) | Step::Line(p)) => Some(p.position),
                     Some(Step::Grip(_)) => self.goal,
                     None => None,
                 };

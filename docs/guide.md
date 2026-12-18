@@ -41,7 +41,8 @@ Choose **File → Get robots**, search for yours, and choose **Get**. The app do
 | Your robot | What to do |
 | --- | --- |
 | In the library | **Get** it. |
-| Not in the library, but you have a URDF, xacro, SDF, or MuJoCo file | Drop the file on the window, say what kind of robot it is, then check the sizes and speeds in its `robot.toml`. |
+| Not in the library, but you have a URDF, xacro, SDF, or MuJoCo file | Choose **File → Import…**, then **A robot from another simulator**. The wizard finds the file, or you drop it on the window. Say what kind of robot it is, then check the sizes and speeds in its `robot.toml`. From Isaac Sim, Webots, Unity, or CoppeliaSim, export the robot as URDF first. |
+| A real ROS 2 robot that is not in the library | Choose **Robot → Read from a real robot…**. The app listens to the robot for a few seconds and makes a robot from its description (`robot_description`) and its topics. 3D files that stay on the robot are drawn as small boxes. |
 | Two wheels, built by yourself | Get **Two-wheel robot with an Arduino** and change the sizes in its file. |
 | On wheels or legs, without any model | Copy `robots/amr.toml`, and change the sizes and speeds. The robot is then drawn as a simple shape. |
 
@@ -57,14 +58,14 @@ A robot with a laser scanner also avoids things that are not in the scene. A rob
 
 ### A scene from a map
 
-Instead of measuring, let a robot with a laser scanner draw the place. Choose **Map**, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see step 3), **Map** shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
+Instead of measuring, let a robot with a laser scanner draw the place. Choose **Map**, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), **Map** shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
 
-A map made with ROS, such as with slam_toolbox, works too: drop its `.yaml` file on the window. The image file must be next to it.
+A map made with ROS, such as with slam_toolbox, works too: choose **File → Import…**, then **A map that a ROS robot drew**, or drop its `.yaml` file on the window. The image file must be next to it. A Gazebo world or a MuJoCo scene becomes a scene the same way, with **A place from another simulator**.
 
 ## 4. Give it a mission
 
 - **Wheels, legs, drones:** choose **Drive** above the view, and click on the floor. **Shift**-click adds more stops.
-- **Arms:** set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. **Run again** repeats all the steps.
+- **Arms:** click where the tool should go: it goes there at the height set in the panel, and Shift+click adds it as the next step. Or set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step, and **Then straight** too, but the tool moves along a straight line, as MoveL does in ABB's RAPID: for welding, gluing, or going straight down into a box. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. The steps make up the arm's **Program** in the panel: **✖** removes a step, and **Run it** runs them all again. In a test suite, a straight move is written `{ line = [x, y, z] }`.
 - **By hand:** the arrow keys drive the robot.
 
 A robot with a laser scanner draws a map while it drives. **Save map**, under **Map**, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
@@ -75,15 +76,17 @@ Open **Robot → Sensor errors** and make the sensors worse, to see whether the 
 
 ![The window with its four steps](screenshots/real.png)
 
-Choose **Run on the real robot** in the panel, or in the **Robot** menu. A window leads through four steps and marks each with a green tick when it is done.
+Choose **Run on the real robot** in the panel, or in the **Robot** menu. A window leads through four pages. **Next** goes on, and the names at the top go to any page. Each gets a green tick when it is done.
 
-**No robot yet?** Choose **Practise with a virtual robot** in step 2. The app then behaves as if a robot were connected, and the rest of the steps are the same.
+To only see what a robot senses, choose **Robot → Connect to a real robot…** instead. Its pages are: choose the robot, connect, check what it sends, and see what it senses: where it is and how fast it goes, the laser from above, its joint angles, its camera, and how often each arrives. **Give it a mission…** then leads to the pages below.
 
-### Step 1: test the mission
+**No robot yet?** Choose **Practise with a virtual robot** on page 2. The app then behaves as if a robot were connected, and the rest of the steps are the same.
+
+### Page 1: test the mission
 
 **Test it 20 times** repeats your mission with other starts and with sensors as bad as real ones. If a run fails, choose **Watch** beside it to see why. Usually a gap is too narrow or a goal is too close to a wall. Change the mission or the scene, and test again.
 
-### Step 2: connect
+### Page 2: connect
 
 The window says what to start on your robot, and shows the command to copy. Enter the robot's address, then choose **Connect**. The app only listens now: nothing moves.
 
@@ -96,13 +99,13 @@ The window says what to start on your robot, and shows the command to copy. Ente
 | Arduino | [With a ready-made sketch](real-robots.md#your-own-robot-with-an-arduino) |
 | Everything else | [With a small program](real-robots.md#any-other-robot) |
 
-### Step 3: check what the robot sends
+### Page 3: check what the robot sends
 
 The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands, and its camera. With a camera chosen, **Robot → Camera…** shows its pictures while you check and drive the robot. JPEG pictures, on topics that end in `compressed`, need far less of the network than raw ones.
 
 Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
 
-### Step 4: let it drive
+### Page 4: let it drive
 
 1. Make room, and take the emergency stop in your hand. For the first try, lift the wheels off the floor, or take a drone's propellers off.
 2. If the robot stands at the start of your scene, and faces the same way, tick that box. The goals then lead to the same places as in the simulation. If you saved a map of the scene, tick **Start from the map**: the robot knows the walls at once. With **Let it find where it stands**, it may stand anywhere on that map. Turn it a little if it cannot tell.
@@ -124,7 +127,7 @@ Raise the speed in small steps. Read [Run on a real robot](real-robots.md) for t
 | The robot never moves, though the goal is free | Its laser may be seeing the robot itself. Raise `min_range` in its file, or correct the laser's position. |
 | An arm says it cannot reach the goal | Try a place closer to the arm and above the table. The tool points straight down. |
 | "No sensor data" on a real robot | Check the address. Is the bridge or the adapter program running? Does a firewall block the port? |
-| A measurement never arrives | Look for **Use it** in step 3. If nothing is offered, the robot's driver is not running, or the namespace is wrong. |
+| A measurement never arrives | Look for **Use it** on page 3, **Check**. If nothing is offered, the robot's driver is not running, or the namespace is wrong. |
 | The laser points are turned or mirrored | The laser is mounted in another direction than the robot's driver says. Correct it there. |
 | The robot drives, but ends beside the goal | It did not stand exactly at the scene's start. A few centimetres are normal. |
 | "Nothing heard for ..." | The network was interrupted, and the robot has stopped. After two seconds its mission ends, so it does not move by itself when the network is back. |

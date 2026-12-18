@@ -470,6 +470,7 @@ impl Work {
     fn begin(&mut self, step: Step) {
         match step {
             Step::Go(pose) => self.brain.set_goal(pose),
+            Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
         }
         self.goal = Some(step);

@@ -1,13 +1,14 @@
-//! Lets another program run the simulator: one JSON object per line in, one
-//! per line out. `python/robosim.py` is made for this.
+//! Lets another program run the simulator, or a real robot: one JSON object
+//! per line in, one per line out. `python/robosim.py` is made for this.
 
 use crate::library;
 use anyhow::{Context, bail, ensure};
 use robo_brain::State;
 use robo_brain::kinematics::Chain;
+use robo_link::{Address, Driver, Report, Terms};
 use robo_msgs::{
-    Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors, Time,
-    Twist,
+    Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors, Step,
+    Time, Twist,
 };
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
 use serde::Deserialize;
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case", deny_unknown_fields)]
@@ -30,6 +32,20 @@ enum Request {
         #[serde(default)]
         faults: Faults,
     },
+    /// Connects to a real robot, instead of a simulation. It moves only when
+    /// it is told to, and stops when no request comes for two seconds.
+    Connect {
+        /// A file, a name in the data folder, or a name from the library.
+        robot: String,
+        /// Empty: look on the local network, for robots that can be found there.
+        #[serde(default)]
+        address: String,
+        #[serde(default)]
+        namespace: String,
+        /// The part of the robot's speed limits to use, up to 1.
+        #[serde(default = "slow")]
+        speed: f64,
+    },
     Step {
         seconds: f64,
     },
@@ -41,6 +57,9 @@ enum Request {
         /// An arm's tool points straight down.
         #[serde(default)]
         down: bool,
+        /// An arm's tool goes along a straight line.
+        #[serde(default)]
+        straight: bool,
     },
     /// Steers the robot without its brain, until `go` or `stop`.
     Drive {
@@ -63,6 +82,16 @@ enum Request {
 
 fn one() -> u64 {
     1
+}
+
+fn slow() -> f64 {
+    0.2
+}
+
+/// A simulation, or a real robot.
+enum Run {
+    Sim(Box<Running>),
+    Real(Box<Real>),
 }
 
 struct Running {
@@ -91,21 +120,113 @@ pub fn serve(data: &Path, input: impl BufRead, mut output: impl Write) -> anyhow
     Ok(())
 }
 
-fn answer(line: &str, data: &Path, running: &mut Option<Running>) -> anyhow::Result<Value> {
+fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<Value> {
     let request = serde_json::from_str(line).context("not a valid request")?;
-    if let Request::Start {
-        robot,
-        scene,
-        seed,
-        faults,
-    } = request
-    {
-        *running = Some(Running::start(data, &robot, &scene, seed, faults)?);
-    } else {
-        let run = running.as_mut().context("nothing was started")?;
-        run.answer(request)?;
+    match request {
+        Request::Start {
+            robot,
+            scene,
+            seed,
+            faults,
+        } => {
+            let run = Running::start(data, &robot, &scene, seed, faults)?;
+            *running = Some(Run::Sim(Box::new(run)));
+        }
+        Request::Connect {
+            robot,
+            address,
+            namespace,
+            speed,
+        } => {
+            // A robot that was connected before stops first.
+            *running = None;
+            let address = Address {
+                connect: Some(address).filter(|a| !a.trim().is_empty()),
+                listen: None,
+                namespace,
+            };
+            let run = Real::connect(data, &robot, &address, speed)?;
+            *running = Some(Run::Real(Box::new(run)));
+        }
+        request => match running.as_mut().context("nothing was started")? {
+            Run::Sim(run) => run.answer(request)?,
+            Run::Real(run) => run.answer(request)?,
+        },
     }
-    running.as_ref().map(Running::state).context("not started")
+    match running.as_ref().context("not started")? {
+        Run::Sim(run) => Ok(run.state()),
+        Run::Real(run) => Ok(run.state()),
+    }
+}
+
+/// Where to go, as the brain takes it.
+fn goal(to: [f64; 3], heading: Option<f64>, down: bool) -> anyhow::Result<Pose> {
+    ensure!(to.iter().all(|v| v.is_finite()), "the goal is not a number");
+    let mut goal = Pose::at(to);
+    if down {
+        goal.orientation = [0.0, 1.0, 0.0, 0.0];
+    } else if let Some(h) = heading {
+        goal.orientation = [0.0, 0.0, (h / 2.0).sin(), (h / 2.0).cos()];
+    }
+    Ok(goal)
+}
+
+fn status(state: State, manual: bool) -> &'static str {
+    match state {
+        _ if manual => "driving",
+        State::Idle => "idle",
+        State::Moving => "moving",
+        State::Reached => "reached",
+        State::Blocked => "blocked",
+        State::NoSensors => "no sensors",
+        State::Locating => "locating",
+    }
+}
+
+fn round(v: f64) -> f64 {
+    (v * 1e6).round() / 1e6
+}
+
+/// What the sensors measured last: odometry, laser, joints, and where an
+/// arm's tool is.
+fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 4] {
+    let odom = seen.odom.as_ref().map(|o| {
+        json!({
+            "position": o.pose.position.map(round),
+            "heading": round(o.pose.yaw()),
+            "linear": o.twist.linear.map(round),
+            "turn": round(o.twist.angular[2]),
+        })
+    });
+    let scan = seen.scan.as_ref().map(|s| {
+        // JSON knows neither infinity nor NaN.
+        let ranges: Vec<Value> = (s.ranges.iter())
+            .map(|r| match r {
+                r if r.is_nan() => Value::Null,
+                r if r.is_infinite() => json!(-1),
+                r => json!((f64::from(*r) * 1e4).round() / 1e4),
+            })
+            .collect();
+        json!({
+            "time": s.header.stamp.secs(),
+            "start": s.angle_min,
+            "step": s.angle_increment,
+            "ranges": ranges,
+        })
+    });
+    let joints = seen.joints.as_ref().map(|j| {
+        let all = j.name.iter().zip(&j.position);
+        all.map(|(n, q)| (n.clone(), round(*q)))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let tool = (chain.zip(seen.joints.as_ref())).and_then(|(chain, j)| {
+        let q: Option<Vec<f64>> = (chain.limits.iter())
+            .map(|l| Some(j.position[j.name.iter().position(|n| *n == l.name)?]))
+            .collect();
+        let at: [f64; 3] = chain.tool(&q?).translation.vector.into();
+        Some(at.map(round))
+    });
+    [json!(odom), json!(scan), json!(joints), json!(tool)]
 }
 
 impl Running {
@@ -159,7 +280,7 @@ impl Running {
 
     fn answer(&mut self, request: Request) -> anyhow::Result<()> {
         match request {
-            Request::Start { .. } => unreachable!("handled before"),
+            Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
             Request::Step { seconds } => {
                 ensure!(
                     (0.0..=3600.0).contains(&seconds),
@@ -167,16 +288,19 @@ impl Running {
                 );
                 self.step(seconds)?;
             }
-            Request::Go { to, heading, down } => {
-                ensure!(to.iter().all(|v| v.is_finite()), "the goal is not a number");
-                let mut goal = Pose::at(to);
-                if down {
-                    goal.orientation = [0.0, 1.0, 0.0, 0.0];
-                } else if let Some(h) = heading {
-                    goal.orientation = [0.0, 0.0, (h / 2.0).sin(), (h / 2.0).cos()];
-                }
+            Request::Go {
+                to,
+                heading,
+                down,
+                straight,
+            } => {
+                let goal = goal(to, heading, down)?;
                 self.runner.manual = None;
-                self.runner.brain.set_goal(goal);
+                if straight {
+                    self.runner.brain.set_line(goal);
+                } else {
+                    self.runner.brain.set_goal(goal);
+                }
             }
             Request::Drive { linear, turn } => {
                 ensure!(self.chain.is_none(), "arms cannot drive");
@@ -247,57 +371,14 @@ impl Running {
 
     fn state(&self) -> Value {
         let truth = self.runner.sim.truth();
-        let round = |v: f64| (v * 1e6).round() / 1e6;
-        let odom = self.seen.odom.as_ref().map(|o| {
-            json!({
-                "position": o.pose.position.map(round),
-                "heading": round(o.pose.yaw()),
-                "linear": o.twist.linear.map(round),
-                "turn": round(o.twist.angular[2]),
-            })
-        });
-        let scan = self.seen.scan.as_ref().map(|s| {
-            // JSON knows neither infinity nor NaN.
-            let ranges: Vec<Value> = (s.ranges.iter())
-                .map(|r| match r {
-                    r if r.is_nan() => Value::Null,
-                    r if r.is_infinite() => json!(-1),
-                    r => json!((f64::from(*r) * 1e4).round() / 1e4),
-                })
-                .collect();
-            json!({
-                "time": s.header.stamp.secs(),
-                "start": s.angle_min,
-                "step": s.angle_increment,
-                "ranges": ranges,
-            })
-        });
-        let joints = self.seen.joints.as_ref().map(|j| {
-            let all = j.name.iter().zip(&j.position);
-            all.map(|(n, q)| (n.clone(), round(*q)))
-                .collect::<BTreeMap<_, _>>()
-        });
-        let tool = (self.chain.as_ref().zip(self.seen.joints.as_ref())).and_then(|(chain, j)| {
-            let q: Option<Vec<f64>> = (chain.limits.iter())
-                .map(|l| Some(j.position[j.name.iter().position(|n| *n == l.name)?]))
-                .collect();
-            let at: [f64; 3] = chain.tool(&q?).translation.vector.into();
-            Some(at.map(round))
-        });
+        let [odom, scan, joints, tool] = readings(&self.seen, self.chain.as_ref());
         let estimate = (self.runner.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         json!({
             "robot": self.robot.name,
+            "real": false,
             "time": self.runner.sim.time(),
-            "status": match self.runner.brain.state() {
-                _ if self.runner.manual.is_some() => "driving",
-                State::Idle => "idle",
-                State::Moving => "moving",
-                State::Reached => "reached",
-                State::Blocked => "blocked",
-                State::NoSensors => "no sensors",
-                State::Locating => "locating",
-            },
+            "status": status(self.runner.brain.state(), self.runner.manual.is_some()),
             "reason": self.runner.brain.reason(),
             "position": truth.pose.position.map(round),
             "heading": round(truth.pose.yaw()),
@@ -307,6 +388,178 @@ impl Running {
             "joints": joints,
             "tool": tool,
             "touching": self.touched,
+        })
+    }
+}
+
+/// A real robot, which its brain drives on a thread of its own.
+struct Real {
+    driver: Driver,
+    robot: RobotConfig,
+    /// With the speed limits to keep.
+    slow: RobotConfig,
+    chain: Option<Chain>,
+    /// Whether the robot may move: from the first command that moves it.
+    driving: bool,
+    manual: Option<Twist>,
+    seen: Sensors,
+    report: Report,
+    /// The last thing that went wrong, until the next request.
+    error: Option<String>,
+    start: Instant,
+}
+
+impl Real {
+    fn connect(data: &Path, robot: &str, address: &Address, speed: f64) -> anyhow::Result<Self> {
+        ensure!(
+            speed > 0.0 && speed <= 1.0,
+            "speed must be above 0 and at most 1"
+        );
+        let robot = RobotConfig::load(find_robot(data, robot)?)?;
+        let mut slow = robot.clone();
+        slow.slow_down(speed);
+        let chain = match &robot.kind {
+            RobotKind::Arm(a) => Some(Chain::of(a)?),
+            _ => None,
+        };
+        let mut real = Self {
+            driver: Driver::listen(&robot, address, None)?,
+            robot,
+            slow,
+            chain,
+            driving: false,
+            manual: None,
+            seen: Sensors::default(),
+            report: Report::default(),
+            error: None,
+            start: Instant::now(),
+        };
+        // Until the robot has said something.
+        for _ in 0..100 {
+            real.wait(0.1);
+            if real.report.silence.is_some() {
+                return Ok(real);
+            }
+        }
+        let place = address.connect.as_deref().unwrap_or("the local network");
+        bail!("nothing was heard from the robot at {place} in 10 seconds")
+    }
+
+    /// Lets this much time pass, and keeps the robot from stopping by itself.
+    fn wait(&mut self, seconds: f64) {
+        let end = Instant::now() + Duration::from_secs_f64(seconds);
+        loop {
+            if let Some(twist) = self.manual {
+                self.driver.manual(twist);
+            }
+            let mut report = self.driver.poll();
+            self.seen.update(std::mem::take(&mut report.sensors));
+            self.error = report.error.take().or(self.error.take());
+            self.report = report;
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+
+    /// The robot gets commands from the first request that moves it on.
+    fn allow_moving(&mut self) {
+        if !self.driving {
+            self.driver.drive(Terms {
+                cfg: self.slow.clone(),
+                obstacles: Vec::new(),
+                stands_at: None,
+                map: None,
+                find: false,
+            });
+            self.driving = true;
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> anyhow::Result<()> {
+        self.error = None;
+        match request {
+            Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
+            Request::Step { seconds } => {
+                ensure!(
+                    (0.0..=3600.0).contains(&seconds),
+                    "seconds must be between 0 and 3600"
+                );
+                self.wait(seconds);
+            }
+            Request::Go {
+                to,
+                heading,
+                down,
+                straight,
+            } => {
+                let goal = goal(to, heading, down)?;
+                self.allow_moving();
+                self.manual = None;
+                let step = if straight {
+                    Step::Line(goal)
+                } else {
+                    Step::Go(goal)
+                };
+                self.driver.go(vec![step]);
+            }
+            Request::Drive { linear, turn } => {
+                ensure!(self.chain.is_none(), "arms cannot drive");
+                ensure!(
+                    linear.iter().chain([&turn]).all(|v| v.is_finite()),
+                    "the speed is not a number"
+                );
+                self.allow_moving();
+                self.manual = Some(Twist {
+                    linear,
+                    angular: [0.0, 0.0, turn],
+                });
+            }
+            Request::Joints { .. } => {
+                bail!("a real arm moves its tool with go, so that it avoids obstacles")
+            }
+            Request::Grip { close } => {
+                ensure!(self.chain.is_some(), "only arms have a gripper");
+                self.allow_moving();
+                self.driver.go_later(Step::Grip(close));
+            }
+            Request::Stop => {
+                self.manual = None;
+                self.driver.stop();
+            }
+            Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
+        }
+        // Commands go out at once.
+        self.wait(0.0);
+        Ok(())
+    }
+
+    fn state(&self) -> Value {
+        let [odom, scan, joints, tool] = readings(&self.seen, self.chain.as_ref());
+        let view = &self.report.view;
+        let estimate = (view.pose.as_ref())
+            .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
+        // The best it knows: its estimate, or else its odometry.
+        let known = view.pose.or(self.seen.odom.as_ref().map(|o| o.pose));
+        json!({
+            "robot": self.robot.name,
+            "real": true,
+            "time": self.start.elapsed().as_secs_f64(),
+            "status": status(view.state, self.manual.is_some()),
+            "reason": view.reason,
+            "position": known.map(|p| p.position.map(round)),
+            "heading": known.map(|p| round(p.yaw())),
+            "estimate": estimate,
+            "odom": odom,
+            "scan": scan,
+            "joints": joints,
+            "tool": tool,
+            "touching": false,
+            "silence": self.report.silence,
+            "error": self.error,
+            "driving": self.driving,
         })
     }
 }
@@ -388,6 +641,37 @@ mod tests {
         assert!((q.as_f64().unwrap() - 0.5).abs() < 0.01, "{q}");
         assert!(replies[3]["error"].as_str().unwrap().contains("between"));
         assert_eq!(replies[4]["ok"], false);
+    }
+
+    /// The same requests for a robot behind a network connection: here the
+    /// practice robot, which acts like a real one.
+    #[test]
+    fn drives_a_real_robot() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let (_robot, _, address) = robo_link::Practice::start(&cfg, &scene).unwrap();
+        let requests = [
+            json!({
+                "do": "connect",
+                "robot": "amr",
+                "address": address.connect,
+                "namespace": address.namespace,
+                "speed": 1.0,
+            }),
+            json!({"do": "go", "to": [1, 0, 0]}),
+            json!({"do": "step", "seconds": 10}),
+            json!({"do": "joints", "positions": {"j": 0}, "seconds": 1}),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        assert!(replies[..3].iter().all(|r| r["ok"] == true), "{replies:?}");
+        let state = &replies[2]["state"];
+        assert_eq!(state["real"], true);
+        assert_eq!(state["status"], "reached", "{state}");
+        let x = state["position"][0].as_f64().unwrap();
+        assert!((x - 1.0).abs() < 0.2, "{x}");
+        assert_eq!(replies[3]["ok"], false);
     }
 
     #[test]

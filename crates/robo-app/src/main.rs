@@ -3,6 +3,7 @@
 
 mod editor;
 mod graphs;
+mod importer;
 mod library;
 mod panel;
 mod real;
@@ -183,6 +184,8 @@ pub struct Show {
     welcome: bool,
     /// The real robot's camera.
     camera: bool,
+    /// Who made the app.
+    about: bool,
 }
 
 #[derive(Resource)]
@@ -294,8 +297,10 @@ fn main() -> anyhow::Result<()> {
             keys: false,
             welcome,
             camera: false,
+            about: false,
         })
         .init_resource::<view::Shapes>()
+        .init_resource::<importer::Importer>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -328,6 +333,7 @@ fn main() -> anyhow::Result<()> {
                 panel::style.run_if(run_once),
                 panel::panel,
                 shop::window,
+                importer::window,
                 graphs::window,
                 real::window,
                 editor::window,
