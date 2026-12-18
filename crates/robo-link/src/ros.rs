@@ -1,15 +1,17 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Cloud, Frames, Offer, Picture, RobotLink};
+use crate::{Address, Cloud, Frames, Navigation, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
-    Command, CompressedImage, Gripper, Header, Image, JointTrajectory, JointTrajectoryPoint,
-    NavPath, OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig,
-    RobotKind, Sensors, Text, TfMessage, Time, Topics, TwistStamped, decode, encode,
+    Command, CompressedImage, GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, Gripper, Header,
+    Image, JointTrajectory, JointTrajectoryPoint, NavPath, OccupancyGrid, PointCloud2, PoseStamped,
+    PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Text, TfMessage, Time, Topics,
+    TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zenoh::qos::{CongestionControl, Priority};
@@ -62,6 +64,13 @@ impl Link {
         } else {
             format!("{}/{topic}", self.namespace)
         }
+    }
+
+    /// The key of a part of a ROS 2 action, such as its `send_goal`, as the
+    /// Zenoh bridge names it.
+    fn action(&self, action: &str, part: &str) -> String {
+        let action = action.trim_matches('/');
+        self.key(&format!("{action}/_action/{part}"))
     }
 
     /// `must_arrive` waits for a busy network instead of dropping the message.
@@ -263,6 +272,42 @@ fn offer(key: &str) -> Option<Offer> {
     })
 }
 
+/// How long Nav2 has to take a goal.
+const ANSWER: Duration = Duration::from_secs(5);
+const NO_NAV2: &str =
+    "Nav2 did not take the goal. Is it running, and is the action's name right in the robot file?";
+
+/// The goal sent to Nav2 last, and how it goes.
+struct Nav2Goal {
+    id: [u8; 16],
+    sent_at: Instant,
+    state: Navigation,
+}
+
+/// A new id for a goal: from the time, and a count for goals sent at once.
+fn goal_id() -> [u8; 16] {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&(since.as_nanos() as u64).to_le_bytes());
+    id[8..].copy_from_slice(&count.to_le_bytes());
+    id
+}
+
+/// What an action's status means for the goal.
+fn navigation_of(status: i8) -> Option<Navigation> {
+    Some(match status {
+        GoalStatus::ACCEPTED | GoalStatus::EXECUTING | GoalStatus::CANCELING => Navigation::Moving,
+        GoalStatus::SUCCEEDED => Navigation::Reached,
+        GoalStatus::CANCELED => Navigation::Failed("The goal was cancelled.".into()),
+        GoalStatus::ABORTED => Navigation::Failed("Nav2 gave up on the goal.".into()),
+        _ => return None,
+    })
+}
+
 /// A camera's pictures, as they arrive.
 enum Camera {
     Raw(Latest<Image>),
@@ -289,6 +334,8 @@ pub struct ToRobot {
     /// Nav2's global and local costmaps.
     costmaps: [Option<Latest<OccupancyGrid>>; 2],
     plan: Option<Latest<NavPath>>,
+    nav2: Arc<Mutex<Option<Nav2Goal>>>,
+    nav2_status: Latest<GoalStatusArray>,
     goal: Latest<PoseStamped>,
     gripper: Option<Gripper>,
     offers: Offers,
@@ -339,6 +386,8 @@ impl ToRobot {
                 maybe(&link, &topics.local_costmap, true)?,
             ],
             plan: maybe(&link, &topics.plan, false)?,
+            nav2: Arc::new(Mutex::new(None)),
+            nav2_status: link.latest(&format!("{}/_action/status", topics.navigate))?,
             goal: link.latest(&topics.goal)?,
             gripper: match &cfg.kind {
                 RobotKind::Arm(a) => a.gripper.clone(),
@@ -411,6 +460,82 @@ impl RobotLink for ToRobot {
         let mut pose = pose.clone();
         pose.header.stamp = Header::new(now.as_secs_f64(), "").stamp;
         self.link.publish("initialpose", &pose, true)
+    }
+
+    fn navigate(&mut self, goal: &PoseStamped) -> anyhow::Result<()> {
+        let id = goal_id();
+        let msg = robo_msgs::NavigateToPose {
+            goal_id: id,
+            pose: goal.clone(),
+            behavior_tree: String::new(),
+        };
+        *crate::lock(&self.nav2) = Some(Nav2Goal {
+            id,
+            sent_at: Instant::now(),
+            state: Navigation::Sent,
+        });
+        let write = self.nav2.clone();
+        let key = self.link.action(&self.topics.navigate, "send_goal");
+        self.link
+            .session
+            .get(key)
+            .payload(encode(&msg)?)
+            .timeout(ANSWER)
+            .callback(move |reply| {
+                let bytes = reply.result().map(|s| s.payload().to_bytes());
+                let answer = bytes.ok().and_then(|b| decode::<GoalAnswer>(&b).ok());
+                let mut goal = crate::lock(&write);
+                if let Some(goal) = goal.as_mut()
+                    && goal.id == id
+                    && goal.state == Navigation::Sent
+                {
+                    goal.state = match answer {
+                        Some(a) if a.accepted => Navigation::Moving,
+                        Some(_) => Navigation::Failed("Nav2 refused the goal.".into()),
+                        None => Navigation::Failed(NO_NAV2.into()),
+                    };
+                }
+            })
+            .wait()
+            .map_err(|e| anyhow!("cannot send the goal to Nav2: {e}"))
+    }
+
+    fn navigation(&mut self) -> Option<Navigation> {
+        let statuses = self.nav2_status.take();
+        let mut goal = crate::lock(&self.nav2);
+        let goal = goal.as_mut()?;
+        let found = (statuses.iter())
+            .flat_map(|s| &s.status_list)
+            .find(|s| s.goal_info.goal_id == goal.id);
+        if let Some(state) = found.and_then(|s| navigation_of(s.status)) {
+            goal.state = state;
+        }
+        if goal.state == Navigation::Sent && goal.sent_at.elapsed() > ANSWER {
+            goal.state = Navigation::Failed(NO_NAV2.into());
+        }
+        Some(goal.state.clone())
+    }
+
+    fn cancel_navigation(&mut self) {
+        let Some(goal) = crate::lock(&self.nav2).take() else {
+            return;
+        };
+        if !matches!(goal.state, Navigation::Sent | Navigation::Moving) {
+            return;
+        }
+        let info = GoalInfo {
+            goal_id: goal.id,
+            stamp: Time::default(),
+        };
+        let key = self.link.action(&self.topics.navigate, "cancel_goal");
+        if let Ok(payload) = encode(&info) {
+            // Nobody waits for the answer: the status tells.
+            let _ = (self.link.session.get(key))
+                .payload(payload)
+                .timeout(ANSWER)
+                .callback(|_| {})
+                .wait();
+        }
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {

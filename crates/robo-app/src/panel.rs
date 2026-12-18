@@ -892,12 +892,17 @@ fn map_tools(
             .on_hover_text(hint)
             .clicked()
         {
-            if !session.is_real() && drawn {
+            // What the simulated robot drew now, and not an older file.
+            let now = session.drawn_map().filter(|_| drawn);
+            if now.is_some() {
                 session.save_map(file.clone());
             }
             let result = (|| {
-                anyhow::ensure!(file.exists(), "save the map first");
-                let map = GridMap::load(&file)?;
+                let map = match now {
+                    Some(map) => map,
+                    None if file.exists() => GridMap::load(&file)?,
+                    None => anyhow::bail!("save the map first"),
+                };
                 let scene = options.scene()?;
                 let name = format!("{} from its map", scene.name.trim_end_matches(" from its map"));
                 scene_from_map(&map, &name, scene.start, session, options, files)

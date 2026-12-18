@@ -1,7 +1,7 @@
 //! Brain and robot in separate sessions, talking over a real TCP connection.
 
 use robo_brain::{State, make_brain};
-use robo_link::{Address, RobotLink, ToBrain, ToRobot};
+use robo_link::{Address, Navigation, RobotLink, ToBrain, ToRobot};
 use robo_msgs::{Pose, RobotConfig};
 use robo_sim::{Scene, Simulation};
 use std::time::{Duration, Instant};
@@ -298,4 +298,129 @@ fn tf_costmaps_and_where_the_robot_stands() {
     }
     let told = told.lock().unwrap().clone().expect("initialpose arrived");
     assert_eq!(told.pose.position, [1.0, 2.0, 0.0]);
+}
+
+/// Waits up to ten seconds for the robot's own navigation to be `want`.
+fn wait_for(link: &mut ToRobot, want: Navigation) -> Option<Navigation> {
+    let start = Instant::now();
+    loop {
+        let now = link.navigation();
+        if now.as_ref() == Some(&want) || start.elapsed().as_secs() >= 10 {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn nav2_takes_goals_and_tells_how_they_go() {
+    use robo_msgs::{
+        GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, NavigateToPose, Odometry, PoseStamped,
+        decode, encode,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zenoh::Wait;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("listen/endpoints", &format!("[{at:?}]"))
+        .unwrap();
+    let robot = zenoh::open(config).wait().unwrap();
+    // Nav2's action, as the Zenoh bridge offers it.
+    let goals = Arc::new(Mutex::new(Vec::<NavigateToPose>::new()));
+    let write = goals.clone();
+    let _answers = robot
+        .declare_queryable("navigate_to_pose/_action/send_goal")
+        .callback(move |query| {
+            let goal = query.payload().map(|p| decode(&p.to_bytes()));
+            if let Some(Ok(goal)) = goal {
+                write.lock().unwrap().push(goal);
+            }
+            let answer = GoalAnswer {
+                accepted: true,
+                ..Default::default()
+            };
+            let answer = encode(&answer).unwrap();
+            let key = query.key_expr().clone();
+            query.reply(key, answer).wait().unwrap();
+        })
+        .wait()
+        .unwrap();
+    let cancelled = Arc::new(Mutex::new(None));
+    let write = cancelled.clone();
+    let _cancels = robot
+        .declare_queryable("navigate_to_pose/_action/cancel_goal")
+        .callback(move |query| {
+            let info = query.payload().map(|p| decode::<GoalInfo>(&p.to_bytes()));
+            *write.lock().unwrap() = info.and_then(Result::ok);
+        })
+        .wait()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, done, sent) = (robot.clone(), stop.clone(), goals.clone());
+    let talking = std::thread::spawn(move || {
+        let odom = encode(&Odometry::default()).unwrap();
+        while !done.load(Ordering::Relaxed) {
+            sender.put("odom", odom.clone()).wait().unwrap();
+            // The first goal is reached at once, the others take long.
+            let first = sent.lock().unwrap().first().map(|g| g.goal_id);
+            if let Some(goal_id) = first {
+                let status = GoalStatus {
+                    goal_info: GoalInfo {
+                        goal_id,
+                        ..Default::default()
+                    },
+                    status: GoalStatus::SUCCEEDED,
+                };
+                let msg = GoalStatusArray {
+                    status_list: vec![status],
+                };
+                let topic = "navigate_to_pose/_action/status";
+                sender.put(topic, encode(&msg).unwrap()).wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let text = include_str!("../../../robots/amr.toml");
+    let cfg = RobotConfig::parse(text).unwrap();
+    let address = Address {
+        connect: Some(at),
+        ..Default::default()
+    };
+    let mut link = ToRobot::connect(&cfg, &address).unwrap();
+    let start = Instant::now();
+    while link.sensors().odom.is_none() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut goal = PoseStamped::default();
+    goal.header.frame_id = "map".into();
+    goal.pose = Pose::at([3.0, 1.0, 0.0]);
+    link.navigate(&goal).unwrap();
+    let now = wait_for(&mut link, Navigation::Reached);
+    assert_eq!(now, Some(Navigation::Reached));
+    goal.pose = Pose::at([0.0, 2.0, 0.0]);
+    link.navigate(&goal).unwrap();
+    let now = wait_for(&mut link, Navigation::Moving);
+    assert_eq!(now, Some(Navigation::Moving));
+    link.cancel_navigation();
+    let start = Instant::now();
+    while cancelled.lock().unwrap().is_none() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    talking.join().unwrap();
+    let goals = goals.lock().unwrap();
+    assert_eq!(goals.len(), 2);
+    assert_eq!(goals[0].pose.header.frame_id, "map");
+    assert_eq!(goals[0].pose.pose.position, [3.0, 1.0, 0.0]);
+    assert_ne!(goals[0].goal_id, goals[1].goal_id);
+    let cancelled = *cancelled.lock().unwrap();
+    assert_eq!(cancelled.map(|c| c.goal_id), Some(goals[1].goal_id));
 }

@@ -45,6 +45,17 @@ pub struct Offer {
     pub listens: bool,
 }
 
+/// How the robot's own navigation, such as Nav2, does with a goal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Navigation {
+    /// Sent, and not answered yet.
+    Sent,
+    Moving,
+    Reached,
+    /// Refused, given up, or cancelled, and why.
+    Failed(String),
+}
+
 /// The brain's end of a connection to a robot.
 ///
 /// Implementations must make the robot stop by itself when commands stop
@@ -90,6 +101,17 @@ pub trait RobotLink: Send + Sync {
     fn set_pose(&mut self, _pose: &PoseWithCovarianceStamped) -> anyhow::Result<()> {
         anyhow::bail!("this robot cannot be told where it stands")
     }
+    /// Gives a goal to the robot's own navigation, such as Nav2, instead of
+    /// driving it there. `navigation` tells how it goes.
+    fn navigate(&mut self, _goal: &PoseStamped) -> anyhow::Result<()> {
+        anyhow::bail!("this robot has no navigation of its own")
+    }
+    /// How the robot's own navigation does with the last goal.
+    fn navigation(&mut self) -> Option<Navigation> {
+        None
+    }
+    /// Tells the robot's own navigation to give up its goal. Never waits.
+    fn cancel_navigation(&mut self) {}
     /// A goal sent by another program, such as RViz.
     fn goal(&mut self) -> Option<PoseStamped> {
         None

@@ -23,6 +23,8 @@ pub struct RobotConfig {
     pub connection: Connection,
     #[serde(default)]
     pub topics: Topics,
+    #[serde(default)]
+    pub roles: Roles,
     #[serde(rename = "type")]
     pub kind: RobotKind,
 }
@@ -146,30 +148,15 @@ pub struct Topics {
     /// The path that the robot's own navigation plans (nav_msgs/Path), such
     /// as Nav2's "plan", to watch in the app. Empty: not used.
     pub plan: String,
+    /// Nav2's action that takes goals, for `driving = "nav2"`.
+    pub navigate: String,
 }
 
 impl Topics {
     /// Changes one topic in the text of a robot file, and nothing else in it.
     /// `value` is TOML: names need quotes.
     pub fn change(text: &str, key: &str, value: &str) -> anyhow::Result<String> {
-        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        let line = format!("{key} = {value}");
-        match lines.iter().position(|l| l.trim() == "[topics]") {
-            Some(head) => {
-                let rest = &lines[head + 1..];
-                let end = rest.iter().position(|l| l.trim_start().starts_with('['));
-                let end = head + 1 + end.unwrap_or(rest.len());
-                let is_it = |l: &String| l.split('=').next().is_some_and(|k| k.trim() == key);
-                match (head + 1..end).find(|i| is_it(&lines[*i])) {
-                    Some(i) => lines[i] = line,
-                    None => lines.insert(head + 1, line),
-                }
-            }
-            None => lines.extend([String::new(), "[topics]".into(), line]),
-        }
-        let text = lines.join("\n") + "\n";
-        RobotConfig::parse(&text)?;
-        Ok(text)
+        RobotConfig::change(text, "topics", key, value)
     }
 }
 
@@ -192,6 +179,82 @@ impl Default for Topics {
             costmap: String::new(),
             local_costmap: String::new(),
             plan: String::new(),
+            navigate: "navigate_to_pose".into(),
+        }
+    }
+}
+
+/// Who does what on a real robot: this app, or the robot's own software.
+/// Those not given follow from the topics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Roles {
+    pub driving: Driving,
+    pub position: Option<Position>,
+    pub map: Option<Mapping>,
+}
+
+/// Who drives the robot to its goals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Driving {
+    /// This app plans the way and sends velocities.
+    #[default]
+    App,
+    /// The robot's own Nav2 gets the goals, through its `navigate_to_pose`
+    /// action, and drives.
+    Nav2,
+}
+
+/// Who finds out where the robot is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Position {
+    /// This app, from odometry corrected with the laser scanner.
+    #[default]
+    App,
+    /// The robot's own localization, such as AMCL, on the `pose` topic.
+    Robot,
+    /// Odometry alone, for robots whose odometry is good, or that see little.
+    Odometry,
+}
+
+/// Who draws the map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mapping {
+    /// This app, from the laser scanner.
+    #[default]
+    App,
+    /// The robot's own, such as slam_toolbox's or Nav2's map server, on the
+    /// `map` topic. Needs the robot's own position.
+    Robot,
+}
+
+impl Driving {
+    pub fn name(self) -> &'static str {
+        match self {
+            Driving::App => "app",
+            Driving::Nav2 => "nav2",
+        }
+    }
+}
+
+impl Position {
+    pub fn name(self) -> &'static str {
+        match self {
+            Position::App => "app",
+            Position::Robot => "robot",
+            Position::Odometry => "odometry",
+        }
+    }
+}
+
+impl Mapping {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mapping::App => "app",
+            Mapping::Robot => "robot",
         }
     }
 }
@@ -543,6 +606,61 @@ impl RobotConfig {
         })
     }
 
+    /// Who finds out where the robot is. Unless the file says, the robot
+    /// does if it has a `pose` topic.
+    pub fn position(&self) -> Position {
+        let guess = match self.topics.pose.trim() {
+            "" => Position::App,
+            _ => Position::Robot,
+        };
+        self.roles.position.unwrap_or(guess)
+    }
+
+    /// Who draws the map. Unless the file says, the robot does if it has a
+    /// `map` topic. Only with the robot's own position.
+    pub fn mapping(&self) -> Mapping {
+        let guess = match self.topics.map.trim() {
+            "" => Mapping::App,
+            _ => Mapping::Robot,
+        };
+        match self.position() {
+            Position::Robot => self.roles.map.unwrap_or(guess),
+            Position::App | Position::Odometry => Mapping::App,
+        }
+    }
+
+    /// Who drives. Only wheeled and walking robots can have Nav2.
+    pub fn driving(&self) -> Driving {
+        match self.kind {
+            RobotKind::Mobile(_) | RobotKind::Legged(_) => self.roles.driving,
+            RobotKind::Drone(_) | RobotKind::Arm(_) => Driving::App,
+        }
+    }
+
+    /// Changes one value of `table` in the text of a robot file, and nothing
+    /// else in it. `value` is TOML: names need quotes.
+    pub fn change(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String> {
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let line = format!("{key} = {value}");
+        let head = format!("[{table}]");
+        match lines.iter().position(|l| l.trim() == head) {
+            Some(head) => {
+                let rest = &lines[head + 1..];
+                let end = rest.iter().position(|l| l.trim_start().starts_with('['));
+                let end = head + 1 + end.unwrap_or(rest.len());
+                let is_it = |l: &String| l.split('=').next().is_some_and(|k| k.trim() == key);
+                match (head + 1..end).find(|i| is_it(&lines[*i])) {
+                    Some(i) => lines[i] = line,
+                    None => lines.insert(head + 1, line),
+                }
+            }
+            None => lines.extend([String::new(), head, line]),
+        }
+        let text = lines.join("\n") + "\n";
+        RobotConfig::parse(&text)?;
+        Ok(text)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
@@ -684,5 +802,29 @@ mod tests {
         );
         assert!(both.contains(text.lines().next().unwrap()));
         assert!(Topics::change(text, "nonsense", "1").is_err());
+    }
+
+    #[test]
+    fn roles_follow_the_topics_unless_given() -> anyhow::Result<()> {
+        let text = include_str!("../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text)?;
+        assert_eq!(cfg.position(), Position::App);
+        assert_eq!(cfg.mapping(), Mapping::App);
+        assert_eq!(cfg.driving(), Driving::App);
+        let with_pose = Topics::change(text, "pose", "\"amcl_pose\"")?;
+        let with_map = Topics::change(&with_pose, "map", "\"map\"")?;
+        let cfg = RobotConfig::parse(&with_map)?;
+        assert_eq!(cfg.position(), Position::Robot);
+        assert_eq!(cfg.mapping(), Mapping::Robot);
+        let nav2 = RobotConfig::change(&with_map, "roles", "driving", "\"nav2\"")?;
+        let own = RobotConfig::change(&nav2, "roles", "position", "\"odometry\"")?;
+        let cfg = RobotConfig::parse(&own)?;
+        assert_eq!(cfg.driving(), Driving::Nav2);
+        assert_eq!(cfg.position(), Position::Odometry);
+        // The robot's map needs the robot's position.
+        assert_eq!(cfg.mapping(), Mapping::App);
+        let walk = RobotConfig::change(&own, "roles", "driving", "\"walk\"");
+        assert!(walk.is_err());
+        Ok(())
     }
 }

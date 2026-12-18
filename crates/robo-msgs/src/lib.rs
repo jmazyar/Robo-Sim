@@ -118,6 +118,54 @@ pub struct NavPath {
     pub poses: Vec<PoseStamped>,
 }
 
+/// `action_msgs/GoalInfo`: one goal of an action, and when it was accepted.
+/// Also what `_action/cancel_goal` takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoalInfo {
+    /// `unique_identifier_msgs/UUID`
+    pub goal_id: [u8; 16],
+    pub stamp: Time,
+}
+
+/// `action_msgs/GoalStatus`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoalStatus {
+    pub goal_info: GoalInfo,
+    pub status: i8,
+}
+
+impl GoalStatus {
+    pub const ACCEPTED: i8 = 1;
+    pub const EXECUTING: i8 = 2;
+    pub const CANCELING: i8 = 3;
+    pub const SUCCEEDED: i8 = 4;
+    pub const CANCELED: i8 = 5;
+    pub const ABORTED: i8 = 6;
+}
+
+/// `action_msgs/GoalStatusArray`, which an action sends on `_action/status`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoalStatusArray {
+    pub status_list: Vec<GoalStatus>,
+}
+
+/// A goal for Nav2's `NavigateToPose` action, as `_action/send_goal` takes
+/// it: with its id in front.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NavigateToPose {
+    pub goal_id: [u8; 16],
+    pub pose: PoseStamped,
+    /// Empty: Nav2's own.
+    pub behavior_tree: String,
+}
+
+/// What `_action/send_goal` answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GoalAnswer {
+    pub accepted: bool,
+    pub stamp: Time,
+}
+
 /// `nav_msgs/MapMetaData`
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MapMetaData {

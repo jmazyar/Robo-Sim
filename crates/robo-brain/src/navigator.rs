@@ -76,6 +76,8 @@ pub struct Navigator {
     since_search: u32,
     /// When the robot last said itself where it is on its map.
     told_at: f64,
+    /// Odometry is not corrected.
+    odometry_only: bool,
     /// Where it bumped into something.
     bumps: Vec<[f64; 2]>,
     pressed: bool,
@@ -173,6 +175,7 @@ impl Navigator {
             finding: false,
             since_search: 0,
             told_at: f64::NEG_INFINITY,
+            odometry_only: false,
             bumps: Vec::new(),
             pressed: false,
             backing: None,
@@ -236,6 +239,7 @@ impl Navigator {
             let last = self.corrected_at.unwrap_or(odom);
             let moved = last.inverse() * odom;
             if now - self.told_at > TOLD
+                && !self.odometry_only
                 && let Some(at) = align(map, &few, self.correction * odom, moved)
             {
                 self.correction = at * odom.inverse();
@@ -679,6 +683,11 @@ impl Brain for Navigator {
         }
     }
 
+    fn trust_odometry(&mut self) {
+        self.odometry_only = true;
+        self.finding = false;
+    }
+
     fn set_goal(&mut self, goal: Pose) {
         self.goal = Some(goal);
         self.path.clear();
@@ -863,5 +872,22 @@ mod tests {
         b.set_goal(Pose::at([5.0, 0.0, 0.0]));
         b.sense(&sensors(0.1, 0.4), 0.1);
         assert_eq!(speed(b.think(0.1)), 0.0);
+    }
+
+    #[test]
+    fn odometry_alone_is_not_corrected() {
+        let mut b = brain();
+        b.trust_odometry();
+        for i in 0..20 {
+            let t = i as f64 * 0.1;
+            let mut seen = sensors(t, 3.0);
+            // The walls stay where they were, but odometry says it moved.
+            if let Some(odom) = &mut seen.odom {
+                odom.pose.position[0] = i as f64 * 0.05;
+            }
+            b.sense(&seen, t);
+        }
+        let x = b.pose().unwrap().position[0];
+        assert!((x - 0.95).abs() < 1e-9, "{x}");
     }
 }

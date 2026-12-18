@@ -195,12 +195,15 @@ class _Program:
         return self.time_limit is None or self.time < self.time_limit
 
     def run_until_done(self, timeout=120.0):
-        """Steps until the robot reached its goal. Returns whether it did."""
+        """Steps until the robot reached its goal. Returns whether it did. Stops
+        at the time limit too."""
         end = self.time + timeout
         while self.time < end:
-            self.step(0.1)
+            in_time = self.step(0.1)
             if self.robot.reached:
                 return True
+            if not in_time:
+                return False
         return False
 
     def close(self):
@@ -257,7 +260,8 @@ class Simulation(_Program):
     seed     the same seed gives exactly the same run
     faults   what the sensors do wrong, such as {"drift": 0.01, "delay": 0.1}.
              See the suites folder for all of them.
-    time_limit  `step` returns False after this many seconds
+    time_limit  `step` returns False, and `run_until_done` stops, after this
+             many seconds
     data     the folder with robots/ and scenes/
     program  robo-serve or the Robo-Sim app. Found by itself if it is beside
              this file, in the current folder, or in PATH, or if the

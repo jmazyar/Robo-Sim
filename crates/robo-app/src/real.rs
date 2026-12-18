@@ -9,7 +9,9 @@ use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::GridMap;
 use robo_link::{Address, Offer, Picture};
-use robo_msgs::{Connection, LaserScan, RobotConfig, RobotKind, Topics, Twist};
+use robo_msgs::{
+    Connection, Driving, LaserScan, Mapping, Position, RobotConfig, RobotKind, Topics, Twist,
+};
 use robo_sim::suite::{Pass, Report, Suite, Vary};
 use robo_sim::{Faults, Scene};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1289,16 +1291,14 @@ fn drive(
     }
     let map_file = options.map_file();
     let has_map = !session.is_arm() && map_file.exists();
-    if has_map {
-        ui.checkbox(
-            &mut options.use_map,
-            format!("Start from the map saved for '{name}'"),
-        )
-        .on_hover_text("Positions are then on that map, and the robot knows the walls at once.");
-        if options.use_map && session.cfg.lidar().is_some() {
-            ui.checkbox(&mut options.find, "Let it find where it stands on the map")
-                .on_hover_text("With its laser scanner, from what it sees. Then it does not need to stand at the start.");
-        }
+    if !session.is_arm() {
+        who_does_what(ui, session, options, &name, has_map);
+    }
+    let use_map = has_map && options.use_map && session.cfg.mapping() == Mapping::App;
+    let can_find = session.cfg.lidar().is_some() && session.cfg.position() == Position::App;
+    if use_map && can_find {
+        ui.checkbox(&mut options.find, "Let it find where it stands on the map")
+            .on_hover_text("With its laser scanner, from what it sees. Then it does not need to stand at the start.");
     }
     if session.cfg.lidar().is_none() && !options.real_scene {
         ui.colored_label(
@@ -1337,8 +1337,7 @@ fn drive(
             }
         });
         let speed = f64::from(options.real_speed) / 100.0;
-        let use_map = has_map && options.use_map;
-        let find = use_map && options.find && session.cfg.lidar().is_some();
+        let find = use_map && options.find && can_find;
         let result = scene.and_then(|s| {
             let map = use_map.then(|| GridMap::load(&map_file)).transpose()?;
             session.drive(&s, speed, options.at_start, map, find)
@@ -1375,6 +1374,131 @@ fn drive(
             "or click on the floor."
         });
     });
+}
+
+/// Which map the robot drives on.
+#[derive(Clone, Copy, PartialEq)]
+enum Map {
+    Drawn,
+    Saved,
+    Robot,
+}
+
+const NAV2_NOTE: &str = "Goals go to Nav2, which plans and drives; the app shows its plan and costmaps. STOP cancels Nav2's goal.";
+const NO_POSE: &str = "First choose the robot's topic for 'pose' among the topics.";
+const NO_MAP: &str = "First choose the robot's topic for 'map' among the topics.";
+const MAP_NEEDS_POSE: &str = "Only together with the robot's own position.";
+const NOT_SAVED: &str = "Draw one in the simulation, and save it.";
+
+/// Who drives, finds where the robot is, and draws the map: this app, or the
+/// robot's own software. Kept in the robot file, under `[roles]`.
+fn who_does_what(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    name: &str,
+    has_map: bool,
+) {
+    let cfg = &session.cfg;
+    let walks = matches!(cfg.kind, RobotKind::Mobile(_) | RobotKind::Legged(_));
+    let map = match cfg.mapping() {
+        Mapping::App if has_map && options.use_map => Map::Saved,
+        Mapping::App => Map::Drawn,
+        Mapping::Robot => Map::Robot,
+    };
+    let saved = format!("The map saved for '{name}'");
+    let no_pose = cfg.topics.pose.trim().is_empty().then_some(NO_POSE);
+    let not_saved = (!has_map).then_some(NOT_SAVED);
+    let robot_map = match (cfg.topics.map.trim(), cfg.position()) {
+        ("", _) => Some(NO_MAP),
+        (_, Position::Robot) => None,
+        _ => Some(MAP_NEEDS_POSE),
+    };
+    let mut change = Vec::new();
+    ui.label(RichText::new("Who does what").strong());
+    egui::Grid::new("roles").num_columns(2).show(ui, |ui| {
+        if walks {
+            ui.label("Driving");
+            let choices = [
+                (Driving::App, "This app", None),
+                (Driving::Nav2, "Nav2 on the robot", None),
+            ];
+            if let Some(new) = choose(ui, "driving", cfg.driving(), &choices) {
+                change.push(("driving", new.name()));
+            }
+            ui.end_row();
+        }
+        ui.label("Position");
+        let choices = [
+            (Position::App, "This app: odometry and laser", None),
+            (Position::Robot, "The robot's own (AMCL)", no_pose),
+            (Position::Odometry, "Odometry alone", None),
+        ];
+        if let Some(new) = choose(ui, "position", cfg.position(), &choices) {
+            change.push(("position", new.name()));
+        }
+        ui.end_row();
+        ui.label("Map");
+        let choices = [
+            (Map::Drawn, "This app draws it", None),
+            (Map::Saved, saved.as_str(), not_saved),
+            (Map::Robot, "The robot's own (SLAM)", robot_map),
+        ];
+        if let Some(new) = choose(ui, "map", map, &choices) {
+            options.use_map = new == Map::Saved;
+            let to = match new {
+                Map::Robot => Mapping::Robot,
+                Map::Drawn | Map::Saved => Mapping::App,
+            };
+            if to != cfg.mapping() {
+                change.push(("map", to.name()));
+            }
+        }
+        ui.end_row();
+    });
+    if cfg.driving() == Driving::Nav2 {
+        ui.weak(NAV2_NOTE);
+    }
+    if change.is_empty() {
+        return;
+    }
+    let changed = change.iter().try_for_each(|(key, value)| {
+        let text = std::fs::read_to_string(&options.robot)?;
+        let text = RobotConfig::change(&text, "roles", key, &format!("{value:?}"))?;
+        std::fs::write(&options.robot, text)?;
+        anyhow::Ok(())
+    });
+    match changed {
+        // The robot file is read again.
+        Ok(()) => listen(session, options),
+        Err(e) => session.error = Some(format!("{e:#}")),
+    }
+}
+
+/// A list to choose from, with the reason why a choice cannot be made yet.
+/// Returns a new choice.
+fn choose<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: &str,
+    now: T,
+    choices: &[(T, &str, Option<&str>)],
+) -> Option<T> {
+    let mut chosen = None;
+    let text = choices.iter().find(|c| c.0 == now).map_or("", |c| c.1);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(text)
+        .width(260.0)
+        .show_ui(ui, |ui| {
+            for &(value, name, missing) in choices {
+                let pick = |ui: &mut egui::Ui| ui.selectable_label(value == now, name);
+                let item = ui.add_enabled_ui(missing.is_none(), pick).inner;
+                let item = item.on_disabled_hover_text(missing.unwrap_or_default());
+                if item.clicked() && value != now {
+                    chosen = Some(value);
+                }
+            }
+        });
+    chosen
 }
 
 fn scene_name(options: &Options) -> String {

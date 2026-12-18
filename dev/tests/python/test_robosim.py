@@ -20,6 +20,12 @@ class Test(unittest.TestCase):
             self.assertAlmostEqual(sim.robot.heading, 1.5, delta=0.1)
             self.assertEqual(len(sim.robot.lidar().ranges), 360)
 
+    def test_the_time_limit_ends_waiting(self):
+        with robosim.Simulation("amr", "warehouse", time_limit=0.5) as sim:
+            sim.robot.navigate_to(-6, -6)
+            self.assertFalse(sim.run_until_done(60))
+            self.assertLess(sim.time, 1.0)
+
     def test_same_seed_same_run(self):
         def drive(sim):
             sim.robot.drive(forward=0.5, turn=0.3)

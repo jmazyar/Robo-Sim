@@ -63,6 +63,23 @@ The app listens to `tf` and `tf_static`, which robot_state_publisher sends. **Vi
 
 With Nav2, the app also shows its costmaps and the path that it plans, under **View → Costmaps and plan**: purple where the robot would touch something, cyan where its middle must not go, and red to blue for less. The Check page offers these topics with **Use it**. **Tell it where it stands…**, in the panel, works like RViz's 2D Pose Estimate: click where the robot stands in the view, and drag the way it faces. The app then sends `initialpose`, and AMCL starts from there. It needs `pose`, such as `amcl_pose`.
 
+### Who does what
+
+Each job can be done by this app or by the robot's own software. Choose under **Who does what**, on the last page of **Connect to a real robot…**, or in the robot file:
+
+```toml
+[roles]
+driving = "nav2"       # "app": this app plans and sends velocities (the default)
+position = "robot"     # "app": odometry corrected with the laser; "odometry": odometry alone
+map = "robot"          # "app": this app draws it; "robot": the robot's own, on `map`
+```
+
+- **Driving.** With `nav2`, goals, clicked or from a mission, go to Nav2's `navigate_to_pose` action. Nav2 plans and drives, and the app shows its state and plan. A mission goes on to its next stop when Nav2 reports the goal reached, and ends when Nav2 gives up. STOP, Space, and a lost window cancel Nav2's goal. Moving by hand still works, and the app sends no velocities otherwise. Goals are sent in the `map` frame when `pose` is used, else in `odom`. Another action name goes under `[topics]` as `navigate = "..."`. Only for wheeled and walking robots.
+- **Position.** `robot` uses `pose`, such as AMCL's. `odometry` trusts `odom` alone, for robots whose odometry is good, or whose laser sees little.
+- **Map.** `robot` uses the robot's own map, on `map`, and needs `position = "robot"`. A map saved in this app for the scene is the third choice, on the page: it is not kept in the robot file.
+
+Without `[roles]`, the robot's position and map are used when the topics `pose` and `map` are set, and this app drives.
+
 Maps are saved in the format of ROS's map_server, a YAML file and a PGM image. Maps from slam_toolbox or `map_saver_cli` can be loaded too. On the robot: `robo-brain-node robot.toml --map map.yaml --find` starts from the map and finds where the robot stands. `--save-map map.yaml` saves what the robot draws.
 
 Arms with a gripper send its commands as a JointTrajectory of the finger joints, to `gripper_controller/joint_trajectory`. Change it with `gripper = "..."` under `[topics]`.

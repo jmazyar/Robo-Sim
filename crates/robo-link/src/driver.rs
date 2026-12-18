@@ -1,12 +1,12 @@
 //! Drives a real robot on a thread of its own, so that nothing else the
 //! program does, such as drawing, can delay a command.
 
-use crate::{Address, Cloud, Frames, Offer, Picture, RobotLink, connect};
+use crate::{Address, Cloud, Frames, Navigation, Offer, Picture, RobotLink, connect};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
-    Command, Header, Obstacle, OccupancyGrid, Pose, PoseStamped, PoseWithCovarianceStamped,
-    RobotConfig, RobotKind, Sensors, Step, Twist,
+    Command, Driving, Header, Mapping, Obstacle, OccupancyGrid, Pose, PoseStamped,
+    PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Step, Twist,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -195,7 +195,7 @@ impl Driver {
             polled_at: Instant::now(),
         }));
         let (send, orders) = channel();
-        let work = Work {
+        let mut work = Work {
             arm: matches!(cfg.kind, RobotKind::Arm(_)),
             brain: make_brain(cfg)?,
             robot,
@@ -220,7 +220,12 @@ impl Driver {
             manual: None,
             limits: [0.0; 2],
             moving: false,
+            nav2_drives: false,
+            position: Position::App,
+            mapping: Mapping::App,
+            navigation: None,
         };
+        work.take_roles(cfg);
         let thread = std::thread::Builder::new().name("robot".into());
         Ok(Self {
             orders: Some(send),
@@ -332,6 +337,12 @@ struct Work {
     limits: [f64; 2],
     /// Whether the last velocity was not zero.
     moving: bool,
+    /// Who does what, as the robot file says.
+    nav2_drives: bool,
+    position: Position,
+    mapping: Mapping,
+    /// How Nav2 does with the goal, when it drives.
+    navigation: Option<Navigation>,
 }
 
 enum Next {
@@ -365,7 +376,13 @@ impl Work {
                 heard_at = Some(now);
             }
             self.align(&mut seen);
-            if let Some(grid) = self.robot.robot_map() {
+            if self.position != Position::Robot {
+                // Then it only tells where the robot's map lies.
+                seen.located = None;
+            }
+            if let Some(grid) = self.robot.robot_map()
+                && self.mapping == Mapping::Robot
+            {
                 self.robot_map = Some((grid, false));
             }
             if let Some(picture) = self.robot.camera() {
@@ -380,8 +397,10 @@ impl Work {
             self.nav2(tick);
             let new_map = self.use_robot_map(&mut error_from_map);
             self.brain.sense(&seen, now);
+            // With Nav2, such goals go to Nav2 directly.
             if let Some(goal) = self.robot.goal()
                 && self.driving
+                && !self.nav2_drives
             {
                 let frame = self.frame.unwrap_or(Frame::same());
                 self.set_goals(vec![Step::Go(frame.place(&goal.pose))]);
@@ -404,6 +423,11 @@ impl Work {
                         Some("Nothing was heard from the robot, so its mission was ended.".into());
                 }
                 let mut command = self.brain.think(now);
+                if self.nav2_drives {
+                    // Nav2 sends the velocities, except for those by hand,
+                    // and one stop after them.
+                    command = self.moving.then_some(Command::Velocity(Twist::default()));
+                }
                 if let Some((twist, at)) = self.manual {
                     if now - at < MANUAL && self.brain.state() != State::NoSensors {
                         command = Some(Command::Velocity(twist));
@@ -425,7 +449,24 @@ impl Work {
                         error = Some(format!("{e:#}"));
                     }
                 }
-                if self.goal.is_some() && self.brain.state() == State::Reached {
+                if let Some(Navigation::Sent | Navigation::Moving) = self.navigation
+                    && let Some(state) = self.robot.navigation()
+                {
+                    self.navigation = Some(state);
+                }
+                if let Some(Navigation::Failed(why)) = &self.navigation
+                    && self.goal.is_some()
+                {
+                    error = Some(why.clone());
+                    self.goal = None;
+                    self.later.clear();
+                }
+                let reached = if self.nav2_drives {
+                    self.navigation == Some(Navigation::Reached)
+                } else {
+                    self.brain.state() == State::Reached
+                };
+                if self.goal.is_some() && reached {
                     if let Some(step) = self.later.pop_front() {
                         self.begin(step);
                     } else if !self.arm {
@@ -469,7 +510,7 @@ impl Work {
                             if let Some(map) = map {
                                 brain.set_map(map);
                             }
-                            if find && has_map {
+                            if find && has_map && cfg.position() == Position::App {
                                 brain.find_position();
                             }
                             self.limits = match &cfg.kind {
@@ -483,6 +524,10 @@ impl Work {
                                 *used = false;
                             }
                             self.stop();
+                            self.take_roles(&cfg);
+                            if self.position == Position::Odometry {
+                                self.brain.trust_odometry();
+                            }
                             self.stands_at = stands_at;
                             self.frame = self.raw.map(|raw| self.frame_for(&raw));
                             self.located_frame = self.raw_located.map(|raw| self.frame_for(&raw));
@@ -561,15 +606,13 @@ impl Work {
         self.later = steps.into();
         match self.later.pop_front() {
             Some(step) => self.begin(step),
-            None => {
-                self.goal = None;
-                self.brain.cancel();
-            }
+            None => self.stop(),
         }
     }
 
     fn begin(&mut self, step: Step) {
         match step {
+            Step::Go(pose) | Step::Line(pose) if self.nav2_drives => self.navigate(&pose),
             Step::Go(pose) => self.brain.set_goal(pose),
             Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
@@ -577,15 +620,52 @@ impl Work {
         self.goal = Some(step);
     }
 
+    /// Gives a goal in the scene to Nav2: on the robot's map, if it is known
+    /// where that lies.
+    fn navigate(&mut self, pose: &Pose) {
+        let [x, y, _] = pose.position;
+        let mut yaw = pose.yaw();
+        // Without a heading, it faces the way it went.
+        if !pose.has_orientation()
+            && let Some(here) = self.brain.pose()
+        {
+            yaw = (y - here.position[1]).atan2(x - here.position[0]);
+        }
+        let id = match self.located_frame {
+            Some(_) => "map",
+            None => "odom",
+        };
+        let goal = PoseStamped {
+            header: Header::new(0.0, id),
+            pose: self.frame_of(id).back([x, y, yaw]),
+        };
+        self.navigation = Some(Navigation::Sent);
+        if let Err(e) = self.robot.navigate(&goal) {
+            self.navigation = Some(Navigation::Failed(format!("{e:#}")));
+        }
+    }
+
     fn stop(&mut self) {
         self.goal = None;
         self.later.clear();
         self.manual = None;
         self.brain.cancel();
+        if self.navigation.take().is_some() {
+            self.robot.cancel_navigation();
+        }
+    }
+
+    fn take_roles(&mut self, cfg: &RobotConfig) {
+        self.nav2_drives = cfg.driving() == Driving::Nav2;
+        self.position = cfg.position();
+        self.mapping = cfg.mapping();
     }
 
     /// The last thing it does. Robots also stop by themselves, but later.
     fn halt(mut self) {
+        if self.navigation.is_some() {
+            self.robot.cancel_navigation();
+        }
         if self.moving {
             let _ = self.robot.send(&Command::Velocity(Twist::default()));
         }
@@ -697,6 +777,17 @@ impl Work {
         r.silence = silence;
         r.driving = self.driving;
         r.view.update(&*self.brain, map);
+        if self.nav2_drives {
+            let brain = r.view.state;
+            (r.view.state, r.view.reason) = match &self.navigation {
+                _ if brain == State::NoSensors => (brain, None),
+                Some(Navigation::Sent | Navigation::Moving) => (State::Moving, None),
+                Some(Navigation::Reached) => (State::Reached, None),
+                Some(Navigation::Failed(why)) => (State::Blocked, Some(why.clone())),
+                None => (State::Idle, None),
+            };
+            r.view.path.clone_from(&self.plan);
+        }
         r.robot_map = self.robot_map.as_ref().map(|(_, used)| *used);
         r.picture.clone_from(&self.picture);
         r.depth.clone_from(&self.depth);

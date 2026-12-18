@@ -54,6 +54,9 @@ pub trait Brain: Send + Sync {
     /// Finds out by itself where on the map it stands, instead of trusting
     /// where it was put.
     fn find_position(&mut self) {}
+    /// Trusts odometry alone, and does not correct it with what the laser
+    /// scanner sees.
+    fn trust_odometry(&mut self) {}
     /// Closes the gripper if true, opens it if false, once it stands still.
     fn grip(&mut self, _close: bool) {}
     /// Call this about 20 times per second and send the result to the robot.

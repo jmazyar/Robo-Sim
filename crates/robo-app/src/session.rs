@@ -400,6 +400,15 @@ impl Session {
     }
 
     /// Saves the map that the robot drew, as `file` (YAML) and an image.
+    /// The map that the simulated robot drew. None for real robots, which
+    /// draw on their own thread.
+    pub fn drawn_map(&self) -> Option<GridMap> {
+        match &self.mode {
+            Mode::Simulated { run, .. } => run.brain.map().cloned(),
+            Mode::Real { .. } => None,
+        }
+    }
+
     pub fn save_map(&mut self, file: PathBuf) {
         match &self.mode {
             Mode::Simulated { run, .. } => {
