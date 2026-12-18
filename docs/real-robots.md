@@ -45,9 +45,12 @@ The brain corrects small errors in `odom` with the laser scanner, as long as the
 [topics]
 pose = "amcl_pose"   # geometry_msgs/PoseWithCovarianceStamped
 map = "map"          # nav_msgs/OccupancyGrid, from slam_toolbox or Nav2's map_server
+camera = "camera/image_raw/compressed"   # to watch in the app
 ```
 
 With `map` too, the brain plans on the robot's own map, and the app shows it, as it changes. Use `map` only together with `pose`: the robot's place on its map decides where the map lies in the scene. Maps that are sent only once, as map_server does, arrive too, from the Zenoh bridge's cache.
+
+`camera` is only for watching, in **Robot → Camera…**: sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network.
 
 Maps are saved in the format of ROS's map_server, a YAML file and a PGM image. Maps from slam_toolbox or `map_saver_cli` can be loaded too. On the robot: `robo-brain-node robot.toml --map map.yaml --find` starts from the map and finds where the robot stands. `--save-map map.yaml` saves what the robot draws.
 

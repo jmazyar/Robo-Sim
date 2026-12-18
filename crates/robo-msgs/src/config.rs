@@ -128,6 +128,9 @@ pub struct Topics {
     /// The robot's own map, such as "map" from slam_toolbox or Nav2
     /// (nav_msgs/OccupancyGrid). Used together with `pose`. Empty: not used.
     pub map: String,
+    /// A camera, to watch in the app: sensor_msgs/Image, or CompressedImage
+    /// if the name ends in "compressed". Empty: not used.
+    pub camera: String,
     /// For the gripper's joints, as for the arm's.
     pub gripper: String,
 }
@@ -169,6 +172,7 @@ impl Default for Topics {
             goal: "goal_pose".into(),
             pose: String::new(),
             map: String::new(),
+            camera: String::new(),
             gripper: "gripper_controller/joint_trajectory".into(),
         }
     }

@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Decides which parts of the Check workflow run, and prints them as outputs:
+#   lint, linux, windows, suites, screenshots   true or false
+#   robots        robots of catalog/ by name, "all", or nothing
+#   connections   tests in dev/tests by name, or nothing
+# Started by hand, it takes what was ticked. After a push or for a pull
+# request, it looks at the files that changed: documentation alone runs nothing.
+#
+# Environment: EVENT (the GitHub event), BEFORE (the commit before a push),
+# BASE (a pull request's base commit), and for a start by hand LINT, LINUX,
+# WINDOWS, SUITES, SCREENSHOTS, ROBOTS and CONNECTIONS as ticked.
+# FILES, one per line, stands in for the changed files when testing this.
+set -euo pipefail
+
+every_test() {
+  for test in dev/tests/*/run.sh; do
+    basename "$(dirname "$test")"
+  done | xargs
+}
+
+if [[ "$EVENT" == workflow_dispatch ]]; then
+  echo "lint=$LINT"
+  echo "linux=$LINUX"
+  echo "windows=$WINDOWS"
+  echo "suites=$SUITES"
+  echo "screenshots=$SCREENSHOTS"
+  # Names may be separated by spaces or commas.
+  echo "robots=$(tr ',' ' ' <<< "$ROBOTS" | xargs)"
+  case $CONNECTIONS in
+    none) echo "connections=" ;;
+    all) echo "connections=$(every_test)" ;;
+    *) echo "connections=$CONNECTIONS" ;;
+  esac
+  exit 0
+fi
+
+if [[ -n "${FILES:-}" ]]; then
+  changed=$FILES
+elif [[ "$EVENT" == pull_request ]]; then
+  changed=$(git diff --name-only "$BASE" HEAD)
+elif [[ -n "${BEFORE//0/}" ]] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
+  changed=$(git diff --name-only "$BEFORE" HEAD)
+else
+  # A new branch, or history that was rewritten: the last commit.
+  changed=$(git diff --name-only HEAD^ HEAD)
+fi
+
+lint=false linux=false windows=false suites=false
+robots=() tests=()
+add_test() {
+  local name
+  for name in "$@"; do
+    [[ -f "dev/tests/$name/run.sh" && " ${tests[*]} " != *" $name "* ]] && tests+=("$name")
+  done
+  return 0
+}
+while IFS= read -r file; do
+  [[ -n "$file" ]] || continue
+  case $file in
+    crates/* | Cargo.toml | Cargo.lock)
+      lint=true linux=true suites=true
+      ;;
+    robots/* | scenes/* | suites/*)
+      linux=true suites=true
+      ;;
+    .github/workflows/ci.yml | .github/scripts/*)
+      lint=true
+      ;;
+  esac
+  case $file in
+    # New or other libraries may build differently on Windows.
+    Cargo.toml | Cargo.lock) windows=true && add_test ros2 ;;
+    crates/robo-link/src/ur.rs) add_test ur ;;
+    crates/robo-link/src/unitree.rs) add_test unitree ;;
+    crates/robo-link/src/mav.rs) add_test px4 ;;
+    crates/robo-link/src/json.rs) add_test json serial ;;
+    crates/robo-link/* | crates/robo-msgs/*) add_test ros2 ;;
+    crates/robo-models/src/export/*) add_test simulators ;;
+    crates/robo-models/src/serve.rs) add_test python ;;
+    # How robots are read and converted.
+    crates/robo-models/src/import/* | crates/robo-models/src/library.rs) robots=(all) ;;
+    catalog/*.toml) [[ -f "$file" && "${robots[*]}" != all ]] && robots+=("$(basename "$file" .toml)") ;;
+    dev/tests/*) add_test "$(cut -d/ -f3 <<< "$file")" ;;
+    dev/compose.yaml | dev/Dockerfile) add_test ros2 ;;
+    examples/adapter.py) add_test json ;;
+    examples/serial_robot.py | examples/arduino_robot.ino) add_test serial ;;
+    examples/wander.py | python/*) add_test python ;;
+  esac
+done <<< "$changed"
+
+echo "lint=$lint"
+echo "linux=$linux"
+echo "windows=$windows"
+echo "suites=$suites"
+echo "screenshots=false"
+echo "robots=${robots[*]}"
+echo "connections=${tests[*]}"

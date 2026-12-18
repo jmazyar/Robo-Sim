@@ -110,6 +110,30 @@ pub struct OccupancyGrid {
     pub data: Vec<i8>,
 }
 
+/// `sensor_msgs/Image`: a camera's picture, uncompressed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Image {
+    pub header: Header,
+    pub height: u32,
+    pub width: u32,
+    /// How the pixels are stored, such as "rgb8", "bgr8" or "mono8".
+    pub encoding: String,
+    pub is_bigendian: u8,
+    /// Bytes per row.
+    pub step: u32,
+    pub data: Vec<u8>,
+}
+
+/// `sensor_msgs/CompressedImage`: a camera's picture as image_transport
+/// sends it on `.../compressed`, mostly as JPEG.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompressedImage {
+    pub header: Header,
+    /// Such as "jpeg" or "bgr8; jpeg compressed bgr8".
+    pub format: String,
+    pub data: Vec<u8>,
+}
+
 /// `geometry_msgs/Twist`, in the robot's own frame: x forward, y left, z up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Twist {

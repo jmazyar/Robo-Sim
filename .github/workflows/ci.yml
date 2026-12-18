@@ -4,8 +4,10 @@ name: Check
 # Run workflow, then tick what to run. The same checks run locally with
 # dev/compose.yaml and dev/tests.
 #
-# The one thing that starts by itself: a pull request that adds or changes robots in
-# catalog/ gets those robots tested, and nothing else.
+# It also starts by itself after a push or for a pull request that changes the
+# program, its robots, scenes or tests, and then runs only the checks that the
+# changed files need: .github/scripts/plan-checks.sh decides. Pushes of
+# documentation alone start nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -48,20 +50,88 @@ on:
         description: Render the README images, to download from this run
         type: boolean
         default: false
+  push:
+    branches: ['**']
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'robots/**'
+      - 'scenes/**'
+      - 'suites/**'
+      - 'catalog/**'
+      - 'dev/**'
+      - 'examples/**'
+      - 'python/**'
+      - '.github/workflows/ci.yml'
+      - '.github/scripts/**'
   pull_request:
     paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'robots/**'
+      - 'scenes/**'
+      - 'suites/**'
       - 'catalog/**'
+      - 'dev/**'
+      - 'examples/**'
+      - 'python/**'
+      - '.github/workflows/ci.yml'
+      - '.github/scripts/**'
 
 permissions:
   contents: read
+
+# A newer push replaces the checks of the one before. Runs started by hand are
+# never replaced.
+concurrency:
+  group: check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  plan:
+    name: What to check
+    runs-on: ubuntu-24.04
+    outputs:
+      lint: ${{ steps.plan.outputs.lint }}
+      linux: ${{ steps.plan.outputs.linux }}
+      windows: ${{ steps.plan.outputs.windows }}
+      suites: ${{ steps.plan.outputs.suites }}
+      screenshots: ${{ steps.plan.outputs.screenshots }}
+      robots: ${{ steps.plan.outputs.robots }}
+      connections: ${{ steps.plan.outputs.connections }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # To compare with the commit before the push.
+          fetch-depth: 0
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          LINT: ${{ inputs.lint }}
+          LINUX: ${{ inputs.linux }}
+          WINDOWS: ${{ inputs.windows }}
+          SUITES: ${{ inputs.suites }}
+          SCREENSHOTS: ${{ inputs.screenshots }}
+          ROBOTS: ${{ inputs.robots }}
+          CONNECTIONS: ${{ inputs.connections }}
+        run: |
+          bash .github/scripts/plan-checks.sh | tee -a "$GITHUB_OUTPUT"
+          {
+            echo '### What runs'
+            sed 's/^/- /' "$GITHUB_OUTPUT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: Formatting and Clippy
-    if: inputs.lint
+    needs: plan
+    if: needs.plan.outputs.lint == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -83,7 +153,8 @@ jobs:
 
   linux:
     name: Tests (Linux)
-    if: inputs.linux
+    needs: plan
+    if: needs.plan.outputs.linux == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +169,8 @@ jobs:
 
   windows:
     name: Tests (Windows)
-    if: inputs.windows
+    needs: plan
+    if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -113,7 +185,8 @@ jobs:
 
   suites:
     name: Test suites
-    if: inputs.suites
+    needs: plan
+    if: needs.plan.outputs.suites == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -127,31 +200,20 @@ jobs:
   # Downloads each robot's model, converts it, and lets it do a short mission.
   robots:
     name: Robots of the library
-    if: github.event_name == 'pull_request' || inputs.robots != ''
+    needs: plan
+    if: needs.plan.outputs.robots != ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Download, convert, and test
         env:
-          EVENT: ${{ github.event_name }}
-          WHICH: ${{ inputs.robots }}
+          WHICH: ${{ needs.plan.outputs.robots }}
         run: |
           robots=()
-          if [[ "$EVENT" == pull_request ]]; then
-            while IFS= read -r file; do
-              robots+=("$(basename "$file" .toml)")
-            done < <(git diff --name-only --diff-filter=d HEAD^ HEAD -- 'catalog/*.toml')
-            if [[ ${#robots[@]} == 0 ]]; then
-              echo 'No robots to test.'
-              exit 0
-            fi
-          elif [[ "${WHICH// /}" != all ]]; then
-            # Names may be separated by spaces or commas.
-            read -ra robots <<< "${WHICH//,/ }"
+          if [[ "$WHICH" != all ]]; then
+            read -ra robots <<< "$WHICH"
           fi
           # No names: every robot.
           cargo run --release --locked -p robo-models --bin robo-check -- install --to "$RUNNER_TEMP/robots" "${robots[@]}" 2>&1 | tee "$RUNNER_TEMP/robots.log"
@@ -165,7 +227,8 @@ jobs:
   # builds, so they behave the same here.
   docker:
     name: Connection tests and screenshots
-    if: github.event_name == 'workflow_dispatch' && (inputs.connections != 'none' || inputs.screenshots)
+    needs: plan
+    if: needs.plan.outputs.connections != '' || needs.plan.outputs.screenshots == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -173,15 +236,14 @@ jobs:
       - name: Build the programs in the development image
         run: env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build
       - name: Connection tests
-        if: inputs.connections != 'none'
+        if: needs.plan.outputs.connections != ''
         env:
-          WHICH: ${{ inputs.connections }}
+          WHICH: ${{ needs.plan.outputs.connections }}
         run: |
-          if [[ "$WHICH" == all ]]; then
-            tests=(dev/tests/*/run.sh)
-          else
-            tests=("dev/tests/$WHICH/run.sh")
-          fi
+          tests=()
+          for name in $WHICH; do
+            tests+=("dev/tests/$name/run.sh")
+          done
           failed=()
           for test in "${tests[@]}"; do
             echo "::group::$test"
@@ -198,9 +260,9 @@ jobs:
             exit 1
           fi
       - name: Screenshots
-        if: inputs.screenshots
+        if: needs.plan.outputs.screenshots == 'true'
         run: env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm screenshots
-      - if: inputs.screenshots
+      - if: needs.plan.outputs.screenshots == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: screenshots

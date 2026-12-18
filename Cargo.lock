@@ -5456,6 +5456,8 @@ dependencies = [
  "serde",
  "serde_json",
  "zenoh",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

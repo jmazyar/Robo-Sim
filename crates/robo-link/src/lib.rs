@@ -1,6 +1,7 @@
 //! Connects the brain to robots. Each kind of robot speaks its own language;
 //! an adapter translates it to and from the messages that the brain knows.
 
+mod camera;
 mod driver;
 mod json;
 mod mav;
@@ -9,6 +10,7 @@ mod ros;
 mod unitree;
 mod ur;
 
+pub use camera::Picture;
 pub use driver::{Driver, Frame, Report, Terms};
 pub use practice::{Practice, act_as_robot};
 pub use ros::{ToBrain, ToRobot};
@@ -51,6 +53,10 @@ pub trait RobotLink: Send + Sync {
     /// The robot's own map, when a new one has arrived. Large: only sent
     /// when it changes.
     fn robot_map(&mut self) -> Option<robo_msgs::OccupancyGrid> {
+        None
+    }
+    /// The camera's newest picture, if one arrived since the last call.
+    fn camera(&mut self) -> Option<anyhow::Result<Picture>> {
         None
     }
     /// A goal sent by another program, such as RViz.

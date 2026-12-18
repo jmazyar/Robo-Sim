@@ -14,4 +14,6 @@ robo-msgs.workspace = true
 serde.workspace = true
 robo-sim.workspace = true
 zenoh.workspace = true
+zune-core.workspace = true
+zune-jpeg.workspace = true
 clap.workspace = true

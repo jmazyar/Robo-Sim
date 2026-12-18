@@ -181,6 +181,8 @@ pub struct Show {
     keys: bool,
     /// The tips for the first start.
     welcome: bool,
+    /// The real robot's camera.
+    camera: bool,
 }
 
 #[derive(Resource)]
@@ -291,6 +293,7 @@ fn main() -> anyhow::Result<()> {
             faults: false,
             keys: false,
             welcome,
+            camera: false,
         })
         .init_resource::<view::Shapes>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {

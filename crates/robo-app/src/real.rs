@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::GridMap;
-use robo_link::{Address, Offer};
+use robo_link::{Address, Offer, Picture};
 use robo_msgs::{Connection, RobotConfig, RobotKind, Topics, Twist};
 use robo_sim::suite::{Pass, Report, Suite, Vary};
 use robo_sim::{Faults, Scene};
@@ -41,6 +41,8 @@ pub struct RealWindow {
     tried: Option<(Try, [f64; 3])>,
     /// The last try and how far it went: metres or rad in the direction asked.
     result: Option<(Try, f64)>,
+    /// The camera's picture as the window shows it.
+    camera: Option<(egui::TextureHandle, Arc<Picture>)>,
 }
 
 impl RealWindow {
@@ -51,6 +53,7 @@ impl RealWindow {
             tested: None,
             tried: None,
             result: None,
+            camera: None,
         }
     }
 
@@ -525,6 +528,16 @@ fn inspect(
             }
         });
     }
+    if let Some(topic) = own_camera(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "The robot has a camera ('{topic}'). Robot > Camera… then shows its pictures."
+            ));
+            if ui.small_button("Use it").clicked() {
+                change.push(("camera", format!("{topic:?}")));
+            }
+        });
+    }
     // Only ROS 2 robots say which topics they have.
     if !real.offers.is_empty() {
         change.extend(topics(ui, &session.cfg, &real));
@@ -568,14 +581,16 @@ fn inspect(
 
 /// The settings under `[topics]` that the app uses with this robot.
 fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
-    match &cfg.kind {
+    let mut all = match &cfg.kind {
         RobotKind::Arm(arm) if arm.gripper.is_some() => {
             vec!["joint_states", "joint_trajectory", "gripper"]
         }
         RobotKind::Arm(_) => vec!["joint_states", "joint_trajectory"],
         _ if cfg.lidar().is_some() => vec!["odom", "scan", "cmd_vel", "goal", "pose", "map"],
         _ => vec!["odom", "cmd_vel", "goal", "pose", "map"],
-    }
+    };
+    all.push("camera");
+    all
 }
 
 /// For a setting under `[topics]`: its name in the list, the message types
@@ -591,6 +606,7 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "goal" => ("Goals, such as from RViz", &["/PoseStamped"], true),
         "pose" => ("Place on its map", &["/PoseWithCovarianceStamped"], true),
         "map" => ("Its own map", &["/OccupancyGrid"], true),
+        "camera" => ("Camera", &["/Image", "/CompressedImage"], true),
         _ => ("", &[], false),
     }
 }
@@ -607,6 +623,7 @@ fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "goal" => &t.goal,
         "pose" => &t.pose,
         "map" => &t.map,
+        "camera" => &t.camera,
         _ => "",
     }
 }
@@ -628,8 +645,8 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
         egui::Grid::new("topics").num_columns(3).show(ui, |ui| {
             for key in roles(cfg) {
                 let (name, kinds, sends) = role(key);
-                // The robot's own place and map may be left out.
-                let optional = matches!(key, "pose" | "map");
+                // The robot's own place, map and camera may be left out.
+                let optional = matches!(key, "pose" | "map" | "camera");
                 let now = topic_of(&cfg.topics, key);
                 let fit = fitting(real, kinds, sends);
                 ui.label(name);
@@ -702,6 +719,71 @@ fn own_map<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
         .find(|t| t.trim_matches('/') == "map")
         .or(maps.first())
         .copied()
+}
+
+/// A camera of the robot, if the robot file uses none yet. Compressed
+/// pictures if it has them, because they need far less of the network.
+fn own_camera<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
+    if !cfg.topics.camera.is_empty() {
+        return None;
+    }
+    let small = fitting(real, &["/CompressedImage"], true);
+    let raw = fitting(real, &["/Image"], true);
+    // Depth pictures are less telling to look at.
+    let picked = (small.iter())
+        .filter(|o| o.topic.ends_with("/compressed"))
+        .chain(raw.iter())
+        .find(|o| !o.topic.contains("depth"))
+        .copied();
+    picked.map(|o| o.topic.as_str())
+}
+
+/// The real robot's camera, in a window of its own.
+pub fn camera(ui: &mut egui::Ui, session: &Session, window: &mut RealWindow) {
+    let topic = &session.cfg.topics.camera;
+    let Some(robot) = session.real_robot() else {
+        ui.label("Connect a real robot to see its camera.");
+        return;
+    };
+    if topic.is_empty() {
+        ui.label("Choose the robot's camera under Topics, in step 3 of Run on the real robot.");
+        return;
+    }
+    let picture = match &robot.picture {
+        None => {
+            ui.weak(format!("Waiting for pictures on '{topic}'."));
+            return;
+        }
+        Some(Err(problem)) => {
+            ui.colored_label(ORANGE, problem);
+            return;
+        }
+        Some(Ok(picture)) => picture,
+    };
+    let shown = window.camera.as_ref().map(|(_, shown)| shown);
+    if shown.is_none_or(|shown| !Arc::ptr_eq(shown, picture)) {
+        let size = [picture.width, picture.height];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+        let options = egui::TextureOptions::LINEAR;
+        match &mut window.camera {
+            Some((texture, shown)) => {
+                texture.set(image, options);
+                *shown = picture.clone();
+            }
+            None => {
+                let texture = ui.ctx().load_texture("camera", image, options);
+                window.camera = Some((texture, picture.clone()));
+            }
+        }
+    }
+    if let Some((texture, _)) = &window.camera {
+        let width = ui.available_width().max(160.0);
+        let tall = picture.height as f32 / picture.width as f32;
+        let size = egui::vec2(width, width * tall);
+        ui.add(egui::Image::new(texture).fit_to_exact_size(size));
+    }
+    let (w, h) = (picture.width, picture.height);
+    ui.weak(format!("{w} x {h} pixels, from '{topic}'"));
 }
 
 /// Whether the robot listens for commands somewhere else, or in another form.

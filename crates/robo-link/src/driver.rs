@@ -1,7 +1,7 @@
 //! Drives a real robot on a thread of its own, so that nothing else the
 //! program does, such as drawing, can delay a command.
 
-use crate::{Address, Offer, RobotLink, connect};
+use crate::{Address, Offer, Picture, RobotLink, connect};
 use nalgebra::{Isometry2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
@@ -75,6 +75,8 @@ pub struct Report {
     /// About the robot's own map: None if it sent none, true if the brain
     /// uses it, false if it waits to hear where the robot is on it.
     pub robot_map: Option<bool>,
+    /// The camera's newest picture, or why it cannot be shown.
+    pub picture: Option<Result<Arc<Picture>, String>>,
     pub status: Option<String>,
     pub can_land: bool,
     pub error: Option<String>,
@@ -144,6 +146,7 @@ impl Driver {
             located_frame: None,
             raw_located: None,
             robot_map: None,
+            picture: None,
             goal: None,
             later: VecDeque::new(),
             manual: None,
@@ -242,6 +245,7 @@ struct Work {
     raw_located: Option<Pose>,
     /// The robot's own map, and whether the brain has it yet.
     robot_map: Option<(OccupancyGrid, bool)>,
+    picture: Option<Result<Arc<Picture>, String>>,
     goal: Option<Step>,
     later: VecDeque<Step>,
     manual: Option<(Twist, f64)>,
@@ -284,6 +288,9 @@ impl Work {
             self.align(&mut seen);
             if let Some(grid) = self.robot.robot_map() {
                 self.robot_map = Some((grid, false));
+            }
+            if let Some(picture) = self.robot.camera() {
+                self.picture = Some(picture.map(Arc::new).map_err(|e| format!("{e:#}")));
             }
             let new_map = self.use_robot_map(&mut error_from_map);
             self.brain.sense(&seen, now);
@@ -556,6 +563,7 @@ impl Work {
         r.driving = self.driving;
         r.view.update(&*self.brain, map);
         r.robot_map = self.robot_map.as_ref().map(|(_, used)| *used);
+        r.picture.clone_from(&self.picture);
         r.goal = self.goal;
         r.later.clear();
         r.later.extend(&self.later);

@@ -1,12 +1,12 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Offer, RobotLink};
+use crate::{Address, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
-    Command, Gripper, Header, JointTrajectory, JointTrajectoryPoint, OccupancyGrid, PoseStamped,
-    PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Time, Topics, TwistStamped, decode,
-    encode,
+    Command, CompressedImage, Gripper, Header, Image, JointTrajectory, JointTrajectoryPoint,
+    OccupancyGrid, PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Time,
+    Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -189,6 +189,12 @@ fn offer(key: &str) -> Option<Offer> {
     })
 }
 
+/// A camera's pictures, as they arrive.
+enum Camera {
+    Raw(Latest<Image>),
+    Compressed(Latest<CompressedImage>),
+}
+
 /// The brain's end of the connection.
 pub struct ToRobot {
     link: Link,
@@ -202,6 +208,7 @@ pub struct ToRobot {
     located: Option<Latest<PoseWithCovarianceStamped>>,
     /// The robot's own map, if it has one and it is used.
     map: Option<Latest<OccupancyGrid>>,
+    camera: Option<Camera>,
     goal: Latest<PoseStamped>,
     gripper: Option<Gripper>,
     offers: Offers,
@@ -224,6 +231,14 @@ impl ToRobot {
             map: match topics.map.trim() {
                 "" => None,
                 topic => Some(link.latest_kept(topic)?),
+            },
+            camera: match topics.camera.trim() {
+                "" => None,
+                // image_transport's name for compressed pictures.
+                topic if topic.ends_with("compressed") => {
+                    Some(Camera::Compressed(link.latest(topic)?))
+                }
+                topic => Some(Camera::Raw(link.latest(topic)?)),
             },
             goal: link.latest(&topics.goal)?,
             gripper: match &cfg.kind {
@@ -257,6 +272,13 @@ impl RobotLink for ToRobot {
 
     fn robot_map(&mut self) -> Option<OccupancyGrid> {
         self.map.as_ref().and_then(Latest::take)
+    }
+
+    fn camera(&mut self) -> Option<anyhow::Result<Picture>> {
+        match self.camera.as_ref()? {
+            Camera::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
+            Camera::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
+        }
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {

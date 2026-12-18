@@ -37,7 +37,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
 - **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.
-- **From the simulation to the real robot** in four steps in one window: test the mission, connect, check the sensors, and drive. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
+- **From the simulation to the real robot** in four steps in one window: test the mission, connect, check the sensors, and drive, while you watch the robot's camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
 - **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself. A ROS robot's own map, such as from slam_toolbox, can be used live.

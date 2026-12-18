@@ -5,11 +5,12 @@ use crate::graphs::History;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
-use robo_link::{Address, Driver, Offer, Practice, Terms};
+use robo_link::{Address, Driver, Offer, Picture, Practice, Terms};
 use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[allow(clippy::large_enum_variant)] // there is only ever one
@@ -45,6 +46,8 @@ pub struct RealRobot {
     /// None if the robot sent no map of its own, true if the brain uses it,
     /// false while it waits to hear where the robot is on it.
     pub robot_map: Option<bool>,
+    /// The camera's newest picture, or why it cannot be shown.
+    pub picture: Option<Result<Arc<Picture>, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -504,6 +507,7 @@ impl Session {
                     status: report.status,
                     can_land: report.can_land,
                     robot_map: report.robot_map,
+                    picture: report.picture,
                     later: (report.later.iter())
                         .filter_map(|g| Some(g.pose()?.position))
                         .collect(),

@@ -98,7 +98,7 @@ The window says what to start on your robot, and shows the command to copy. Ente
 
 ### Step 3: check what the robot sends
 
-The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands.
+The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands, and its camera. With a camera chosen, **Robot → Camera…** shows its pictures while you check and drive the robot. JPEG pictures, on topics that end in `compressed`, need far less of the network than raw ones.
 
 Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
 
