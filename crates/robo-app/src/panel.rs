@@ -773,6 +773,24 @@ fn map_tools(
 ) {
     ui.label(RichText::new("Map").strong());
     ui.label("Drive the robot around with clicks or the arrow keys. The map grows from what its laser scanner sees.");
+    if let Some(real) = session.real_robot() {
+        let topic = &session.cfg.topics.map;
+        match real.robot_map {
+            Some(true) => {
+                ui.label(format!(
+                    "This is the robot's own map, from '{topic}'. It changes when the robot's map does."
+                ));
+            }
+            Some(false) => {
+                let text = "The robot's map has arrived. It is shown once the robot says where it is on it.";
+                ui.colored_label(ORANGE, text);
+            }
+            None if !topic.is_empty() => {
+                ui.weak(format!("Waiting for the robot's own map, on '{topic}'."));
+            }
+            None => {}
+        }
+    }
     let file = options.map_file();
     ui.horizontal_wrapped(|ui| {
         let drawn = !session.view.map.is_empty();

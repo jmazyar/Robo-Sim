@@ -1,11 +1,13 @@
 //! Maps as files, in the format of ROS's map_server: a PGM image and a YAML
-//! file. Maps that ROS tools such as slam_toolbox saved can be loaded too.
-//! Also finds where on a map the robot stands.
+//! file. Maps that ROS tools such as slam_toolbox saved can be loaded too, and
+//! so can a robot's own map as ROS sends it. Also finds where on a map the
+//! robot stands.
 
 use crate::grid::{CELL, Cell, GridMap, LIMIT, N, OCCUPIED, WALL_HITS};
 use crate::localize::align;
 use anyhow::{Context, bail, ensure};
 use nalgebra::{Isometry2, Vector2};
+use robo_msgs::OccupancyGrid;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::Path;
@@ -13,6 +15,10 @@ use std::path::Path;
 /// Evidence of free space in a loaded map: certain, but not so certain that
 /// anything new in it counts as something that moves.
 const LOADED_FREE: i8 = -60;
+/// In a ROS map message: from this on a cell is a wall, and up to `GRID_FREE`
+/// it is free, as map_saver decides by default.
+const GRID_OCCUPIED: i8 = 65;
+const GRID_FREE: i8 = 25;
 
 /// Where the robot stands on a map, as far as one scan tells.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,33 +118,87 @@ impl GridMap {
             format!("{image}: only PGM images are supported, as ROS's map_saver writes them")
         })?;
 
-        let size = [w as f64 * resolution, h as f64 * resolution];
-        let mut map = GridMap::around([origin[0] + size[0] / 2.0, origin[1] + size[1] / 2.0]);
-        // The cells line up with the image's corner, so a saved map comes back
-        // in the same cells.
-        for i in 0..2 {
-            let cells = ((origin[i] - map.origin[i]) / CELL).round();
-            map.origin[i] = origin[i] - cells * CELL;
+        let place = Isometry2::translation(origin[0], origin[1]);
+        Ok(Self::from_cells([w, h], resolution, place, |col, row| {
+            // The image's first row is the top of the map.
+            let v = f64::from(pixels[(h - 1 - row) * w + col]) / 255.0;
+            let darkness = if negate { v } else { 1.0 - v };
+            if darkness > occupied {
+                Some(true)
+            } else if darkness < free {
+                Some(false)
+            } else {
+                None
+            }
+        }))
+    }
+
+    /// A robot's own map, as ROS sends it. `place` moves it into the frame
+    /// that the brain works in.
+    pub fn from_grid(grid: &OccupancyGrid, place: Isometry2<f64>) -> anyhow::Result<Self> {
+        let info = &grid.info;
+        let (w, h) = (info.width as usize, info.height as usize);
+        ensure!(
+            info.resolution > 0.0 && w * h > 0 && grid.data.len() == w * h,
+            "the robot's map is incomplete"
+        );
+        let [x, y, _] = info.origin.position;
+        let corner = place * Isometry2::new(Vector2::new(x, y), info.origin.yaw());
+        Ok(Self::from_cells(
+            [w, h],
+            f64::from(info.resolution),
+            corner,
+            |col, row| match grid.data[row * w + col] {
+                v if v >= GRID_OCCUPIED => Some(true),
+                v if (0..=GRID_FREE).contains(&v) => Some(false),
+                _ => None,
+            },
+        ))
+    }
+
+    /// A map from a grid of `size` cells of `resolution` metres. `corner` is
+    /// where the corner of cell (0, 0) is, with x along the rows. `wall`
+    /// tells for a column and a row, counted from that corner, whether the
+    /// cell is a wall, free, or unknown (None).
+    fn from_cells(
+        [w, h]: [usize; 2],
+        resolution: f64,
+        corner: Isometry2<f64>,
+        wall: impl Fn(usize, usize) -> Option<bool>,
+    ) -> Self {
+        let size = Vector2::new(w as f64, h as f64) * resolution;
+        let middle = corner * nalgebra::Point2::from(size / 2.0);
+        let mut map = GridMap::around([middle.x, middle.y]);
+        let turned = corner.rotation.angle().abs() > 1e-6;
+        if !turned {
+            // The cells line up with the grid's corner, so a saved map comes
+            // back in the same cells.
+            let origin = corner.translation.vector;
+            for i in 0..2 {
+                let cells = ((origin[i] - map.origin[i]) / CELL).round();
+                map.origin[i] = origin[i] - cells * CELL;
+            }
         }
-        // Several points per pixel when the pixels are larger than the cells.
-        let parts = (resolution / CELL).ceil().max(1.0) as usize;
+        // Several points per grid cell when they are larger than the cells,
+        // and more when turned, so that walls keep no gaps.
+        let parts = (resolution / CELL).ceil().max(1.0) as usize + usize::from(turned);
         for row in 0..h {
             for col in 0..w {
-                let v = f64::from(pixels[row * w + col]) / 255.0;
-                let darkness = if negate { v } else { 1.0 - v };
-                let wall = darkness > occupied;
-                if !wall && darkness >= free {
+                let Some(is_wall) = wall(col, row) else {
                     continue;
-                }
+                };
                 for i in 0..parts {
                     for j in 0..parts {
-                        let x =
-                            origin[0] + (col as f64 + (i as f64 + 0.5) / parts as f64) * resolution;
-                        let y = origin[1]
-                            + ((h - 1 - row) as f64 + (j as f64 + 0.5) / parts as f64) * resolution;
-                        let Some(c) = map.cell([x, y]) else { continue };
-                        if wall {
-                            map.mark_wall(c, Vector2::new(x, y));
+                        let local = nalgebra::Point2::new(
+                            (col as f64 + (i as f64 + 0.5) / parts as f64) * resolution,
+                            (row as f64 + (j as f64 + 0.5) / parts as f64) * resolution,
+                        );
+                        let p = corner * local;
+                        let Some(c) = map.cell([p.x, p.y]) else {
+                            continue;
+                        };
+                        if is_wall {
+                            map.mark_wall(c, p.coords);
                         } else if map.cells[c.1 * N + c.0] == 0 {
                             map.cells[c.1 * N + c.0] = LOADED_FREE;
                         }
@@ -150,7 +210,7 @@ impl GridMap {
         for (_, hits) in map.walls.values_mut() {
             *hits = WALL_HITS;
         }
-        Ok(map)
+        map
     }
 
     fn mark_wall(&mut self, c: Cell, at: Vector2<f64>) {
@@ -517,5 +577,81 @@ mod tests {
         let map = map_of(&ROOM[..4]);
         let truth = Isometry2::new(Vector2::new(-2.0, 1.0), 0.3);
         assert_eq!(map.find(&scan(&ROOM[..4], &truth)), Found::Unsure);
+    }
+
+    /// A room of 4 m x 3 m as ROS sends it, in cells of 5 cm: walls around,
+    /// free inside, and an unknown corner.
+    fn grid() -> OccupancyGrid {
+        let (w, h) = (80u32, 60u32);
+        let data = (0..h)
+            .flat_map(|row| (0..w).map(move |col| (col, row)))
+            .map(|(col, row)| match (col, row) {
+                (0, _) | (_, 0) => 100,
+                _ if col == w - 1 || row == h - 1 => 100,
+                _ if col > 60 && row > 40 => -1,
+                _ => 0,
+            })
+            .collect();
+        OccupancyGrid {
+            info: robo_msgs::MapMetaData {
+                resolution: 0.05,
+                width: w,
+                height: h,
+                origin: robo_msgs::Pose {
+                    position: [-2.0, -1.5, 0.0],
+                    orientation: [0.0, 0.0, 0.0, 1.0],
+                },
+                ..Default::default()
+            },
+            data,
+            ..Default::default()
+        }
+    }
+
+    /// Points along the walls of `grid`, in its own frame.
+    fn walls_of_grid() -> Vec<nalgebra::Point2<f64>> {
+        (0..80)
+            .flat_map(|i| {
+                let x = -2.0 + 0.025 + f64::from(i) * 0.05;
+                [[x, -1.475], [x, 1.475]]
+            })
+            .chain((0..60).flat_map(|i| {
+                let y = -1.5 + 0.025 + f64::from(i) * 0.05;
+                [[-1.975, y], [1.975, y]]
+            }))
+            .map(|[x, y]| nalgebra::Point2::new(x, y))
+            .collect()
+    }
+
+    fn value(map: &GridMap, p: nalgebra::Point2<f64>) -> i8 {
+        let c = map.cell([p.x, p.y]).unwrap();
+        map.cells[c.1 * N + c.0]
+    }
+
+    #[test]
+    fn a_robots_map_becomes_the_brains() {
+        for place in [
+            Isometry2::identity(),
+            Isometry2::new(Vector2::new(5.0, -3.0), 1.0),
+        ] {
+            let map = GridMap::from_grid(&grid(), place).unwrap();
+            // Every wall is there, without gaps, also when turned.
+            for p in walls_of_grid() {
+                assert!(value(&map, place * p) >= OCCUPIED, "{place:?} {p}");
+            }
+            // Only the walls are walls.
+            for p in map.occupied() {
+                let local = place.inverse() * nalgebra::Point2::from(p);
+                let edge = (2.0 - local.x.abs()).min(1.5 - local.y.abs());
+                assert!(edge < 0.2, "{place:?} {local}");
+            }
+            // Free inside, unknown where the robot has not looked.
+            let at = |x, y| value(&map, place * nalgebra::Point2::new(x, y));
+            assert_eq!(at(0.0, 0.0), LOADED_FREE);
+            assert_eq!(at(1.5, 1.2), 0);
+        }
+        let mut broken = grid();
+        broken.data.pop();
+        assert!(GridMap::from_grid(&broken, Isometry2::identity()).is_err());
     }
 }

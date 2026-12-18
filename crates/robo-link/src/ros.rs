@@ -4,7 +4,7 @@
 use crate::{Address, Offer, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
-    Command, Gripper, Header, JointTrajectory, JointTrajectoryPoint, PoseStamped,
+    Command, Gripper, Header, JointTrajectory, JointTrajectoryPoint, OccupancyGrid, PoseStamped,
     PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Time, Topics, TwistStamped, decode,
     encode,
 };
@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zenoh::qos::{CongestionControl, Priority};
+use zenoh::query::{ConsolidationMode, ReplyKeyExpr};
 use zenoh::sample::SampleKind;
 use zenoh::{Session, Wait};
 
@@ -105,6 +106,35 @@ impl Link {
             .map_err(|e| anyhow!("cannot listen to '{topic}': {e}"))?;
         Ok(Latest(slot))
     }
+
+    /// Like `latest`, and also asks for the last message sent before, which
+    /// ROS keeps for latecomers on topics such as `map`. The Zenoh bridge
+    /// keeps it in a cache under `<topic>/@adv/`, and answers with the
+    /// topic's own name, so replies on other names must be accepted.
+    pub fn latest_kept<T: DeserializeOwned + Send + 'static>(
+        &self,
+        topic: &str,
+    ) -> anyhow::Result<Latest<T>> {
+        let latest = self.latest::<T>(topic)?;
+        let write = latest.0.clone();
+        self.session
+            .get(format!("{}/@adv/**?_max=1", self.key(topic)))
+            .consolidation(ConsolidationMode::None)
+            .accept_replies(ReplyKeyExpr::Any)
+            .callback(move |reply| {
+                // A message that arrived by itself is as new or newer.
+                if let Ok(sample) = reply.result()
+                    && let Ok(msg) = decode::<T>(&sample.payload().to_bytes())
+                    && let Ok(mut slot) = write.lock()
+                    && slot.is_none()
+                {
+                    *slot = Some(msg);
+                }
+            })
+            .wait()
+            .map_err(|e| anyhow!("cannot ask for '{topic}': {e}"))?;
+        Ok(latest)
+    }
 }
 
 /// What the Zenoh bridge on the robot says about its topics.
@@ -170,6 +200,8 @@ pub struct ToRobot {
     ),
     /// Where the robot's own navigation says it is, if it says so.
     located: Option<Latest<PoseWithCovarianceStamped>>,
+    /// The robot's own map, if it has one and it is used.
+    map: Option<Latest<OccupancyGrid>>,
     goal: Latest<PoseStamped>,
     gripper: Option<Gripper>,
     offers: Offers,
@@ -188,6 +220,10 @@ impl ToRobot {
             located: match topics.pose.trim() {
                 "" => None,
                 topic => Some(link.latest(topic)?),
+            },
+            map: match topics.map.trim() {
+                "" => None,
+                topic => Some(link.latest_kept(topic)?),
             },
             goal: link.latest(&topics.goal)?,
             gripper: match &cfg.kind {
@@ -217,6 +253,10 @@ impl RobotLink for ToRobot {
             // ROS has no common message for bumpers.
             bumper: None,
         }
+    }
+
+    fn robot_map(&mut self) -> Option<OccupancyGrid> {
+        self.map.as_ref().and_then(Latest::take)
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {

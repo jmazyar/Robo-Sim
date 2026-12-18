@@ -125,6 +125,9 @@ pub struct Topics {
     /// Where the robot's own navigation says it is on its map, such as
     /// "amcl_pose" (geometry_msgs/PoseWithCovarianceStamped). Empty: not used.
     pub pose: String,
+    /// The robot's own map, such as "map" from slam_toolbox or Nav2
+    /// (nav_msgs/OccupancyGrid). Used together with `pose`. Empty: not used.
+    pub map: String,
     /// For the gripper's joints, as for the arm's.
     pub gripper: String,
 }
@@ -165,6 +168,7 @@ impl Default for Topics {
             joint_trajectory: "joint_trajectory_controller/joint_trajectory".into(),
             goal: "goal_pose".into(),
             pose: String::new(),
+            map: String::new(),
             gripper: "gripper_controller/joint_trajectory".into(),
         }
     }

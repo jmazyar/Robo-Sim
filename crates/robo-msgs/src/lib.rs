@@ -88,6 +88,28 @@ pub struct PoseWithCovarianceStamped {
     pub covariance: Covariance,
 }
 
+/// `nav_msgs/MapMetaData`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MapMetaData {
+    pub map_load_time: Time,
+    /// The size of a cell, in metres.
+    pub resolution: f32,
+    pub width: u32,
+    pub height: u32,
+    /// Where the corner of cell (0, 0) is.
+    pub origin: Pose,
+}
+
+/// `nav_msgs/OccupancyGrid`: a robot's own map, such as `map` from
+/// slam_toolbox or Nav2's map_server. The cells go row by row from the
+/// origin; -1 is unknown, 0 free and 100 certainly occupied.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OccupancyGrid {
+    pub header: Header,
+    pub info: MapMetaData,
+    pub data: Vec<i8>,
+}
+
 /// `geometry_msgs/Twist`, in the robot's own frame: x forward, y left, z up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Twist {

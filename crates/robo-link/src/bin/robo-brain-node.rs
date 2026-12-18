@@ -1,6 +1,7 @@
 //! The brain on its own, for a robot's onboard computer.
 
 use clap::Parser;
+use nalgebra::Isometry2;
 use robo_brain::{GridMap, State, make_brain};
 use robo_link::Address;
 use robo_msgs::{Pose, RobotConfig, RobotKind, say};
@@ -122,6 +123,7 @@ fn main() -> anyhow::Result<()> {
     let (mut state, mut status) = (None, None);
     let (mut landing, mut reported) = (false, 0.0);
     let mut next = start;
+    let (mut told_map, mut told_no_pose) = (false, false);
     for tick in 0u64.. {
         let now = start.elapsed().as_secs_f64();
         let sensors = robot.sensors();
@@ -134,6 +136,27 @@ fn main() -> anyhow::Result<()> {
             if landing && z < 0.15 {
                 say!("{now:8.1} s  Landed");
                 return Ok(());
+            }
+        }
+        // The robot's own map, such as from slam_toolbox. Positions here are
+        // the robot's own, so the map lies where it says. Without its place
+        // on the map, the brain counts from where odometry starts instead.
+        if let Some(grid) = robot.robot_map() {
+            if !told_map {
+                let (w, h) = (grid.info.width, grid.info.height);
+                say!("The robot's map arrived: {w} x {h} cells");
+                told_map = true;
+            }
+            if cfg.topics.pose.is_empty() {
+                if !told_no_pose {
+                    say!("The robot's map is not used: set its 'pose' topic too");
+                    told_no_pose = true;
+                }
+            } else {
+                match GridMap::from_grid(&grid, Isometry2::identity()) {
+                    Ok(map) => brain.set_map(map),
+                    Err(e) => say!("The robot's map was not used: {e:#}"),
+                }
             }
         }
         brain.sense(&sensors, now);

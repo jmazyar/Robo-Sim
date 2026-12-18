@@ -70,3 +70,86 @@ fn a_mission_over_tcp_with_a_digital_twin() {
         "the twin is at {tx} {ty}, the robot at {x} {y}"
     );
 }
+
+/// A ROS robot with a map of its own, such as from slam_toolbox, and the
+/// place on it where it stands, such as from AMCL.
+#[test]
+fn the_robots_own_map_lies_where_the_robot_says_it_is() {
+    use robo_link::Driver;
+    use robo_msgs::{Header, MapMetaData, OccupancyGrid, PoseWithCovarianceStamped, encode};
+    use zenoh::Wait;
+
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let mut cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+    cfg.topics.pose = "amcl_pose".into();
+    cfg.topics.map = "map".into();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("listen/endpoints", &format!("[{at:?}]"))
+        .unwrap();
+    let robot = zenoh::open(config).wait().unwrap();
+
+    // On its map, the robot stands at 1, 2 and faces along y. A wall runs
+    // along y = 3, one metre ahead of it, from x = -1 to 5.
+    let half = std::f64::consts::FRAC_PI_4;
+    let located = PoseWithCovarianceStamped {
+        header: Header::new(0.0, "map"),
+        pose: Pose {
+            position: [1.0, 2.0, 0.0],
+            orientation: [0.0, 0.0, half.sin(), half.cos()],
+        },
+        ..Default::default()
+    };
+    let map = OccupancyGrid {
+        header: Header::new(0.0, "map"),
+        info: MapMetaData {
+            resolution: 0.1,
+            width: 60,
+            height: 1,
+            origin: Pose {
+                position: [-1.0, 2.95, 0.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+            },
+            ..Default::default()
+        },
+        data: vec![100; 60],
+    };
+    // In the scene, the robot stands at -3, 0 and faces along x.
+    let driver = Driver::listen(
+        &cfg,
+        &Address {
+            connect: Some(at),
+            ..Default::default()
+        },
+        Some([-3.0, 0.0, 0.0]),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let report = loop {
+        robot
+            .put("amcl_pose", encode(&located).unwrap())
+            .wait()
+            .unwrap();
+        robot.put("map", encode(&map).unwrap()).wait().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let report = driver.poll();
+        assert_eq!(report.error, None);
+        if report.robot_map == Some(true) && !report.view.map.is_empty() {
+            break report;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "no map");
+    };
+    // So the wall is one metre ahead in the scene too: across x = -2, from
+    // y = -4 to 2.
+    let walls = &report.view.map;
+    assert!(walls.len() > 30, "{walls:?}");
+    for &[x, y] in walls.iter() {
+        assert!((x + 2.0).abs() < 0.15 && (-4.15..2.15).contains(&y), "{x} {y}");
+    }
+}

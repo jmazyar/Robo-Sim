@@ -42,6 +42,9 @@ pub struct RealRobot {
     pub status: Option<String>,
     pub can_land: bool,
     pub later: Vec<[f64; 3]>,
+    /// None if the robot sent no map of its own, true if the brain uses it,
+    /// false while it waits to hear where the robot is on it.
+    pub robot_map: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -500,6 +503,7 @@ impl Session {
                     offers: report.offers,
                     status: report.status,
                     can_land: report.can_land,
+                    robot_map: report.robot_map,
                     later: (report.later.iter())
                         .filter_map(|g| Some(g.pose()?.position))
                         .collect(),

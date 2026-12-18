@@ -70,8 +70,16 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev
-      - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo fmt --check 2>&1 | tee "$RUNNER_TEMP/fmt.log"
+      - name: What is not formatted
+        if: failure()
+        run: bash .github/scripts/show-failures.sh tail "$RUNNER_TEMP/fmt.log" "Formatting"
+      # Also when the formatting is off, to see both at once.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
+      - name: What Clippy found
+        if: failure()
+        run: bash .github/scripts/show-failures.sh cargo "$RUNNER_TEMP/clippy.log"
 
   linux:
     name: Tests (Linux)

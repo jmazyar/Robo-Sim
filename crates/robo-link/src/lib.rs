@@ -48,6 +48,11 @@ pub trait RobotLink: Send + Sync {
     /// Called about 20 times per second for velocities, and once for each
     /// trajectory. Never waits long.
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()>;
+    /// The robot's own map, when a new one has arrived. Large: only sent
+    /// when it changes.
+    fn robot_map(&mut self) -> Option<robo_msgs::OccupancyGrid> {
+        None
+    }
     /// A goal sent by another program, such as RViz.
     fn goal(&mut self) -> Option<PoseStamped> {
         None

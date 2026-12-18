@@ -30,7 +30,7 @@ While it is connected, the app sends nothing before **Let it drive**. The connec
 | Drone | the same, with height and full orientation in `odom` | `cmd_vel`, in the drone's own frame |
 | Arm | `joint_states` (sensor_msgs/JointState) | `joint_trajectory_controller/joint_trajectory` (trajectory_msgs/JointTrajectory) |
 
-These are the usual ROS 2 topics. If your robot uses other names, the app finds them after connecting and offers to change the robot's file. You can also write them yourself:
+These are the usual ROS 2 topics. If your robot uses other names, the app finds them after connecting and offers to change the robot's file. Under **Topics** in the same step, you can also pick each one from the robot's topics of the right kind. You can also write them yourself:
 
 ```toml
 [topics]
@@ -44,7 +44,10 @@ The brain corrects small errors in `odom` with the laser scanner, as long as the
 ```toml
 [topics]
 pose = "amcl_pose"   # geometry_msgs/PoseWithCovarianceStamped
+map = "map"          # nav_msgs/OccupancyGrid, from slam_toolbox or Nav2's map_server
 ```
+
+With `map` too, the brain plans on the robot's own map, and the app shows it, as it changes. Use `map` only together with `pose`: the robot's place on its map decides where the map lies in the scene. Maps that are sent only once, as map_server does, arrive too, from the Zenoh bridge's cache.
 
 Maps are saved in the format of ROS's map_server, a YAML file and a PGM image. Maps from slam_toolbox or `map_saver_cli` can be loaded too. On the robot: `robo-brain-node robot.toml --map map.yaml --find` starts from the map and finds where the robot stands. `--save-map map.yaml` saves what the robot draws.
 

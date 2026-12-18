@@ -4,7 +4,9 @@
 use crate::{Address, Offer, RobotLink, connect};
 use nalgebra::{Isometry2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
-use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
+use robo_msgs::{
+    Command, Obstacle, OccupancyGrid, Pose, RobotConfig, RobotKind, Sensors, Step, Twist,
+};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -70,6 +72,9 @@ pub struct Report {
     pub later: Vec<Step>,
     /// Where the map was saved, once after it was.
     pub saved: Option<PathBuf>,
+    /// About the robot's own map: None if it sent none, true if the brain
+    /// uses it, false if it waits to hear where the robot is on it.
+    pub robot_map: Option<bool>,
     pub status: Option<String>,
     pub can_land: bool,
     pub error: Option<String>,
@@ -138,6 +143,7 @@ impl Driver {
             raw: None,
             located_frame: None,
             raw_located: None,
+            robot_map: None,
             goal: None,
             later: VecDeque::new(),
             manual: None,
@@ -234,6 +240,8 @@ struct Work {
     /// The same for the position on the robot's own map.
     located_frame: Option<Frame>,
     raw_located: Option<Pose>,
+    /// The robot's own map, and whether the brain has it yet.
+    robot_map: Option<(OccupancyGrid, bool)>,
     goal: Option<Step>,
     later: VecDeque<Step>,
     manual: Option<(Twist, f64)>,
@@ -261,6 +269,7 @@ impl Work {
                 return self.halt();
             }
             let mut seen = self.robot.sensors();
+            let mut error_from_map = None;
             let arrived = [
                 seen.odom.is_some(),
                 seen.scan.is_some(),
@@ -273,6 +282,10 @@ impl Work {
                 heard_at = Some(now);
             }
             self.align(&mut seen);
+            if let Some(grid) = self.robot.robot_map() {
+                self.robot_map = Some((grid, false));
+            }
+            let new_map = self.use_robot_map(&mut error_from_map);
             self.brain.sense(&seen, now);
             if let Some(goal) = self.robot.goal()
                 && self.driving
@@ -280,7 +293,7 @@ impl Work {
                 let frame = self.frame.unwrap_or(Frame::same());
                 self.set_goals(vec![Step::Go(frame.place(&goal.pose))]);
             }
-            let mut error = None;
+            let mut error = error_from_map.take();
             // Sense at 100 Hz, think at 20 Hz.
             if self.driving && tick.is_multiple_of(5) {
                 let unattended = {
@@ -337,7 +350,7 @@ impl Work {
                 error,
                 new_rates,
                 heard_at.map(|t| now - t),
-                arrived[1],
+                arrived[1] || new_map,
             );
             next = (next + Duration::from_millis(10)).max(Instant::now());
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -372,6 +385,10 @@ impl Work {
                                 RobotKind::Drone(_) | RobotKind::Arm(_) => [0.0; 2],
                             };
                             self.brain = brain;
+                            // The new brain needs the robot's map again.
+                            if let Some((_, used)) = &mut self.robot_map {
+                                *used = false;
+                            }
                             self.stop();
                             self.stands_at = stands_at;
                             self.frame = self.raw.map(|raw| self.frame_for(&raw));
@@ -465,6 +482,29 @@ impl Work {
         }
     }
 
+    /// Gives the robot's own map to the brain, once it is known where on
+    /// that map the robot stands: that decides where the map lies in the
+    /// scene. True if the brain got it now.
+    fn use_robot_map(&mut self, error: &mut Option<String>) -> bool {
+        let Some(frame) = self.located_frame else {
+            return false;
+        };
+        let Some((grid, used @ false)) = &mut self.robot_map else {
+            return false;
+        };
+        *used = true;
+        match GridMap::from_grid(grid, frame.0) {
+            Ok(map) => {
+                self.brain.set_map(map);
+                true
+            }
+            Err(e) => {
+                *error = Some(format!("{e:#}"));
+                false
+            }
+        }
+    }
+
     fn frame_for(&self, raw: &Pose) -> Frame {
         match self.stands_at {
             Some(at) => Frame::standing_at(at, raw),
@@ -515,6 +555,7 @@ impl Work {
         r.silence = silence;
         r.driving = self.driving;
         r.view.update(&*self.brain, map);
+        r.robot_map = self.robot_map.as_ref().map(|(_, used)| *used);
         r.goal = self.goal;
         r.later.clear();
         r.later.extend(&self.later);

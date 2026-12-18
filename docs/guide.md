@@ -57,7 +57,7 @@ A robot with a laser scanner also avoids things that are not in the scene. A rob
 
 ### A scene from a map
 
-Instead of measuring, let a robot with a laser scanner draw the place. Choose **Map**, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
+Instead of measuring, let a robot with a laser scanner draw the place. Choose **Map**, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see step 3), **Map** shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
 
 A map made with ROS, such as with slam_toolbox, works too: drop its `.yaml` file on the window. The image file must be next to it.
 
@@ -98,7 +98,7 @@ The window says what to start on your robot, and shows the command to copy. Ente
 
 ### Step 3: check what the robot sends
 
-The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too.
+The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands.
 
 Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
 
