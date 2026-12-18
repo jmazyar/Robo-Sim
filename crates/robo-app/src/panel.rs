@@ -145,7 +145,62 @@ pub fn panel(
             .show(ctx, shortcuts);
         show.keys = open;
     }
+    if show.welcome {
+        let mut open = true;
+        let mut start = false;
+        egui::Window::new("Welcome to Robo-Sim")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [PANEL_WIDTH / 2.0, 0.0])
+            .show(ctx, |ui| start = welcome(ui));
+        if !open || start {
+            show.welcome = false;
+            if !files.1.welcomed {
+                files.1.welcomed = true;
+                files.0.save_settings(&files.1);
+            }
+        }
+    }
     Ok(())
+}
+
+/// The first steps, on the first start and from the Help menu. True when closed.
+fn welcome(ui: &mut egui::Ui) -> bool {
+    ui.set_max_width(420.0);
+    let tips = [
+        (
+            "Send the robot somewhere",
+            "Click on the floor. Shift+click adds stops after it. Space stops the robot.",
+        ),
+        (
+            "Look around",
+            "Drag with the right mouse button to turn the view, with the middle one to move it, \
+             and scroll to zoom. In Look mode, the left button does the same, with Shift to move.",
+        ),
+        (
+            "Pick a robot and a place",
+            "Use the pickers on the left. File > Get robots… has many robots from many makers.",
+        ),
+        (
+            "Draw a map",
+            "In Map mode, a robot with a laser scanner draws the place while it drives. \
+             Scene > Map and make a scene from it turns the map into a scene.",
+        ),
+        (
+            "Take it to the real robot",
+            "Robot > Run on the real robot… tests the mission, connects, checks what the robot \
+             sends, and then lets it drive, slowly at first.",
+        ),
+    ];
+    for (head, text) in tips {
+        ui.label(RichText::new(head).strong());
+        ui.label(text);
+        ui.add_space(6.0);
+    }
+    ui.weak("Help > User guide explains everything. Help > Welcome shows this again.");
+    ui.add_space(4.0);
+    ui.button("Start").clicked()
 }
 
 /// Everything the menus change.
@@ -334,6 +389,9 @@ impl Menus<'_> {
         ui.menu_button("Help", |ui| {
             if entry(ui, true, "User guide", "") {
                 update::open_page("https://github.com/jmazyar/Robo-Sim/blob/main/docs/guide.md");
+            }
+            if entry(ui, true, "Welcome", "") {
+                self.show.welcome = true;
             }
             if entry(ui, true, "Keyboard shortcuts", "") {
                 self.show.keys = true;

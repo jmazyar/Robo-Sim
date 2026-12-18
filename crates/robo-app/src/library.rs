@@ -32,6 +32,8 @@ pub struct Settings {
     /// Of the real robots, by the names of their files.
     pub addresses: BTreeMap<String, String>,
     pub namespace: String,
+    /// The first-start tips were shown and closed.
+    pub welcomed: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +42,7 @@ impl Default for Settings {
             check_for_updates: true,
             addresses: BTreeMap::new(),
             namespace: String::new(),
+            welcomed: false,
         }
     }
 }

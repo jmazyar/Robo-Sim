@@ -84,6 +84,9 @@ struct Args {
     /// Save a picture of the window to this PNG file and quit
     #[arg(long)]
     screenshot: Option<PathBuf>,
+    /// Show the tips for the first start, even if they were seen before
+    #[arg(long)]
+    welcome: bool,
 }
 
 /// What is chosen in the panel.
@@ -176,6 +179,8 @@ pub struct Show {
     /// The windows for sensor errors and for the keys.
     faults: bool,
     keys: bool,
+    /// The tips for the first start.
+    welcome: bool,
 }
 
 #[derive(Resource)]
@@ -189,6 +194,8 @@ fn main() -> anyhow::Result<()> {
         return robo_models::serve::serve(library.folder(), input, output);
     }
     let settings = library.settings();
+    // Not in pictures for the README.
+    let welcome = args.welcome || (!settings.welcomed && args.screenshot.is_none());
     update::clean_up(&library.update_dir());
     let find = |files: &[PathBuf], name: &str| {
         let chosen = files.iter().find(|f| library::id(f) == name);
@@ -283,6 +290,7 @@ fn main() -> anyhow::Result<()> {
             follow: false,
             faults: false,
             keys: false,
+            welcome,
         })
         .init_resource::<view::Shapes>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {

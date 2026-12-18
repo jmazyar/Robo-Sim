@@ -166,8 +166,10 @@ const MAP_WALL: f32 = 1.0;
 
 impl Scene {
     /// The walls of a map as a scene, to practise in a real place. The map's
-    /// cells become boxes; lone cells, which are mostly noise or people, are
-    /// left out.
+    /// cells become boxes. A lone cell inside the walls becomes a thin post: it
+    /// may be the leg of a table or a chair, which the robot must not hit, and a
+    /// post too many is easily removed in the editor. Lone cells outside the
+    /// walls are noise, or were seen through a door, and are left out.
     pub fn from_map(map: &robo_brain::GridMap, name: &str, start: [f32; 3]) -> Self {
         use std::collections::{BTreeMap, HashSet};
         let cell = robo_brain::CELL;
@@ -228,6 +230,37 @@ impl Scene {
                 }
             })
             .collect();
+        // Inside the walls: within the area that the boxes cover.
+        let (low, high) = boxes
+            .iter()
+            .fold(([f32::MAX; 2], [f32::MIN; 2]), |(low, high), b| {
+                (
+                    [0, 1].map(|i| low[i].min(b.pos[i] - b.size[i] / 2.0)),
+                    [0, 1].map(|i| high[i].max(b.pos[i] + b.size[i] / 2.0)),
+                )
+            });
+        let inside = |p: [f32; 2]| (0..2).all(|i| (low[i]..=high[i]).contains(&p[i]));
+        let mut posts: Vec<CylinderItem> = cells
+            .iter()
+            .filter(|c| lone(c))
+            .map(|&(x, y)| [x, y].map(|n| (f64::from(n) + 0.5) as f32 * cell as f32))
+            .filter(|&p| inside(p))
+            .map(|[x, y]| CylinderItem {
+                pos: [x, y, MAP_WALL / 2.0],
+                radius: cell as f32 / 2.0,
+                height: MAP_WALL,
+                mass: None,
+                color: None,
+                walk_to: None,
+                speed: walking_speed(),
+                walked: 0.0,
+            })
+            .collect();
+        posts.sort_by(|a, b| {
+            a.pos[1]
+                .total_cmp(&b.pos[1])
+                .then(a.pos[0].total_cmp(&b.pos[0]))
+        });
         boxes.sort_by(|a, b| {
             a.pos[1]
                 .total_cmp(&b.pos[1])
@@ -245,7 +278,7 @@ impl Scene {
             floor,
             start,
             boxes,
-            cylinders: Vec::new(),
+            cylinders: posts,
             meshes: Vec::new(),
         }
     }
@@ -497,10 +530,15 @@ mod tests {
                 wall(p);
             }
         }
-        // Noise far away.
+        // Noise far away, and the leg of a table in the room.
         wall([6.05, 6.05]);
+        wall([0.55, -0.45]);
         let scene = Scene::from_map(&map, "Room", [0.0, 0.0, 0.0]);
         assert_eq!(scene.boxes.len(), 4, "{:?}", scene.boxes);
+        let [leg] = &scene.cylinders[..] else {
+            panic!("{:?}", scene.cylinders)
+        };
+        assert!((leg.pos[0] - 0.55).abs() < 1e-3 && (leg.pos[1] + 0.45).abs() < 1e-3);
         // 2.1 m to the farthest wall, twice, and 2 m to spare.
         assert_eq!(scene.floor, [7.0, 7.0]);
         let area: f32 = scene.boxes.iter().map(|b| b.size[0] * b.size[1]).sum();
