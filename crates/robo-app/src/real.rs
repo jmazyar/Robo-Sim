@@ -735,7 +735,7 @@ fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, file
     for (key, what, topic) in new_sensors(&session.cfg, &real) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
-                "The robot has {what} ('{topic}'). Robot > Sensors… then shows it."
+                "The robot has {what} ('{topic}'), which the app can show."
             ));
             if ui.small_button("Use it").clicked() {
                 change.push((key, format!("{topic:?}")));
@@ -754,6 +754,9 @@ fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, file
                 "The laser hits the robot itself at {n} points, so it would not move. Check the size and the scanner's position and min_range in the robot file."
             ),
         );
+    }
+    if let Some(text) = laser_moved(session) {
+        ui.colored_label(ORANGE, text);
     }
     if let Some(status) = &real.status {
         ui.colored_label(ORANGE, status);
@@ -793,8 +796,30 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
         _ => vec!["odom", "cmd_vel", "goal", "pose", "map"],
     };
     all.extend(["camera", "depth", "cloud"]);
+    if !matches!(cfg.kind, RobotKind::Arm(_)) {
+        all.extend(["costmap", "local_costmap", "plan"]);
+    }
     all
 }
+
+/// Settings under `[topics]` that may be left empty.
+const OPTIONAL: [&str; 8] = [
+    "pose",
+    "map",
+    "camera",
+    "depth",
+    "cloud",
+    "costmap",
+    "local_costmap",
+    "plan",
+];
+
+/// Nav2's usual names for its costmaps: the setting, what it is, and how
+/// the topic ends.
+const COSTMAPS: [(&str, &str, &str); 2] = [
+    ("costmap", "a global costmap", "global_costmap/costmap"),
+    ("local_costmap", "a local costmap", "local_costmap/costmap"),
+];
 
 /// For a setting under `[topics]`: its name in the list, the message types
 /// that fit, and whether the robot sends it, rather than receives it.
@@ -812,6 +837,9 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "camera" => ("Camera", &["/Image", "/CompressedImage"], true),
         "depth" => ("Depth camera", &["/Image"], true),
         "cloud" => ("3D points", &["/PointCloud2"], true),
+        "costmap" => ("Costmap", &["/OccupancyGrid"], true),
+        "local_costmap" => ("Local costmap", &["/OccupancyGrid"], true),
+        "plan" => ("Planned path", &["/Path"], true),
         _ => ("", &[], false),
     }
 }
@@ -831,6 +859,9 @@ pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "camera" => &t.camera,
         "depth" => &t.depth,
         "cloud" => &t.cloud,
+        "costmap" => &t.costmap,
+        "local_costmap" => &t.local_costmap,
+        "plan" => &t.plan,
         _ => "",
     }
 }
@@ -852,8 +883,7 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
         egui::Grid::new("topics").num_columns(3).show(ui, |ui| {
             for key in roles(cfg) {
                 let (name, kinds, sends) = role(key);
-                // The robot's own place, map and cameras may be left out.
-                let optional = matches!(key, "pose" | "map" | "camera" | "depth" | "cloud");
+                let optional = OPTIONAL.contains(&key);
                 let now = topic_of(&cfg.topics, key);
                 let fit = fitting(real, kinds, sends);
                 ui.label(name);
@@ -967,7 +997,37 @@ fn new_sensors<'a>(
     {
         out.push(("cloud", "3D points", o.topic.as_str()));
     }
+    let grids = fitting(real, &["/OccupancyGrid"], true);
+    for (key, what, end) in COSTMAPS {
+        if topic_of(&cfg.topics, key).is_empty()
+            && let Some(o) = grids.iter().copied().find(|o| o.topic.ends_with(end))
+        {
+            out.push((key, what, o.topic.as_str()));
+        }
+    }
+    let paths = fitting(real, &["/Path"], true);
+    let plan = |o: &&Offer| o.topic.trim_matches('/') == "plan";
+    if cfg.topics.plan.is_empty()
+        && let Some(o) = paths.into_iter().find(plan)
+    {
+        out.push(("plan", "a planned path", o.topic.as_str()));
+    }
     out
+}
+
+/// Whether the robot's tf puts its laser scanner somewhere else than the
+/// robot file does.
+fn laser_moved(session: &Session) -> Option<String> {
+    let lidar = session.cfg.lidar()?;
+    let scan = session.scan.as_ref()?;
+    let ([x, y, _], _) = session.frame(&scan.header.frame_id)?;
+    let [fx, fy, _] = lidar.position;
+    if (x - fx).hypot(y - fy) < 0.05 {
+        return None;
+    }
+    Some(format!(
+        "The robot's tf puts the laser scanner at x {x:.2} m, y {y:.2} m, but the robot file at x {fx:.2} m, y {fy:.2} m. Change the lidar's position in the robot file, so that the map lines up."
+    ))
 }
 
 // -------------------------------------------------- 4: what the robot senses
@@ -1049,6 +1109,24 @@ fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
     if !session.cfg.topics.camera.is_empty() {
         ui.label(RichText::new("Camera").strong());
         camera(ui, session, this);
+    }
+    if let Some(frames) = &real.frames {
+        let odom = session.odom.as_ref();
+        let base = frames.base(odom.map_or("", |o| o.child_frame_id.as_str()));
+        let below = frames.below(base);
+        let title = format!("Frames from tf ({})", below.len());
+        egui::CollapsingHeader::new(title).show(ui, |ui| {
+            ui.weak(format!("From {base}, in metres. View > Frames (tf) shows them."));
+            egui::Grid::new("frames").show(ui, |ui| {
+                for (name, parent, place) in &below {
+                    let t = place.translation.vector;
+                    ui.label(*name);
+                    ui.label(format!("x {:.2}, y {:.2}, z {:.2}", t.x, t.y, t.z));
+                    ui.weak(format!("in {parent}"));
+                    ui.end_row();
+                }
+            });
+        });
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("The camera, the depth camera and 3D points have a window of their own.");

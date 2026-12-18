@@ -210,3 +210,92 @@ fn a_robot_tells_what_it_is() {
     };
     assert!(told.offers.contains(&listens), "{:?}", told.offers);
 }
+
+#[test]
+fn tf_costmaps_and_where_the_robot_stands() {
+    use robo_msgs::{
+        Header, OccupancyGrid, PoseWithCovarianceStamped, TfMessage, Transform, TransformStamped,
+        decode, encode,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zenoh::Wait;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("listen/endpoints", &format!("[{at:?}]"))
+        .unwrap();
+    let robot = zenoh::open(config).wait().unwrap();
+    let told = Arc::new(Mutex::new(None));
+    let write = told.clone();
+    let _heard = robot
+        .declare_subscriber("initialpose")
+        .callback(move |sample| {
+            let msg = decode::<PoseWithCovarianceStamped>(&sample.payload().to_bytes());
+            *write.lock().unwrap() = msg.ok();
+        })
+        .wait()
+        .unwrap();
+    let laser = TfMessage {
+        transforms: vec![TransformStamped {
+            header: Header::new(0.0, "base_link"),
+            child_frame_id: "laser".into(),
+            transform: Transform {
+                translation: [0.2, 0.0, 0.3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        }],
+    };
+    let mut grid = OccupancyGrid::default();
+    grid.header.frame_id = "map".into();
+    grid.info.resolution = 0.1;
+    (grid.info.width, grid.info.height) = (2, 1);
+    grid.data = vec![100, 0];
+    let (laser, grid) = (encode(&laser).unwrap(), encode(&grid).unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, done) = (robot.clone(), stop.clone());
+    let talking = std::thread::spawn(move || {
+        while !done.load(Ordering::Relaxed) {
+            sender.put("tf_static", laser.clone()).wait().unwrap();
+            let costmap = "global_costmap/costmap";
+            sender.put(costmap, grid.clone()).wait().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let text = include_str!("../../../robots/amr.toml");
+    let mut cfg = RobotConfig::parse(text).unwrap();
+    cfg.topics.costmap = "global_costmap/costmap".into();
+    let address = Address {
+        connect: Some(at),
+        ..Default::default()
+    };
+    let mut link = ToRobot::connect(&cfg, &address).unwrap();
+    let start = Instant::now();
+    let (mut frames, mut costmap) = (None, None);
+    while (frames.is_none() || costmap.is_none()) && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(Duration::from_millis(50));
+        frames = frames.or_else(|| link.frames());
+        let [global, _] = link.costmaps();
+        costmap = costmap.or(global);
+    }
+    stop.store(true, Ordering::Relaxed);
+    talking.join().unwrap();
+    let place = frames.unwrap().place("laser", "base_link").unwrap();
+    assert!((place.translation.vector.x - 0.2).abs() < 1e-9);
+    assert_eq!(costmap.unwrap().data, [100, 0]);
+    let mut pose = PoseWithCovarianceStamped::default();
+    pose.pose.position = [1.0, 2.0, 0.0];
+    link.set_pose(&pose).unwrap();
+    let start = Instant::now();
+    while told.lock().unwrap().is_none() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let told = told.lock().unwrap().clone().expect("initialpose arrived");
+    assert_eq!(told.pose.position, [1.0, 2.0, 0.0]);
+}

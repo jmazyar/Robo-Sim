@@ -1,12 +1,12 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Cloud, Offer, Picture, RobotLink};
+use crate::{Address, Cloud, Frames, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
     Command, CompressedImage, Gripper, Header, Image, JointTrajectory, JointTrajectoryPoint,
-    OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind,
-    Sensors, Text, Time, Topics, TwistStamped, decode, encode,
+    NavPath, OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig,
+    RobotKind, Sensors, Text, TfMessage, Time, Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -135,6 +135,54 @@ impl Link {
             .map_err(|e| anyhow!("cannot ask for '{topic}': {e}"))?;
         Ok(latest)
     }
+
+    /// Calls `use_it` with every message, and with those that ROS keeps for
+    /// latecomers, as on `tf_static`.
+    pub fn each<T: DeserializeOwned + Send + 'static>(
+        &self,
+        topic: &str,
+        use_it: impl Fn(T) + Clone + Send + Sync + 'static,
+    ) -> anyhow::Result<()> {
+        let first = use_it.clone();
+        self.session
+            .declare_subscriber(self.key(topic))
+            .callback(move |sample| {
+                if let Ok(msg) = decode::<T>(&sample.payload().to_bytes()) {
+                    first(msg);
+                }
+            })
+            .background()
+            .wait()
+            .map_err(|e| anyhow!("cannot listen to '{topic}': {e}"))?;
+        self.session
+            .get(format!("{}/@adv/**", self.key(topic)))
+            .consolidation(ConsolidationMode::None)
+            .accept_replies(ReplyKeyExpr::Any)
+            .callback(move |reply| {
+                if let Ok(sample) = reply.result()
+                    && let Ok(msg) = decode::<T>(&sample.payload().to_bytes())
+                {
+                    use_it(msg);
+                }
+            })
+            .wait()
+            .map_err(|e| anyhow!("cannot ask for '{topic}': {e}"))?;
+        Ok(())
+    }
+}
+
+/// Listens to `topic` unless it is empty. With `kept`, also asks for the
+/// message that ROS keeps for latecomers.
+fn maybe<T: DeserializeOwned + Send + 'static>(
+    link: &Link,
+    topic: &str,
+    kept: bool,
+) -> anyhow::Result<Option<Latest<T>>> {
+    Ok(match topic.trim() {
+        "" => None,
+        topic if kept => Some(link.latest_kept(topic)?),
+        topic => Some(link.latest(topic)?),
+    })
 }
 
 /// What the Zenoh bridge on the robot says about its topics.
@@ -237,6 +285,10 @@ pub struct ToRobot {
     camera: Option<Camera>,
     depth: Option<Latest<Image>>,
     cloud: Option<Latest<PointCloud2>>,
+    frames: Arc<Mutex<Frames>>,
+    /// Nav2's global and local costmaps.
+    costmaps: [Option<Latest<OccupancyGrid>>; 2],
+    plan: Option<Latest<NavPath>>,
     goal: Latest<PoseStamped>,
     gripper: Option<Gripper>,
     offers: Offers,
@@ -246,6 +298,11 @@ impl ToRobot {
     pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Self> {
         let link = Link::open(address)?;
         let topics = cfg.topics.clone();
+        let frames = Arc::new(Mutex::new(Frames::default()));
+        for topic in ["tf", "tf_static"] {
+            let write = frames.clone();
+            link.each(topic, move |msg: TfMessage| crate::lock(&write).add(&msg))?;
+        }
         Ok(Self {
             sensors: (
                 link.latest(&topics.odom)?,
@@ -276,6 +333,12 @@ impl ToRobot {
                 "" => None,
                 topic => Some(link.latest(topic)?),
             },
+            frames,
+            costmaps: [
+                maybe(&link, &topics.costmap, true)?,
+                maybe(&link, &topics.local_costmap, true)?,
+            ],
+            plan: maybe(&link, &topics.plan, false)?,
             goal: link.latest(&topics.goal)?,
             gripper: match &cfg.kind {
                 RobotKind::Arm(a) => a.gripper.clone(),
@@ -325,6 +388,29 @@ impl RobotLink for ToRobot {
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         let points = self.cloud.as_ref()?.take()?;
         Some(Cloud::from_msg(&points))
+    }
+
+    fn frames(&self) -> Option<Frames> {
+        let frames = crate::lock(&self.frames);
+        (!frames.is_empty()).then(|| frames.clone())
+    }
+
+    fn costmaps(&mut self) -> [Option<OccupancyGrid>; 2] {
+        let [global, local] = &self.costmaps;
+        [global, local].map(|c| c.as_ref().and_then(Latest::take))
+    }
+
+    fn plan(&mut self) -> Option<NavPath> {
+        self.plan.as_ref().and_then(Latest::take)
+    }
+
+    fn set_pose(&mut self, pose: &PoseWithCovarianceStamped) -> anyhow::Result<()> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let mut pose = pose.clone();
+        pose.header.stamp = Header::new(now.as_secs_f64(), "").stamp;
+        self.link.publish("initialpose", &pose, true)
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {

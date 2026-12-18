@@ -1,11 +1,12 @@
 //! Drives a real robot on a thread of its own, so that nothing else the
 //! program does, such as drawing, can delay a command.
 
-use crate::{Address, Cloud, Offer, Picture, RobotLink, connect};
-use nalgebra::{Isometry2, UnitQuaternion, Vector2};
+use crate::{Address, Cloud, Frames, Offer, Picture, RobotLink, connect};
+use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
-    Command, Obstacle, OccupancyGrid, Pose, RobotConfig, RobotKind, Sensors, Step, Twist,
+    Command, Header, Obstacle, OccupancyGrid, Pose, PoseStamped, PoseWithCovarianceStamped,
+    RobotConfig, RobotKind, Sensors, Step, Twist,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -49,6 +50,57 @@ impl Frame {
         }
         out
     }
+
+    /// Where a place in the scene, x, y and heading, is in the robot's own
+    /// frame.
+    pub fn back(&self, [x, y, yaw]: [f64; 3]) -> Pose {
+        let at = self.0.inverse() * Isometry2::new(Vector2::new(x, y), yaw);
+        let half = at.rotation.angle() / 2.0;
+        Pose {
+            position: [at.translation.x, at.translation.y, 0.0],
+            orientation: [0.0, 0.0, half.sin(), half.cos()],
+        }
+    }
+}
+
+/// More cells of a costmap are not shown.
+const MOST_CELLS: usize = 40_000;
+
+/// The cells of a costmap that cost something, in the scene.
+#[derive(Clone, Debug, Default)]
+pub struct Costmap {
+    /// The middle of each cell, and its cost, from 1 to 100.
+    pub cells: Vec<([f64; 2], i8)>,
+    /// The size of a cell, in metres.
+    pub size: f64,
+}
+
+impl Costmap {
+    /// `frame` moves the grid into the scene.
+    pub fn from_grid(grid: &OccupancyGrid, frame: Frame) -> Self {
+        let info = &grid.info;
+        let size = f64::from(info.resolution);
+        let width = info.width as usize;
+        let corner = frame.0 * flat(&info.origin);
+        let costly = grid.data.iter().filter(|c| **c > 0).count();
+        let every = costly.div_ceil(MOST_CELLS).max(1);
+        let mut cells = Vec::new();
+        let mut counted = 0;
+        let all = (width * info.height as usize).min(grid.data.len());
+        for (i, &cost) in grid.data[..all].iter().enumerate() {
+            if cost <= 0 {
+                continue;
+            }
+            counted += 1;
+            if !counted.is_multiple_of(every) {
+                continue;
+            }
+            let (col, row) = ((i % width) as f64, (i / width) as f64);
+            let at = corner * Point2::new((col + 0.5) * size, (row + 0.5) * size);
+            cells.push(([at.x, at.y], cost));
+        }
+        Self { cells, size }
+    }
 }
 
 fn flat(pose: &Pose) -> Isometry2<f64> {
@@ -81,6 +133,12 @@ pub struct Report {
     pub depth: Option<Result<Arc<Picture>, String>>,
     /// The newest points in 3D, or why they cannot be shown.
     pub cloud: Option<Result<Arc<Cloud>, String>>,
+    /// Where the robot's parts are, if it sends ROS's tf.
+    pub frames: Option<Arc<Frames>>,
+    /// Nav2's global and local costmaps, in the scene.
+    pub costmaps: [Option<Arc<Costmap>>; 2],
+    /// The path that the robot's own navigation plans, in the scene.
+    pub plan: Vec<[f64; 3]>,
     pub status: Option<String>,
     pub can_land: bool,
     pub error: Option<String>,
@@ -109,6 +167,7 @@ enum Order {
     Manual(Twist),
     Stop,
     Land,
+    SetPose([f64; 3]),
 }
 
 struct Shared {
@@ -153,6 +212,9 @@ impl Driver {
             picture: None,
             depth: None,
             cloud: None,
+            frames: None,
+            costmaps: [None, None],
+            plan: Vec::new(),
             goal: None,
             later: VecDeque::new(),
             manual: None,
@@ -198,6 +260,12 @@ impl Driver {
 
     pub fn land(&self) {
         self.order(Order::Land);
+    }
+
+    /// Tells the robot's own navigation that it stands at x, y and heading
+    /// in the scene, as RViz's 2D Pose Estimate does.
+    pub fn set_pose(&self, at: [f64; 3]) {
+        self.order(Order::SetPose(at));
     }
 
     fn order(&self, order: Order) {
@@ -254,6 +322,9 @@ struct Work {
     picture: Option<Result<Arc<Picture>, String>>,
     depth: Option<Result<Arc<Picture>, String>>,
     cloud: Option<Result<Arc<Cloud>, String>>,
+    frames: Option<Arc<Frames>>,
+    costmaps: [Option<Arc<Costmap>>; 2],
+    plan: Vec<[f64; 3]>,
     goal: Option<Step>,
     later: VecDeque<Step>,
     manual: Option<(Twist, f64)>,
@@ -306,6 +377,7 @@ impl Work {
             if let Some(cloud) = self.robot.cloud() {
                 self.cloud = Some(cloud.map(Arc::new).map_err(|e| format!("{e:#}")));
             }
+            self.nav2(tick);
             let new_map = self.use_robot_map(&mut error_from_map);
             self.brain.sense(&seen, now);
             if let Some(goal) = self.robot.goal()
@@ -463,6 +535,21 @@ impl Work {
                         crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
                     }
                 }
+                Ok(Order::SetPose(at)) => {
+                    let mut covariance = [[0.0; 6]; 6];
+                    // As much doubt as RViz's 2D Pose Estimate leaves.
+                    covariance[0][0] = 0.25;
+                    covariance[1][1] = 0.25;
+                    covariance[5][5] = 0.07;
+                    let msg = PoseWithCovarianceStamped {
+                        header: Header::new(0.0, "map"),
+                        pose: self.frame_of("map").back(at),
+                        covariance,
+                    };
+                    if let Err(e) = self.robot.set_pose(&msg) {
+                        crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
+                    }
+                }
                 Err(TryRecvError::Empty) => return result,
                 Err(TryRecvError::Disconnected) => return Next::End,
             }
@@ -527,6 +614,39 @@ impl Work {
         }
     }
 
+    /// What moves a message in the robot's frame `id` into the scene: the
+    /// odometry's for `odom`, or else the one of the robot's own map.
+    fn frame_of(&self, id: &str) -> Frame {
+        let map = self.located_frame.or(self.frame);
+        let frame = if id.contains("odom") { self.frame } else { map };
+        frame.unwrap_or(Frame::same())
+    }
+
+    /// The robot's frames, costmaps, and planned path, as they arrive.
+    fn nav2(&mut self, tick: u64) {
+        // Large, and they change little.
+        if tick.is_multiple_of(10)
+            && let Some(frames) = self.robot.frames()
+        {
+            self.frames = Some(Arc::new(frames));
+        }
+        let costmaps = self.robot.costmaps().map(|grid| {
+            let grid = grid?;
+            let frame = self.frame_of(&grid.header.frame_id);
+            Some(Arc::new(Costmap::from_grid(&grid, frame)))
+        });
+        for (slot, new) in self.costmaps.iter_mut().zip(costmaps) {
+            if new.is_some() {
+                *slot = new;
+            }
+        }
+        if let Some(path) = self.robot.plan() {
+            let frame = self.frame_of(&path.header.frame_id);
+            let place = |p: &PoseStamped| frame.place(&p.pose).position;
+            self.plan = path.poses.iter().map(place).collect();
+        }
+    }
+
     fn frame_for(&self, raw: &Pose) -> Frame {
         match self.stands_at {
             Some(at) => Frame::standing_at(at, raw),
@@ -581,6 +701,9 @@ impl Work {
         r.picture.clone_from(&self.picture);
         r.depth.clone_from(&self.depth);
         r.cloud.clone_from(&self.cloud);
+        r.frames.clone_from(&self.frames);
+        r.costmaps.clone_from(&self.costmaps);
+        r.plan.clone_from(&self.plan);
         r.goal = self.goal;
         r.later.clear();
         r.later.extend(&self.later);
@@ -591,6 +714,24 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn costmaps_and_poses_move_into_the_scene() {
+        // The robot's map frame lies 10 m along the scene's x.
+        let frame = Frame::standing_at([10.0, 0.0, 0.0], &Pose::at([0.0; 3]));
+        let mut grid = OccupancyGrid::default();
+        grid.info.resolution = 0.5;
+        (grid.info.width, grid.info.height) = (2, 2);
+        grid.info.origin = Pose::at([1.0, 0.0, 0.0]);
+        grid.data = vec![0, 100, -1, 50];
+        let costmap = Costmap::from_grid(&grid, frame);
+        assert_eq!(costmap.cells.len(), 2);
+        let ([x, y], cost) = costmap.cells[0];
+        assert!((x - 11.75).abs() < 1e-9 && (y - 0.25).abs() < 1e-9, "{x} {y}");
+        assert_eq!(cost, 100);
+        let back = frame.back([12.0, 1.0, 0.5]);
+        assert!((back.position[0] - 2.0).abs() < 1e-9 && (back.yaw() - 0.5).abs() < 1e-9);
+    }
 
     #[test]
     fn the_origin_moves_to_where_the_robot_stands() {

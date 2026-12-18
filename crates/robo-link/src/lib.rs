@@ -3,6 +3,7 @@
 
 mod camera;
 mod driver;
+mod frames;
 mod json;
 mod mav;
 mod practice;
@@ -11,11 +12,15 @@ mod unitree;
 mod ur;
 
 pub use camera::{Cloud, Picture};
-pub use driver::{Driver, Frame, Report, Terms};
+pub use driver::{Costmap, Driver, Frame, Report, Terms};
+pub use frames::Frames;
 pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
 
-use robo_msgs::{Command, Connection, PoseStamped, RobotConfig, Sensors};
+use robo_msgs::{
+    Command, Connection, NavPath, OccupancyGrid, PoseStamped, PoseWithCovarianceStamped,
+    RobotConfig, Sensors,
+};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Where to find the other side.
@@ -67,6 +72,23 @@ pub trait RobotLink: Send + Sync {
     /// the last call.
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         None
+    }
+    /// Where the robot's parts are, from ROS's tf, if it sends them.
+    fn frames(&self) -> Option<Frames> {
+        None
+    }
+    /// Nav2's global and local costmaps, when new ones have arrived.
+    fn costmaps(&mut self) -> [Option<OccupancyGrid>; 2] {
+        [None, None]
+    }
+    /// The path that the robot's own navigation plans, when a new one has
+    /// arrived.
+    fn plan(&mut self) -> Option<NavPath> {
+        None
+    }
+    /// Tells the robot's own navigation, such as AMCL, where it stands.
+    fn set_pose(&mut self, _pose: &PoseWithCovarianceStamped) -> anyhow::Result<()> {
+        anyhow::bail!("this robot cannot be told where it stands")
     }
     /// A goal sent by another program, such as RViz.
     fn goal(&mut self) -> Option<PoseStamped> {

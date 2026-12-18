@@ -139,6 +139,13 @@ pub struct Topics {
     pub cloud: String,
     /// For the gripper's joints, as for the arm's.
     pub gripper: String,
+    /// Nav2's costmaps, to watch in the app (nav_msgs/OccupancyGrid), such as
+    /// "global_costmap/costmap" and "local_costmap/costmap". Empty: not used.
+    pub costmap: String,
+    pub local_costmap: String,
+    /// The path that the robot's own navigation plans (nav_msgs/Path), such
+    /// as Nav2's "plan", to watch in the app. Empty: not used.
+    pub plan: String,
 }
 
 impl Topics {
@@ -182,6 +189,9 @@ impl Default for Topics {
             depth: String::new(),
             cloud: String::new(),
             gripper: "gripper_controller/joint_trajectory".into(),
+            costmap: String::new(),
+            local_costmap: String::new(),
+            plan: String::new(),
         }
     }
 }

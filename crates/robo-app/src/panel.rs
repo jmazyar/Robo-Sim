@@ -129,7 +129,7 @@ pub fn panel(
                 status(ui, &session);
                 ui.separator();
                 ui.add_enabled_ui(!editor.open, |ui| {
-                    real_robot(ui, &mut session, &options, &mut real);
+                    real_robot(ui, &mut session, &mut options, &mut real);
                 });
             });
         });
@@ -441,6 +441,8 @@ impl Menus<'_> {
             ui.checkbox(&mut self.show.laser, "Laser");
             ui.checkbox(&mut self.show.map, "Map");
             ui.checkbox(&mut self.show.path, "Path");
+            ui.checkbox(&mut self.show.frames, "Frames (tf)");
+            ui.checkbox(&mut self.show.costmaps, "Costmaps and plan");
             ui.separator();
             if entry(ui, true, "Zoom to robot", "") {
                 self.options.look = true;
@@ -1082,7 +1084,12 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     }
 }
 
-fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &Options, real: &mut RealWindow) {
+fn real_robot(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    real: &mut RealWindow,
+) {
     let Some(about) = session.real_robot() else {
         let text = RichText::new("Run on the real robot").strong();
         let button = egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0));
@@ -1106,6 +1113,19 @@ fn real_robot(ui: &mut egui::Ui, session: &mut Session, options: &Options, real:
         Some(_) if about.driving => ui.colored_label(GREEN, "Receiving data. It may move."),
         Some(_) => ui.colored_label(GREEN, "Receiving data. It gets no commands yet."),
     };
+    // For a robot whose own navigation, such as AMCL, says where it is.
+    if !session.cfg.topics.pose.is_empty() {
+        let text = if options.place_robot {
+            "Click where it stands, and drag the way it faces"
+        } else {
+            "Tell it where it stands…"
+        };
+        let hint = "Click where the robot really stands in the view, and drag the way it faces. Its own navigation then starts from there, as with RViz's 2D Pose Estimate.";
+        let button = ui.selectable_label(options.place_robot, text);
+        if button.on_hover_text(hint).clicked() {
+            options.place_robot = !options.place_robot;
+        }
+    }
     let mut end = false;
     ui.horizontal(|ui| {
         if ui.button("Show the steps").clicked() {

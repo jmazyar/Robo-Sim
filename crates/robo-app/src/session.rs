@@ -5,7 +5,7 @@ use crate::graphs::History;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
-use robo_link::{Address, Cloud, Driver, Offer, Picture, Practice, Terms};
+use robo_link::{Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, Terms};
 use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
@@ -52,6 +52,12 @@ pub struct RealRobot {
     pub depth: Option<Result<Arc<Picture>, String>>,
     /// The newest points in 3D, or why they cannot be shown.
     pub cloud: Option<Result<Arc<Cloud>, String>>,
+    /// Where the robot's parts are, from ROS's tf.
+    pub frames: Option<Arc<Frames>>,
+    /// Nav2's global and local costmaps, in the scene.
+    pub costmaps: [Option<Arc<Costmap>>; 2],
+    /// The path that the robot's own navigation plans, in the scene.
+    pub plan: Vec<[f64; 3]>,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +262,27 @@ impl Session {
         if let Mode::Real { driver, .. } = &self.mode {
             driver.land();
         }
+    }
+
+    /// Tells the real robot's own navigation that it stands at x, y and
+    /// heading.
+    pub fn set_pose(&mut self, at: [f64; 3]) {
+        if let Mode::Real { driver, .. } = &self.mode {
+            driver.set_pose(at);
+            self.notice = Some("The robot was told where it stands.".into());
+        }
+    }
+
+    /// Where `frame` is on the real robot, from its tf: the position and the
+    /// rotation (x, y, z, w) from its body.
+    pub fn frame(&self, frame: &str) -> Option<([f64; 3], [f64; 4])> {
+        let frames = self.real_robot()?.frames.as_ref()?;
+        let odom = self.odom.as_ref();
+        let base = odom.map_or("", |o| o.child_frame_id.as_str());
+        let place = frames.place(frame, frames.base(base))?;
+        let t = place.translation.vector;
+        let r = place.rotation;
+        Some(([t.x, t.y, t.z], [r.i, r.j, r.k, r.w]))
     }
 
     pub fn sim(&self) -> &Simulation {
@@ -517,6 +544,9 @@ impl Session {
                     picture: report.picture,
                     depth: report.depth,
                     cloud: report.cloud,
+                    frames: report.frames,
+                    costmaps: report.costmaps,
+                    plan: report.plan,
                     later: (report.later.iter())
                         .filter_map(|g| Some(g.pose()?.position))
                         .collect(),

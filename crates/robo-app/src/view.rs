@@ -16,6 +16,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{PrimaryEguiContext, input::EguiWantsInput};
+use robo_link::Costmap;
 use robo_msgs::RobotKind;
 use std::f32::consts::FRAC_PI_2;
 
@@ -23,6 +24,13 @@ use std::f32::consts::FRAC_PI_2;
 pub fn to_bevy() -> Quat {
     Quat::from_rotation_x(-FRAC_PI_2)
 }
+
+/// x red, y green and z blue, as everywhere in ROS.
+const AXES: [(Vec3, Color); 3] = [
+    (Vec3::X, Color::srgb(1.0, 0.3, 0.3)),
+    (Vec3::Y, Color::srgb(0.3, 1.0, 0.3)),
+    (Vec3::Z, Color::srgb(0.4, 0.5, 1.0)),
+];
 
 /// More points than this make the view slow, so only some are drawn.
 const MOST_POINTS: usize = 20_000;
@@ -304,7 +312,37 @@ pub fn click_goal(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
+    mut pressed: Local<Option<Vec3>>,
 ) {
+    let (camera, at) = *camera;
+    // Where the mouse points on the plane at `level`, in robot coordinates.
+    let under_mouse = |level: f32| {
+        let cursor = window.cursor_position()?;
+        let ray = camera.viewport_to_world(at, cursor).ok()?;
+        let flat = InfinitePlane3d::new(Vec3::Y);
+        let hit = ray.plane_intersection_point(Vec3::Y * level, flat)?;
+        Some(to_bevy().inverse() * hit)
+    };
+    if options.place_robot && !editor.open {
+        if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+            *pressed = under_mouse(0.0);
+        } else if buttons.just_released(MouseButton::Left)
+            && let Some(from) = pressed.take()
+        {
+            // The way it faces is where the mouse was dragged to.
+            let to = under_mouse(0.0).unwrap_or(from);
+            let way = to - from;
+            let now = session.pose().map_or(0.0, |p| p.yaw());
+            let yaw = if way.length() > 0.1 {
+                f64::from(way.y.atan2(way.x))
+            } else {
+                now
+            };
+            session.set_pose([f64::from(from.x), f64::from(from.y), yaw]);
+            options.place_robot = false;
+        }
+        return;
+    }
     if !buttons.just_pressed(MouseButton::Left)
         || egui.wants_any_pointer_input()
         || editor.open
@@ -319,13 +357,7 @@ pub fn click_goal(
         _ => 0.0,
     };
     let level = if session.is_arm() { height } else { 0.0 };
-    let flat = InfinitePlane3d::new(Vec3::Y);
-    let (camera, at) = *camera;
-    if let Some(cursor) = window.cursor_position()
-        && let Ok(ray) = camera.viewport_to_world(at, cursor)
-        && let Some(hit) = ray.plane_intersection_point(Vec3::Y * level as f32, flat)
-    {
-        let p = to_bevy().inverse() * hit;
+    if let Some(p) = under_mouse(level as f32) {
         let goal = [p.x as f64, p.y as f64, height];
         if session.is_arm() {
             options.tool = goal;
@@ -352,7 +384,13 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mu
     {
         let rot = Quat::from_array(pose.orientation.map(|v| v as f32));
         let base = Vec3::from(pose.position.map(|v| v as f32));
-        let place = |p: Vec3| to_bevy() * (base + rot * (Vec3::from(lidar.map(|v| v as f32)) + p));
+        // A real robot's tf knows best where its scanner is.
+        let (mount, turn) = match session.frame(&scan.header.frame_id) {
+            Some((at, turn)) => (at, Quat::from_array(turn.map(|v| v as f32))),
+            None => (lidar, Quat::IDENTITY),
+        };
+        let mount = Vec3::from(mount.map(|v| v as f32));
+        let place = |p: Vec3| to_bevy() * (base + rot * (mount + turn * p));
         let color = Color::srgb(1.0, 0.25, 0.25);
         for [x, y] in scan.hits() {
             let p = Vec3::new(x as f32, y as f32, 0.0);
@@ -366,6 +404,20 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mu
             let at = to_bevy() * Vec3::from(*p);
             gizmos.line(at, at + Vec3::Y * 0.025, Color::srgb(r, g, b));
         }
+    }
+    if show.costmaps
+        && let Some(real) = session.real_robot()
+    {
+        for (costmap, high) in real.costmaps.iter().zip([0.015, 0.03]) {
+            if let Some(costmap) = costmap {
+                draw_costmap(&mut gizmos, costmap, high);
+            }
+        }
+        let plan = real.plan.iter().map(|p| point([p[0], p[1], 0.05]));
+        gizmos.linestrip(plan, Color::srgb(1.0, 0.6, 0.1));
+    }
+    if show.frames {
+        draw_frames(&session, &mut gizmos);
     }
     if show.path {
         let path = (session.view.path.iter()).map(|p| point(*p) + Vec3::Y * 0.02);
@@ -402,12 +454,55 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mu
         )
     };
     // Robot axes: x red, y green, z blue.
-    for (axis, color) in [
-        (Vec3::X, Color::srgb(1.0, 0.3, 0.3)),
-        (Vec3::Y, Color::srgb(0.3, 1.0, 0.3)),
-        (Vec3::Z, Color::srgb(0.4, 0.5, 1.0)),
-    ] {
+    for (axis, color) in AXES {
         let size = if session.is_arm() { 0.2 } else { 0.5 };
         gizmos.line(point(p), point(p) + to_bevy() * (q * axis) * size, color);
+    }
+}
+
+/// The cells of a costmap that cost something, as flat strokes at `high`.
+fn draw_costmap(gizmos: &mut Gizmos, costmap: &Costmap, high: f32) {
+    let half = costmap.size as f32 / 2.0;
+    for &([x, y], cost) in &costmap.cells {
+        let at = Vec3::new(x as f32, y as f32, high);
+        let (from, to) = (at - Vec3::X * half, at + Vec3::X * half);
+        gizmos.line(to_bevy() * from, to_bevy() * to, cost_color(cost));
+    }
+}
+
+/// RViz's colours for costs: purple where the robot would touch something,
+/// cyan where its middle must not go, and red to blue for less.
+fn cost_color(cost: i8) -> Color {
+    match cost {
+        100.. => Color::srgb(0.6, 0.1, 0.8),
+        99 => Color::srgb(0.1, 0.8, 0.9),
+        _ => {
+            let c = f32::from(cost) / 98.0;
+            Color::srgba(c, 0.1, 1.0 - c, 0.8)
+        }
+    }
+}
+
+/// The real robot's frames from its tf, each as three short axes.
+fn draw_frames(session: &Session, gizmos: &mut Gizmos) {
+    let (Some(real), Some(pose)) = (session.real_robot(), session.pose()) else {
+        return;
+    };
+    let Some(frames) = &real.frames else {
+        return;
+    };
+    let odom = session.odom.as_ref();
+    let base = frames.base(odom.map_or("", |o| o.child_frame_id.as_str()));
+    let rot = Quat::from_array(pose.orientation.map(|v| v as f32));
+    let at = Vec3::from(pose.position.map(|v| v as f32));
+    for (_, _, place) in frames.below(base) {
+        let t = place.translation.vector;
+        let r = place.rotation;
+        let origin = at + rot * Vec3::new(t.x as f32, t.y as f32, t.z as f32);
+        let turn = rot * Quat::from_xyzw(r.i as f32, r.j as f32, r.k as f32, r.w as f32);
+        for (axis, color) in AXES {
+            let end = origin + turn * axis * 0.1;
+            gizmos.line(to_bevy() * origin, to_bevy() * end, color);
+        }
     }
 }

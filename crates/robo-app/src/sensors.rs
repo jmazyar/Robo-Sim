@@ -134,7 +134,7 @@ fn from_robot(session: &Session, robot: &RealRobot, seen: &mut Seen, due: bool) 
 }
 
 /// A real robot's points in the world. They are measured from the sensor,
-/// which sits where the robot file says.
+/// which sits where the robot's tf says, or else where the robot file says.
 fn place(session: &Session, cloud: &Cloud) -> Vec<[f32; 3]> {
     let Some(pose) = session.pose() else {
         return Vec::new();
@@ -143,7 +143,11 @@ fn place(session: &Session, cloud: &Cloud) -> Vec<[f32; 3]> {
     let base = Vec3::from(pose.position.map(|v| v as f32));
     let at = |p: [f64; 3]| Vec3::from(p.map(|v| v as f32));
     let frame = cloud.frame.to_lowercase();
-    let (mount, turn) = if frame.starts_with("base") {
+    let (mount, turn) = if let Some((spot, turn)) = session.frame(&cloud.frame) {
+        // The robot's tf knows best.
+        let [x, y, z, w] = turn.map(|v| v as f32);
+        (at(spot), Quat::from_xyzw(x, y, z, w))
+    } else if frame.starts_with("base") {
         (Vec3::ZERO, Quat::IDENTITY)
     } else if frame.contains("camera") || frame.contains("optical") {
         let (camera, _) = session.cfg.camera();

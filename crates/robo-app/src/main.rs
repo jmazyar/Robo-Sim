@@ -123,6 +123,8 @@ pub struct Options {
     address: Address,
     /// Move the camera to the robot.
     look: bool,
+    /// The next click in the view tells the real robot where it stands.
+    place_robot: bool,
 }
 
 impl Options {
@@ -185,6 +187,10 @@ pub struct Show {
     welcome: bool,
     /// The window with the camera, depth and 3D points.
     sensors: bool,
+    /// The real robot's frames, from its tf.
+    frames: bool,
+    /// Nav2's costmaps and planned path.
+    costmaps: bool,
     /// Who made the app.
     about: bool,
 }
@@ -223,6 +229,7 @@ fn main() -> anyhow::Result<()> {
         maps: library.maps_folder(),
         address: Address::default(),
         look: args.close_up,
+        place_robot: false,
         real_speed: 20,
         real_ok: false,
     };
@@ -298,6 +305,8 @@ fn main() -> anyhow::Result<()> {
             keys: false,
             welcome,
             sensors: false,
+            frames: false,
+            costmaps: true,
             about: false,
         })
         .init_resource::<view::Shapes>()

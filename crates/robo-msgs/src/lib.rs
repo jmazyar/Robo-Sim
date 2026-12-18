@@ -88,6 +88,36 @@ pub struct PoseWithCovarianceStamped {
     pub covariance: Covariance,
 }
 
+/// `geometry_msgs/Transform`: where a frame is in its parent. The rotation
+/// is x, y, z, w.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Transform {
+    pub translation: [f64; 3],
+    pub rotation: [f64; 4],
+}
+
+/// `geometry_msgs/TransformStamped`: the header names the parent frame.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TransformStamped {
+    pub header: Header,
+    pub child_frame_id: String,
+    pub transform: Transform,
+}
+
+/// `tf2_msgs/TFMessage`, as sent on `tf` and `tf_static`: where the robot's
+/// parts are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TfMessage {
+    pub transforms: Vec<TransformStamped>,
+}
+
+/// `nav_msgs/Path`, such as the path that Nav2 plans.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NavPath {
+    pub header: Header,
+    pub poses: Vec<PoseStamped>,
+}
+
 /// `nav_msgs/MapMetaData`
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MapMetaData {
