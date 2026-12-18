@@ -140,6 +140,106 @@ pub struct CompressedImage {
     pub data: Vec<u8>,
 }
 
+/// `sensor_msgs/PointField`: where one value of every point is stored.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PointField {
+    pub name: String,
+    /// Bytes from the start of the point.
+    pub offset: u32,
+    /// 7 is a 32-bit float, 8 a 64-bit one.
+    pub datatype: u8,
+    pub count: u32,
+}
+
+/// `sensor_msgs/PointCloud2`: points measured in 3D, as 3D lidars and depth
+/// cameras send them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PointCloud2 {
+    pub header: Header,
+    pub height: u32,
+    pub width: u32,
+    pub fields: Vec<PointField>,
+    pub is_bigendian: bool,
+    /// Bytes per point.
+    pub point_step: u32,
+    /// Bytes per row.
+    pub row_step: u32,
+    pub data: Vec<u8>,
+    pub is_dense: bool,
+}
+
+impl PointCloud2 {
+    /// Points as x, y and z in 32-bit floats, in one row.
+    pub fn from_points(header: Header, points: &[[f32; 3]]) -> Self {
+        let field = |name: &str, offset| PointField {
+            name: name.into(),
+            offset,
+            datatype: 7,
+            count: 1,
+        };
+        let data = points.iter().flatten().flat_map(|v| v.to_le_bytes());
+        Self {
+            header,
+            height: 1,
+            width: points.len() as u32,
+            fields: vec![field("x", 0), field("y", 4), field("z", 8)],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: 12 * points.len() as u32,
+            data: data.collect(),
+            is_dense: true,
+        }
+    }
+
+    /// The x, y and z of every point that was measured, in the header's frame.
+    pub fn points(&self) -> anyhow::Result<Vec<[f32; 3]>> {
+        let mut at = [(0, 0); 3];
+        for (slot, name) in at.iter_mut().zip(["x", "y", "z"]) {
+            let field = self.fields.iter().find(|f| f.name == name);
+            let field = field.ok_or_else(|| anyhow::anyhow!("the points have no {name}"))?;
+            let size = match field.datatype {
+                7 => 4,
+                8 => 8,
+                other => anyhow::bail!("points of type {other} cannot be read yet"),
+            };
+            *slot = (field.offset as usize, size);
+        }
+        let (width, height) = (self.width as usize, self.height as usize);
+        let step = self.point_step as usize;
+        let row = (self.row_step as usize).max(width * step);
+        let end = at.iter().map(|(offset, size)| offset + size).max();
+        anyhow::ensure!(
+            step >= end.unwrap_or(0) && self.data.len() >= row * height,
+            "the points are incomplete"
+        );
+        let big = self.is_bigendian;
+        let read = |p: &[u8], (offset, size): (usize, usize)| {
+            let b = &p[offset..offset + size];
+            let eight = || b.try_into().unwrap_or([0; 8]);
+            match (size, big) {
+                (4, false) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                (4, true) => f32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                (_, false) => f64::from_le_bytes(eight()) as f32,
+                (_, true) => f64::from_be_bytes(eight()) as f32,
+            }
+        };
+        let mut out = Vec::with_capacity(width * height);
+        if step == 0 || row == 0 {
+            return Ok(out);
+        }
+        for line in self.data.chunks(row).take(height) {
+            for p in line[..width * step].chunks_exact(step) {
+                let point = at.map(|field| read(p, field));
+                // Where nothing was measured, robots send NaN or zero.
+                if point.iter().all(|v| v.is_finite()) && point != [0.0; 3] {
+                    out.push(point);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// `geometry_msgs/Twist`, in the robot's own frame: x forward, y left, z up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Twist {
@@ -356,6 +456,21 @@ mod tests {
             decode::<JointTrajectory>(&encode(&traj).unwrap()).unwrap(),
             traj
         );
+    }
+
+    #[test]
+    fn points_are_read_back() {
+        let points = [[1.0, 2.0, 3.0], [-0.5, 0.0, 0.25], [0.0; 3]];
+        let cloud = PointCloud2::from_points(Header::new(1.0, "lidar"), &points);
+        let cloud = decode::<PointCloud2>(&encode(&cloud).unwrap()).unwrap();
+        // The point at zero was not measured.
+        assert_eq!(cloud.points().unwrap(), points[..2]);
+        let mut doubles = cloud.clone();
+        doubles.fields[2].datatype = 8;
+        assert!(doubles.points().is_err());
+        let mut short = cloud;
+        short.data.pop();
+        assert!(short.points().is_err());
     }
 
     #[test]

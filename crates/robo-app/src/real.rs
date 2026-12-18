@@ -56,6 +56,8 @@ pub struct RealWindow {
     result: Option<(Try, f64)>,
     /// The camera's picture as the window shows it.
     camera: Option<(egui::TextureHandle, Arc<Picture>)>,
+    /// The sensors window is to be opened.
+    pub show_sensors: bool,
 }
 
 impl RealWindow {
@@ -69,6 +71,7 @@ impl RealWindow {
             tried: None,
             result: None,
             camera: None,
+            show_sensors: false,
         }
     }
 
@@ -391,31 +394,121 @@ fn rehearse(
 
 // ------------------------------------------------------------- 2: connect
 
-/// What to do on the robot's side, and a command to copy.
-fn instructions(connection: Connection) -> (&'static str, Option<&'static str>) {
-    const BRIDGE: &str = "docker run --rm --net host -e ROS_DISTRO=jazzy eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447";
+/// The Zenoh bridge for ROS 2, to start on the robot.
+const BRIDGE: &str = "docker run --rm --net host -e ROS_DISTRO=jazzy -e ROS_DOMAIN_ID=0 eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447";
+
+const ROS2_STEPS: &[&str] = &[
+    "Put the robot and this computer in the same network. With the robot's address, ping must answer.",
+    "On the robot, start its ROS 2 driver as usual. There, ros2 topic list shows its topics.",
+    "On the robot, start the Zenoh bridge with this command. Change jazzy to the robot's ROS version, such as humble, and 0 to its ROS_DOMAIN_ID if it has another one.",
+    "Enter the robot's address below, or leave it empty to search the local network. If its topics begin with a name, such as /robot1/odom, enter robot1 as the namespace.",
+];
+
+const UNITREE_STEPS: &[&str] = &[
+    "Let the robot stand in its normal walking mode.",
+    "Connect a computer to the robot's network, with the cable or by Wi-Fi.",
+    "On that computer, start the Zenoh bridge with this command. Unitree's robots use ROS 2 Foxy or Humble messages, and ROS_DOMAIN_ID 0.",
+    "Enter that computer's address below.",
+];
+
+const MAVLINK_STEPS: &[&str] = &[
+    "Let PX4 send MAVLink to this computer, by the telemetry radio or the network.",
+    "Enter where to wait for it, such as udpin:0.0.0.0:14540. With udpout:192.168.1.20:14540, the app calls the drone instead.",
+    "Keep the remote control at hand: the pilot always wins.",
+];
+
+const UR_STEPS: &[&str] = &[
+    "Switch the robot on and release the brakes.",
+    "On the pendant, select Remote Control.",
+    "Enter the address that the pendant shows under Settings > System > Network.",
+];
+
+const JSON_STEPS: &[&str] = &[
+    "Start the adapter program for your robot. The guide links to an example, which shows the messages.",
+    "Enter the address and port where it waits, such as 192.168.1.20:9000.",
+];
+
+/// What to do on the robot's side, step by step, and a command to copy.
+fn instructions(connection: Connection) -> (&'static [&'static str], Option<&'static str>) {
     match connection {
-        Connection::Ros2 => (
-            "On the robot, start its ROS 2 driver and this bridge, with the robot's ROS version. Enter the robot's address, or leave it empty to search the local network.",
-            Some(BRIDGE),
-        ),
-        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => (
-            "Let the robot stand in its normal walking mode. Start this bridge on a computer in its network, and enter that computer's address.",
-            Some(BRIDGE),
-        ),
-        Connection::Mavlink => (
-            "Let PX4 send MAVLink to this computer, and wait for it with udpin. Keep the remote control at hand: the pilot always wins.",
-            None,
-        ),
-        Connection::Ur => (
-            "Switch the robot on, release the brakes, and select Remote Control on the pendant. Enter the address that the pendant shows.",
-            None,
-        ),
-        Connection::Json => (
-            "Start the adapter program for your robot, and enter its address. The guide links to an example.",
-            None,
-        ),
+        Connection::Ros2 => (ROS2_STEPS, Some(BRIDGE)),
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => {
+            (UNITREE_STEPS, Some(BRIDGE))
+        }
+        Connection::Mavlink => (MAVLINK_STEPS, None),
+        Connection::Ur => (UR_STEPS, None),
+        Connection::Json => (JSON_STEPS, None),
     }
+}
+
+/// The steps on the robot's side, numbered, with the command to copy after
+/// the step that mentions it.
+pub(crate) fn prepare(ui: &mut egui::Ui, connection: Connection) {
+    let (steps, command) = instructions(connection);
+    for (i, text) in steps.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}.", i + 1)).strong());
+            ui.label(*text);
+        });
+        if let Some(command) = command
+            && text.contains("this command")
+        {
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(command.into());
+                }
+                let shown = RichText::new(command).small().monospace();
+                ui.add(egui::Label::new(shown).truncate())
+                    .on_hover_text(command);
+            });
+        }
+    }
+}
+
+pub(crate) const ZENOH_HINTS: &[&str] = &[
+    "Is the bridge running on the robot? It prints the addresses where it can be reached.",
+    "Can this computer reach the robot? Ping it with its address. A firewall must let TCP port 7447 through.",
+    "On WSL, in a virtual machine or in Docker, searching the local network does not work: enter the robot's address.",
+    "The bridge must use the robot's ROS_DOMAIN_ID and ROS version.",
+    "Topics that begin with a name, such as /robot1/odom, need robot1 as the namespace on the Connect page.",
+];
+
+const MAVLINK_HINTS: &[&str] = &[
+    "Is the drone on, and does its radio or network reach this computer?",
+    "PX4 sends to UDP port 14540 for programs and 14550 for ground stations. Wait on the one it sends to.",
+    "Only one program can wait on a port: close QGroundControl, or let it forward MAVLink.",
+];
+
+const UR_HINTS: &[&str] = &[
+    "Is Remote Control selected on the pendant?",
+    "Can this computer reach the robot? Ping it with the address that the pendant shows.",
+];
+
+const JSON_HINTS: &[&str] = &[
+    "Is the adapter program running, and does it print that it waits?",
+    "Can this computer reach it? A firewall must let its port through.",
+];
+
+/// What to check when nothing arrives from the robot.
+fn troubleshoot(ui: &mut egui::Ui, connection: Connection, real: &RealRobot) {
+    let hints = match connection {
+        Connection::Mavlink => MAVLINK_HINTS,
+        Connection::Ur => UR_HINTS,
+        Connection::Json => JSON_HINTS,
+        // ROS 2 and Unitree, through the Zenoh bridge.
+        _ => ZENOH_HINTS,
+    };
+    egui::CollapsingHeader::new("Nothing arrives? Check these")
+        .default_open(true)
+        .show(ui, |ui| {
+            if !real.offers.is_empty() {
+                let text = "The robot was found, but nothing arrives on the topics in its file. Choose its own topics under Topics, above.";
+                ui.colored_label(ORANGE, text);
+            }
+            for hint in hints {
+                ui.label(format!("• {hint}"));
+            }
+        });
 }
 
 fn connect(
@@ -440,17 +533,7 @@ fn connect(
         return;
     }
     let connection = session.cfg.connection;
-    let (text, command) = instructions(connection);
-    ui.label(text);
-    if let Some(command) = command {
-        ui.horizontal(|ui| {
-            if ui.button("Copy").clicked() {
-                ui.ctx().copy_text(command.into());
-            }
-            ui.add(egui::Label::new(RichText::new(command).small().monospace()).truncate())
-                .on_hover_text(command);
-        });
-    }
+    prepare(ui, connection);
     let settings = &mut files.1;
     let robot = crate::library::id(&options.robot);
     let address = settings.addresses.entry(robot).or_default();
@@ -649,13 +732,13 @@ fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, file
             }
         });
     }
-    if let Some(topic) = own_camera(&session.cfg, &real) {
+    for (key, what, topic) in new_sensors(&session.cfg, &real) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
-                "The robot has a camera ('{topic}'). Robot > Camera… then shows its pictures."
+                "The robot has {what} ('{topic}'). Robot > Sensors… then shows it."
             ));
             if ui.small_button("Use it").clicked() {
-                change.push(("camera", format!("{topic:?}")));
+                change.push((key, format!("{topic:?}")));
             }
         });
     }
@@ -681,8 +764,8 @@ fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, file
         } else {
             "The red laser points must match what is really around the robot: walls in front must be in front."
         });
-    } else if real.silence.is_none() && real.offers.is_empty() {
-        ui.weak("Nothing heard yet. Check the address, and that the robot's side is running.");
+    } else if real.silence.is_none() {
+        troubleshoot(ui, session.cfg.connection, &real);
     }
     if !change.is_empty() {
         let mut changed = Ok(());
@@ -709,7 +792,7 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
         _ if cfg.lidar().is_some() => vec!["odom", "scan", "cmd_vel", "goal", "pose", "map"],
         _ => vec!["odom", "cmd_vel", "goal", "pose", "map"],
     };
-    all.push("camera");
+    all.extend(["camera", "depth", "cloud"]);
     all
 }
 
@@ -727,6 +810,8 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "pose" => ("Place on its map", &["/PoseWithCovarianceStamped"], true),
         "map" => ("Its own map", &["/OccupancyGrid"], true),
         "camera" => ("Camera", &["/Image", "/CompressedImage"], true),
+        "depth" => ("Depth camera", &["/Image"], true),
+        "cloud" => ("3D points", &["/PointCloud2"], true),
         _ => ("", &[], false),
     }
 }
@@ -744,6 +829,8 @@ pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "pose" => &t.pose,
         "map" => &t.map,
         "camera" => &t.camera,
+        "depth" => &t.depth,
+        "cloud" => &t.cloud,
         _ => "",
     }
 }
@@ -765,8 +852,8 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
         egui::Grid::new("topics").num_columns(3).show(ui, |ui| {
             for key in roles(cfg) {
                 let (name, kinds, sends) = role(key);
-                // The robot's own place, map and camera may be left out.
-                let optional = matches!(key, "pose" | "map" | "camera");
+                // The robot's own place, map and cameras may be left out.
+                let optional = matches!(key, "pose" | "map" | "camera" | "depth" | "cloud");
                 let now = topic_of(&cfg.topics, key);
                 let fit = fitting(real, kinds, sends);
                 ui.label(name);
@@ -858,6 +945,31 @@ fn own_camera<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
     picked.map(|o| o.topic.as_str())
 }
 
+/// Cameras and 3D sensors of the robot that the robot file does not use yet:
+/// the setting, what it is, and the topic.
+fn new_sensors<'a>(
+    cfg: &RobotConfig,
+    real: &'a RealRobot,
+) -> Vec<(&'static str, &'static str, &'a str)> {
+    let mut out = Vec::new();
+    if let Some(topic) = own_camera(cfg, real) {
+        out.push(("camera", "a camera", topic));
+    }
+    let pictures = fitting(real, &["/Image"], true);
+    if cfg.topics.depth.is_empty()
+        && let Some(o) = pictures.into_iter().find(|o| o.topic.contains("depth"))
+    {
+        out.push(("depth", "a depth camera", o.topic.as_str()));
+    }
+    let clouds = fitting(real, &["/PointCloud2"], true);
+    if cfg.topics.cloud.is_empty()
+        && let Some(o) = clouds.into_iter().next()
+    {
+        out.push(("cloud", "3D points", o.topic.as_str()));
+    }
+    out
+}
+
 // -------------------------------------------------- 4: what the robot senses
 
 /// What the robot senses now: numbers, the laser seen from above, and the camera.
@@ -938,6 +1050,12 @@ fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
         ui.label(RichText::new("Camera").strong());
         camera(ui, session, this);
     }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("The camera, the depth camera and 3D points have a window of their own.");
+        if ui.button("Sensors…").clicked() {
+            this.show_sensors = true;
+        }
+    });
 }
 
 /// The laser's hits seen from above, with the robot in the middle facing up.
@@ -1383,5 +1501,29 @@ mod tests {
             assert!(!role(key).0.is_empty(), "{key}");
         }
         assert_eq!(topic_of(&cfg.topics, "cmd_vel"), "cmd_vel");
+    }
+
+    #[test]
+    fn offers_cameras_and_3d_points() {
+        let text = include_str!("../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        let offer = |topic: &str, kind: &str| Offer {
+            topic: topic.into(),
+            kind: format!("sensor_msgs/msg/{kind}"),
+            listens: false,
+        };
+        let real = RealRobot {
+            offers: vec![
+                offer("camera/color/image_raw", "Image"),
+                offer("camera/depth/image_rect_raw", "Image"),
+                offer("lidar/points", "PointCloud2"),
+            ],
+            ..Default::default()
+        };
+        let found = new_sensors(&cfg, &real);
+        let keys: Vec<&str> = found.iter().map(|f| f.0).collect();
+        assert_eq!(keys, ["camera", "depth", "cloud"]);
+        assert_eq!(found[0].2, "camera/color/image_raw");
+        assert_eq!(found[1].2, "camera/depth/image_rect_raw");
     }
 }

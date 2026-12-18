@@ -46,11 +46,13 @@ The brain corrects small errors in `odom` with the laser scanner, as long as the
 pose = "amcl_pose"   # geometry_msgs/PoseWithCovarianceStamped
 map = "map"          # nav_msgs/OccupancyGrid, from slam_toolbox or Nav2's map_server
 camera = "camera/image_raw/compressed"   # to watch in the app
+depth = "camera/depth/image_rect_raw"      # also to watch
+cloud = "lidar/points"                     # also to watch
 ```
 
 With `map` too, the brain plans on the robot's own map, and the app shows it, as it changes. Use `map` only together with `pose`: the robot's place on its map decides where the map lies in the scene. Maps that are sent only once, as map_server does, arrive too, from the Zenoh bridge's cache.
 
-`camera` is only for watching, in **Robot → Camera…**: sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network.
+`camera`, `depth` and `cloud` are only for watching, in **Robot → Sensors…**. `camera` is a sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network. `depth` is a depth or stereo camera's sensor_msgs/Image in millimetres (16UC1) or metres (32FC1). `cloud` is a sensor_msgs/PointCloud2 from a 3D lidar or a depth camera. Its points are drawn where the robot is, from where the robot file puts its `lidar_3d`, or its `camera` when the points' frame has `camera` or `optical` in its name. Points in a frame whose name starts with `base` are drawn from the robot's centre.
 
 Maps are saved in the format of ROS's map_server, a YAML file and a PGM image. Maps from slam_toolbox or `map_saver_cli` can be loaded too. On the robot: `robo-brain-node robot.toml --map map.yaml --find` starts from the map and finds where the robot stands. `--save-map map.yaml` saves what the robot draws.
 

@@ -151,15 +151,6 @@ pub fn panel(
             .show(ctx, shortcuts);
         show.keys = open;
     }
-    if show.camera {
-        let mut open = true;
-        egui::Window::new("Camera")
-            .open(&mut open)
-            .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
-            .default_width(480.0)
-            .show(ctx, |ui| crate::real::camera(ui, &session, &mut real));
-        show.camera = open;
-    }
     if show.about {
         let mut open = true;
         egui::Window::new("About Robo-Sim")
@@ -384,8 +375,8 @@ impl Menus<'_> {
             if entry(ui, !real, "Sensor errors…", "") {
                 self.show.faults = true;
             }
-            if entry(ui, real, "Camera…", "") {
-                self.show.camera = true;
+            if entry(ui, true, "Sensors…", "") {
+                self.show.sensors = true;
             }
             if entry(ui, true, "Graphs…", "") {
                 self.graphs.open = true;

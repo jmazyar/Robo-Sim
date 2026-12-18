@@ -58,6 +58,15 @@ reach = 0.03   # how close the tool point must be to a thing to take it, in metr
 
 A robot on wheels with a bumper gets `bumper = true` under `[type.mobile]`.
 
+Cameras and 3D lidars go under the robot's `[type…]` table too. They are for watching, in **Robot → Sensors…**; the brain does not use them. A robot without them gets a camera at its front and a 3D lidar on top, to try out.
+
+```toml
+camera = { position = [0.35, 0.0, 0.3], tilt = 10.0, fov = 70.0, size = [160, 120], range = 8.0 }
+lidar_3d = { position = [0.0, 0.0, 0.4], channels = 16, rays = 720, spread = [15.0, 15.0], range = 20.0 }
+```
+
+Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down and `fov` how wide it sees, both in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
+
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.

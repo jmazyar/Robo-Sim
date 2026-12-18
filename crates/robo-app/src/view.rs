@@ -3,6 +3,7 @@
 
 use crate::editor::Editor;
 use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
+use crate::sensors::{Seen, tint};
 use crate::session::Session;
 use crate::{Options, Show, ViewMode};
 use bevy::asset::RenderAssetUsages;
@@ -22,6 +23,9 @@ use std::f32::consts::FRAC_PI_2;
 pub fn to_bevy() -> Quat {
     Quat::from_rotation_x(-FRAC_PI_2)
 }
+
+/// More points than this make the view slow, so only some are drawn.
+const MOST_POINTS: usize = 20_000;
 
 fn point(p: [f64; 3]) -> Vec3 {
     to_bevy() * Vec3::from(p.map(|v| v as f32))
@@ -334,8 +338,8 @@ pub fn click_goal(
     }
 }
 
-/// Laser points, map, path and goal.
-pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos) {
+/// Laser points, 3D points, map, path and goal.
+pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mut gizmos: Gizmos) {
     if show.map {
         let color = Color::srgb(0.75, 0.45, 1.0);
         for &[x, y] in session.view.map.iter() {
@@ -353,6 +357,14 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
         for [x, y] in scan.hits() {
             let p = Vec3::new(x as f32, y as f32, 0.0);
             gizmos.line(place(p - Vec3::Z * 0.04), place(p + Vec3::Z * 0.04), color);
+        }
+    }
+    if !seen.hide_points {
+        let every = seen.points.len().div_ceil(MOST_POINTS).max(1);
+        for p in seen.points.iter().step_by(every) {
+            let [r, g, b] = tint(p[2]);
+            let at = to_bevy() * Vec3::from(*p);
+            gizmos.line(at, at + Vec3::Y * 0.025, Color::srgb(r, g, b));
         }
     }
     if show.path {

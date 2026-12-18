@@ -131,6 +131,12 @@ pub struct Topics {
     /// A camera, to watch in the app: sensor_msgs/Image, or CompressedImage
     /// if the name ends in "compressed". Empty: not used.
     pub camera: String,
+    /// A depth camera's picture (sensor_msgs/Image, such as 16UC1 in
+    /// millimetres), to watch in the app. Empty: not used.
+    pub depth: String,
+    /// The points of a 3D lidar or a depth camera (sensor_msgs/PointCloud2),
+    /// to watch in the app. Empty: not used.
+    pub cloud: String,
     /// For the gripper's joints, as for the arm's.
     pub gripper: String,
 }
@@ -173,6 +179,8 @@ impl Default for Topics {
             pose: String::new(),
             map: String::new(),
             camera: String::new(),
+            depth: String::new(),
+            cloud: String::new(),
             gripper: "gripper_controller/joint_trajectory".into(),
         }
     }
@@ -203,6 +211,12 @@ pub struct Mobile {
     pub max_turn: f64,
     /// Without one, only obstacles from the scene file are avoided.
     pub lidar: Option<Lidar>,
+    /// A camera, which also measures depth. Without one, the app shows what a
+    /// camera at the front would see.
+    pub camera: Option<Camera>,
+    /// A lidar that measures in 3D. Without one, the app shows what one on
+    /// top would see.
+    pub lidar_3d: Option<Lidar3d>,
     /// Whether it has a bumper. It then finds obstacles by touching them.
     #[serde(default)]
     pub bumper: bool,
@@ -235,6 +249,12 @@ pub struct Drone {
     pub cruise_height: f64,
     /// Without one, only obstacles from the scene file are avoided.
     pub lidar: Option<Lidar>,
+    /// A camera, which also measures depth. Without one, the app shows what a
+    /// camera at the front would see.
+    pub camera: Option<Camera>,
+    /// A lidar that measures in 3D. Without one, the app shows what one on
+    /// top would see.
+    pub lidar_3d: Option<Lidar3d>,
     #[serde(default)]
     pub skin: Skin,
 }
@@ -255,6 +275,12 @@ pub struct Legged {
     pub max_accel: f64,
     pub max_turn: f64,
     pub lidar: Option<Lidar>,
+    /// A camera, which also measures depth. Without one, the app shows what a
+    /// camera at the front would see.
+    pub camera: Option<Camera>,
+    /// A lidar that measures in 3D. Without one, the app shows what one on
+    /// top would see.
+    pub lidar_3d: Option<Lidar3d>,
     #[serde(default)]
     pub skin: Skin,
     #[serde(default)]
@@ -324,6 +350,9 @@ pub struct Arm {
     /// Fraction of the URDF's joint speed limits to use.
     pub speed: f64,
     pub gripper: Option<Gripper>,
+    /// A camera that looks at the work, which also measures depth. Without
+    /// one, the app shows what a camera behind the arm would see.
+    pub camera: Option<Camera>,
 }
 
 /// A gripper whose fingers are joints in the URDF.
@@ -358,6 +387,103 @@ pub struct Lidar {
     pub noise: f64,
 }
 
+/// A camera on the robot. It sees colours and, as depth and stereo cameras
+/// do, how far away everything is.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Camera {
+    /// Where it sits on the robot, as for the lidar. Arm: from its base.
+    pub position: [f64; 3],
+    /// How far it looks down, in degrees.
+    #[serde(default)]
+    pub tilt: f64,
+    /// How wide it sees, in degrees.
+    #[serde(default = "Camera::default_fov")]
+    pub fov: f64,
+    /// Pixels across and down.
+    #[serde(default = "Camera::default_size")]
+    pub size: [usize; 2],
+    /// The farthest it measures, in metres.
+    #[serde(default = "Camera::default_range")]
+    pub range: f64,
+}
+
+impl Camera {
+    fn default_fov() -> f64 {
+        70.0
+    }
+
+    fn default_size() -> [usize; 2] {
+        [160, 120]
+    }
+
+    fn default_range() -> f64 {
+        8.0
+    }
+
+    /// One at `position` that looks `tilt` degrees down, and is usual
+    /// otherwise.
+    pub fn at(position: [f64; 3], tilt: f64) -> Self {
+        Self {
+            position,
+            tilt,
+            fov: Self::default_fov(),
+            size: Self::default_size(),
+            range: Self::default_range(),
+        }
+    }
+}
+
+/// A lidar that measures in 3D: laser lines above each other, each all the
+/// way around.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lidar3d {
+    /// Where it sits on the robot, as for the lidar.
+    pub position: [f64; 3],
+    /// Laser lines.
+    #[serde(default = "Lidar3d::default_channels")]
+    pub channels: usize,
+    /// Measurements on each line.
+    #[serde(default = "Lidar3d::default_rays")]
+    pub rays: usize,
+    /// How far down and up the lowest and highest lines look, in degrees.
+    #[serde(default = "Lidar3d::default_spread")]
+    pub spread: [f64; 2],
+    /// The farthest it measures, in metres.
+    #[serde(default = "Lidar3d::default_range")]
+    pub range: f64,
+}
+
+impl Lidar3d {
+    fn default_channels() -> usize {
+        16
+    }
+
+    fn default_rays() -> usize {
+        720
+    }
+
+    fn default_spread() -> [f64; 2] {
+        [15.0, 15.0]
+    }
+
+    fn default_range() -> f64 {
+        20.0
+    }
+
+    /// One at `position`, and usual otherwise.
+    pub fn at(position: [f64; 3]) -> Self {
+        Self {
+            position,
+            channels: Self::default_channels(),
+            rays: Self::default_rays(),
+            spread: Self::default_spread(),
+            range: Self::default_range(),
+        }
+    }
+}
+
 impl RobotConfig {
     pub fn skin_mut(&mut self) -> Option<&mut Skin> {
         match &mut self.kind {
@@ -375,6 +501,36 @@ impl RobotConfig {
             RobotKind::Legged(l) => l.lidar.as_ref(),
             RobotKind::Arm(_) => None,
         }
+    }
+
+    /// The robot's camera, and whether its file has one. Without one, it is
+    /// at the front and looks a little down.
+    pub fn camera(&self) -> (Camera, bool) {
+        let (own, at, tilt) = match &self.kind {
+            RobotKind::Mobile(m) => (&m.camera, [m.size[0] / 2.0, 0.0, m.size[2]], 10.0),
+            RobotKind::Drone(d) => (&d.camera, [d.arm_length / 2.0, 0.0, -0.05], 20.0),
+            RobotKind::Legged(l) => (&l.camera, [l.size[0] / 2.0, 0.0, l.size[2]], 10.0),
+            RobotKind::Arm(a) => (&a.camera, [-0.6, 0.0, 1.0], 40.0),
+        };
+        match own {
+            Some(camera) => (camera.clone(), true),
+            None => (Camera::at(at, tilt), false),
+        }
+    }
+
+    /// The robot's 3D lidar, and whether its file has one. Without one, it is
+    /// on top. Arms have none.
+    pub fn lidar_3d(&self) -> Option<(Lidar3d, bool)> {
+        let (own, top) = match &self.kind {
+            RobotKind::Mobile(m) => (&m.lidar_3d, m.size[2] + 0.1),
+            RobotKind::Drone(d) => (&d.lidar_3d, 0.1),
+            RobotKind::Legged(l) => (&l.lidar_3d, l.size[2] + 0.05),
+            RobotKind::Arm(_) => return None,
+        };
+        Some(match own {
+            Some(lidar) => (lidar.clone(), true),
+            None => (Lidar3d::at([0.0, 0.0, top]), false),
+        })
     }
 
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {

@@ -784,6 +784,8 @@ mod tests {
             max_turn: 1.5,
             skin: Default::default(),
             bumper: false,
+            camera: None,
+            lidar_3d: None,
             lidar: Some(Lidar {
                 position: [0.0, 0.0, 0.2],
                 rays: 360,

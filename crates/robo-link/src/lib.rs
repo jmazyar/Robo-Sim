@@ -10,7 +10,7 @@ mod ros;
 mod unitree;
 mod ur;
 
-pub use camera::Picture;
+pub use camera::{Cloud, Picture};
 pub use driver::{Driver, Frame, Report, Terms};
 pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
@@ -57,6 +57,15 @@ pub trait RobotLink: Send + Sync {
     }
     /// The camera's newest picture, if one arrived since the last call.
     fn camera(&mut self) -> Option<anyhow::Result<Picture>> {
+        None
+    }
+    /// The depth camera's newest picture, if one arrived since the last call.
+    fn depth(&mut self) -> Option<anyhow::Result<Picture>> {
+        None
+    }
+    /// The newest points of a 3D lidar or depth camera, if some arrived since
+    /// the last call.
+    fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         None
     }
     /// A goal sent by another program, such as RViz.

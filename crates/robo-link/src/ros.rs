@@ -1,12 +1,12 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Offer, Picture, RobotLink};
+use crate::{Address, Cloud, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::{
     Command, CompressedImage, Gripper, Header, Image, JointTrajectory, JointTrajectoryPoint,
-    OccupancyGrid, PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Text,
-    Time, Topics, TwistStamped, decode, encode,
+    OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind,
+    Sensors, Text, Time, Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -235,6 +235,8 @@ pub struct ToRobot {
     /// The robot's own map, if it has one and it is used.
     map: Option<Latest<OccupancyGrid>>,
     camera: Option<Camera>,
+    depth: Option<Latest<Image>>,
+    cloud: Option<Latest<PointCloud2>>,
     goal: Latest<PoseStamped>,
     gripper: Option<Gripper>,
     offers: Offers,
@@ -265,6 +267,14 @@ impl ToRobot {
                     Some(Camera::Compressed(link.latest(topic)?))
                 }
                 topic => Some(Camera::Raw(link.latest(topic)?)),
+            },
+            depth: match topics.depth.trim() {
+                "" => None,
+                topic => Some(link.latest(topic)?),
+            },
+            cloud: match topics.cloud.trim() {
+                "" => None,
+                topic => Some(link.latest(topic)?),
             },
             goal: link.latest(&topics.goal)?,
             gripper: match &cfg.kind {
@@ -305,6 +315,16 @@ impl RobotLink for ToRobot {
             Camera::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
             Camera::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
         }
+    }
+
+    fn depth(&mut self) -> Option<anyhow::Result<Picture>> {
+        let picture = self.depth.as_ref()?.take()?;
+        Some(Picture::from_image(&picture))
+    }
+
+    fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
+        let points = self.cloud.as_ref()?.take()?;
+        Some(Cloud::from_msg(&points))
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {

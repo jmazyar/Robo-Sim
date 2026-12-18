@@ -76,5 +76,5 @@ Every imported model first becomes the same simple form, and every export starts
 2. Grippers held by friction, and what they hold as part of the collision check.
 3. Several robots at once.
 4. ArduPilot, and the Create 3's bumper over ROS 2.
-5. Ackermann steering, cameras, and glTF models.
+5. Ackermann steering, glTF models, and camera pictures with textures.
 6. VDA 5050 for fleets of AGVs. Version 3.0 came out in 2026.

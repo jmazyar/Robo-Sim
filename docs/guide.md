@@ -72,6 +72,8 @@ A robot with a laser scanner draws a map while it drives. **Save map**, under **
 
 Open **Robot → Sensor errors** and make the sensors worse, to see whether the robot still manages. **View → Graphs** shows its speed and its distance from obstacles.
 
+**Robot → Sensors…** shows what the robot's camera sees, how far away everything is, as a depth or stereo camera measures it, and the points of a 3D lidar, seen from above. The points are also drawn in the 3D view, blue low down and red high up. A robot whose file has no camera or 3D lidar gets one to try out; **Put it somewhere else** in the window shows the lines to add to its file.
+
 ## 5. Move to the real robot
 
 ![The window with its four steps](screenshots/real.png)
@@ -101,7 +103,7 @@ The window says what to start on your robot, and shows the command to copy. Ente
 
 ### Page 3: check what the robot sends
 
-The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands, and its camera. With a camera chosen, **Robot → Camera…** shows its pictures while you check and drive the robot. JPEG pictures, on topics that end in `compressed`, need far less of the network than raw ones.
+The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands, and its camera. It also offers the robot's cameras, depth cameras, and 3D points with **Use it**. **Robot → Sensors…** then shows them while you check and drive the robot, and the points in the 3D view, where the robot is. JPEG pictures, on topics that end in `compressed`, need far less of the network than raw ones.
 
 Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
 

@@ -3,12 +3,14 @@
 //! faster than real time.
 
 mod faults;
+mod look;
 mod robots;
 pub mod scene;
 mod skin;
 pub mod suite;
 
 pub use faults::Faults;
+pub use look::Look;
 pub use scene::Scene;
 
 use faults::FaultySensors;

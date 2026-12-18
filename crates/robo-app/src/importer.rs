@@ -172,6 +172,11 @@ fn find(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
         return listen(ui, this, shop);
     }
     ui.label("Enter the file's path, or drop the file on this window.");
+    egui::CollapsingHeader::new("Where to find it").show(ui, |ui| {
+        for tip in tips(this.source) {
+            ui.label(format!("• {tip}"));
+        }
+    });
     ui.add(egui::TextEdit::singleline(&mut shop.file).desired_width(f32::INFINITY));
     let file = shop.file.trim().trim_matches('"').to_owned();
     let exists = Path::new(&file).is_file();
@@ -210,10 +215,38 @@ fn find(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
     }
 }
 
+const ROBOT_TIPS: &[&str] = &[
+    "In a ROS package, the model is in the robot's description package, such as my_robot_description/urdf/my_robot.urdf.xacro.",
+    "Gazebo's models are in ~/.gz/models or ~/.gazebo/models, each with a model.sdf.",
+    "MuJoCo Menagerie has a folder for every robot, with its .xml file.",
+    "Keep the folders around the file as they are: its 3D files are found from there. The parts whose 3D files are missing become small boxes.",
+];
+
+const SCENE_TIPS: &[&str] = &[
+    "Gazebo's worlds are .world or .sdf files, often in a worlds folder of a ROS package.",
+    "MuJoCo's scenes are .xml files, such as scene.xml in MuJoCo Menagerie.",
+];
+
+const MAP_TIPS: &[&str] = &[
+    "A ROS robot saves its map with: ros2 run nav2_map_server map_saver_cli -f ~/map",
+    "That makes map.yaml and map.pgm. Keep them in the same folder, and choose the .yaml file.",
+];
+
+/// Where files of the kind to import usually are.
+fn tips(source: Source) -> &'static [&'static str] {
+    match source {
+        Source::Robot => ROBOT_TIPS,
+        Source::Scene => SCENE_TIPS,
+        Source::Map => MAP_TIPS,
+        Source::Network => &[],
+    }
+}
+
 /// The second page for a ROS 2 robot: where it is, and listening to it.
 fn listen(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
-    let text = "On the robot, start its ROS 2 driver with robot_state_publisher, and the Zenoh bridge that Robot > Connect to a real robot… shows. Then enter the robot's address, or leave it empty to search the local network.";
-    ui.label(text);
+    crate::real::prepare(ui, Connection::Ros2);
+    let text = "Its shape comes from robot_description, which robot_state_publisher sends: start it on the robot too, as its launch file usually does.";
+    ui.weak(text);
     egui::Grid::new("listen").show(ui, |ui| {
         let hint = Connection::Ros2.example();
         ui.label("Address");
@@ -376,6 +409,12 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
     let good = sends + listens > 0;
     let text = format!("It sends {sends} topics and listens to {listens}.");
     mark(ui, good, text);
+    if !good {
+        ui.label("Nothing was heard. Check these, then listen again:");
+        for hint in crate::real::ZENOH_HINTS {
+            ui.label(format!("• {hint}"));
+        }
+    }
     let urdf = told.urdf.clone();
     match &urdf {
         Some(urdf) => {
@@ -453,13 +492,14 @@ fn guess(offers: &[Offer]) -> Kind {
 }
 
 /// Of each kind of topic that the app uses, the first that the robot has.
-const ROLES: [(&str, &str, &str, bool); 6] = [
+const ROLES: [(&str, &str, &str, bool); 7] = [
     ("Position", "odom", "/Odometry", false),
     ("Laser scanner", "scan", "/LaserScan", false),
     ("Joint angles", "joint_states", "/JointState", false),
     ("Driving commands", "cmd_vel", "/Twist", true),
     ("Arm commands", "joint_trajectory", "/JointTrajectory", true),
     ("Camera", "camera", "/CompressedImage", false),
+    ("3D points", "cloud", "/PointCloud2", false),
 ];
 
 /// The topics that the robot file will use, by what they are for.

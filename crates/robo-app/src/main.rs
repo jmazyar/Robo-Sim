@@ -7,6 +7,7 @@ mod importer;
 mod library;
 mod panel;
 mod real;
+mod sensors;
 mod session;
 mod shop;
 mod update;
@@ -182,8 +183,8 @@ pub struct Show {
     keys: bool,
     /// The tips for the first start.
     welcome: bool,
-    /// The real robot's camera.
-    camera: bool,
+    /// The window with the camera, depth and 3D points.
+    sensors: bool,
     /// Who made the app.
     about: bool,
 }
@@ -296,11 +297,12 @@ fn main() -> anyhow::Result<()> {
             faults: false,
             keys: false,
             welcome,
-            camera: false,
+            sensors: false,
             about: false,
         })
         .init_resource::<view::Shapes>()
         .init_resource::<importer::Importer>()
+        .init_resource::<sensors::Seen>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -322,6 +324,7 @@ fn main() -> anyhow::Result<()> {
                 view::look_at_robot,
                 view::follow,
                 view::move_camera,
+                sensors::update,
                 view::draw_overlays,
                 editor::outline,
             )
@@ -336,6 +339,7 @@ fn main() -> anyhow::Result<()> {
                 importer::window,
                 graphs::window,
                 real::window,
+                sensors::window,
                 editor::window,
             )
                 .chain(),

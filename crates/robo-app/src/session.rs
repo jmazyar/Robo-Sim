@@ -5,7 +5,7 @@ use crate::graphs::History;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
-use robo_link::{Address, Driver, Offer, Picture, Practice, Terms};
+use robo_link::{Address, Cloud, Driver, Offer, Picture, Practice, Terms};
 use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
@@ -48,6 +48,10 @@ pub struct RealRobot {
     pub robot_map: Option<bool>,
     /// The camera's newest picture, or why it cannot be shown.
     pub picture: Option<Result<Arc<Picture>, String>>,
+    /// The same for the depth camera.
+    pub depth: Option<Result<Arc<Picture>, String>>,
+    /// The newest points in 3D, or why they cannot be shown.
+    pub cloud: Option<Result<Arc<Cloud>, String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -511,6 +515,8 @@ impl Session {
                     can_land: report.can_land,
                     robot_map: report.robot_map,
                     picture: report.picture,
+                    depth: report.depth,
+                    cloud: report.cloud,
                     later: (report.later.iter())
                         .filter_map(|g| Some(g.pose()?.position))
                         .collect(),

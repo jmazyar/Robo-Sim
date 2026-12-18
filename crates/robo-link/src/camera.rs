@@ -1,7 +1,7 @@
 //! A robot camera's pictures, turned into what a window can show.
 
 use anyhow::{Context, anyhow, bail, ensure};
-use robo_msgs::{CompressedImage, Image};
+use robo_msgs::{CompressedImage, Image, PointCloud2};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
@@ -9,6 +9,8 @@ use zune_jpeg::JpegDecoder;
 
 /// Depth pictures show this far, in metres: near is light, far is dark.
 const DEPTH: f32 = 5.0;
+/// More points than this make the app slow, so only some of them are kept.
+const MOST_POINTS: usize = 60_000;
 
 /// A picture with four bytes per pixel: red, green, blue, and opacity.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -63,15 +65,6 @@ impl Picture {
                 u16::from_le_bytes(bytes)
             }
         };
-        let depth = |metres: f32| {
-            let far = (metres / DEPTH).clamp(0.0, 1.0);
-            let mut v = ((1.0 - far) * 255.0).round() as u8;
-            if metres <= 0.0 {
-                // Nothing was measured.
-                v = 0;
-            }
-            [v, v, v, 255]
-        };
         let mut rgba = Vec::with_capacity(width * height * 4);
         for row in image.data.chunks(step).take(height) {
             for p in row[..width * size].chunks_exact(size) {
@@ -85,7 +78,7 @@ impl Picture {
                         let v = (two(p) >> 8) as u8;
                         [v, v, v, 255]
                     }
-                    Millimetres => depth(f32::from(two(p)) / 1000.0),
+                    Millimetres => shade(f32::from(two(p)) / 1000.0),
                     Metres => {
                         let bytes = [p[0], p[1], p[2], p[3]];
                         let m = if big {
@@ -93,7 +86,7 @@ impl Picture {
                         } else {
                             f32::from_le_bytes(bytes)
                         };
-                        depth(if m.is_finite() { m } else { 0.0 })
+                        shade(if m.is_finite() { m } else { 0.0 })
                     }
                 });
             }
@@ -103,6 +96,16 @@ impl Picture {
             height,
             rgba,
         })
+    }
+
+    /// From distances in metres, row by row, as a depth camera measures them.
+    /// 0 where nothing was measured.
+    pub fn from_depth(width: usize, height: usize, metres: &[f32]) -> Self {
+        Self {
+            width,
+            height,
+            rgba: metres.iter().flat_map(|m| shade(*m)).collect(),
+        }
     }
 
     /// From a camera's compressed picture. Only JPEG, which most cameras send.
@@ -135,6 +138,44 @@ impl Picture {
             height,
             rgba,
         })
+    }
+}
+
+/// A depth picture's pixel that is `metres` away.
+fn shade(metres: f32) -> [u8; 4] {
+    if metres <= 0.0 {
+        // Nothing was measured.
+        return [0, 0, 0, 255];
+    }
+    let far = (metres / DEPTH).clamp(0.0, 1.0);
+    let v = ((1.0 - far) * 255.0).round() as u8;
+    [v, v, v, 255]
+}
+
+/// Points measured in 3D, from the sensor, in the robot's axes: x ahead, y
+/// left and z up.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cloud {
+    pub points: Vec<[f32; 3]>,
+    /// The sensor's frame, as the robot names it.
+    pub frame: String,
+}
+
+impl Cloud {
+    pub fn from_msg(msg: &PointCloud2) -> anyhow::Result<Self> {
+        let mut points = msg.points()?;
+        if points.len() > MOST_POINTS {
+            let every = points.len().div_ceil(MOST_POINTS);
+            points = points.into_iter().step_by(every).collect();
+        }
+        let frame = msg.header.frame_id.clone();
+        // Cameras' optical frames have z ahead, x right and y down.
+        if frame.contains("optical") {
+            for p in &mut points {
+                *p = [p[2], -p[0], -p[1]];
+            }
+        }
+        Ok(Self { points, frame })
     }
 }
 
@@ -189,6 +230,18 @@ mod tests {
         let grey: Vec<u8> = picture.rgba.chunks(4).map(|p| p[0]).collect();
         // Nothing, 1 m, and farther than shown.
         assert_eq!(grey, [0, 204, 0]);
+    }
+
+    #[test]
+    fn optical_frames_are_turned_to_the_robot_s_axes() {
+        let header = robo_msgs::Header::new(0.0, "camera_depth_optical_frame");
+        let msg = PointCloud2::from_points(header, &[[0.1, 0.2, 3.0]]);
+        let cloud = Cloud::from_msg(&msg).unwrap();
+        // 3 m ahead, 0.1 m to the right and 0.2 m down.
+        assert_eq!(cloud.points, [[3.0, -0.1, -0.2]]);
+        let many = vec![[1.0, 0.0, 0.0]; MOST_POINTS * 2 + 1];
+        let msg = PointCloud2::from_points(robo_msgs::Header::default(), &many);
+        assert!(Cloud::from_msg(&msg).unwrap().points.len() <= MOST_POINTS);
     }
 
     #[test]

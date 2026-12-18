@@ -446,3 +446,37 @@ fn a_saved_map_tells_the_robot_where_it_stands() {
         - std::f64::consts::PI;
     assert!(turn.abs() < 0.05, "turned {turn}");
 }
+
+#[test]
+fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
+    let (cfg, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    scene.boxes.push(robo_sim::scene::BoxItem {
+        pos: [2.0, 0.0, 0.25],
+        size: [0.2, 3.0, 0.5],
+        yaw: 0.0,
+        mass: None,
+        color: None,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    });
+    let sim = Simulation::new(&cfg, &scene).unwrap();
+    let (camera, own) = cfg.camera();
+    assert!(!own, "the file has no camera, so one is made up");
+    let look = sim.look(&camera);
+    let [w, h] = camera.size;
+    assert_eq!((look.width, look.height), (w, h));
+    assert_eq!((look.rgba.len(), look.depth.len()), (w * h * 4, w * h));
+    let middle = look.depth[h / 2 * w + w / 2];
+    assert!((1.2..2.0).contains(&middle), "the middle is {middle} m away");
+    // The top left looks over the box, at nothing.
+    assert_eq!(look.depth[0], 0.0);
+    let (lidar, own) = cfg.lidar_3d().unwrap();
+    assert!(!own);
+    let points = sim.sweep(&lidar);
+    let on_box = points.iter().filter(|p| (p[0] - 1.9).abs() < 0.02).count();
+    assert!(on_box > 50, "{on_box} points on the box");
+    let near = points.iter().filter(|p| p[0].hypot(p[1]) < 0.5).count();
+    assert_eq!(near, 0, "the lidar saw the robot");
+}

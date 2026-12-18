@@ -38,6 +38,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
 - **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.
 - **From the simulation to the real robot** in four steps: test the mission, connect, check the sensors, and drive. Or just connect and watch what the robot senses: its position and speed, its laser, its joints, and its camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
+- **Cameras, depth cameras, and 3D lidars** for every robot: in the simulation, and from a real robot's topics. Pictures, depth, and points in 3D, which are also drawn in the 3D view.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
 - **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself. A ROS robot's own map, such as from slam_toolbox, can be used live.
@@ -178,9 +179,9 @@ The [included suites](suites/) explain every setting.
 ## Limits
 
 - The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. On a saved map it can find where it stands by itself, but in a room that looks the same from two places it says it cannot tell. It does not recognize a place after a long way around on a new map. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
-- Arms avoid the obstacles in the scene file. They have no camera, so they don't notice anything else.
+- Arms avoid the obstacles in the scene file. Their camera is only for watching, so they don't notice anything else.
 - Robots without a laser scanner know the scene file, and with a bumper also what they bump into.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
 - In the simulation, a closed gripper takes what is at its tool point, without the physics of fingers and friction. What it holds is not part of the arm's collision check.
-- There are no cameras, and there is only one robot at a time.
+- Simulated cameras see plain colours, without textures or shadows, and only the shapes used for physics. They and 3D lidars are only for watching: the brain does not use them. There is only one robot at a time.
 - Drones map one horizontal layer at their flight height.
