@@ -1,6 +1,6 @@
 # Release Robo-Sim
 
-The [Build/Release workflow](../.github/workflows/release.yml) builds the downloads and publishes them on the Releases page. You start every release by hand from the **Actions** tab. Nothing builds or publishes on push. A separate workflow, [Check](../.github/workflows/ci.yml), runs the tests when started by hand, and by itself the checks that a push or pull request needs.
+The [Build/Release workflow](../.github/workflows/release.yml) builds the downloads and publishes them on the Releases page. You start every release by hand from the **Actions** tab. Nothing builds or publishes on push. A separate workflow, [Check](../.github/workflows/ci.yml), runs the tests.
 
 ## Make a release
 

@@ -4,10 +4,10 @@ name: Check
 # Run workflow, then tick what to run. The same checks run locally with
 # dev/compose.yaml and dev/tests.
 #
-# It also starts by itself after a push or for a pull request that changes the
-# program, its robots, scenes or tests, and then runs only the checks that the
-# changed files need: .github/scripts/plan-checks.sh decides. Pushes of
-# documentation alone start nothing.
+# It also starts by itself after a push whose last commit message ends with
+# ", check", and then runs only the checks that the files changed since the
+# last passed check need: .github/scripts/plan-checks.sh decides. Other pushes
+# check nothing.
 on:
   workflow_dispatch:
     inputs:
@@ -50,44 +50,21 @@ on:
         description: Render the README images, to download from this run
         type: boolean
         default: false
+  # Every push starts a run, but without ", check" at the end of the last
+  # commit message, it skips everything at once.
   push:
     branches: ['**']
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'robots/**'
-      - 'scenes/**'
-      - 'suites/**'
-      - 'catalog/**'
-      - 'dev/**'
-      - 'examples/**'
-      - 'python/**'
-      - '.github/workflows/ci.yml'
-      - '.github/scripts/**'
-  pull_request:
-    paths:
-      - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'robots/**'
-      - 'scenes/**'
-      - 'suites/**'
-      - 'catalog/**'
-      - 'dev/**'
-      - 'examples/**'
-      - 'python/**'
-      - '.github/workflows/ci.yml'
-      - '.github/scripts/**'
 
 permissions:
   contents: read
+  # To find the last passed check.
+  actions: read
 
-# A newer push replaces the checks of the one before. Runs started by hand are
-# never replaced.
+# A newer checked push replaces the checks of the one before. Runs started by
+# hand, and pushes that check nothing, are never in the way of another run.
 concurrency:
-  group: check-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+  group: check-${{ github.ref }}-${{ github.event_name == 'push' && endsWith(github.event.head_commit.message, ', check') && 'push' || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -95,6 +72,10 @@ env:
 jobs:
   plan:
     name: What to check
+    # By hand, or ", check" at the end of the last commit message.
+    if: >-
+      github.event_name != 'push' ||
+      endsWith(github.event.head_commit.message, ', check')
     runs-on: ubuntu-24.04
     outputs:
       lint: ${{ steps.plan.outputs.lint }}
@@ -107,13 +88,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # To compare with the commit before the push.
+          # To compare with the last passed check.
           fetch-depth: 0
       - id: plan
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
-          BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
           LINT: ${{ inputs.lint }}
           LINUX: ${{ inputs.linux }}
           WINDOWS: ${{ inputs.windows }}
@@ -122,6 +105,18 @@ jobs:
           ROBOTS: ${{ inputs.robots }}
           CONNECTIONS: ${{ inputs.connections }}
         run: |
+          if [[ "$EVENT" == push ]]; then
+            # The commit of the last checked push on this branch that passed:
+            # the newest passed run whose commit message ends with ", check".
+            for sha in $(gh run list --workflow ci.yml --branch "$BRANCH" --event push \
+              --status success --limit 50 --json headSha --jq '.[].headSha'); do
+              message=$(git log -1 --format=%B "$sha" 2> /dev/null | sed '/^$/d' | tail -n 1) || continue
+              if [[ "${message,,}" == *", check" ]]; then
+                export LAST=$sha
+                break
+              fi
+            done
+          fi
           bash .github/scripts/plan-checks.sh | tee -a "$GITHUB_OUTPUT"
           {
             echo '### What runs'

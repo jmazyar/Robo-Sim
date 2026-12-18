@@ -3,12 +3,14 @@
 #   lint, linux, windows, suites, screenshots   true or false
 #   robots        robots of catalog/ by name, "all", or nothing
 #   connections   tests in dev/tests by name, or nothing
-# Started by hand, it takes what was ticked. After a push or for a pull
-# request, it looks at the files that changed: documentation alone runs nothing.
+# Started by hand, it takes what was ticked. After a push, it looks at the
+# files that changed since the last passed check: documentation alone runs
+# nothing.
 #
-# Environment: EVENT (the GitHub event), BEFORE (the commit before a push),
-# BASE (a pull request's base commit), and for a start by hand LINT, LINUX,
-# WINDOWS, SUITES, SCREENSHOTS, ROBOTS and CONNECTIONS as ticked.
+# Environment: EVENT (the GitHub event), LAST (the commit of the last passed
+# check, if known), BEFORE (the commit before the push), and for a start by
+# hand LINT, LINUX, WINDOWS, SUITES, SCREENSHOTS, ROBOTS and CONNECTIONS as
+# ticked.
 # FILES, one per line, stands in for the changed files when testing this.
 set -euo pipefail
 
@@ -36,8 +38,8 @@ fi
 
 if [[ -n "${FILES:-}" ]]; then
   changed=$FILES
-elif [[ "$EVENT" == pull_request ]]; then
-  changed=$(git diff --name-only "$BASE" HEAD)
+elif [[ -n "${LAST:-}" ]] && git merge-base --is-ancestor "$LAST" HEAD 2> /dev/null; then
+  changed=$(git diff --name-only "$LAST" HEAD)
 elif [[ -n "${BEFORE//0/}" ]] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
   changed=$(git diff --name-only "$BEFORE" HEAD)
 else
