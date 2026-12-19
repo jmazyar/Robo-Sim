@@ -150,6 +150,8 @@ pub struct Topics {
     pub plan: String,
     /// Nav2's action that takes goals, for `driving = "nav2"`.
     pub navigate: String,
+    /// MoveIt's action that takes goals, for `motion = "moveit"`.
+    pub move_group: String,
 }
 
 impl Topics {
@@ -180,6 +182,7 @@ impl Default for Topics {
             local_costmap: String::new(),
             plan: String::new(),
             navigate: "navigate_to_pose".into(),
+            move_group: "move_action".into(),
         }
     }
 }
@@ -192,6 +195,7 @@ pub struct Roles {
     pub driving: Driving,
     pub position: Option<Position>,
     pub map: Option<Mapping>,
+    pub motion: Motion,
 }
 
 /// Who drives the robot to its goals.
@@ -231,6 +235,18 @@ pub enum Mapping {
     Robot,
 }
 
+/// Who plans an arm's motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Motion {
+    /// This app plans around what it knows and sends joint trajectories.
+    #[default]
+    App,
+    /// The robot's own MoveIt plans and moves the arm, through its
+    /// `move_action`. This app works out the joint values of each goal.
+    MoveIt,
+}
+
 impl Driving {
     pub fn name(self) -> &'static str {
         match self {
@@ -255,6 +271,15 @@ impl Mapping {
         match self {
             Mapping::App => "app",
             Mapping::Robot => "robot",
+        }
+    }
+}
+
+impl Motion {
+    pub fn name(self) -> &'static str {
+        match self {
+            Motion::App => "app",
+            Motion::MoveIt => "moveit",
         }
     }
 }
@@ -423,6 +448,9 @@ pub struct Arm {
     /// Fraction of the URDF's joint speed limits to use.
     pub speed: f64,
     pub gripper: Option<Gripper>,
+    /// The arm's planning group in MoveIt, for `motion = "moveit"`.
+    #[serde(default = "moveit_group")]
+    pub moveit_group: String,
     /// A camera that looks at the work, which also measures depth. Without
     /// one, the app shows what a camera behind the arm would see.
     pub camera: Option<Camera>,
@@ -439,6 +467,10 @@ pub struct Gripper {
     /// How close the tool point must be to an object to take it, in metres.
     #[serde(default = "grasp_distance")]
     pub reach: f64,
+}
+
+fn moveit_group() -> String {
+    "manipulator".into()
 }
 
 fn grasp_distance() -> f64 {
@@ -637,6 +669,14 @@ impl RobotConfig {
         }
     }
 
+    /// Who plans an arm's motion. Other robots have none to plan.
+    pub fn motion(&self) -> Motion {
+        match self.kind {
+            RobotKind::Arm(_) => self.roles.motion,
+            _ => Motion::App,
+        }
+    }
+
     /// Changes one value of `table` in the text of a robot file, and nothing
     /// else in it. `value` is TOML: names need quotes.
     pub fn change(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String> {
@@ -825,6 +865,25 @@ mod tests {
         assert_eq!(cfg.mapping(), Mapping::App);
         let walk = RobotConfig::change(&own, "roles", "driving", "\"walk\"");
         assert!(walk.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_arm_can_be_moved_by_moveit() -> anyhow::Result<()> {
+        let text = include_str!("../../../robots/arm6.toml");
+        assert_eq!(RobotConfig::parse(text)?.motion(), Motion::App);
+        let moveit = RobotConfig::change(text, "roles", "motion", "\"moveit\"")?;
+        let group = RobotConfig::change(&moveit, "type.arm", "moveit_group", "\"arm\"")?;
+        let cfg = RobotConfig::parse(&group)?;
+        assert_eq!(cfg.motion(), Motion::MoveIt);
+        let RobotKind::Arm(arm) = &cfg.kind else {
+            anyhow::bail!("not an arm");
+        };
+        assert_eq!(arm.moveit_group, "arm");
+        // Only arms have it.
+        let amr = include_str!("../../../robots/amr.toml");
+        let amr = RobotConfig::change(amr, "roles", "motion", "\"moveit\"")?;
+        assert_eq!(RobotConfig::parse(&amr)?.motion(), Motion::App);
         Ok(())
     }
 }

@@ -10,7 +10,8 @@ use egui::{Color32, RichText};
 use robo_brain::GridMap;
 use robo_link::{Address, Offer, Picture};
 use robo_msgs::{
-    Connection, Driving, LaserScan, Mapping, Position, RobotConfig, RobotKind, Topics, Twist,
+    Connection, Driving, LaserScan, Mapping, Motion, Position, RobotConfig, RobotKind, Topics,
+    Twist,
 };
 use robo_sim::suite::{Pass, Report, Suite, Vary};
 use robo_sim::{Faults, Scene};
@@ -60,6 +61,8 @@ pub struct RealWindow {
     camera: Option<(egui::TextureHandle, Arc<Picture>)>,
     /// The sensors window is to be opened.
     pub show_sensors: bool,
+    /// MoveIt's planning group, as it is being typed.
+    group: Option<String>,
 }
 
 impl RealWindow {
@@ -74,6 +77,7 @@ impl RealWindow {
             result: None,
             camera: None,
             show_sensors: false,
+            group: None,
         }
     }
 
@@ -1291,7 +1295,9 @@ fn drive(
     }
     let map_file = options.map_file();
     let has_map = !session.is_arm() && map_file.exists();
-    if !session.is_arm() {
+    if session.is_arm() {
+        who_moves_the_arm(ui, this, session, options);
+    } else {
         who_does_what(ui, session, options, &name, has_map);
     }
     let use_map = has_map && options.use_map && session.cfg.mapping() == Mapping::App;
@@ -1385,6 +1391,7 @@ enum Map {
 }
 
 const NAV2_NOTE: &str = "Goals go to Nav2, which plans and drives; the app shows its plan and costmaps. STOP cancels Nav2's goal.";
+const NOT_ROS: &str = "Only for robots that are connected through ROS 2.";
 const NO_POSE: &str = "First choose the robot's topic for 'pose' among the topics.";
 const NO_MAP: &str = "First choose the robot's topic for 'map' among the topics.";
 const MAP_NEEDS_POSE: &str = "Only together with the robot's own position.";
@@ -1406,6 +1413,7 @@ fn who_does_what(
         Mapping::App => Map::Drawn,
         Mapping::Robot => Map::Robot,
     };
+    let not_ros = (cfg.connection != Connection::Ros2).then_some(NOT_ROS);
     let saved = format!("The map saved for '{name}'");
     let no_pose = cfg.topics.pose.trim().is_empty().then_some(NO_POSE);
     let not_saved = (!has_map).then_some(NOT_SAVED);
@@ -1421,7 +1429,7 @@ fn who_does_what(
             ui.label("Driving");
             let choices = [
                 (Driving::App, "This app", None),
-                (Driving::Nav2, "Nav2 on the robot", None),
+                (Driving::Nav2, "Nav2 on the robot", not_ros),
             ];
             if let Some(new) = choose(ui, "driving", cfg.driving(), &choices) {
                 change.push(("driving", new.name()));
@@ -1459,17 +1467,72 @@ fn who_does_what(
     if cfg.driving() == Driving::Nav2 {
         ui.weak(NAV2_NOTE);
     }
-    if change.is_empty() {
-        return;
+    if !change.is_empty() {
+        change_robot_file(session, options, "roles", &change);
     }
-    let changed = change.iter().try_for_each(|(key, value)| {
+}
+
+const MOVEIT_NOTE: &str = "The app works out the joint values of each goal. MoveIt plans a way there, around what it knows, and moves the arm. Straight moves need MoveIt's Pilz planner. STOP cancels MoveIt's goal.";
+
+/// Who plans the arm's motion: this app, or MoveIt on the robot. Kept in the
+/// robot file, under `[roles]`, and the group under `[type.arm]`.
+fn who_moves_the_arm(
+    ui: &mut egui::Ui,
+    this: &mut RealWindow,
+    session: &mut Session,
+    options: &mut Options,
+) {
+    let RobotKind::Arm(arm) = &session.cfg.kind else {
+        return;
+    };
+    let now = session.cfg.motion();
+    let ros = session.cfg.connection == Connection::Ros2;
+    let not_ros = (!ros).then_some(NOT_ROS);
+    let mut change = None;
+    ui.label(RichText::new("Who does what").strong());
+    egui::Grid::new("arm roles").num_columns(2).show(ui, |ui| {
+        ui.label("Motion");
+        let choices = [
+            (Motion::App, "This app", None),
+            (Motion::MoveIt, "MoveIt on the robot", not_ros),
+        ];
+        if let Some(new) = choose(ui, "motion", now, &choices) {
+            change = Some(("roles", "motion", new.name().to_owned()));
+        }
+        ui.end_row();
+        if now == Motion::MoveIt {
+            ui.label("Planning group");
+            let group = this.group.get_or_insert_with(|| arm.moveit_group.clone());
+            let field = ui.text_edit_singleline(group);
+            if field.lost_focus() && group.trim() != arm.moveit_group {
+                change = Some(("type.arm", "moveit_group", group.trim().to_owned()));
+            }
+            ui.end_row();
+        }
+    });
+    if now == Motion::MoveIt {
+        ui.weak(MOVEIT_NOTE);
+    }
+    if let Some((table, key, value)) = change {
+        this.group = None;
+        change_robot_file(session, options, table, &[(key, value.as_str())]);
+    }
+}
+
+/// Writes `values` into `table` of the robot file, which is then read again.
+fn change_robot_file(
+    session: &mut Session,
+    options: &mut Options,
+    table: &str,
+    values: &[(&str, &str)],
+) {
+    let changed = values.iter().try_for_each(|(key, value)| {
         let text = std::fs::read_to_string(&options.robot)?;
-        let text = RobotConfig::change(&text, "roles", key, &format!("{value:?}"))?;
+        let text = RobotConfig::change(&text, table, key, &format!("{value:?}"))?;
         std::fs::write(&options.robot, text)?;
         anyhow::Ok(())
     });
     match changed {
-        // The robot file is read again.
         Ok(()) => listen(session, options),
         Err(e) => session.error = Some(format!("{e:#}")),
     }

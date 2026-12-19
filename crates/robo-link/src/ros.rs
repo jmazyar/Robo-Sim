@@ -3,11 +3,12 @@
 
 use crate::{Address, Cloud, Frames, Navigation, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
+use robo_msgs::moveit::{MoveGroupGoal, MoveGroupResult, error_text};
 use robo_msgs::{
     Command, CompressedImage, GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, Gripper, Header,
-    Image, JointTrajectory, JointTrajectoryPoint, NavPath, OccupancyGrid, PointCloud2, PoseStamped,
-    PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Text, TfMessage, Time, Topics,
-    TwistStamped, decode, encode,
+    Image, JointState, JointTrajectory, JointTrajectoryPoint, NavPath, OccupancyGrid, PointCloud2,
+    PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Text, TfMessage, Time,
+    Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -272,16 +273,44 @@ fn offer(key: &str) -> Option<Offer> {
     })
 }
 
-/// How long Nav2 has to take a goal.
+/// How long Nav2 or MoveIt has to take a goal, or to say why it gave up.
 const ANSWER: Duration = Duration::from_secs(5);
 const NO_NAV2: &str =
     "Nav2 did not take the goal. Is it running, and is the action's name right in the robot file?";
+const NO_MOVEIT: &str = "MoveIt did not take the goal. Is move_group running, and is the action's name right in the robot file?";
 
-/// The goal sent to Nav2 last, and how it goes.
-struct Nav2Goal {
+/// Who takes the goals.
+#[derive(Clone, Copy, PartialEq)]
+enum Planner {
+    Nav2,
+    MoveIt,
+}
+
+impl Planner {
+    fn name(self) -> &'static str {
+        match self {
+            Planner::Nav2 => "Nav2",
+            Planner::MoveIt => "MoveIt",
+        }
+    }
+
+    /// Why a goal was not taken.
+    fn silent(self) -> &'static str {
+        match self {
+            Planner::Nav2 => NO_NAV2,
+            Planner::MoveIt => NO_MOVEIT,
+        }
+    }
+}
+
+/// The goal sent to Nav2 or MoveIt last, and how it goes.
+struct ActionGoal {
+    planner: Planner,
     id: [u8; 16],
     sent_at: Instant,
     state: Navigation,
+    /// When MoveIt was asked why it gave up.
+    asked_at: Option<Instant>,
 }
 
 /// A new id for a goal: from the time, and a count for goals sent at once.
@@ -298,12 +327,13 @@ fn goal_id() -> [u8; 16] {
 }
 
 /// What an action's status means for the goal.
-fn navigation_of(status: i8) -> Option<Navigation> {
+fn navigation_of(status: i8, planner: Planner) -> Option<Navigation> {
+    let name = planner.name();
     Some(match status {
         GoalStatus::ACCEPTED | GoalStatus::EXECUTING | GoalStatus::CANCELING => Navigation::Moving,
         GoalStatus::SUCCEEDED => Navigation::Reached,
         GoalStatus::CANCELED => Navigation::Failed("The goal was cancelled.".into()),
-        GoalStatus::ABORTED => Navigation::Failed("Nav2 gave up on the goal.".into()),
+        GoalStatus::ABORTED => Navigation::Failed(format!("{name} gave up on the goal.")),
         _ => return None,
     })
 }
@@ -334,8 +364,10 @@ pub struct ToRobot {
     /// Nav2's global and local costmaps.
     costmaps: [Option<Latest<OccupancyGrid>>; 2],
     plan: Option<Latest<NavPath>>,
-    nav2: Arc<Mutex<Option<Nav2Goal>>>,
+    action: Arc<Mutex<Option<ActionGoal>>>,
     nav2_status: Latest<GoalStatusArray>,
+    /// For arms: MoveIt's, its planning group, and the speed to move at.
+    moveit: Option<(Latest<GoalStatusArray>, String, f64)>,
     goal: Latest<PoseStamped>,
     gripper: Option<Gripper>,
     offers: Offers,
@@ -386,8 +418,15 @@ impl ToRobot {
                 maybe(&link, &topics.local_costmap, true)?,
             ],
             plan: maybe(&link, &topics.plan, false)?,
-            nav2: Arc::new(Mutex::new(None)),
+            action: Arc::new(Mutex::new(None)),
             nav2_status: link.latest(&format!("{}/_action/status", topics.navigate))?,
+            moveit: match &cfg.kind {
+                RobotKind::Arm(a) => {
+                    let status = link.latest(&format!("{}/_action/status", topics.move_group))?;
+                    Some((status, a.moveit_group.clone(), a.speed))
+                }
+                _ => None,
+            },
             goal: link.latest(&topics.goal)?,
             gripper: match &cfg.kind {
                 RobotKind::Arm(a) => a.gripper.clone(),
@@ -397,6 +436,79 @@ impl ToRobot {
             link,
             topics,
         })
+    }
+}
+
+impl ToRobot {
+    fn action_name(&self, planner: Planner) -> &str {
+        match planner {
+            Planner::Nav2 => &self.topics.navigate,
+            Planner::MoveIt => &self.topics.move_group,
+        }
+    }
+
+    /// Sends a goal to an action, without waiting for the answer.
+    fn send_goal(
+        &self,
+        planner: Planner,
+        id: [u8; 16],
+        msg: &impl Serialize,
+    ) -> anyhow::Result<()> {
+        *crate::lock(&self.action) = Some(ActionGoal {
+            planner,
+            id,
+            sent_at: Instant::now(),
+            state: Navigation::Sent,
+            asked_at: None,
+        });
+        let write = self.action.clone();
+        let key = self.link.action(self.action_name(planner), "send_goal");
+        self.link
+            .session
+            .get(key)
+            .payload(encode(msg)?)
+            .timeout(ANSWER)
+            .callback(move |reply| {
+                let bytes = reply.result().map(|s| s.payload().to_bytes());
+                let answer = bytes.ok().and_then(|b| decode::<GoalAnswer>(&b).ok());
+                let mut goal = crate::lock(&write);
+                if let Some(goal) = goal.as_mut()
+                    && goal.id == id
+                    && goal.state == Navigation::Sent
+                {
+                    let name = planner.name();
+                    goal.state = match answer {
+                        Some(a) if a.accepted => Navigation::Moving,
+                        Some(_) => Navigation::Failed(format!("{name} refused the goal.")),
+                        None => Navigation::Failed(planner.silent().into()),
+                    };
+                }
+            })
+            .wait()
+            .map_err(|e| anyhow!("cannot send the goal to {}: {e}", planner.name()))
+    }
+
+    /// Asks MoveIt why it gave up on goal `id`. The answer ends the goal.
+    fn ask_why(&self, id: [u8; 16]) {
+        let write = self.action.clone();
+        let key = self.link.action(&self.topics.move_group, "get_result");
+        if let Ok(payload) = encode(&id) {
+            let _ = (self.link.session.get(key))
+                .payload(payload)
+                .timeout(ANSWER)
+                .callback(move |reply| {
+                    let mut goal = crate::lock(&write);
+                    if let Ok(sample) = reply.result()
+                        && let Ok(result) = decode::<MoveGroupResult>(&sample.payload().to_bytes())
+                        && let Some(goal) = goal.as_mut()
+                        && goal.id == id
+                        && matches!(goal.state, Navigation::Sent | Navigation::Moving)
+                    {
+                        goal.state = Navigation::Failed(error_text(result.error_code));
+                    }
+                })
+                .wait();
+        }
     }
 }
 
@@ -469,55 +581,64 @@ impl RobotLink for ToRobot {
             pose: goal.clone(),
             behavior_tree: String::new(),
         };
-        *crate::lock(&self.nav2) = Some(Nav2Goal {
-            id,
-            sent_at: Instant::now(),
-            state: Navigation::Sent,
-        });
-        let write = self.nav2.clone();
-        let key = self.link.action(&self.topics.navigate, "send_goal");
-        self.link
-            .session
-            .get(key)
-            .payload(encode(&msg)?)
-            .timeout(ANSWER)
-            .callback(move |reply| {
-                let bytes = reply.result().map(|s| s.payload().to_bytes());
-                let answer = bytes.ok().and_then(|b| decode::<GoalAnswer>(&b).ok());
-                let mut goal = crate::lock(&write);
-                if let Some(goal) = goal.as_mut()
-                    && goal.id == id
-                    && goal.state == Navigation::Sent
-                {
-                    goal.state = match answer {
-                        Some(a) if a.accepted => Navigation::Moving,
-                        Some(_) => Navigation::Failed("Nav2 refused the goal.".into()),
-                        None => Navigation::Failed(NO_NAV2.into()),
-                    };
-                }
-            })
-            .wait()
-            .map_err(|e| anyhow!("cannot send the goal to Nav2: {e}"))
+        self.send_goal(Planner::Nav2, id, &msg)
+    }
+
+    fn move_arm(&mut self, joints: &JointState, straight: bool) -> anyhow::Result<()> {
+        let (_, group, speed) = (self.moveit.as_ref()).context("only an arm can be moved")?;
+        let id = goal_id();
+        let msg = MoveGroupGoal::to_joints(id, group, joints, *speed, straight);
+        self.send_goal(Planner::MoveIt, id, &msg)
     }
 
     fn navigation(&mut self) -> Option<Navigation> {
-        let statuses = self.nav2_status.take();
-        let mut goal = crate::lock(&self.nav2);
-        let goal = goal.as_mut()?;
+        let mut guard = crate::lock(&self.action);
+        let goal = guard.as_mut()?;
+        let statuses = match (goal.planner, &self.moveit) {
+            (Planner::MoveIt, Some((status, ..))) => status.take(),
+            _ => self.nav2_status.take(),
+        };
         let found = (statuses.iter())
             .flat_map(|s| &s.status_list)
             .find(|s| s.goal_info.goal_id == goal.id);
-        if let Some(state) = found.and_then(|s| navigation_of(s.status)) {
-            goal.state = state;
+        let mut ask = None;
+        match found.map(|s| s.status) {
+            // MoveIt tells why in the result.
+            Some(GoalStatus::ABORTED) if goal.planner == Planner::MoveIt => {
+                if goal.asked_at.is_none() {
+                    goal.asked_at = Some(Instant::now());
+                    ask = Some(goal.id);
+                }
+            }
+            Some(status) => {
+                if let Some(state) = navigation_of(status, goal.planner) {
+                    goal.state = state;
+                }
+            }
+            None => {}
         }
-        if goal.state == Navigation::Sent && goal.sent_at.elapsed() > ANSWER {
-            goal.state = Navigation::Failed(NO_NAV2.into());
+        let unanswered = match goal.state {
+            Navigation::Sent => Some(goal.sent_at),
+            Navigation::Moving => goal.asked_at,
+            Navigation::Reached | Navigation::Failed(_) => None,
+        };
+        if unanswered.is_some_and(|at| at.elapsed() > ANSWER) {
+            goal.state = match goal.asked_at {
+                Some(_) => navigation_of(GoalStatus::ABORTED, goal.planner)?,
+                None => Navigation::Failed(goal.planner.silent().into()),
+            };
         }
-        Some(goal.state.clone())
+        let state = goal.state.clone();
+        // Its answer takes the lock.
+        drop(guard);
+        if let Some(id) = ask {
+            self.ask_why(id);
+        }
+        Some(state)
     }
 
     fn cancel_navigation(&mut self) {
-        let Some(goal) = crate::lock(&self.nav2).take() else {
+        let Some(goal) = crate::lock(&self.action).take() else {
             return;
         };
         if !matches!(goal.state, Navigation::Sent | Navigation::Moving) {
@@ -527,7 +648,7 @@ impl RobotLink for ToRobot {
             goal_id: goal.id,
             stamp: Time::default(),
         };
-        let key = self.link.action(&self.topics.navigate, "cancel_goal");
+        let key = self.link.action(self.action_name(goal.planner), "cancel_goal");
         if let Ok(payload) = encode(&info) {
             // Nobody waits for the answer: the status tells.
             let _ = (self.link.session.get(key))

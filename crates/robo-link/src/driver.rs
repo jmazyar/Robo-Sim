@@ -5,7 +5,7 @@ use crate::{Address, Cloud, Frames, Navigation, Offer, Picture, RobotLink, conne
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
-    Command, Driving, Header, Mapping, Obstacle, OccupancyGrid, Pose, PoseStamped,
+    Command, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose, PoseStamped,
     PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Step, Twist,
 };
 use std::collections::VecDeque;
@@ -221,6 +221,7 @@ impl Driver {
             limits: [0.0; 2],
             moving: false,
             nav2_drives: false,
+            moveit_moves: false,
             position: Position::App,
             mapping: Mapping::App,
             navigation: None,
@@ -339,9 +340,10 @@ struct Work {
     moving: bool,
     /// Who does what, as the robot file says.
     nav2_drives: bool,
+    moveit_moves: bool,
     position: Position,
     mapping: Mapping,
-    /// How Nav2 does with the goal, when it drives.
+    /// How Nav2 or MoveIt does with the goal, when it drives or moves.
     navigation: Option<Navigation>,
 }
 
@@ -461,7 +463,7 @@ impl Work {
                     self.goal = None;
                     self.later.clear();
                 }
-                let reached = if self.nav2_drives {
+                let reached = if self.elsewhere() {
                     self.navigation == Some(Navigation::Reached)
                 } else {
                     self.brain.state() == State::Reached
@@ -613,6 +615,8 @@ impl Work {
     fn begin(&mut self, step: Step) {
         match step {
             Step::Go(pose) | Step::Line(pose) if self.nav2_drives => self.navigate(&pose),
+            Step::Go(pose) if self.moveit_moves => self.move_arm(&pose, false),
+            Step::Line(pose) if self.moveit_moves => self.move_arm(&pose, true),
             Step::Go(pose) => self.brain.set_goal(pose),
             Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
@@ -645,6 +649,25 @@ impl Work {
         }
     }
 
+    /// Gives an arm's goal to MoveIt, in the joint values that the brain
+    /// works out.
+    fn move_arm(&mut self, pose: &Pose, straight: bool) {
+        let sent = match self.brain.joints_for(pose) {
+            Ok(joints) => (self.robot.move_arm(&joints, straight)).map_err(|e| format!("{e:#}")),
+            Err(why) => Err(why),
+        };
+        self.navigation = Some(match sent {
+            Ok(()) => Navigation::Sent,
+            Err(why) => Navigation::Failed(why),
+        });
+    }
+
+    /// Whether Nav2 or MoveIt does the step of now.
+    fn elsewhere(&self) -> bool {
+        let moved = matches!(self.goal, Some(Step::Go(_) | Step::Line(_)));
+        self.nav2_drives || (self.moveit_moves && moved)
+    }
+
     fn stop(&mut self) {
         self.goal = None;
         self.later.clear();
@@ -657,6 +680,7 @@ impl Work {
 
     fn take_roles(&mut self, cfg: &RobotConfig) {
         self.nav2_drives = cfg.driving() == Driving::Nav2;
+        self.moveit_moves = cfg.motion() == Motion::MoveIt;
         self.position = cfg.position();
         self.mapping = cfg.mapping();
     }
@@ -777,7 +801,7 @@ impl Work {
         r.silence = silence;
         r.driving = self.driving;
         r.view.update(&*self.brain, map);
-        if self.nav2_drives {
+        if self.elsewhere() {
             let brain = r.view.state;
             (r.view.state, r.view.reason) = match &self.navigation {
                 _ if brain == State::NoSensors => (brain, None),

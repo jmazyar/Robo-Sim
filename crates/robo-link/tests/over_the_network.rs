@@ -424,3 +424,123 @@ fn nav2_takes_goals_and_tells_how_they_go() {
     let cancelled = *cancelled.lock().unwrap();
     assert_eq!(cancelled.map(|c| c.goal_id), Some(goals[1].goal_id));
 }
+
+/// MoveIt behind the Zenoh bridge: it takes goals in joint values, and tells
+/// why it gave up on one.
+#[test]
+fn moveit_takes_goals_and_tells_why_it_gave_up() {
+    use robo_msgs::moveit::{LINE_PLANNER, MoveGroupGoal, MoveGroupResult};
+    use robo_msgs::{GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, JointState, decode, encode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use zenoh::Wait;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("listen/endpoints", &format!("[{at:?}]"))
+        .unwrap();
+    let robot = zenoh::open(config).wait().unwrap();
+    // MoveIt's action, as the Zenoh bridge offers it.
+    let goals = Arc::new(Mutex::new(Vec::<MoveGroupGoal>::new()));
+    let write = goals.clone();
+    let _answers = robot
+        .declare_queryable("move_action/_action/send_goal")
+        .callback(move |query| {
+            let goal = query.payload().map(|p| decode(&p.to_bytes()));
+            if let Some(Ok(goal)) = goal {
+                write.lock().unwrap().push(goal);
+            }
+            let answer = GoalAnswer {
+                accepted: true,
+                ..Default::default()
+            };
+            let answer = encode(&answer).unwrap();
+            let key = query.key_expr().clone();
+            query.reply(key, answer).wait().unwrap();
+        })
+        .wait()
+        .unwrap();
+    let _results = robot
+        .declare_queryable("move_action/_action/get_result")
+        .callback(|query| {
+            let result = MoveGroupResult {
+                status: GoalStatus::ABORTED,
+                error_code: -12,
+            };
+            let result = encode(&result).unwrap();
+            let key = query.key_expr().clone();
+            query.reply(key, result).wait().unwrap();
+        })
+        .wait()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sender, done, sent) = (robot.clone(), stop.clone(), goals.clone());
+    let talking = std::thread::spawn(move || {
+        let joints = encode(&JointState::default()).unwrap();
+        while !done.load(Ordering::Relaxed) {
+            sender.put("joint_states", joints.clone()).wait().unwrap();
+            // The first goal is reached, the second is not.
+            let ids: Vec<_> = sent.lock().unwrap().iter().map(|g| g.goal_id).collect();
+            let status_list = (ids.iter().zip([GoalStatus::SUCCEEDED, GoalStatus::ABORTED]))
+                .map(|(&goal_id, status)| GoalStatus {
+                    goal_info: GoalInfo {
+                        goal_id,
+                        ..Default::default()
+                    },
+                    status,
+                })
+                .collect();
+            let msg = GoalStatusArray { status_list };
+            let topic = "move_action/_action/status";
+            sender.put(topic, encode(&msg).unwrap()).wait().unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let text = include_str!("../../../robots/arm6.toml");
+    let cfg = RobotConfig::parse(text).unwrap();
+    let address = Address {
+        connect: Some(at),
+        ..Default::default()
+    };
+    let mut link = ToRobot::connect(&cfg, &address).unwrap();
+    let start = Instant::now();
+    while link.sensors().joints.is_none() && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let joints = JointState {
+        name: vec!["a".into(), "b".into()],
+        position: vec![0.5, -0.25],
+        ..Default::default()
+    };
+    link.move_arm(&joints, false).unwrap();
+    let now = wait_for(&mut link, Navigation::Reached);
+    assert_eq!(now, Some(Navigation::Reached));
+    link.move_arm(&joints, true).unwrap();
+    let start = Instant::now();
+    let mut now = link.navigation();
+    while !matches!(now, Some(Navigation::Failed(_))) && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(Duration::from_millis(50));
+        now = link.navigation();
+    }
+    stop.store(true, Ordering::Relaxed);
+    talking.join().unwrap();
+    assert!(
+        matches!(&now, Some(Navigation::Failed(why)) if why.contains("in the way")),
+        "{now:?}"
+    );
+    let goals = goals.lock().unwrap();
+    assert_eq!(goals.len(), 2);
+    let (go, line) = (&goals[0].request, &goals[1].request);
+    assert_eq!(go.group_name, "manipulator");
+    let constraints = &go.goal_constraints[0].joint_constraints;
+    assert_eq!(constraints[1].joint_name, "b");
+    assert_eq!(constraints[1].position, -0.25);
+    assert_eq!(go.planner_id, "");
+    assert_eq!(line.planner_id, LINE_PLANNER);
+}

@@ -16,7 +16,7 @@ pub use maps::Found;
 
 use std::sync::Arc;
 
-use robo_msgs::{Command, Obstacle, Pose, RobotConfig, RobotKind, Sensors};
+use robo_msgs::{Command, JointState, Obstacle, Pose, RobotConfig, RobotKind, Sensors};
 
 /// Without fresh sensor data for this long, the robot is told to stop.
 pub const SENSOR_TIMEOUT: f64 = 0.5;
@@ -59,6 +59,12 @@ pub trait Brain: Send + Sync {
     fn trust_odometry(&mut self) {}
     /// Closes the gripper if true, opens it if false, once it stands still.
     fn grip(&mut self, _close: bool) {}
+    /// For an arm whose motion something else plans, such as MoveIt: the
+    /// joint values that bring the tool to `goal`, near those of now, where
+    /// nothing that the brain knows of is in the way.
+    fn joints_for(&self, _goal: &Pose) -> Result<JointState, String> {
+        Err("Only an arm has joints to move.".into())
+    }
     /// Call this about 20 times per second and send the result to the robot.
     fn think(&mut self, now: f64) -> Option<Command>;
     fn state(&self) -> State;

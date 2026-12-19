@@ -6,7 +6,7 @@ use crate::planner::{self, blend};
 use crate::{Brain, SENSOR_TIMEOUT, State};
 use anyhow::ensure;
 use robo_msgs::{
-    Arm, Command, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose, Sensors, Time,
+    Arm, Command, JointState, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose, Sensors, Time,
 };
 
 const POINTS_PER_SECOND: f64 = 20.0;
@@ -250,6 +250,27 @@ impl Brain for ArmBrain {
     fn grip(&mut self, close: bool) {
         self.grip = Some(close);
         self.state = State::Moving;
+    }
+
+    fn joints_for(&self, goal: &Pose) -> Result<JointState, String> {
+        let Some(from) = self.joints.as_deref() else {
+            return Err("The arm's joints are not known yet.".into());
+        };
+        let free = |q: &[f64]| self.body.is_free(q);
+        let Some(position) = self.chain.solve(goal, from, free) else {
+            return Err(match self.chain.solve(goal, from, |_| true) {
+                Some(q) => format!(
+                    "Something is in the way there: {}.",
+                    self.body.contact(&q, 1.0).unwrap_or_default()
+                ),
+                None => "The arm cannot reach this point.".into(),
+            });
+        };
+        Ok(JointState {
+            name: self.chain.limits.iter().map(|l| l.name.clone()).collect(),
+            position,
+            ..Default::default()
+        })
     }
 
     fn cancel(&mut self) {

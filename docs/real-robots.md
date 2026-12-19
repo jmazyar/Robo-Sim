@@ -72,11 +72,13 @@ Each job can be done by this app or by the robot's own software. Choose under **
 driving = "nav2"       # "app": this app plans and sends velocities (the default)
 position = "robot"     # "app": odometry corrected with the laser; "odometry": odometry alone
 map = "robot"          # "app": this app draws it; "robot": the robot's own, on `map`
+motion = "moveit"      # arms: "app": this app plans and sends trajectories (the default)
 ```
 
 - **Driving.** With `nav2`, goals, clicked or from a mission, go to Nav2's `navigate_to_pose` action. Nav2 plans and drives, and the app shows its state and plan. A mission goes on to its next stop when Nav2 reports the goal reached, and ends when Nav2 gives up. STOP, Space, and a lost window cancel Nav2's goal. Moving by hand still works, and the app sends no velocities otherwise. Goals are sent in the `map` frame when `pose` is used, else in `odom`. Another action name goes under `[topics]` as `navigate = "..."`. Only for wheeled and walking robots.
 - **Position.** `robot` uses `pose`, such as AMCL's. `odometry` trusts `odom` alone, for robots whose odometry is good, or whose laser sees little.
 - **Map.** `robot` uses the robot's own map, on `map`, and needs `position = "robot"`. A map saved in this app for the scene is the third choice, on the page: it is not kept in the robot file.
+- **Motion**, for arms. With `moveit`, this app works out the joint values for each goal, as in the simulation, and MoveIt's `move_action` plans a way there around what MoveIt knows, and moves the arm. Straight moves use MoveIt's Pilz planner (`LIN`), which the robot's MoveIt configuration must load. The planning group is `manipulator` unless the robot file says otherwise, under `[type.arm]` as `moveit_group = "..."`, or the page does. When MoveIt gives up, the app shows why, for example a goal that MoveIt sees in collision. STOP cancels MoveIt's goal. The gripper is still told directly, as below. Another action name goes under `[topics]` as `move_group = "..."`. This works with the MoveIt of ROS 2 Humble, Jazzy and Kilted. Rolling's newer MoveIt messages differ.
 
 Without `[roles]`, the robot's position and map are used when the topics `pose` and `map` are set, and this app drives.
 

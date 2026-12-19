@@ -18,7 +18,7 @@ pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
 
 use robo_msgs::{
-    Command, Connection, NavPath, OccupancyGrid, PoseStamped, PoseWithCovarianceStamped,
+    Command, Connection, JointState, NavPath, OccupancyGrid, PoseStamped, PoseWithCovarianceStamped,
     RobotConfig, Sensors,
 };
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -45,7 +45,8 @@ pub struct Offer {
     pub listens: bool,
 }
 
-/// How the robot's own navigation, such as Nav2, does with a goal.
+/// How the robot's own navigation, such as Nav2, or its own motion
+/// planning, such as MoveIt, does with a goal.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Navigation {
     /// Sent, and not answered yet.
@@ -110,7 +111,15 @@ pub trait RobotLink: Send + Sync {
     fn navigation(&mut self) -> Option<Navigation> {
         None
     }
-    /// Tells the robot's own navigation to give up its goal. Never waits.
+    /// Gives an arm's goal in joint values to the robot's own motion
+    /// planning, such as MoveIt, which finds a way there and moves the arm.
+    /// `straight` moves the tool along a straight line. `navigation` tells
+    /// how it goes.
+    fn move_arm(&mut self, _joints: &JointState, _straight: bool) -> anyhow::Result<()> {
+        anyhow::bail!("this robot has no motion planning of its own")
+    }
+    /// Tells the robot's own navigation or motion planning to give up its
+    /// goal. Never waits.
     fn cancel_navigation(&mut self) {}
     /// A goal sent by another program, such as RViz.
     fn goal(&mut self) -> Option<PoseStamped> {

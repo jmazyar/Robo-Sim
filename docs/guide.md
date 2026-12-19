@@ -111,7 +111,7 @@ Then compare the picture with reality. The red laser points must match the walls
 
 1. Make room, and take the emergency stop in your hand. For the first try, lift the wheels off the floor, or take a drone's propellers off.
 2. If the robot stands at the start of your scene, and faces the same way, tick that box. The goals then lead to the same places as in the simulation. If you saved a map of the scene, choose it as the **Map** below: the robot knows the walls at once. With **Let it find where it stands**, it may stand anywhere on that map. Turn it a little if it cannot tell.
-3. Under **Who does what**, choose who drives, who finds where the robot is, and who draws the map: this app, or the robot's own software, such as Nav2, AMCL and slam_toolbox. See [Who does what](real-robots.md#who-does-what).
+3. Under **Who does what**, choose who drives, who finds where the robot is, and who draws the map: this app, or the robot's own software, such as Nav2, AMCL and slam_toolbox. For an arm, choose who plans its motion: this app, or MoveIt. See [Who does what](real-robots.md#who-does-what).
 4. Leave the speed low, and choose **Let it drive**.
 5. Hold **Forward**, **Back**, **Turn left**, and **Turn right**, one after the other. The app says how far the robot believes it went. If the direction is wrong, stop here and fix that on the robot.
 6. Choose **Run the mission**.
