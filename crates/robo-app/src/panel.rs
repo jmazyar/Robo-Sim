@@ -846,6 +846,9 @@ fn mode_bar(
         });
 }
 
+/// Ends the name of a scene that is made from a map.
+const FROM_MAP: &str = " from its map";
+
 /// Saves the map, and makes a scene of it.
 fn map_tools(
     ui: &mut egui::Ui,
@@ -904,7 +907,9 @@ fn map_tools(
                     None => anyhow::bail!("save the map first"),
                 };
                 let scene = options.scene()?;
-                let name = format!("{} from its map", scene.name.trim_end_matches(" from its map"));
+                // "Office from its map 2" is made again as "Office from its map".
+                let place = scene.name.split(FROM_MAP).next().unwrap_or_default();
+                let name = format!("{place}{FROM_MAP}");
                 scene_from_map(&map, &name, scene.start, session, options, files)
             })();
             match result {
@@ -932,10 +937,10 @@ pub fn scene_from_map(
     options: &mut Options,
     files: &mut Files,
 ) -> anyhow::Result<()> {
-    let scene = Scene::from_map(map, name, start);
+    let scenes = files.0.folder().join("scenes");
+    let (name, id, file) = free_name(name, &scenes, &options.maps);
+    let scene = Scene::from_map(map, &name, start);
     anyhow::ensure!(!scene.boxes.is_empty(), "the map has no walls yet");
-    let id = crate::editor::file_name(name);
-    let file = files.0.folder().join("scenes").join(format!("{id}.toml"));
     crate::editor::save(&scene, &file)?;
     map.save(&options.maps.join(format!("{id}.yaml")))?;
     files.0.refresh();
@@ -954,6 +959,23 @@ pub fn scene_from_map(
         "This is the scene '{name}', made from the map, with {walls} walls."
     ));
     Ok(())
+}
+
+/// The name, file name and scene file for a new scene. A number is added to
+/// the name when a scene or a map of that name is there already, so that
+/// neither is written over.
+fn free_name(base: &str, scenes: &Path, maps: &Path) -> (String, String, PathBuf) {
+    let mut name = base.to_owned();
+    let mut n = 1;
+    loop {
+        let id = crate::editor::file_name(&name);
+        let file = scenes.join(format!("{id}.toml"));
+        if !file.exists() && !maps.join(format!("{id}.yaml")).exists() {
+            return (name, id, file);
+        }
+        n += 1;
+        name = format!("{base} {n}");
+    }
 }
 
 /// The steps it was told last, to do them again.
