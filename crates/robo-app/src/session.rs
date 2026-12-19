@@ -5,7 +5,9 @@ use crate::graphs::History;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
-use robo_link::{Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, Terms};
+use robo_link::{
+    Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms,
+};
 use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
@@ -270,6 +272,14 @@ impl Session {
         if let Mode::Real { driver, .. } = &self.mode {
             driver.set_pose(at);
             self.notice = Some("The robot was told where it stands.".into());
+        }
+    }
+
+    /// Tells the real robot's SLAM something, such as to save its map.
+    pub fn slam(&mut self, order: SlamOrder) {
+        if let Mode::Real { driver, .. } = &self.mode {
+            driver.slam(order);
+            self.notice = Some("Sent to the robot. Its answer comes in a moment.".into());
         }
     }
 
@@ -562,6 +572,9 @@ impl Session {
                 };
                 if report.error.is_some() {
                     self.error = report.error;
+                }
+                if report.notice.is_some() {
+                    self.notice = report.notice;
                 }
                 Ok(report.sensors)
             }

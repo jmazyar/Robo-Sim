@@ -1,7 +1,7 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Cloud, Frames, Navigation, Offer, Picture, RobotLink};
+use crate::{Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink};
 use anyhow::{Context, anyhow};
 use robo_msgs::moveit::{MoveGroupGoal, MoveGroupResult, error_text};
 use robo_msgs::{
@@ -665,6 +665,31 @@ impl RobotLink for ToRobot {
 
     fn offers(&self) -> Vec<Offer> {
         crate::lock(&self.offers.0).iter().cloned().collect()
+    }
+
+    fn call(
+        &mut self,
+        service: &str,
+        request: Vec<u8>,
+        wait: Duration,
+    ) -> anyhow::Result<Answer> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        self.link
+            .session
+            .get(self.link.key(service))
+            .payload(request)
+            .timeout(wait)
+            .callback(move |reply| {
+                let bytes = match reply.result() {
+                    Ok(sample) => Ok(sample.payload().to_bytes().to_vec()),
+                    Err(_) => Err("the robot answered with an error".to_owned()),
+                };
+                // Only the first answer counts.
+                let _ = answer.send(bytes);
+            })
+            .wait()
+            .map_err(|e| anyhow!("cannot call '{service}': {e}"))?;
+        Ok(answered)
     }
 
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {

@@ -8,6 +8,7 @@ mod json;
 mod mav;
 mod practice;
 mod ros;
+mod slam;
 mod unitree;
 mod ur;
 
@@ -16,12 +17,15 @@ pub use driver::{Costmap, Driver, Frame, Report, Terms};
 pub use frames::Frames;
 pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
+pub use slam::SlamOrder;
 
 use robo_msgs::{
     Command, Connection, JointState, NavPath, OccupancyGrid, PoseStamped, PoseWithCovarianceStamped,
     RobotConfig, Sensors,
 };
+use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// Where to find the other side.
 #[derive(Clone, Debug, Default)]
@@ -56,6 +60,9 @@ pub enum Navigation {
     /// Refused, given up, or cancelled, and why.
     Failed(String),
 }
+
+/// The answer of a service, once it comes, or why none came.
+pub type Answer = Receiver<Result<Vec<u8>, String>>;
 
 /// The brain's end of a connection to a robot.
 ///
@@ -139,6 +146,16 @@ pub trait RobotLink: Send + Sync {
     /// Lands a drone where it is.
     fn land(&mut self) -> anyhow::Result<()> {
         anyhow::bail!("this robot cannot land by itself")
+    }
+    /// Calls a ROS 2 service of the robot, such as one of its SLAM, without
+    /// waiting for the answer. None comes after `wait`.
+    fn call(
+        &mut self,
+        _service: &str,
+        _request: Vec<u8>,
+        _wait: Duration,
+    ) -> anyhow::Result<Answer> {
+        anyhow::bail!("this robot has no services")
     }
 }
 

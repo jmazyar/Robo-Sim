@@ -70,14 +70,25 @@ Each job can be done by this app or by the robot's own software. Choose under **
 ```toml
 [roles]
 driving = "nav2"       # "app": this app plans and sends velocities (the default)
-position = "robot"     # "app": odometry corrected with the laser; "odometry": odometry alone
+position = "robot"     # "app": odometry corrected with the laser; "tf": the robot's tf; "odometry": odometry alone
 map = "robot"          # "app": this app draws it; "robot": the robot's own, on `map`
+slam = "slam_toolbox"  # with map = "robot": "cartographer", "rtabmap", or "other" (the default)
 motion = "moveit"      # arms: "app": this app plans and sends trajectories (the default)
 ```
 
 - **Driving.** With `nav2`, goals, clicked or from a mission, go to Nav2's `navigate_to_pose` action. Nav2 plans and drives, and the app shows its state and plan. A mission goes on to its next stop when Nav2 reports the goal reached, and ends when Nav2 gives up. STOP, Space, and a lost window cancel Nav2's goal. Moving by hand still works, and the app sends no velocities otherwise. Goals are sent in the `map` frame when `pose` is used, else in `odom`. Another action name goes under `[topics]` as `navigate = "..."`. Only for wheeled and walking robots.
-- **Position.** `robot` uses `pose`, such as AMCL's. `odometry` trusts `odom` alone, for robots whose odometry is good, or whose laser sees little.
-- **Map.** `robot` uses the robot's own map, on `map`, and needs `position = "robot"`. A map saved in this app for the scene is the third choice, on the page: it is not kept in the robot file.
+- **Position.** `robot` uses `pose`, such as AMCL's, slam_toolbox's `pose` or RTAB-Map's `localization_pose`. `tf` reads where the robot's body is in the `map` frame of its tf, as RViz does: this works with AMCL and every SLAM package, Cartographer too, which has no such topic. `odometry` trusts `odom` alone, for robots whose odometry is good, or whose laser sees little.
+- **Map.** `robot` uses the robot's own map, on `map`, and needs the robot's own position, `robot` or `tf`. A map saved in this app for the scene is the third choice, on the page: it is not kept in the robot file.
+- **SLAM.** With the robot's own map, choose the package that draws it. The page then explains what it needs, and offers what it can be told:
+
+  | `slam` | Save on the robot | Also |
+  |---|---|---|
+  | `slam_toolbox` | the map (`.pgm`, `.yaml`) and the pose graph, to go on mapping from later | pause or go on mapping |
+  | `cartographer` | its state, as a `.pbstream` file | |
+  | `rtabmap` | a backup of its database | pause, go on, only localize, map again |
+  | `other` | the map, with Nav2's map_saver, which Nav2's `slam_launch.py` starts | |
+
+  Files are saved in the folder where the SLAM was started on the robot, unless the name is a full path. The app uses each package's usual service names, such as `slam_toolbox/save_map`, `rtabmap/set_mode_localization`, `write_state`, and `map_saver/save_map`. When the services are elsewhere, put their place under `[topics]` as `slam_services = "..."`, such as `"robot1/slam_toolbox"`. **Save map** still saves the map on this computer too.
 - **Motion**, for arms. With `moveit`, this app works out the joint values for each goal, as in the simulation, and MoveIt's `move_action` plans a way there around what MoveIt knows, and moves the arm. Straight moves use MoveIt's Pilz planner (`LIN`), which the robot's MoveIt configuration must load. The planning group is `manipulator` unless the robot file says otherwise, under `[type.arm]` as `moveit_group = "..."`, or the page does. When MoveIt gives up, the app shows why, for example a goal that MoveIt sees in collision. STOP cancels MoveIt's goal. The gripper is still told directly, as below. Another action name goes under `[topics]` as `move_group = "..."`. This works with the MoveIt of ROS 2 Humble, Jazzy and Kilted. Rolling's newer MoveIt messages differ.
 
 Without `[roles]`, the robot's position and map are used when the topics `pose` and `map` are set, and this app drives.

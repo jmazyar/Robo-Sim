@@ -1,12 +1,13 @@
 //! Drives a real robot on a thread of its own, so that nothing else the
 //! program does, such as drawing, can delay a command.
 
-use crate::{Address, Cloud, Frames, Navigation, Offer, Picture, RobotLink, connect};
+use crate::slam::{self, Call, SlamOrder};
+use crate::{Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink, connect};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
     Command, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose, PoseStamped,
-    PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Step, Twist,
+    PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step, Twist,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -21,6 +22,9 @@ const UNATTENDED: f64 = 2.0;
 /// After this long without any measurement, the robot must not go on by itself
 /// when the connection is back: nobody expects it to move then.
 const UNHEARD: f64 = 2.0;
+const NO_ANSWER: &str = "no answer came. Check that the chosen SLAM package runs on the robot";
+/// How long the robot's SLAM has to answer, such as after saving its map.
+const SLAM_ANSWER: Duration = Duration::from_secs(30);
 /// A direct command counts for this long. Hold the button to keep moving.
 const MANUAL: f64 = 0.3;
 
@@ -142,6 +146,8 @@ pub struct Report {
     pub status: Option<String>,
     pub can_land: bool,
     pub error: Option<String>,
+    /// What went well, such as an answer of the robot's SLAM.
+    pub notice: Option<String>,
     pub offers: Vec<Offer>,
 }
 
@@ -168,6 +174,7 @@ enum Order {
     Stop,
     Land,
     SetPose([f64; 3]),
+    Slam(SlamOrder),
 }
 
 struct Shared {
@@ -225,6 +232,10 @@ impl Driver {
             position: Position::App,
             mapping: Mapping::App,
             navigation: None,
+            slam: Slam::Other,
+            slam_services: String::new(),
+            map_topic: String::new(),
+            answers: Vec::new(),
         };
         work.take_roles(cfg);
         let thread = std::thread::Builder::new().name("robot".into());
@@ -274,6 +285,12 @@ impl Driver {
         self.order(Order::SetPose(at));
     }
 
+    /// Tells the robot's SLAM something, such as to save its map. The answer
+    /// comes as `Report::notice` or `Report::error`.
+    pub fn slam(&self, order: SlamOrder) {
+        self.order(Order::Slam(order));
+    }
+
     fn order(&self, order: Order) {
         if let Some(orders) = &self.orders {
             // The thread only ends when it is told to.
@@ -287,10 +304,12 @@ impl Driver {
         shared.polled_at = Instant::now();
         let sensors = std::mem::take(&mut shared.report.sensors);
         let error = shared.report.error.take();
+        let notice = shared.report.notice.take();
         let saved = shared.report.saved.take();
         Report {
             sensors,
             error,
+            notice,
             saved,
             ..shared.report.clone()
         }
@@ -345,6 +364,12 @@ struct Work {
     mapping: Mapping,
     /// How Nav2 or MoveIt does with the goal, when it drives or moves.
     navigation: Option<Navigation>,
+    /// The robot's SLAM, where its services are, and its map's topic.
+    slam: Slam,
+    slam_services: String,
+    map_topic: String,
+    /// Services called, whose answers have not come yet.
+    answers: Vec<(Call, Answer)>,
 }
 
 enum Next {
@@ -377,11 +402,16 @@ impl Work {
             if arrived.contains(&true) {
                 heard_at = Some(now);
             }
+            let new_frames = self.take_frames(tick);
+            if self.position == Position::Tf {
+                seen.located = new_frames.then(|| self.located_by_tf()).flatten();
+            }
             self.align(&mut seen);
-            if self.position != Position::Robot {
+            if !matches!(self.position, Position::Robot | Position::Tf) {
                 // Then it only tells where the robot's map lies.
                 seen.located = None;
             }
+            self.hear_answers();
             if let Some(grid) = self.robot.robot_map()
                 && self.mapping == Mapping::Robot
             {
@@ -396,7 +426,7 @@ impl Work {
             if let Some(cloud) = self.robot.cloud() {
                 self.cloud = Some(cloud.map(Arc::new).map_err(|e| format!("{e:#}")));
             }
-            self.nav2(tick);
+            self.nav2();
             let new_map = self.use_robot_map(&mut error_from_map);
             self.brain.sense(&seen, now);
             // With Nav2, such goals go to Nav2 directly.
@@ -582,6 +612,7 @@ impl Work {
                         crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
                     }
                 }
+                Ok(Order::Slam(order)) => self.order_slam(&order),
                 Ok(Order::SetPose(at)) => {
                     let mut covariance = [[0.0; 6]; 6];
                     // As much doubt as RViz's 2D Pose Estimate leaves.
@@ -683,6 +714,9 @@ impl Work {
         self.moveit_moves = cfg.motion() == Motion::MoveIt;
         self.position = cfg.position();
         self.mapping = cfg.mapping();
+        self.slam = cfg.roles.slam;
+        self.slam_services.clone_from(&cfg.topics.slam_services);
+        self.map_topic.clone_from(&cfg.topics.map);
     }
 
     /// The last thing it does. Robots also stop by themselves, but later.
@@ -726,14 +760,86 @@ impl Work {
         frame.unwrap_or(Frame::same())
     }
 
-    /// The robot's frames, costmaps, and planned path, as they arrive.
-    fn nav2(&mut self, tick: u64) {
+    /// The robot's tf, as it arrives. True if it did now.
+    fn take_frames(&mut self, tick: u64) -> bool {
         // Large, and they change little.
         if tick.is_multiple_of(10)
             && let Some(frames) = self.robot.frames()
         {
             self.frames = Some(Arc::new(frames));
+            return true;
         }
+        false
+    }
+
+    /// Where the robot's tf says its body is on the map.
+    fn located_by_tf(&self) -> Option<PoseStamped> {
+        let frames = self.frames.as_ref()?;
+        let place = frames.place(frames.base(""), "map")?;
+        let (at, turn) = (place.translation.vector, place.rotation);
+        Some(PoseStamped {
+            header: Header::new(0.0, "map"),
+            pose: Pose {
+                position: [at.x, at.y, at.z],
+                orientation: [turn.i, turn.j, turn.k, turn.w],
+            },
+        })
+    }
+
+    /// Sends `order` to the robot's SLAM. The answers come in later.
+    fn order_slam(&mut self, order: &SlamOrder) {
+        let place = &self.slam_services;
+        let error = match slam::calls(self.slam, place, &self.map_topic, order) {
+            Ok(calls) => calls.into_iter().find_map(|call| {
+                let request = call.request.clone();
+                match self.robot.call(&call.service, request, SLAM_ANSWER) {
+                    Ok(answer) => {
+                        self.answers.push((call, answer));
+                        None
+                    }
+                    Err(e) => Some(format!("{e:#}")),
+                }
+            }),
+            Err(e) => Some(format!("The robot's SLAM cannot do this: {e:#}.")),
+        };
+        if error.is_some() {
+            crate::lock(&self.shared).report.error = error;
+        }
+    }
+
+    /// What the robot's SLAM answered, for the user.
+    fn hear_answers(&mut self) {
+        let mut heard = Vec::new();
+        self.answers.retain(|(call, answer)| {
+            let result = match answer.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Ok(bytes)) => slam::worked(call.reply, &bytes),
+                Ok(Err(why)) => Err(why),
+                Err(TryRecvError::Disconnected) => Err(NO_ANSWER.into()),
+            };
+            heard.push(match result {
+                Ok(()) => Ok(call.done.clone()),
+                Err(why) => {
+                    let why = why.trim_end_matches('.');
+                    Err(format!("The robot's '{}': {why}.", call.service))
+                }
+            });
+            false
+        });
+        if heard.is_empty() {
+            return;
+        }
+        let mut shared = crate::lock(&self.shared);
+        for result in heard {
+            match result {
+                Ok(done) => shared.report.notice = Some(done),
+                Err(why) => shared.report.error = Some(why),
+            }
+        }
+    }
+
+    /// The robot's costmaps and planned path, as they arrive.
+    fn nav2(&mut self) {
         let costmaps = self.robot.costmaps().map(|grid| {
             let grid = grid?;
             let frame = self.frame_of(&grid.header.frame_id);

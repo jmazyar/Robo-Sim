@@ -8,9 +8,9 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::GridMap;
-use robo_link::{Address, Offer, Picture};
+use robo_link::{Address, Offer, Picture, SlamOrder};
 use robo_msgs::{
-    Connection, Driving, LaserScan, Mapping, Motion, Position, RobotConfig, RobotKind, Topics,
+    Connection, Driving, LaserScan, Mapping, Motion, Position, RobotConfig, RobotKind, Slam, Topics,
     Twist,
 };
 use robo_sim::suite::{Pass, Report, Suite, Vary};
@@ -63,6 +63,8 @@ pub struct RealWindow {
     pub show_sensors: bool,
     /// MoveIt's planning group, as it is being typed.
     group: Option<String>,
+    /// The name to save the robot's map under, on the robot.
+    map_name: String,
 }
 
 impl RealWindow {
@@ -78,6 +80,7 @@ impl RealWindow {
             camera: None,
             show_sensors: false,
             group: None,
+            map_name: "map".into(),
         }
     }
 
@@ -1298,7 +1301,7 @@ fn drive(
     if session.is_arm() {
         who_moves_the_arm(ui, this, session, options);
     } else {
-        who_does_what(ui, session, options, &name, has_map);
+        who_does_what(ui, this, session, options, &name, has_map);
     }
     let use_map = has_map && options.use_map && session.cfg.mapping() == Mapping::App;
     let can_find = session.cfg.lidar().is_some() && session.cfg.position() == Position::App;
@@ -1401,6 +1404,7 @@ const NOT_SAVED: &str = "Draw one in the simulation, and save it.";
 /// robot's own software. Kept in the robot file, under `[roles]`.
 fn who_does_what(
     ui: &mut egui::Ui,
+    this: &mut RealWindow,
     session: &mut Session,
     options: &mut Options,
     name: &str,
@@ -1419,7 +1423,7 @@ fn who_does_what(
     let not_saved = (!has_map).then_some(NOT_SAVED);
     let robot_map = match (cfg.topics.map.trim(), cfg.position()) {
         ("", _) => Some(NO_MAP),
-        (_, Position::Robot) => None,
+        (_, Position::Robot | Position::Tf) => None,
         _ => Some(MAP_NEEDS_POSE),
     };
     let mut change = Vec::new();
@@ -1439,7 +1443,8 @@ fn who_does_what(
         ui.label("Position");
         let choices = [
             (Position::App, "This app: odometry and laser", None),
-            (Position::Robot, "The robot's own (AMCL)", no_pose),
+            (Position::Robot, "The robot's own, on a topic (AMCL)", no_pose),
+            (Position::Tf, "The robot's tf (any SLAM, AMCL)", not_ros),
             (Position::Odometry, "Odometry alone", None),
         ];
         if let Some(new) = choose(ui, "position", cfg.position(), &choices) {
@@ -1463,12 +1468,76 @@ fn who_does_what(
             }
         }
         ui.end_row();
+        if map == Map::Robot {
+            ui.label("SLAM");
+            let choices = [
+                (Slam::SlamToolbox, "slam_toolbox", None),
+                (Slam::Cartographer, "Cartographer", None),
+                (Slam::Rtabmap, "RTAB-Map", None),
+                (Slam::Other, "Another", None),
+            ];
+            if let Some(new) = choose(ui, "slam", cfg.roles.slam, &choices) {
+                change.push(("slam", new.name()));
+            }
+            ui.end_row();
+        }
     });
     if cfg.driving() == Driving::Nav2 {
         ui.weak(NAV2_NOTE);
     }
+    let slam = (map == Map::Robot).then_some(cfg.roles.slam);
     if !change.is_empty() {
         change_robot_file(session, options, "roles", &change);
+    } else if let Some(slam) = slam {
+        slam_tools(ui, this, session, slam);
+    }
+}
+
+const TOOLBOX_NOTE: &str = "slam_toolbox sends its map on 'map', and where the robot is on 'pose' and in tf. Saving writes the map, and the pose graph to go on mapping from later, on the robot.";
+const CARTOGRAPHER_NOTE: &str = "Cartographer tells where the robot is only in tf: choose the robot's tf as Position. Its map comes from cartographer_occupancy_grid_node, on 'map'. Saving writes its state as a .pbstream file on the robot.";
+const RTABMAP_NOTE: &str = "RTAB-Map sends where the robot is on 'localization_pose' and in tf, and its map on 'map' when it is set up to. It can switch between mapping and only localizing. Saving backs up its database.";
+const OTHER_NOTE: &str = "Any SLAM that sends 'map', and where the robot is on a topic or in tf, works. Saving uses Nav2's map_saver, which Nav2's slam_launch.py starts.";
+const SAVE_ON_ROBOT: &str = "In the folder where the SLAM was started on the robot, unless the name is a full path. The app can also save the map on this computer, with Save map.";
+
+/// What the robot's SLAM can be told, and what it needs.
+fn slam_tools(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session, slam: Slam) {
+    ui.weak(match slam {
+        Slam::SlamToolbox => TOOLBOX_NOTE,
+        Slam::Cartographer => CARTOGRAPHER_NOTE,
+        Slam::Rtabmap => RTABMAP_NOTE,
+        Slam::Other => OTHER_NOTE,
+    });
+    let mut order = None;
+    ui.horizontal_wrapped(|ui| {
+        // RTAB-Map keeps its database where it was set up to.
+        let named = slam != Slam::Rtabmap;
+        if named {
+            let field = egui::TextEdit::singleline(&mut this.map_name);
+            ui.add(field.desired_width(120.0).hint_text("name"));
+        }
+        let can = !named || !this.map_name.trim().is_empty();
+        let save = ui.add_enabled(can, egui::Button::new("Save on the robot"));
+        if save.on_hover_text(SAVE_ON_ROBOT).clicked() {
+            order = Some(SlamOrder::Save(this.map_name.trim().to_owned()));
+        }
+        let more = match slam {
+            Slam::SlamToolbox => vec![("Pause or go on mapping", SlamOrder::Pause)],
+            Slam::Rtabmap => vec![
+                ("Pause", SlamOrder::Pause),
+                ("Go on", SlamOrder::Resume),
+                ("Only localize", SlamOrder::Localize),
+                ("Map again", SlamOrder::Map),
+            ],
+            Slam::Cartographer | Slam::Other => Vec::new(),
+        };
+        for (text, what) in more {
+            if ui.button(text).clicked() {
+                order = Some(what);
+            }
+        }
+    });
+    if let Some(order) = order {
+        session.slam(order);
     }
 }
 

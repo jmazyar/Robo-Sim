@@ -152,6 +152,9 @@ pub struct Topics {
     pub navigate: String,
     /// MoveIt's action that takes goals, for `motion = "moveit"`.
     pub move_group: String,
+    /// Where the services of the robot's SLAM are, such as "slam_toolbox".
+    /// Empty: where the package chosen as `slam` keeps them.
+    pub slam_services: String,
 }
 
 impl Topics {
@@ -183,6 +186,7 @@ impl Default for Topics {
             plan: String::new(),
             navigate: "navigate_to_pose".into(),
             move_group: "move_action".into(),
+            slam_services: String::new(),
         }
     }
 }
@@ -196,6 +200,7 @@ pub struct Roles {
     pub position: Option<Position>,
     pub map: Option<Mapping>,
     pub motion: Motion,
+    pub slam: Slam,
 }
 
 /// Who drives the robot to its goals.
@@ -219,6 +224,9 @@ pub enum Position {
     App,
     /// The robot's own localization, such as AMCL, on the `pose` topic.
     Robot,
+    /// Where the robot's tf says its body is in the `map` frame, as AMCL and
+    /// every SLAM package tell it.
+    Tf,
     /// Odometry alone, for robots whose odometry is good, or that see little.
     Odometry,
 }
@@ -233,6 +241,31 @@ pub enum Mapping {
     /// The robot's own, such as slam_toolbox's or Nav2's map server, on the
     /// `map` topic. Needs the robot's own position.
     Robot,
+}
+
+/// Which SLAM package draws the robot's own map, for what the app can tell
+/// it, such as to save the map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Slam {
+    /// Another, or not known: its map is saved with Nav2's map_saver.
+    #[default]
+    Other,
+    #[serde(rename = "slam_toolbox")]
+    SlamToolbox,
+    Cartographer,
+    Rtabmap,
+}
+
+impl Slam {
+    pub fn name(self) -> &'static str {
+        match self {
+            Slam::Other => "other",
+            Slam::SlamToolbox => "slam_toolbox",
+            Slam::Cartographer => "cartographer",
+            Slam::Rtabmap => "rtabmap",
+        }
+    }
 }
 
 /// Who plans an arm's motion.
@@ -262,6 +295,7 @@ impl Position {
             Position::App => "app",
             Position::Robot => "robot",
             Position::Odometry => "odometry",
+            Position::Tf => "tf",
         }
     }
 }
@@ -656,7 +690,7 @@ impl RobotConfig {
             _ => Mapping::Robot,
         };
         match self.position() {
-            Position::Robot => self.roles.map.unwrap_or(guess),
+            Position::Robot | Position::Tf => self.roles.map.unwrap_or(guess),
             Position::App | Position::Odometry => Mapping::App,
         }
     }
@@ -863,6 +897,12 @@ mod tests {
         assert_eq!(cfg.position(), Position::Odometry);
         // The robot's map needs the robot's position.
         assert_eq!(cfg.mapping(), Mapping::App);
+        // Any SLAM tells where the robot is in its tf.
+        let tf = RobotConfig::change(&with_map, "roles", "position", "\"tf\"")?;
+        let slam = RobotConfig::change(&tf, "roles", "slam", "\"slam_toolbox\"")?;
+        let cfg = RobotConfig::parse(&slam)?;
+        assert_eq!(cfg.mapping(), Mapping::Robot);
+        assert_eq!(cfg.roles.slam, Slam::SlamToolbox);
         let walk = RobotConfig::change(&own, "roles", "driving", "\"walk\"");
         assert!(walk.is_err());
         Ok(())
