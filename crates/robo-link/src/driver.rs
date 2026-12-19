@@ -2,7 +2,9 @@
 //! program does, such as drawing, can delay a command.
 
 use crate::slam::{self, Call, SlamOrder};
-use crate::{Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink, connect};
+use crate::{
+    Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic, connect,
+};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
@@ -149,6 +151,8 @@ pub struct Report {
     /// What went well, such as an answer of the robot's SLAM.
     pub notice: Option<String>,
     pub offers: Vec<Offer>,
+    /// How each topic that the app listens to arrives.
+    pub traffic: Vec<Traffic>,
 }
 
 /// How to drive.
@@ -898,12 +902,14 @@ impl Work {
         let map = new_map.then(|| View::map_of(&*self.brain));
         let (status, can_land) = (self.robot.status(), self.robot.can_land());
         let offers = rates.map(|_| self.robot.offers());
+        let traffic = rates.map(|_| self.robot.traffic());
         let mut shared = crate::lock(&self.shared);
         let r = &mut shared.report;
         r.sensors.update(seen);
         r.error = error.or(r.error.take());
         r.rates = rates.unwrap_or(r.rates);
         r.offers = offers.unwrap_or(std::mem::take(&mut r.offers));
+        r.traffic = traffic.unwrap_or(std::mem::take(&mut r.traffic));
         r.silence = silence;
         r.driving = self.driving;
         r.view.update(&*self.brain, map);

@@ -22,9 +22,11 @@ forward, y to the left, and z up.
 import json
 import math
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 __all__ = ["Simulation", "Connection", "Robot", "Scan", "RoboSimError"]
@@ -170,8 +172,9 @@ class Robot:
 class _Program:
     """Talks to robo-serve or the app, which runs the robot."""
 
-    def __init__(self, time_limit, data, program):
+    def __init__(self, time_limit, data, program, answer_timeout):
         self.time_limit = time_limit
+        self.answer_timeout = answer_timeout
         self.robot = Robot(self)
         self._process = None
         command = _command(program, data)
@@ -184,6 +187,12 @@ class _Program:
             encoding="utf-8",
             creationflags=flags,
         )
+        # Read on a thread of its own, so that waiting can end.
+        self._lines = queue.Queue()
+        self._reader = threading.Thread(
+            target=_read_lines, args=(self._process.stdout, self._lines), daemon=True
+        )
+        self._reader.start()
 
     @property
     def time(self):
@@ -214,6 +223,8 @@ class _Program:
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
+            # The reader has seen the end by now.
+            self._reader.join(timeout=1)
             self._process.stdout.close()
             self._process = None
 
@@ -240,9 +251,20 @@ class _Program:
         try:
             self._process.stdin.write(json.dumps({"do": what, **values}) + "\n")
             self._process.stdin.flush()
-            line = self._process.stdout.readline()
         except OSError as e:
             raise RoboSimError("robo-serve has quit") from e
+        wait = None
+        if self.answer_timeout is not None:
+            # A step on the real robot takes its time.
+            wait = self.answer_timeout + float(values.get("seconds", 0))
+        try:
+            line = self._lines.get(timeout=wait)
+        except queue.Empty:
+            self._process.kill()
+            self.close()
+            raise RoboSimError(
+                f"robo-serve did not answer within {wait:g} seconds, so it was ended"
+            ) from None
         if not line:
             raise RoboSimError("robo-serve has quit")
         answer = json.loads(line)
@@ -262,6 +284,10 @@ class Simulation(_Program):
              See the suites folder for all of them.
     time_limit  `step` returns False, and `run_until_done` stops, after this
              many seconds
+    answer_timeout  if given, how many seconds to wait for each answer, on top
+             of the time that a step takes. Without an answer, robo-serve is
+             ended and RoboSimError raised. Without it, waits as long as it
+             takes, as a long step may.
     data     the folder with robots/ and scenes/
     program  robo-serve or the Robo-Sim app. Found by itself if it is beside
              this file, in the current folder, or in PATH, or if the
@@ -276,6 +302,7 @@ class Simulation(_Program):
         seed=1,
         faults=None,
         time_limit=None,
+        answer_timeout=None,
         data=None,
         program=None,
     ):
@@ -285,7 +312,7 @@ class Simulation(_Program):
             "seed": seed,
             "faults": dict(faults or {}),
         }
-        super().__init__(time_limit, data, program)
+        super().__init__(time_limit, data, program, answer_timeout)
         self._begin("start", **self._start)
 
     def set_faults(self, **faults):
@@ -310,7 +337,7 @@ class Connection(_Program):
                on the local network.
     namespace  ROS 2 only: put before every topic, to tell robots apart
     speed      the part of the robot's speed limits to use, up to 1. Start low.
-    time_limit, data, program  as for Simulation
+    time_limit, answer_timeout, data, program  as for Simulation
 
     `step` waits until the time has really passed. The robot moves only when
     it is told to, and stops by itself when `step` or another command does not
@@ -327,10 +354,11 @@ class Connection(_Program):
         namespace="",
         speed=0.2,
         time_limit=None,
+        answer_timeout=None,
         data=None,
         program=None,
     ):
-        super().__init__(time_limit, data, program)
+        super().__init__(time_limit, data, program, answer_timeout)
         self._begin(
             "connect",
             robot=str(robot),
@@ -348,6 +376,16 @@ class Connection(_Program):
     def problem(self):
         """What went wrong with the robot lately, such as a lost connection."""
         return self._state["error"]
+
+
+def _read_lines(stream, lines):
+    """Hands on every line of `stream`, and an empty one at its end."""
+    try:
+        for line in stream:
+            lines.put(line)
+    except (OSError, ValueError):
+        pass
+    lines.put("")
 
 
 def _command(program, data):

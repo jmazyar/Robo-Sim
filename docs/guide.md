@@ -122,6 +122,8 @@ Raise the speed in small steps. Read [Run on a real robot](real-robots.md) for t
 
 ## If something does not work
 
+When the robot stops, or does not start, the panel shows why under its state, and **What to try**: for the app's own planning, the connection, Nav2, MoveIt, and the robot's SLAM. On a real robot, **Topics**, on the page where you see what it senses, lists every topic that the app listens to: how often it arrives, when the last one came, and, if none did, whether the robot sends it at all.
+
 | What you see | What to do |
 | --- | --- |
 | The app does not start | Update the graphics driver. On Linux, it must support Vulkan. |
@@ -130,7 +132,7 @@ Raise the speed in small steps. Read [Run on a real robot](real-robots.md) for t
 | The robot never moves, though the goal is free | Its laser may be seeing the robot itself. Raise `min_range` in its file, or correct the laser's position. |
 | An arm says it cannot reach the goal | Try a place closer to the arm and above the table. The tool points straight down. |
 | "No sensor data" on a real robot | Check the address. Is the bridge or the adapter program running? Does a firewall block the port? |
-| A measurement never arrives | Look for **Use it** on page 3, **Check**. If nothing is offered, the robot's driver is not running, or the namespace is wrong. |
+| A measurement never arrives | Look at **Topics**: "never" beside a topic that the robot does not send means a wrong name. Look for **Use it** on page 3, **Check**. If nothing is offered, the robot's driver is not running, or the namespace is wrong. |
 | The laser points are turned or mirrored | The laser is mounted in another direction than the robot's driver says. Correct it there. |
 | The robot drives, but ends beside the goal | It did not stand exactly at the scene's start. A few centimetres are normal. |
 | "Nothing heard for ..." | The network was interrupted, and the robot has stopped. After two seconds its mission ends, so it does not move by itself when the network is back. |

@@ -1042,6 +1042,37 @@ fn laser_moved(session: &Session) -> Option<String> {
 // -------------------------------------------------- 4: what the robot senses
 
 /// What the robot senses now: numbers, the laser seen from above, and the camera.
+const SENT_NOT_HEARD: &str = "The robot sends it, but nothing arrived. Is it another message type?";
+const NOT_SENT: &str = "The robot does not send it, as far as its bridge tells.";
+
+/// The topics that the app listens to: how often they arrive, how fresh the
+/// last one is, and what is wrong when none came.
+fn traffic(ui: &mut egui::Ui, real: &RealRobot) {
+    egui::Grid::new("traffic").striped(true).show(ui, |ui| {
+        for heading in ["Topic", "A second", "Last", ""] {
+            ui.label(RichText::new(heading).strong());
+        }
+        ui.end_row();
+        for t in &real.traffic {
+            let sent = (real.offers.iter()).any(|o| o.topic == t.topic && !o.listens);
+            ui.label(t.topic.as_str());
+            ui.label(format!("{:.0}", t.rate));
+            let (text, color) = match t.age {
+                Some(age) if age < 2.0 => (format!("{age:.1} s ago"), GREEN),
+                Some(age) => (format!("{age:.0} s ago"), ORANGE),
+                None => ("never".to_owned(), ORANGE),
+            };
+            ui.colored_label(color, text);
+            ui.weak(match (t.age, sent) {
+                (Some(_), _) => "",
+                (None, true) => SENT_NOT_HEARD,
+                (None, false) => NOT_SENT,
+            });
+            ui.end_row();
+        }
+    });
+}
+
 fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
     let Some(real) = session.real_robot() else {
         step(ui, 4, "See what the robot senses", false);
@@ -1100,6 +1131,12 @@ fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
         ui.label(text);
         ui.end_row();
     });
+    if !real.traffic.is_empty() {
+        let title = format!("Topics ({})", real.traffic.len());
+        egui::CollapsingHeader::new(title)
+            .default_open(true)
+            .show(ui, |ui| traffic(ui, real));
+    }
     if let Some(scan) = &session.scan {
         laser_view(ui, scan);
     }

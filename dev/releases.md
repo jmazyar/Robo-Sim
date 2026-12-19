@@ -11,7 +11,7 @@ The [Build/Release workflow](../.github/workflows/release.yml) builds the downlo
    | Field | What it does |
    | --- | --- |
    | Use workflow from | The branch to build, usually `main`. |
-   | Tag | For example `v0.1` or `v1.1.0`. Required to publish. Missing numbers count as zero: `v0.1` builds as version 0.1.0, while the tag and release keep the name `v0.1`. A suffix such as `v1.1.0-beta.1` marks the release as a pre-release. With **Build only** it can stay empty. |
+   | Tag | For example `v0.1` or `v1.1.0`. Empty to publish the next patch version: after `v1.1.0` that is `v1.1.1`, and the first release is `v0.0.1`. Pre-releases don't count for this. Missing numbers count as zero: `v0.1` builds as version 0.1.0, while the tag and release keep the name `v0.1`. A suffix such as `v1.1.0-beta.1` marks the release as a pre-release. With **Build only**, an empty tag makes a development build. |
    | What to do with the files | **Publish release** tags the commit and publishes the release right away. **Build only** keeps the files as workflow artifacts and creates no tag or release. |
    | Platform checkboxes | The builds to include. The downloads table lists only the files that were built. |
 

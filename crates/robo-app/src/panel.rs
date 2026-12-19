@@ -1065,6 +1065,13 @@ fn status(ui: &mut egui::Ui, session: &Session) {
     if let Some(status) = session.real_robot().and_then(|r| r.status.as_ref()) {
         ui.colored_label(ORANGE, status);
     }
+    let tips = crate::why::tips(session);
+    if !tips.is_empty() {
+        ui.label(RichText::new("What to try").strong());
+        for tip in tips {
+            ui.label(format!("• {tip}"));
+        }
+    }
     if session.joints.is_empty() {
         return;
     }

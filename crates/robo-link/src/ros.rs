@@ -1,7 +1,7 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink};
+use crate::{Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic};
 use anyhow::{Context, anyhow};
 use robo_msgs::moveit::{MoveGroupGoal, MoveGroupResult, error_text};
 use robo_msgs::{
@@ -11,7 +11,7 @@ use robo_msgs::{
     Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,6 +23,10 @@ use zenoh::{Session, Wait};
 pub(crate) struct Link {
     session: Session,
     namespace: String,
+    /// For each topic listened to: messages since `counted_at`, and when the
+    /// last one came.
+    heard: Arc<Mutex<BTreeMap<String, (u32, Option<Instant>)>>>,
+    counted_at: Mutex<Instant>,
 }
 
 /// Keeps the newest message only: old measurements are worth nothing.
@@ -55,7 +59,40 @@ impl Link {
         Ok(Self {
             session,
             namespace: address.namespace.trim_matches('/').to_owned(),
+            heard: Arc::new(Mutex::new(BTreeMap::new())),
+            counted_at: Mutex::new(Instant::now()),
         })
+    }
+
+    /// Counts the messages of `topic` from now on: call what this returns
+    /// for each. Parts of actions, and `tf_static`, which comes once, are
+    /// not counted.
+    fn count(&self, topic: &str) -> impl Fn() + Clone + Send + Sync + 'static {
+        let topic = topic.trim_matches('/').to_owned();
+        let heard = self.heard.clone();
+        if !topic.contains("/_action/") && topic != "tf_static" {
+            crate::lock(&heard).entry(topic.clone()).or_default();
+        }
+        move || {
+            if let Some((count, last)) = crate::lock(&heard).get_mut(&topic) {
+                *count += 1;
+                *last = Some(Instant::now());
+            }
+        }
+    }
+
+    /// How the topics listened to arrive, since the last time.
+    pub fn traffic(&self) -> Vec<Traffic> {
+        let mut counted_at = crate::lock(&self.counted_at);
+        let seconds = counted_at.elapsed().as_secs_f64().max(1e-3);
+        *counted_at = Instant::now();
+        let mut heard = crate::lock(&self.heard);
+        let traffic = heard.iter_mut().map(|(topic, (count, last))| Traffic {
+            topic: topic.clone(),
+            rate: f64::from(std::mem::take(count)) / seconds,
+            age: last.map(|at| at.elapsed().as_secs_f64()),
+        });
+        traffic.collect()
     }
 
     fn key(&self, topic: &str) -> String {
@@ -100,6 +137,7 @@ impl Link {
     ) -> anyhow::Result<Latest<T>> {
         let slot = Arc::new(Mutex::new(None));
         let write = slot.clone();
+        let arrived = self.count(topic);
         self.session
             .declare_subscriber(self.key(topic))
             .callback(move |sample| {
@@ -109,6 +147,7 @@ impl Link {
                     && let Ok(mut slot) = write.lock()
                 {
                     *slot = Some(msg);
+                    arrived();
                 }
             })
             .background()
@@ -127,6 +166,7 @@ impl Link {
     ) -> anyhow::Result<Latest<T>> {
         let latest = self.latest::<T>(topic)?;
         let write = latest.0.clone();
+        let arrived = self.count(topic);
         self.session
             .get(format!("{}/@adv/**?_max=1", self.key(topic)))
             .consolidation(ConsolidationMode::None)
@@ -139,6 +179,7 @@ impl Link {
                     && slot.is_none()
                 {
                     *slot = Some(msg);
+                    arrived();
                 }
             })
             .wait()
@@ -154,11 +195,13 @@ impl Link {
         use_it: impl Fn(T) + Clone + Send + Sync + 'static,
     ) -> anyhow::Result<()> {
         let first = use_it.clone();
+        let arrived = self.count(topic);
         self.session
             .declare_subscriber(self.key(topic))
             .callback(move |sample| {
                 if let Ok(msg) = decode::<T>(&sample.payload().to_bytes()) {
                     first(msg);
+                    arrived();
                 }
             })
             .background()
@@ -665,6 +708,10 @@ impl RobotLink for ToRobot {
 
     fn offers(&self) -> Vec<Offer> {
         crate::lock(&self.offers.0).iter().cloned().collect()
+    }
+
+    fn traffic(&self) -> Vec<Traffic> {
+        self.link.traffic()
     }
 
     fn call(

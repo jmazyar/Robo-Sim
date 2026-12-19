@@ -6,7 +6,7 @@ use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
 use robo_link::{
-    Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms,
+    Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
 };
 use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use robo_sim::suite::{Goal, Suite};
@@ -42,6 +42,8 @@ pub struct RealRobot {
     /// Seconds since anything was heard. None if never.
     pub silence: Option<f64>,
     pub offers: Vec<Offer>,
+    /// How each topic that the app listens to arrives.
+    pub traffic: Vec<Traffic>,
     pub status: Option<String>,
     pub can_land: bool,
     pub later: Vec<[f64; 3]>,
@@ -557,6 +559,7 @@ impl Session {
                     rates: report.rates,
                     silence: report.silence,
                     offers: report.offers,
+                    traffic: report.traffic,
                     status: report.status,
                     can_land: report.can_land,
                     robot_map: report.robot_map,

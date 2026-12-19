@@ -34,6 +34,8 @@ Robots of the library are downloaded when they are first used.
 
 Time passes only in `sim.step(seconds)`. So a program may think as long as it likes, and a run can be many times faster than real time. The same `seed` gives exactly the same run. `sim.reset(seed=2)` starts again.
 
+`time_limit=60` ends a run after 60 simulated seconds: `step` then returns False, and `run_until_done` stops. `answer_timeout=10` gives up when the simulation, or the connection to the real robot, has not answered for 10 seconds on top of the time a step takes: robo-serve is then ended, and `RoboSimError` raised. Without it, the program waits as long as an answer takes.
+
 ## Sensor errors
 
 ```python

@@ -3,6 +3,8 @@
 import math
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -25,6 +27,18 @@ class Test(unittest.TestCase):
             sim.robot.navigate_to(-6, -6)
             self.assertFalse(sim.run_until_done(60))
             self.assertLess(sim.time, 1.0)
+
+    def test_a_silent_program_is_given_up(self):
+        with tempfile.TemporaryDirectory() as folder:
+            silent = Path(folder) / "robo-serve"
+            silent.write_text(
+                "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.readline()\ntime.sleep(60)\n"
+            )
+            silent.chmod(0o755)
+            start = time.monotonic()
+            with self.assertRaisesRegex(robosim.RoboSimError, "did not answer"):
+                robosim.Simulation(program=str(silent), answer_timeout=0.5)
+            self.assertLess(time.monotonic() - start, 10)
 
     def test_same_seed_same_run(self):
         def drive(sim):

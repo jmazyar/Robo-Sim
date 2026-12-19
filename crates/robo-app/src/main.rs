@@ -12,6 +12,7 @@ mod session;
 mod shop;
 mod update;
 mod view;
+mod why;
 
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;

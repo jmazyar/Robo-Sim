@@ -43,7 +43,7 @@ Builds use at most 4 processor cores and 8 GB of memory, to leave room for other
 | [crates/robo-app](../crates/robo-app/) | The desktop app |
 | [catalog](../catalog/) | The robots of the library |
 | [examples](../examples/) | Adapters for robots without ROS, and an Arduino sketch |
-| [dev](./) | This folder: the Docker setup, and tests of every connection |
+| [dev](./) | This folder: the Docker setup, tests of every connection, the [design](design.md) of the code, and [releasing](releases.md) |
 | [suites](../suites/) | Test suites |
 | [python](../python/) | The Python module |
-| [docs](../docs/) | [User guide](../docs/guide.md), [other simulators](../docs/other-simulators.md), [Python](../docs/python.md), [adding robots](../docs/add-a-robot.md), [design](../docs/design.md), [real robots](../docs/real-robots.md), and [releasing](../docs/releases.md) |
+| [docs](../docs/) | [User guide](../docs/guide.md), [other simulators](../docs/other-simulators.md), [Python](../docs/python.md), [adding robots](../docs/add-a-robot.md), and [real robots](../docs/real-robots.md) |

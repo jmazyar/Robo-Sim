@@ -49,6 +49,16 @@ pub struct Offer {
     pub listens: bool,
 }
 
+/// How a topic that the app listens to arrives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Traffic {
+    pub topic: String,
+    /// Messages per second, lately.
+    pub rate: f64,
+    /// Seconds since the last one. None if none came.
+    pub age: Option<f64>,
+}
+
 /// How the robot's own navigation, such as Nav2, or its own motion
 /// planning, such as MoveIt, does with a goal.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +148,10 @@ pub trait RobotLink: Send + Sync {
     }
     /// The topics of a ROS 2 robot, to find the right names.
     fn offers(&self) -> Vec<Offer> {
+        Vec::new()
+    }
+    /// How the topics that the app listens to arrive, since the last call.
+    fn traffic(&self) -> Vec<Traffic> {
         Vec::new()
     }
     fn can_land(&self) -> bool {
