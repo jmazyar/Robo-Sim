@@ -37,6 +37,22 @@ fn drive(sim: &mut Simulation, linear: [f64; 3], turn: f64, seconds: f64) {
     }
 }
 
+/// The app stops simulating while nothing moves, so a parked robot must come
+/// to rest, while people walking keep the scene going.
+#[test]
+fn a_parked_robot_comes_to_rest() {
+    let (cfg, scene) = load("amr", "empty");
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    drive(&mut sim, [0.5, 0.0, 0.0], 0.0, 1.0);
+    assert!(!sim.at_rest(), "it was driving");
+    drive(&mut sim, [0.0; 3], 0.0, 3.0);
+    assert!(sim.at_rest());
+    let (cfg, scene) = load("amr", "warehouse");
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    drive(&mut sim, [0.0; 3], 0.0, 3.0);
+    assert!(!sim.at_rest(), "people walk in the warehouse");
+}
+
 fn mission(robot: &str, goal: [f64; 3], tolerance: f64) {
     let (cfg, scene) = load(robot, "warehouse");
     let mut run = Runner::new(&cfg, &scene).unwrap();

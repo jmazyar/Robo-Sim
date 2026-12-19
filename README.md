@@ -6,6 +6,9 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 [![Downloads](https://img.shields.io/github/downloads/jmazyar/Robo-Sim/total?logo=github)](https://github.com/jmazyar/Robo-Sim/releases)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Built with Bevy](https://img.shields.io/badge/built%20with-Bevy-232326?logo=bevy&logoColor=white)](https://bevy.org/)
+[![Built with egui](https://img.shields.io/badge/built%20with-egui-4B6EAF)](https://www.egui.rs/)
+[![Built with Rapier](https://img.shields.io/badge/built%20with-Rapier-2F855A)](https://rapier.rs/)
+[![Built with Zenoh](https://img.shields.io/badge/built%20with-Zenoh-0A5BAA)](https://zenoh.io/)
 
 <p align="center">
   <a href="#download"><img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-2563EB?style=for-the-badge&logo=github&logoColor=white&labelColor=EE7F1F" alt="Download for Windows, Linux, and macOS" height="52"></a>

@@ -3,7 +3,7 @@
 use crate::editor::Editor;
 use crate::graphs::Graphs;
 use crate::importer::Importer;
-use crate::library::{Library, Settings, id, label};
+use crate::library::{Graphics, Library, Settings, id, label};
 use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::shop::Shop;
@@ -196,7 +196,9 @@ fn welcome(ui: &mut egui::Ui) -> bool {
         ),
         (
             "Pick a robot and a place",
-            "Use the pickers on the left. File > Get robots… has many robots from many makers.",
+            "Use the pickers on the left. File > Get robots… has many robots from many makers. \
+             It starts on an empty floor: Scene > Edit scene builds your own place, and the \
+             warehouse and workcell scenes are samples to load.",
         ),
         (
             "Draw a map",
@@ -444,6 +446,20 @@ impl Menus<'_> {
             ui.checkbox(&mut self.show.frames, "Frames (tf)");
             ui.checkbox(&mut self.show.costmaps, "Costmaps and plan");
             ui.separator();
+            ui.label("Graphics");
+            let mut graphics = self.files.1.graphics;
+            let choices = [
+                (Graphics::Light, "Light: least power, no shadows"),
+                (Graphics::Full, "Full: shadows and smooth edges"),
+            ];
+            for (this, name) in choices {
+                ui.radio_value(&mut graphics, this, name);
+            }
+            if graphics != self.files.1.graphics {
+                self.files.1.graphics = graphics;
+                self.files.0.save_settings(&self.files.1);
+            }
+            ui.separator();
             if entry(ui, true, "Zoom to robot", "") {
                 self.options.look = true;
             }
@@ -630,8 +646,8 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
     let scene = match (new.arm, id(&options.scene).as_str()) {
         // Large arms have no room between the tables.
         (Some(arm), "warehouse" | "workcell" | "empty") if arm.reach > 1.7 => Some("empty"),
-        (Some(_), "warehouse" | "empty") => Some("workcell"),
-        (None, "workcell") => Some("warehouse"),
+        (Some(_), "warehouse") => Some("workcell"),
+        (None, "workcell") => Some("empty"),
         _ => None,
     }
     .filter(|_| options.edited.is_none());

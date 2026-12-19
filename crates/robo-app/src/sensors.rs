@@ -42,6 +42,13 @@ pub struct Seen {
     made: Option<(Instant, Sensor)>,
 }
 
+impl Seen {
+    /// When the points were measured last.
+    pub fn made(&self) -> Option<Instant> {
+        self.made.map(|(at, _)| at)
+    }
+}
+
 /// Measures, while the window is open.
 pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     if !show.sensors {

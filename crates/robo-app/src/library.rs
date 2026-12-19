@@ -34,6 +34,18 @@ pub struct Settings {
     pub namespace: String,
     /// The first-start tips were shown and closed.
     pub welcomed: bool,
+    pub graphics: Graphics,
+}
+
+/// How much the 3D view draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Graphics {
+    /// No shadows or smooth edges, for slow computers and long battery life.
+    #[default]
+    Light,
+    /// Shadows and smooth edges.
+    Full,
 }
 
 impl Default for Settings {
@@ -43,6 +55,7 @@ impl Default for Settings {
             addresses: BTreeMap::new(),
             namespace: String::new(),
             welcomed: false,
+            graphics: Graphics::Light,
         }
     }
 }

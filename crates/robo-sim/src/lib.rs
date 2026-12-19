@@ -109,6 +109,18 @@ impl Simulation {
         !self.walkers.is_empty()
     }
 
+    /// Whether nothing moves: no people walk, and every body that can move
+    /// stands still. Robots that hover or balance seldom are.
+    pub fn at_rest(&self) -> bool {
+        // In m/s and rad/s.
+        const STILL: f32 = 1e-3;
+        self.walkers.is_empty()
+            && self.world.bodies.iter().all(|(_, body)| {
+                !body.is_dynamic()
+                    || (body.linvel().length() < STILL && body.angvel().length() < STILL)
+            })
+    }
+
     /// Simulated seconds since the start.
     pub fn time(&self) -> f64 {
         self.steps as f64 / STEPS_PER_SECOND as f64

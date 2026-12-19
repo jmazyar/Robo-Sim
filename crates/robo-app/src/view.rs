@@ -2,7 +2,8 @@
 //! one root that is turned by 90 degrees.
 
 use crate::editor::Editor;
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
+use crate::library::Graphics;
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
 use crate::sensors::{Seen, tint};
 use crate::session::Session;
 use crate::{Options, Show, ViewMode};
@@ -18,7 +19,10 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{PrimaryEguiContext, input::EguiWantsInput};
 use robo_link::Costmap;
 use robo_msgs::RobotKind;
+use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// From robot coordinates to Bevy's.
 pub fn to_bevy() -> Quat {
@@ -35,6 +39,9 @@ const AXES: [(Vec3, Color); 3] = [
 /// More points than this make the view slow, so only some are drawn.
 const MOST_POINTS: usize = 20_000;
 
+/// With light graphics, larger meshes are drawn with fewer triangles.
+const MOST_TRIANGLES: usize = 4_000;
+
 fn point(p: [f64; 3]) -> Vec3 {
     to_bevy() * Vec3::from(p.map(|v| v as f32))
 }
@@ -44,6 +51,24 @@ pub struct Root;
 
 #[derive(Component)]
 pub struct Shape(usize);
+
+/// The large overlays. They are kept between frames, and drawn again only
+/// when what they show has changed.
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    Map,
+    Costmaps,
+    Points,
+}
+
+/// What the kept overlays show now.
+#[derive(Default)]
+pub struct Drawn {
+    map: Option<Arc<Vec<[f64; 2]>>>,
+    costmaps: [Option<Arc<Costmap>>; 2],
+    /// When the points were measured.
+    points: Option<Instant>,
+}
 
 #[derive(Component)]
 pub struct Orbit {
@@ -60,21 +85,28 @@ pub struct Shapes {
     count: usize,
     /// What the camera was set up for: the reach of an arm, or none.
     view: Option<Option<f64>>,
+    graphics: Option<Graphics>,
 }
 
-pub fn setup(mut commands: Commands) {
+pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
     commands.spawn((
         Root,
         Transform::from_rotation(to_bevy()),
         Visibility::default(),
     ));
+    for layer in [Kept::Map, Kept::Costmaps, Kept::Points] {
+        let gizmo = Gizmo {
+            handle: drawings.add(GizmoAsset::new()),
+            ..default()
+        };
+        commands.spawn((layer, gizmo));
+    }
     commands.spawn((
         DirectionalLight {
             illuminance: 9_000.0,
-            shadow_maps_enabled: true,
             ..default()
         },
-        // Scenes are small, so one shadow map does.
+        // Scenes are small, so one shadow map does, when shadows are chosen.
         CascadeShadowConfigBuilder {
             num_cascades: 1,
             maximum_distance: 60.0,
@@ -85,6 +117,8 @@ pub fn setup(mut commands: Commands) {
     ));
     commands.spawn((
         Camera3d::default(),
+        // Needs no lookup tables, so the app is smaller and starts faster.
+        Tonemapping::SomewhatBoringDisplayTransform,
         Transform::default(),
         Orbit {
             target: Vec3::ZERO,
@@ -113,6 +147,22 @@ pub fn setup(mut commands: Commands) {
     ));
 }
 
+/// Shadows and smooth edges cost the most, so they are drawn only when chosen.
+pub fn graphics(
+    files: Res<Files>,
+    mut light: Single<&mut DirectionalLight>,
+    mut msaa: Single<&mut Msaa, With<Camera3d>>,
+) {
+    let full = files.1.graphics == Graphics::Full;
+    if light.shadow_maps_enabled != full {
+        light.shadow_maps_enabled = full;
+    }
+    let edges = if full { Msaa::Sample4 } else { Msaa::Off };
+    if **msaa != edges {
+        **msaa = edges;
+    }
+}
+
 /// Builds the 3D objects when another robot or scene was loaded.
 pub fn rebuild(
     mut commands: Commands,
@@ -122,8 +172,10 @@ pub fn rebuild(
     mut orbit: Single<&mut Orbit>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    files: Res<Files>,
 ) {
-    if shapes.generation == Some(session.generation) {
+    let graphics = files.1.graphics;
+    if shapes.generation == Some(session.generation) && shapes.graphics == Some(graphics) {
         return;
     }
     let (root, children) = *root;
@@ -132,17 +184,27 @@ pub fn rebuild(
     }
     let visuals = session.sim().visuals();
     shapes.count = visuals.len();
+    // Shapes of one colour share their paint, so they can be drawn together.
+    let mut paints = HashMap::new();
     for (i, v) in visuals.into_iter().enumerate() {
         let [r, g, b] = v.color;
+        let key = v.color.map(f32::to_bits);
+        let paint = paints.entry(key).or_insert_with(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(r, g, b),
+                perceptual_roughness: 0.75,
+                ..default()
+            })
+        });
+        let (vertices, triangles) = match graphics {
+            Graphics::Light => crate::lighter::simplify(v.vertices, v.triangles, MOST_TRIANGLES),
+            Graphics::Full => (v.vertices, v.triangles),
+        };
         let shape = commands
             .spawn((
                 Shape(i),
-                Mesh3d(meshes.add(mesh(v.vertices, v.triangles))),
-                MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::srgb(r, g, b),
-                    perceptual_roughness: 0.75,
-                    ..default()
-                })),
+                Mesh3d(meshes.add(mesh(vertices, triangles))),
+                MeshMaterial3d(paint.clone()),
                 Transform::default(),
             ))
             .id();
@@ -174,6 +236,7 @@ pub fn rebuild(
         };
     }
     shapes.generation = Some(session.generation);
+    shapes.graphics = Some(graphics);
 }
 
 /// Triangles with flat shading, which suits technical shapes.
@@ -370,14 +433,89 @@ pub fn click_goal(
     }
 }
 
-/// Laser points, 3D points, map, path and goal.
-pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mut gizmos: Gizmos) {
-    if show.map {
-        let color = Color::srgb(0.75, 0.45, 1.0);
-        for &[x, y] in session.view.map.iter() {
-            gizmos.line(point([x, y, 0.01]), point([x, y, 0.12]), color);
-        }
+/// Draws the map, the costmaps and the 3D points again, but only when they
+/// have changed. They can have many thousands of lines.
+pub fn draw_kept(
+    session: Res<Session>,
+    show: Res<Show>,
+    seen: Res<Seen>,
+    mut drawn: Local<Drawn>,
+    mut kept: Query<(&Kept, &mut Gizmo)>,
+    mut drawings: ResMut<Assets<GizmoAsset>>,
+) {
+    let map = show.map.then(|| session.view.map.clone());
+    let costmaps = match session.real_robot() {
+        Some(real) if show.costmaps => real.costmaps.clone(),
+        _ => [None, None],
+    };
+    let points = seen.made().filter(|_| !seen.hide_points);
+    let mut changed = Vec::new();
+    if !same(&drawn.map, &map) {
+        drawn.map = map;
+        changed.push(Kept::Map);
     }
+    if !(0..2).all(|i| same(&drawn.costmaps[i], &costmaps[i])) {
+        drawn.costmaps = costmaps;
+        changed.push(Kept::Costmaps);
+    }
+    if drawn.points != points {
+        drawn.points = points;
+        changed.push(Kept::Points);
+    }
+    for (layer, mut gizmo) in &mut kept {
+        if !changed.contains(layer) {
+            continue;
+        }
+        let mut drawing = GizmoAsset::new();
+        match layer {
+            Kept::Map => {
+                if let Some(map) = &drawn.map {
+                    draw_map(&mut drawing, map);
+                }
+            }
+            Kept::Costmaps => {
+                for (costmap, high) in drawn.costmaps.iter().zip([0.015, 0.03]) {
+                    if let Some(costmap) = costmap {
+                        draw_costmap(&mut drawing, costmap, high);
+                    }
+                }
+            }
+            Kept::Points if points.is_some() => draw_points(&mut drawing, &seen.points),
+            Kept::Points => {}
+        }
+        gizmo.handle = drawings.add(drawing);
+    }
+}
+
+/// Whether both are the very same data, or both are missing.
+fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// The occupied cells of the map, as short purple posts.
+fn draw_map(drawing: &mut GizmoAsset, map: &[[f64; 2]]) {
+    let color = Color::srgb(0.75, 0.45, 1.0);
+    for &[x, y] in map {
+        drawing.line(point([x, y, 0.01]), point([x, y, 0.12]), color);
+    }
+}
+
+/// Measured points in the world, coloured by height.
+fn draw_points(drawing: &mut GizmoAsset, points: &[[f32; 3]]) {
+    let every = points.len().div_ceil(MOST_POINTS).max(1);
+    for p in points.iter().step_by(every) {
+        let [r, g, b] = tint(p[2]);
+        let at = to_bevy() * Vec3::from(*p);
+        drawing.line(at, at + Vec3::Y * 0.025, Color::srgb(r, g, b));
+    }
+}
+
+/// Laser points, path, goals and the robot's axes. They are few, so they are
+/// drawn every frame.
+pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos) {
     let lidar = session.cfg.lidar().map(|l| l.position);
     if show.laser
         && let (Some(scan), Some(pose), Some(lidar)) = (&session.scan, session.pose(), lidar)
@@ -397,22 +535,9 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mu
             gizmos.line(place(p - Vec3::Z * 0.04), place(p + Vec3::Z * 0.04), color);
         }
     }
-    if !seen.hide_points {
-        let every = seen.points.len().div_ceil(MOST_POINTS).max(1);
-        for p in seen.points.iter().step_by(every) {
-            let [r, g, b] = tint(p[2]);
-            let at = to_bevy() * Vec3::from(*p);
-            gizmos.line(at, at + Vec3::Y * 0.025, Color::srgb(r, g, b));
-        }
-    }
     if show.costmaps
         && let Some(real) = session.real_robot()
     {
-        for (costmap, high) in real.costmaps.iter().zip([0.015, 0.03]) {
-            if let Some(costmap) = costmap {
-                draw_costmap(&mut gizmos, costmap, high);
-            }
-        }
         let plan = real.plan.iter().map(|p| point([p[0], p[1], 0.05]));
         gizmos.linestrip(plan, Color::srgb(1.0, 0.6, 0.1));
     }
@@ -461,12 +586,12 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, seen: Res<Seen>, mu
 }
 
 /// The cells of a costmap that cost something, as flat strokes at `high`.
-fn draw_costmap(gizmos: &mut Gizmos, costmap: &Costmap, high: f32) {
+fn draw_costmap(drawing: &mut GizmoAsset, costmap: &Costmap, high: f32) {
     let half = costmap.size as f32 / 2.0;
     for &([x, y], cost) in &costmap.cells {
         let at = Vec3::new(x as f32, y as f32, high);
         let (from, to) = (at - Vec3::X * half, at + Vec3::X * half);
-        gizmos.line(to_bevy() * from, to_bevy() * to, cost_color(cost));
+        drawing.line(to_bevy() * from, to_bevy() * to, cost_color(cost));
     }
 }
 

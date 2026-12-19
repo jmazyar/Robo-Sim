@@ -457,19 +457,27 @@ impl Session {
         if !self.is_real() {
             let pace = std::mem::replace(&mut self.pace, 1.0);
             self.paused = false;
-            self.advance(0.05);
+            self.advance_anyway(0.05);
             self.paused = true;
             self.pace = pace;
         }
     }
 
-    /// Whether the picture changes all the time.
-    pub fn is_lively(&self) -> bool {
+    /// Whether the robot moves, so the picture changes all the time.
+    pub fn is_moving(&self) -> bool {
         match &self.mode {
             Mode::Simulated { run, .. } => {
-                let moves = self.view.state == State::Moving || run.manual.is_some();
-                !self.paused && (moves || run.sim.is_lively())
+                !self.paused && (self.view.state == State::Moving || run.manual.is_some())
             }
+            Mode::Real { .. } => self.view.state == State::Moving,
+        }
+    }
+
+    /// Whether something else changes the picture all the time, such as people
+    /// walking or a real robot sending what it sees.
+    pub fn is_lively(&self) -> bool {
+        match &self.mode {
+            Mode::Simulated { run, .. } => !self.paused && run.sim.is_lively(),
             Mode::Real { .. } => true,
         }
     }
@@ -512,10 +520,32 @@ impl Session {
         }
     }
 
-    /// Call once per frame with the time since the last one.
+    /// Call once per frame with the time since the last one. While nothing
+    /// moves, nothing is simulated, to save power.
     pub fn advance(&mut self, dt: f64) {
+        self.run_for(dt, true);
+    }
+
+    /// Simulates `dt` seconds even when nothing moves.
+    pub fn advance_anyway(&mut self, dt: f64) {
+        self.run_for(dt, false);
+    }
+
+    /// Whether the simulation rests, because nothing moves.
+    pub fn rests(&self) -> bool {
+        match &self.mode {
+            Mode::Simulated { run, .. } => at_rest(run, &self.view),
+            Mode::Real { .. } => false,
+        }
+    }
+
+    fn run_for(&mut self, dt: f64, may_rest: bool) {
         let result = match &mut self.mode {
             Mode::Simulated { .. } if self.paused => return,
+            Mode::Simulated { run, due } if may_rest && at_rest(run, &self.view) => {
+                *due = 0.0;
+                return;
+            }
             Mode::Simulated { run, due } => {
                 let mut seen = Sensors::default();
                 let step = 1.0 / STEPS_PER_SECOND as f64;
@@ -623,4 +653,12 @@ impl Session {
 fn stands_at(cfg: &RobotConfig, scene: &Scene, at_start: bool) -> Option<[f64; 3]> {
     let moves = !matches!(cfg.kind, RobotKind::Arm(_));
     (moves && at_start).then(|| scene.start.map(f64::from))
+}
+
+/// Nothing moves, and nothing will until it is told to: no goal, no keys
+/// held, and every body stands still.
+fn at_rest(run: &Runner, view: &View) -> bool {
+    let done = matches!(view.state, State::Idle | State::Reached);
+    let told = !run.goals.is_empty() || run.manual.is_some();
+    done && !told && run.sim.time() > 1.0 && run.sim.at_rest()
 }

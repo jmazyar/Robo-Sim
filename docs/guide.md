@@ -13,7 +13,7 @@ This guide goes from the first start to a mission on a real robot. The first hal
 
 Put the app in a folder of its own and open it. It makes a folder named **Robo-Sim Data** beside it for robots, scenes, and settings. To move everything to another computer, copy both.
 
-You see a warehouse and a small wheeled robot. Click somewhere on the floor, and it drives there.
+You see an empty floor and a small wheeled robot. Click somewhere on the floor, and it drives there. Build your own place with **Scene > Edit scene**, or pick a sample beside **Scene** in the panel: **warehouse** has shelves and a person walking up and down an aisle, and **workcell** has tables for arms.
 
 The menus at the top hold everything. The panel on the left holds what you need while the robot runs: **STOP**, the robot and the scene, its goals, and how it is doing. The line at the bottom shows whether it is a simulation or the real robot, the time, and where the robot is and how fast it goes.
 
@@ -24,6 +24,8 @@ The menus at the top hold everything. The panel on the left holds what you need 
 | Green line | The way it plans to go |
 
 Turn the view with the right mouse button, move it with the middle button, and zoom with the wheel. **Space** stops the robot at any time.
+
+The app draws only as often as something changes, and stops simulating while nothing moves. It starts with light graphics: no shadows, and very detailed robot models drawn with fewer triangles. That way it runs well on slow computers and saves battery. **View → Graphics → Full** adds shadows and smooth edges, and draws models in full detail.
 
 Above the view, choose what a click does:
 

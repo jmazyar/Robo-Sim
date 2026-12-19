@@ -5,6 +5,7 @@ mod editor;
 mod graphs;
 mod importer;
 mod library;
+mod lighter;
 mod panel;
 mod real;
 mod sensors;
@@ -14,6 +15,7 @@ mod update;
 mod view;
 mod why;
 
+use bevy::app::{TaskPoolOptions, TaskPoolPlugin};
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::settings::{MemoryHints, WgpuSettings};
@@ -46,8 +48,8 @@ struct Args {
     /// Robot to start with, such as amr
     #[arg(long, default_value = "amr")]
     robot: String,
-    /// Scene to start with, such as warehouse
-    #[arg(long, default_value = "warehouse")]
+    /// Scene to start with, such as warehouse. Default: an empty floor
+    #[arg(long, default_value = "empty")]
     scene: String,
     /// Where to go first: x,y,z in metres
     #[arg(
@@ -206,7 +208,11 @@ fn main() -> anyhow::Result<()> {
         let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
         return robo_models::serve::serve(library.folder(), input, output);
     }
-    let settings = library.settings();
+    let mut settings = library.settings();
+    if args.screenshot.is_some() {
+        // The pictures for the README show everything the app can draw.
+        settings.graphics = library::Graphics::Full;
+    }
     // Not in pictures for the README.
     let welcome = args.welcome || (!settings.welcomed && args.screenshot.is_none());
     update::clean_up(&library.update_dir());
@@ -247,11 +253,11 @@ fn main() -> anyhow::Result<()> {
     }
     if let [x, y, z] = args.goal[..] {
         // The robot must have seen something before it can plan.
-        (0..10).for_each(|_| session.advance(0.05));
+        (0..10).for_each(|_| session.advance_anyway(0.05));
         session.go([x, y, z]);
     }
     while session.sim().time() < args.skip && session.error.is_none() {
-        session.advance(0.05);
+        session.advance_anyway(0.05);
     }
     let mut editor = Editor::default();
     if args.edit {
@@ -281,7 +287,14 @@ fn main() -> anyhow::Result<()> {
         .into(),
         ..default()
     };
-    app.add_plugins(DefaultPlugins.set(window).set(graphics))
+    // The scenes are small, so a few threads do. More would only take memory.
+    let threads = TaskPoolPlugin {
+        task_pool_options: TaskPoolOptions {
+            max_total_threads: 4,
+            ..default()
+        },
+    };
+    app.add_plugins(DefaultPlugins.set(window).set(graphics).set(threads))
         .add_plugins(EguiPlugin::default())
         .insert_resource(ClearColor(Color::srgb(0.09, 0.10, 0.12)))
         .insert_resource(GlobalAmbientLight {
@@ -318,6 +331,7 @@ fn main() -> anyhow::Result<()> {
             egui.auto_create_primary_context = false;
         })
         .add_systems(Startup, view::setup)
+        .add_systems(Update, view::graphics)
         .add_systems(
             Update,
             (
@@ -335,6 +349,7 @@ fn main() -> anyhow::Result<()> {
                 view::follow,
                 view::move_camera,
                 sensors::update,
+                view::draw_kept,
                 view::draw_overlays,
                 editor::outline,
             )
@@ -436,8 +451,9 @@ fn drive_by_hand(
     *driving = wanted;
 }
 
-/// Draws all the time only while something moves. Otherwise it waits for the
-/// mouse, the keyboard, or the next moment when something can have changed.
+/// Draws often only while something moves, and never more often than the eye
+/// can follow. Otherwise it waits for the mouse, the keyboard, or the next
+/// moment when something can have changed.
 fn save_power(
     session: Res<Session>,
     shop: Res<Shop>,
@@ -446,9 +462,11 @@ fn save_power(
     mut settings: ResMut<WinitSettings>,
 ) {
     let second = |part: f64| Duration::from_secs_f64(1.0 / part);
-    let (focused, unfocused) = if session.is_lively() {
-        (UpdateMode::Continuous, second(30.0))
-    } else if !session.paused {
+    let (focused, unfocused) = if session.is_moving() {
+        (UpdateMode::reactive_low_power(second(60.0)), second(30.0))
+    } else if session.is_lively() {
+        (UpdateMode::reactive_low_power(second(30.0)), second(15.0))
+    } else if !session.paused && !session.rests() {
         (UpdateMode::reactive_low_power(second(15.0)), second(15.0))
     } else if shop.busy() || real.busy() || updater.busy() {
         (UpdateMode::reactive_low_power(second(10.0)), second(5.0))
