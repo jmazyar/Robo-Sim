@@ -85,7 +85,7 @@ impl Costmap {
         let costly = grid.data.iter().filter(|c| **c > 0).count();
         let every = costly.div_ceil(MOST_CELLS).max(1);
         let mut cells = Vec::new();
-        let mut counted = 0;
+        let mut counted = 0_usize;
         let all = (width * info.height as usize).min(grid.data.len());
         for (i, &cost) in grid.data[..all].iter().enumerate() {
             if cost <= 0 {
