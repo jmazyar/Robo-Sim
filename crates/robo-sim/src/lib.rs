@@ -112,8 +112,9 @@ impl Simulation {
     /// Whether nothing moves: no people walk, and every body that can move
     /// stands still. Robots that hover or balance seldom are.
     pub fn at_rest(&self) -> bool {
-        // In m/s and rad/s.
-        const STILL: f32 = 1e-3;
+        // In m/s and rad/s. Slower than this cannot be seen, and contacts make
+        // bodies tremble a little, more on some computers than on others.
+        const STILL: f32 = 0.01;
         self.walkers.is_empty()
             && self.world.bodies.iter().all(|(_, body)| {
                 !body.is_dynamic()

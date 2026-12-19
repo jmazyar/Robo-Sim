@@ -46,7 +46,8 @@ fn a_parked_robot_comes_to_rest() {
     drive(&mut sim, [0.5, 0.0, 0.0], 0.0, 1.0);
     assert!(!sim.at_rest(), "it was driving");
     drive(&mut sim, [0.0; 3], 0.0, 3.0);
-    assert!(sim.at_rest());
+    let twist = sim.truth().twist;
+    assert!(sim.at_rest(), "it still moves at {twist:?}");
     let (cfg, scene) = load("amr", "warehouse");
     let mut sim = Simulation::new(&cfg, &scene).unwrap();
     drive(&mut sim, [0.0; 3], 0.0, 3.0);
@@ -485,7 +486,11 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
     assert_eq!((look.width, look.height), (w, h));
     assert_eq!((look.rgba.len(), look.depth.len()), (w * h * 4, w * h));
     let middle = look.depth[h / 2 * w + w / 2];
-    assert!((1.2..2.0).contains(&middle), "the middle is {middle} m away");
+    let at = sim.truth().pose;
+    assert!(
+        (1.2..2.0).contains(&middle),
+        "the middle is {middle} m away, from {at:?}"
+    );
     // The top left looks over the box, at nothing.
     assert_eq!(look.depth[0], 0.0);
     let (lidar, own) = cfg.lidar_3d().unwrap();
