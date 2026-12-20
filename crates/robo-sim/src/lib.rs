@@ -77,6 +77,9 @@ impl Simulation {
         world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut world.colliders);
+        // Rays find only what the broad phase knows, so cameras and scanners
+        // can look before the first step.
+        world.detect_collisions(&(), &());
         Ok(Self {
             world,
             robot,
