@@ -2,8 +2,9 @@
 //! the robot.
 
 use robo_brain::{State, kinematics::Chain};
-use robo_msgs::{Command, Pose, RobotConfig, RobotKind, Step, Twist};
-use robo_sim::{Runner, STEPS_PER_SECOND, Scene, Simulation};
+use robo_msgs::{Command, Inertial, Pose, RobotConfig, RobotKind, Step, Twist};
+use robo_sim::scene::Surface;
+use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 
 fn load(robot: &str, scene: &str) -> (RobotConfig, Scene) {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -37,6 +38,63 @@ fn drive(sim: &mut Simulation, linear: [f64; 3], turn: f64, seconds: f64) {
     }
 }
 
+/// A turning laser scanner measures its rays one after the other, and its
+/// scans say when, as real drivers do.
+#[test]
+fn laser_scanners_turn() {
+    let (cfg, scene) = load("amr", "warehouse");
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    let scan = (0..STEPS_PER_SECOND)
+        .find_map(|_| sim.step().and_then(|s| s.scan))
+        .expect("a scan within a second");
+    assert!(scan.time_increment > 0.0);
+    let took = f64::from(scan.time_increment) * scan.ranges.len() as f64;
+    assert!((took - f64::from(scan.scan_time)).abs() < 1e-3);
+    assert!(scan.header.stamp.secs() < sim.time(), "stamped when it began");
+}
+
+/// Where the robot's odometry says it is, at its next message.
+fn odometry(sim: &mut Simulation) -> [f64; 3] {
+    (0..STEPS_PER_SECOND)
+        .find_map(|_| sim.step().and_then(|s| s.odom))
+        .expect("odometry")
+        .pose
+        .position
+}
+
+/// An IMU feels gravity and turns. A robot that is carried away moves, but its
+/// wheels do not notice.
+#[test]
+fn an_imu_feels_turns_and_a_carried_robot_is_lost() {
+    let (mut cfg, scene) = load("amr", "empty");
+    if let RobotKind::Mobile(m) = &mut cfg.kind {
+        m.imu = Some(Inertial::default());
+    }
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    let turn = Command::Velocity(Twist {
+        angular: [0.0, 0.0, 0.5],
+        ..Twist::default()
+    });
+    let mut imu = None;
+    for _ in 0..3 * STEPS_PER_SECOND {
+        sim.command(&turn).unwrap();
+        imu = sim.step().and_then(|s| s.imu).or(imu);
+    }
+    let imu = imu.expect("IMU readings");
+    let up = imu.linear_acceleration[2];
+    assert!((up - 9.81).abs() < 0.5, "felt {up} m/s² up");
+    let rate = imu.angular_velocity[2];
+    assert!((rate - 0.5).abs() < 0.1, "felt a turn of {rate} rad/s");
+
+    let believed = odometry(&mut sim);
+    let before = position(&sim);
+    sim.carry([1.0, 0.0], 0.5);
+    let moved = position(&sim)[0] - before[0];
+    assert!((moved - 1.0).abs() < 0.05, "carried {moved} m");
+    let now = odometry(&mut sim);
+    assert!(distance(now, believed) < 0.1, "the wheels noticed: {now:?}");
+}
+
 /// The app stops simulating while nothing moves, so a parked robot must come
 /// to rest, while people walking keep the scene going.
 #[test]
@@ -68,6 +126,46 @@ fn mission(robot: &str, goal: [f64; 3], tolerance: f64) {
 #[test]
 fn amr_crosses_the_warehouse() {
     mission("amr", [10.0, 6.0, 0.0], 0.2);
+}
+
+/// With an IMU, the brain takes the turns from the gyro, and wheels that err
+/// in their turns no longer lead it astray.
+#[test]
+fn a_robot_with_an_imu_crosses_the_warehouse() {
+    let (mut cfg, scene) = load("amr", "warehouse");
+    if let RobotKind::Mobile(m) = &mut cfg.kind {
+        m.imu = Some(Inertial::default());
+    }
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    run.sim.set_faults(Faults {
+        drift: 0.05,
+        ..Faults::default()
+    });
+    let goal = [10.0, 6.0, 0.0];
+    let (state, hit) = run.run_to(Pose::at(goal), 120.0).unwrap();
+    let at = position(&run.sim);
+    assert_eq!(state, State::Reached, "ended at {at:?}");
+    assert!(distance(at, goal) < 0.2, "ended at {at:?}");
+    assert!(!hit, "touched an obstacle");
+}
+
+/// A robot that is carried away notices that what it sees does not fit its
+/// map, finds where it stands, and goes on.
+#[test]
+fn a_carried_robot_finds_itself_again() {
+    let (cfg, scene) = load("amr", "warehouse");
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    // It looks around first, to have a map.
+    for _ in 0..3 * STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    run.carry_now(&scene, 1.5);
+    let goal = [10.0, 6.0, 0.0];
+    let (state, _) = run.run_to(Pose::at(goal), 120.0).unwrap();
+    let at = position(&run.sim);
+    println!("carried: {state:?} at {at:?} after {:.1} s", run.sim.time());
+    assert_eq!(state, State::Reached, "ended at {at:?}: {:?}", run.brain.reason());
+    assert!(distance(at, goal) < 0.3, "ended at {at:?}");
 }
 
 #[test]
@@ -396,6 +494,8 @@ fn a_blind_robot_with_a_bumper_finds_its_way_around_a_box() {
         pos: [1.5, 0.0, 0.25],
         size: [0.4, 1.0, 0.5],
         yaw: 0.0,
+        pitch: 0.0,
+        surface: Surface::Plain,
         mass: None,
         color: None,
         walk_to: None,
@@ -472,6 +572,8 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
         pos: [2.0, 0.0, 0.25],
         size: [0.2, 3.0, 0.5],
         yaw: 0.0,
+        pitch: 0.0,
+        surface: Surface::Plain,
         mass: None,
         color: None,
         walk_to: None,

@@ -5,7 +5,7 @@
 use crate::{Address, RobotLink, lock};
 use anyhow::{Context, bail};
 use robo_msgs::{
-    Command, Header, JointState, LaserScan, Odometry, Pose, PoseStamped, Sensors, Twist,
+    Command, Header, Imu, JointState, LaserScan, Odometry, Pose, PoseStamped, Sensors, Twist,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -26,7 +26,18 @@ struct Message {
     bumper: Option<bool>,
     /// Where the robot's own navigation says it is on its map.
     located: Option<Located>,
+    imu: Option<Inertia>,
     status: Option<String>,
+}
+
+/// An IMU's reading, in the robot's frame: x ahead, y left, z up.
+#[derive(Deserialize)]
+struct Inertia {
+    /// rad/s
+    turn: [f64; 3],
+    /// m/s², with gravity.
+    #[serde(default)]
+    accel: [f64; 3],
 }
 
 #[derive(Deserialize)]
@@ -187,6 +198,14 @@ fn store(m: Message, now: f64, shared: &mut Shared) {
     }
     if let Some(b) = m.bumper {
         shared.sensors.bumper = Some(b);
+    }
+    if let Some(i) = m.imu {
+        shared.sensors.imu = Some(Imu {
+            header: Header::new(now, "imu"),
+            angular_velocity: i.turn,
+            linear_acceleration: i.accel,
+            ..Default::default()
+        });
     }
     if let Some(l) = m.located {
         let (sin, cos) = (l.yaw / 2.0).sin_cos();

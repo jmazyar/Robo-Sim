@@ -21,8 +21,9 @@ use robo_link::Costmap;
 use robo_msgs::RobotKind;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// From robot coordinates to Bevy's.
 pub fn to_bevy() -> Quat {
@@ -52,10 +53,15 @@ pub struct Root;
 #[derive(Component)]
 pub struct Shape(usize);
 
+/// The light that casts shadows.
+#[derive(Component)]
+pub struct Sun;
+
 /// The large overlays. They are kept between frames, and drawn again only
 /// when what they show has changed.
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
+    Grid,
     Map,
     Costmaps,
     Points,
@@ -64,6 +70,8 @@ pub enum Kept {
 /// What the kept overlays show now.
 #[derive(Default)]
 pub struct Drawn {
+    /// The size of the floor.
+    grid: Option<[f32; 2]>,
     map: Option<Arc<Vec<[f64; 2]>>>,
     costmaps: [Option<Arc<Costmap>>; 2],
     /// When the points were measured.
@@ -82,10 +90,36 @@ pub struct Orbit {
 #[derive(Resource, Default)]
 pub struct Shapes {
     generation: Option<u32>,
-    count: usize,
+    pub count: usize,
     /// What the camera was set up for: the reach of an arm, or none.
     view: Option<Option<f64>>,
     graphics: Option<Graphics>,
+    /// Drawn, and in the models before they were made lighter.
+    pub triangles: usize,
+    pub detailed: usize,
+    /// Different meshes and paints, which the shapes share.
+    pub meshes: usize,
+    pub paints: usize,
+}
+
+/// How often the app draws, for Help > About.
+#[derive(Resource, Default)]
+pub struct Pace {
+    frames: u32,
+    since: Option<Instant>,
+    /// Frames in the last full second.
+    pub per_second: u32,
+}
+
+pub fn count_frames(mut pace: ResMut<Pace>) {
+    let now = Instant::now();
+    let since = *pace.since.get_or_insert(now);
+    pace.frames += 1;
+    if now - since >= Duration::from_secs(1) {
+        pace.per_second = pace.frames;
+        pace.frames = 0;
+        pace.since = Some(now);
+    }
 }
 
 pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
@@ -94,7 +128,7 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
         Transform::from_rotation(to_bevy()),
         Visibility::default(),
     ));
-    for layer in [Kept::Map, Kept::Costmaps, Kept::Points] {
+    for layer in [Kept::Grid, Kept::Map, Kept::Costmaps, Kept::Points] {
         let gizmo = Gizmo {
             handle: drawings.add(GizmoAsset::new()),
             ..default()
@@ -102,6 +136,7 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
         commands.spawn((layer, gizmo));
     }
     commands.spawn((
+        Sun,
         DirectionalLight {
             illuminance: 9_000.0,
             ..default()
@@ -114,6 +149,15 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
         }
         .build(),
         Transform::from_xyz(6.0, 14.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    // A weak light from the other side, so that sides away from the sun still
+    // show their shape. It costs nearly nothing, as it casts no shadows.
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 2_500.0,
+            ..default()
+        },
+        Transform::from_xyz(-8.0, 6.0, -6.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
     commands.spawn((
         Camera3d::default(),
@@ -150,7 +194,7 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
 /// Shadows and smooth edges cost the most, so they are drawn only when chosen.
 pub fn graphics(
     files: Res<Files>,
-    mut light: Single<&mut DirectionalLight>,
+    mut light: Single<&mut DirectionalLight, With<Sun>>,
     mut msaa: Single<&mut Msaa, With<Camera3d>>,
 ) {
     let full = files.1.graphics == Graphics::Full;
@@ -184,8 +228,12 @@ pub fn rebuild(
     }
     let visuals = session.sim().visuals();
     shapes.count = visuals.len();
-    // Shapes of one colour share their paint, so they can be drawn together.
+    shapes.triangles = 0;
+    shapes.detailed = 0;
+    // Shapes of one colour share their paint, and shapes of one form their
+    // mesh, so that the graphics card holds each only once.
     let mut paints = HashMap::new();
+    let mut forms = HashMap::new();
     for (i, v) in visuals.into_iter().enumerate() {
         let [r, g, b] = v.color;
         let key = v.color.map(f32::to_bits);
@@ -196,20 +244,27 @@ pub fn rebuild(
                 ..default()
             })
         });
+        shapes.detailed += v.triangles.len();
         let (vertices, triangles) = match graphics {
             Graphics::Light => crate::lighter::simplify(v.vertices, v.triangles, MOST_TRIANGLES),
             Graphics::Full => (v.vertices, v.triangles),
         };
+        shapes.triangles += triangles.len();
+        let form = forms
+            .entry(fingerprint(&vertices, &triangles))
+            .or_insert_with(|| meshes.add(mesh(vertices, triangles)));
         let shape = commands
             .spawn((
                 Shape(i),
-                Mesh3d(meshes.add(mesh(vertices, triangles))),
+                Mesh3d(form.clone()),
                 MeshMaterial3d(paint.clone()),
                 Transform::default(),
             ))
             .id();
         commands.entity(root).add_child(shape);
     }
+    shapes.meshes = forms.len();
+    shapes.paints = paints.len();
 
     // Look at the whole scene the first time, then leave the camera alone
     // unless the robot asks for another distance.
@@ -240,6 +295,16 @@ pub fn rebuild(
 }
 
 /// Triangles with flat shading, which suits technical shapes.
+/// The same for meshes with the same corners and triangles.
+fn fingerprint(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> (u64, usize, usize) {
+    let mut hasher = DefaultHasher::new();
+    for v in vertices {
+        v.map(f32::to_bits).hash(&mut hasher);
+    }
+    triangles.hash(&mut hasher);
+    (hasher.finish(), vertices.len(), triangles.len())
+}
+
 fn mesh(vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Mesh {
     Mesh::new(
         PrimitiveTopology::TriangleList,
@@ -443,6 +508,7 @@ pub fn draw_kept(
     mut kept: Query<(&Kept, &mut Gizmo)>,
     mut drawings: ResMut<Assets<GizmoAsset>>,
 ) {
+    let grid = show.grid.then(|| session.sim().floor());
     let map = show.map.then(|| session.view.map.clone());
     let costmaps = match session.real_robot() {
         Some(real) if show.costmaps => real.costmaps.clone(),
@@ -450,6 +516,10 @@ pub fn draw_kept(
     };
     let points = seen.made().filter(|_| !seen.hide_points);
     let mut changed = Vec::new();
+    if drawn.grid != grid {
+        drawn.grid = grid;
+        changed.push(Kept::Grid);
+    }
     if !same(&drawn.map, &map) {
         drawn.map = map;
         changed.push(Kept::Map);
@@ -468,6 +538,11 @@ pub fn draw_kept(
         }
         let mut drawing = GizmoAsset::new();
         match layer {
+            Kept::Grid => {
+                if let Some(floor) = drawn.grid {
+                    draw_grid(&mut drawing, floor);
+                }
+            }
             Kept::Map => {
                 if let Some(map) = &drawn.map {
                     draw_map(&mut drawing, map);
@@ -492,6 +567,21 @@ fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// Faint lines every metre on the floor, to judge distances by.
+fn draw_grid(drawing: &mut GizmoAsset, [x, y]: [f32; 2]) {
+    let color = Color::srgba(1.0, 1.0, 1.0, 0.08);
+    let at = |x: f32, y: f32| to_bevy() * Vec3::new(x, y, 0.003);
+    let (half_x, half_y) = (x / 2.0, y / 2.0);
+    for i in -(half_x as i32)..=half_x as i32 {
+        let x = i as f32;
+        drawing.line(at(x, -half_y), at(x, half_y), color);
+    }
+    for i in -(half_y as i32)..=half_y as i32 {
+        let y = i as f32;
+        drawing.line(at(-half_x, y), at(half_x, y), color);
     }
 }
 

@@ -398,6 +398,8 @@ pub struct ToRobot {
     ),
     /// Where the robot's own navigation says it is, if it says so.
     located: Option<Latest<PoseWithCovarianceStamped>>,
+    /// For robots with an IMU in their file.
+    imu: Option<Latest<robo_msgs::Imu>>,
     /// The robot's own map, if it has one and it is used.
     map: Option<Latest<OccupancyGrid>>,
     camera: Option<Camera>,
@@ -434,6 +436,10 @@ impl ToRobot {
             located: match topics.pose.trim() {
                 "" => None,
                 topic => Some(link.latest(topic)?),
+            },
+            imu: match cfg.imu() {
+                Some(_) => maybe(&link, &topics.imu, false)?,
+                None => None,
             },
             map: match topics.map.trim() {
                 "" => None,
@@ -570,6 +576,7 @@ impl RobotLink for ToRobot {
                 }),
             // ROS has no common message for bumpers.
             bumper: None,
+            imu: self.imu.as_ref().and_then(Latest::take),
         }
     }
 
@@ -835,6 +842,11 @@ impl ToBrain {
         }
         if let Some(m) = &sensors.joints {
             self.link.publish(&self.topics.joint_states, m, false)?;
+        }
+        if let Some(m) = &sensors.imu
+            && !self.topics.imu.trim().is_empty()
+        {
+            self.link.publish(self.topics.imu.trim(), m, false)?;
         }
         Ok(())
     }

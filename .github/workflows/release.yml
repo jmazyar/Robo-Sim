@@ -46,6 +46,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Whole-program optimization: a smaller, faster app for a longer build. Only
+  # here, so that tests build quickly.
+  CARGO_PROFILE_RELEASE_LTO: fat
 
 jobs:
   # Reads the form: the tag, the version, and the platforms to build.

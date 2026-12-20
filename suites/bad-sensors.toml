@@ -16,6 +16,12 @@ lost_rays = 0.1        # share of the laser's rays
 lost_messages = 0.1    # share of all sensor messages
 delay = 0.1            # seconds
 drift = 0.005          # 5 mm and 0.3 degrees per metre
+# Motors and the connection can go wrong too:
+# command_delay = 0.1  # seconds until a command reaches the motors
+# deadband = 0.05      # the slowest speed the motors manage, m/s and rad/s
+# slip = 0.3           # share of their grip that wheels lose on a smooth floor
+# outage_every = 30.0  # the connection breaks every 30 seconds,
+# outage_for = 1.0     # for 1 second
 
 [pass]
 max_time = 120.0

@@ -2,7 +2,7 @@
 //! robots drew, and a robot made from what a ROS 2 robot tells about itself.
 
 use crate::library::{id, label};
-use crate::panel::{Files, GREEN, MENU_HEIGHT, ORANGE, PANEL_WIDTH, RED};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, green, orange, red};
 use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::{Made, Shop, import_map, is_map};
@@ -181,7 +181,7 @@ fn find(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
     let file = shop.file.trim().trim_matches('"').to_owned();
     let exists = Path::new(&file).is_file();
     if !file.is_empty() && !exists {
-        ui.colored_label(ORANGE, "There is no file with this path.");
+        ui.colored_label(orange(), "There is no file with this path.");
     }
     let next = egui::Button::new("Next: Check");
     if ui.add_enabled(exists, next).clicked() {
@@ -279,7 +279,7 @@ fn listen(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
             ui.label(text);
         });
     } else if shop.failed && !shop.message.is_empty() {
-        ui.colored_label(RED, &shop.message);
+        ui.colored_label(red(), &shop.message);
     }
 }
 
@@ -457,7 +457,7 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
 
 /// A line with a mark that says whether it is good.
 fn mark(ui: &mut egui::Ui, good: bool, text: impl Into<String>) {
-    let (sign, color) = if good { ("✔", GREEN) } else { ("✖", RED) };
+    let (sign, color) = if good { ("✔", green()) } else { ("✖", red()) };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(sign).color(color).strong());
         ui.label(text.into());
@@ -577,7 +577,7 @@ fn done(
     }
     if shop.failed {
         mark(ui, false, "It could not be imported:");
-        ui.colored_label(RED, &shop.message);
+        ui.colored_label(red(), &shop.message);
         if ui.button("Back").clicked() {
             this.page = 2;
         }
@@ -590,7 +590,7 @@ fn done(
     };
     mark(ui, true, text);
     if !shop.message.is_empty() {
-        ui.colored_label(ORANGE, &shop.message);
+        ui.colored_label(orange(), &shop.message);
     }
     ui.horizontal(|ui| {
         if this.source == Source::Network

@@ -1,9 +1,9 @@
 //! Drives wheeled robots and drones to a goal: maps with the laser scanner,
 //! plans with A*, follows the path, and brakes for anything in the way.
 
-use crate::localize::align;
+use crate::localize::{align, contradicts};
 use crate::{Brain, Found, GridMap, SENSOR_TIMEOUT, State};
-use nalgebra::{Isometry2, Quaternion, Rotation2, UnitQuaternion, Vector2, Vector3};
+use nalgebra::{Isometry2, Point2, Quaternion, Rotation2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
     Pose, Sensors, Twist,
@@ -33,6 +33,8 @@ const BUMPED: f64 = 1.0;
 const TOLD: f64 = 2.0;
 /// Scans between two searches for its position, which take a while.
 const SEARCH_EVERY: u32 = 20;
+/// Scans in a row that do not fit the map at all, before it searches.
+const DOUBTS: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Motion {
@@ -60,6 +62,10 @@ pub struct Navigator {
 
     /// Recent poses, to know where the robot was when a scan was taken.
     odoms: VecDeque<Odometry>,
+    /// For robots with an IMU: its turns since the last odometry.
+    gyro: Option<Gyro>,
+    /// The last odometry as it came, and with the turns from the gyro.
+    fused: Option<(Isometry2<f64>, Isometry2<f64>)>,
     scan: Option<LaserScan>,
     odom_at: f64,
     scan_at: f64,
@@ -74,6 +80,8 @@ pub struct Navigator {
     finding: bool,
     /// Scans since the last search for its position.
     since_search: u32,
+    /// Scans in a row that did not fit the map.
+    doubts: u32,
     /// When the robot last said itself where it is on its map.
     told_at: f64,
     /// Odometry is not corrected.
@@ -103,6 +111,7 @@ impl Navigator {
         Self {
             height: m.size[2] + 0.4 * m.wheel_radius,
             half: Some([m.size[0] / 2.0, m.size[1] / 2.0]),
+            gyro: m.imu.map(|_| Gyro::default()),
             ..Self::new(
                 motion,
                 m.radius(),
@@ -118,6 +127,7 @@ impl Navigator {
         Self {
             height: l.size[2],
             half: Some([l.size[0] / 2.0, l.size[1] / 2.0]),
+            gyro: l.imu.map(|_| Gyro::default()),
             ..Self::new(
                 Motion::Omni,
                 l.radius(),
@@ -165,6 +175,8 @@ impl Navigator {
             height: 0.3,
             obstacles: Vec::new(),
             odoms: VecDeque::new(),
+            gyro: None,
+            fused: None,
             scan: None,
             odom_at: f64::NEG_INFINITY,
             scan_at: f64::NEG_INFINITY,
@@ -174,6 +186,7 @@ impl Navigator {
             known: None,
             finding: false,
             since_search: 0,
+            doubts: 0,
             told_at: f64::NEG_INFINITY,
             odometry_only: false,
             bumps: Vec::new(),
@@ -193,9 +206,15 @@ impl Navigator {
         let Some(lidar) = self.lidar.clone() else {
             return;
         };
+        // A scanner that turns measures each ray at another time, from where
+        // the robot was then.
         let t = scan.header.stamp.secs();
-        let off = |o: &Odometry| (o.header.stamp.secs() - t).abs();
-        let Some(odom) = self.odoms.iter().min_by(|a, b| off(a).total_cmp(&off(b))) else {
+        let odoms = &self.odoms;
+        let at = |when: f64| {
+            let off = |o: &Odometry| (o.header.stamp.secs() - when).abs();
+            odoms.iter().min_by(|a, b| off(a).total_cmp(&off(b)))
+        };
+        let Some(odom) = at(t) else {
             return;
         };
         let measured = odom.pose;
@@ -205,9 +224,15 @@ impl Navigator {
             // Drones have satellites or cameras for this.
             let tilt = rotation(&measured);
             let level = UnitQuaternion::from_euler_angles(0.0, 0.0, measured.yaw());
-            let points: Vec<_> = (scan.hits())
-                .map(|[x, y]| Vector3::new(x, y, 0.0) + Vector3::from(lidar.position))
-                .map(|p| (level.inverse() * (tilt * p)).xy())
+            let start = flat(&measured);
+            let points: Vec<_> = (scan.timed_rays())
+                .filter(|ray| ray.3)
+                .map(|(after, a, r, _)| {
+                    let p = Vector3::new(r * a.cos(), r * a.sin(), 0.0);
+                    let p = (level.inverse() * (tilt * (p + Vector3::from(lidar.position)))).xy();
+                    let moved = at(t + after).map_or(start, |o| flat(&o.pose));
+                    (start.inverse() * moved * Point2::from(p)).coords
+                })
                 .collect();
             let few: Vec<_> = (points.iter())
                 .step_by(points.len() / 180 + 1)
@@ -236,11 +261,24 @@ impl Navigator {
                     }
                 }
             }
+            let guess = self.correction * odom;
+            if now - self.told_at > TOLD && !self.odometry_only && contradicts(map, &few, guess) {
+                self.doubts += 1;
+                if self.doubts >= DOUBTS {
+                    // It stops and looks for where it stands.
+                    self.finding = true;
+                    self.since_search = 0;
+                    self.doubts = 0;
+                }
+                // What it sees now would spoil the map.
+                return;
+            }
+            self.doubts = 0;
             let last = self.corrected_at.unwrap_or(odom);
             let moved = last.inverse() * odom;
             if now - self.told_at > TOLD
                 && !self.odometry_only
-                && let Some(at) = align(map, &few, self.correction * odom, moved)
+                && let Some(at) = align(map, &few, guess, moved)
             {
                 self.correction = at * odom.inverse();
                 self.corrected_at = Some(odom);
@@ -248,20 +286,56 @@ impl Navigator {
             self.corrected_at.get_or_insert(odom);
         }
         let pose = self.corrected(&measured);
-        let rot = rotation(&pose);
-        let sensor = Vector3::from(pose.position) + rot * Vector3::from(lidar.position);
+        let rays: Vec<_> = (scan.timed_rays())
+            .map(|(after, angle, range, hit)| {
+                let then = at(t + after).map_or(pose, |o| self.corrected(&o.pose));
+                let rot = rotation(&then);
+                let sensor = Vector3::from(then.position) + rot * Vector3::from(lidar.position);
+                let end = sensor + rot * Vector3::new(angle.cos(), angle.sin(), 0.0) * range;
+                (sensor, end, hit)
+            })
+            .collect();
         let map = self
             .map
             .get_or_insert_with(|| GridMap::around([pose.position[0], pose.position[1]]));
         map.begin_scan(f64::from(scan.angle_increment).abs());
-        for (angle, range, hit) in scan.rays() {
-            let end = sensor + rot * Vector3::new(angle.cos(), angle.sin(), 0.0) * range;
+        for (sensor, end, hit) in rays {
             // A tilted drone sees the floor or looks over obstacles. Those rays
             // say nothing about its own flight level.
             if (end.z - sensor.z).abs() < 0.4 {
                 map.add_ray([sensor.x, sensor.y], [end.x, end.y], hit);
             }
         }
+    }
+
+    /// Takes the way from the wheels and the turns from the gyro, as
+    /// robot_localization does. Without a gyro, or while it is silent, all
+    /// comes from the wheels.
+    fn fuse(&mut self, mut odom: Odometry, now: f64) -> Odometry {
+        let Some(gyro) = &mut self.gyro else {
+            return odom;
+        };
+        let raw = flat(&odom.pose);
+        let fused = match self.fused {
+            Some((was, fused)) => {
+                let step = was.inverse() * raw;
+                let turn = if now - gyro.heard < SENSOR_TIMEOUT {
+                    gyro.turned
+                } else {
+                    step.rotation.angle()
+                };
+                fused * Isometry2::new(step.translation.vector, turn)
+            }
+            None => raw,
+        };
+        gyro.turned = 0.0;
+        self.fused = Some((raw, fused));
+        let fix = fused.rotation.angle() - raw.rotation.angle();
+        let q = UnitQuaternion::from_euler_angles(0.0, 0.0, fix) * rotation(&odom.pose);
+        odom.pose.position[0] = fused.translation.x;
+        odom.pose.position[1] = fused.translation.y;
+        odom.pose.orientation = [q.i, q.j, q.k, q.w];
+        odom
     }
 
     fn corrected(&self, pose: &Pose) -> Pose {
@@ -634,9 +708,18 @@ impl Navigator {
 
 impl Brain for Navigator {
     fn sense(&mut self, sensors: &Sensors, now: f64) {
+        if let (Some(gyro), Some(imu)) = (&mut self.gyro, &sensors.imu) {
+            let t = imu.header.stamp.secs();
+            if let Some(was) = gyro.at {
+                gyro.turned += imu.angular_velocity[2] * (t - was).clamp(0.0, 0.2);
+            }
+            gyro.at = Some(t);
+            gyro.heard = now;
+        }
         if let Some(odom) = &sensors.odom {
             self.odom_at = now;
-            self.odoms.push_back(odom.clone());
+            let odom = self.fuse(odom.clone(), now);
+            self.odoms.push_back(odom);
             if self.odoms.len() > 50 {
                 self.odoms.pop_front();
             }
@@ -735,6 +818,17 @@ impl Brain for Navigator {
     }
 }
 
+/// What the gyro measured since the last odometry.
+#[derive(Default)]
+struct Gyro {
+    /// When its last reading was taken.
+    at: Option<f64>,
+    /// How far it turned, in rad.
+    turned: f64,
+    /// When its last reading arrived, by the brain's clock.
+    heard: f64,
+}
+
 /// How far a box around the origin can move along `dir` until it meets `p`.
 fn free_way(p: Vector2<f64>, dir: Vector2<f64>, half: [f64; 2]) -> f64 {
     let [x, y] = [p.x.abs() - half[0], p.y.abs() - half[1]];
@@ -795,12 +889,14 @@ mod tests {
             bumper: false,
             camera: None,
             lidar_3d: None,
+            imu: None,
             lidar: Some(Lidar {
                 position: [0.0, 0.0, 0.2],
                 rays: 360,
                 min_range: 0.1,
                 range: 8.0,
                 noise: 0.0,
+                spinning: false,
             }),
         })
     }

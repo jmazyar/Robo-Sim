@@ -15,6 +15,10 @@ To Robo-Sim, about 20 times per second or more:
       For arms, with the names from the URDF file.
   {"bumper": true}
       Whether the bumper is pressed, for robots with "bumper = true".
+  {"imu": {"turn": [wx, wy, wz], "accel": [ax, ay, az]}}
+      An IMU's reading in the robot's frame, for robots with "imu" in their
+      file: rad/s, and m/s² with gravity. With every odometry message or more
+      often. The brain then takes the robot's turns from it.
   {"located": {"position": [x, y, z], "yaw": a}}
       Where the robot's own navigation says it is on its map, if it has one.
       Better than odometry, which drifts.
@@ -74,6 +78,10 @@ class Robot:
         """True while the bumper is pressed. None: the robot has none."""
         return None
 
+    def imu(self):
+        """The IMU's turn rates and accelerations. None: the robot has none."""
+        return None
+
     def grip(self, close):
         """Closes the gripper, or opens it."""
 
@@ -109,6 +117,9 @@ def serve(connection, robot):
         bumper = robot.bumper() if hasattr(robot, "bumper") else None
         if bumper is not None:
             message["bumper"] = bool(bumper)
+        imu = robot.imu() if hasattr(robot, "imu") else None
+        if imu is not None:
+            message["imu"] = imu
         connection.sendall(json.dumps(message).encode() + b"\n")
 
 

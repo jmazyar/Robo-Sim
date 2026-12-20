@@ -3,6 +3,7 @@
 
 mod editor;
 mod graphs;
+mod icon;
 mod importer;
 mod library;
 mod lighter;
@@ -194,6 +195,8 @@ pub struct Show {
     frames: bool,
     /// Nav2's costmaps and planned path.
     costmaps: bool,
+    /// Lines every metre on the floor.
+    grid: bool,
     /// Who made the app.
     about: bool,
 }
@@ -321,9 +324,11 @@ fn main() -> anyhow::Result<()> {
             sensors: false,
             frames: false,
             costmaps: true,
+            grid: true,
             about: false,
         })
         .init_resource::<view::Shapes>()
+        .init_resource::<view::Pace>()
         .init_resource::<importer::Importer>()
         .init_resource::<sensors::Seen>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
@@ -331,7 +336,7 @@ fn main() -> anyhow::Result<()> {
             egui.auto_create_primary_context = false;
         })
         .add_systems(Startup, view::setup)
-        .add_systems(Update, view::graphics)
+        .add_systems(Update, (view::graphics, view::count_frames, icon::window_icon))
         .add_systems(
             Update,
             (

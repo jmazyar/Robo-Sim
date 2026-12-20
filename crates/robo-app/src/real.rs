@@ -1,7 +1,7 @@
 //! The window that leads to the real robot, page by page: to see what it
 //! senses, or to take a mission from the simulation to it.
 
-use crate::panel::{Files, GREEN, MENU_HEIGHT, ORANGE, PANEL_WIDTH, RED, STATUS_HEIGHT};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT, blue, green, orange, red};
 use crate::session::{RealRobot, Session};
 use crate::{Options, restart};
 use bevy::prelude::*;
@@ -65,6 +65,10 @@ pub struct RealWindow {
     group: Option<String>,
     /// The name to save the robot's map under, on the robot.
     map_name: String,
+    /// Tests move the loose things in the scene.
+    shift: bool,
+    /// Tests pick the robot up once and put it down elsewhere.
+    carry: bool,
 }
 
 impl RealWindow {
@@ -81,6 +85,8 @@ impl RealWindow {
             show_sensors: false,
             group: None,
             map_name: "map".into(),
+            shift: false,
+            carry: false,
         }
     }
 
@@ -115,8 +121,10 @@ impl RealWindow {
             vary: Vary {
                 start: if arm { 0.0 } else { 0.2 },
                 heading: if arm { 0.0 } else { 0.2 },
-                boxes: 0,
                 people: !arm,
+                shift: if self.shift && !arm { 0.5 } else { 0.0 },
+                carry: if self.carry && !arm { 2.0 } else { 0.0 },
+                ..Vary::default()
             },
             // About what real sensors do.
             faults: if arm {
@@ -128,6 +136,7 @@ impl RealWindow {
                     lost_messages: 0.02,
                     delay: 0.05,
                     drift: 0.01,
+                    ..Faults::default()
                 }
             },
             pass: Pass {
@@ -169,9 +178,9 @@ fn step(ui: &mut egui::Ui, number: u32, title: &str, done: bool) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let (mark, color) = if done {
-            ("✔".to_owned(), GREEN)
+            ("✔".to_owned(), green())
         } else {
-            (number.to_string(), Color32::from_rgb(120, 180, 255))
+            (number.to_string(), blue())
         };
         ui.label(RichText::new(mark).strong().size(16.0).color(color));
         ui.label(RichText::new(title).strong().size(16.0));
@@ -181,9 +190,9 @@ fn step(ui: &mut egui::Ui, number: u32, title: &str, done: bool) {
 /// One thing to check, with its result.
 fn check(ui: &mut egui::Ui, good: Option<bool>, text: impl Into<String>) {
     let (mark, color) = match good {
-        Some(true) => ("✔", GREEN),
-        Some(false) => ("✖", RED),
-        None => ("…", ORANGE),
+        Some(true) => ("✔", green()),
+        Some(false) => ("✖", red()),
+        None => ("…", orange()),
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(mark).color(color).strong());
@@ -240,7 +249,7 @@ pub fn window(
                 for (i, name) in pages.iter().enumerate() {
                     let mut text = RichText::new(format!("{} {name}", i + 1));
                     if done[i] {
-                        text = RichText::new(format!("✔ {} {name}", i + 1)).color(GREEN);
+                        text = RichText::new(format!("✔ {} {name}", i + 1)).color(green());
                     }
                     if ui.selectable_label(this.page == i, text).clicked() {
                         this.page = i;
@@ -340,6 +349,17 @@ fn rehearse(
         ui.label(format!(
             "The mission has {stops} {places}. The test repeats it with other starts and with sensors as bad as real ones."
         ));
+    }
+    if !session.is_arm() {
+        ui.add_enabled_ui(this.testing.is_none(), |ui| {
+            ui.checkbox(&mut this.shift, "Move loose things a little")
+                .on_hover_text("Things with a mass, up to half a metre, in every run.");
+            ui.checkbox(&mut this.carry, "Carry the robot elsewhere once")
+                .on_hover_text(
+                    "Up to 2 m away and turned, early in every run. Its odometry does not \
+                     notice, so the robot is lost and has to find itself again.",
+                );
+        });
     }
     if let Some(testing) = &this.testing {
         let n = testing.finished.load(Ordering::Relaxed);
@@ -512,7 +532,7 @@ fn troubleshoot(ui: &mut egui::Ui, connection: Connection, real: &RealRobot) {
         .show(ui, |ui| {
             if !real.offers.is_empty() {
                 let text = "The robot was found, but nothing arrives on the topics in its file. Choose its own topics under Topics, above.";
-                ui.colored_label(ORANGE, text);
+                ui.colored_label(orange(), text);
             }
             for hint in hints {
                 ui.label(format!("• {hint}"));
@@ -735,7 +755,7 @@ fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, file
     }
     if let Some((key, value, text)) = wrong_command(&session.cfg, &real) {
         ui.horizontal_wrapped(|ui| {
-            ui.colored_label(ORANGE, text);
+            ui.colored_label(orange(), text);
             if ui.small_button("Use it").clicked() {
                 change.push((key, value));
             }
@@ -765,10 +785,10 @@ fn inspect(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, file
         );
     }
     if let Some(text) = laser_moved(session) {
-        ui.colored_label(ORANGE, text);
+        ui.colored_label(orange(), text);
     }
     if let Some(status) = &real.status {
-        ui.colored_label(ORANGE, status);
+        ui.colored_label(orange(), status);
     }
     if ready {
         ui.weak(if session.is_arm() {
@@ -921,7 +941,7 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
                         }
                     });
                 if !now.is_empty() && !fit.iter().any(|o| o.topic == now) {
-                    ui.colored_label(ORANGE, "not on the robot");
+                    ui.colored_label(orange(), "not on the robot");
                 }
                 ui.end_row();
             }
@@ -1058,9 +1078,9 @@ fn traffic(ui: &mut egui::Ui, real: &RealRobot) {
             ui.label(t.topic.as_str());
             ui.label(format!("{:.0}", t.rate));
             let (text, color) = match t.age {
-                Some(age) if age < 2.0 => (format!("{age:.1} s ago"), GREEN),
-                Some(age) => (format!("{age:.0} s ago"), ORANGE),
-                None => ("never".to_owned(), ORANGE),
+                Some(age) if age < 2.0 => (format!("{age:.1} s ago"), green()),
+                Some(age) => (format!("{age:.0} s ago"), orange()),
+                None => ("never".to_owned(), orange()),
             };
             ui.colored_label(color, text);
             ui.weak(match (t.age, sent) {
@@ -1198,9 +1218,9 @@ fn laser_view(ui: &mut egui::Ui, scan: &LaserScan) {
     for (angle, range) in hits {
         // Ahead is up on the screen, and left is left.
         let offset = egui::vec2(-angle.sin(), -angle.cos()) * range * scale;
-        painter.circle_filled(centre + offset, 1.5, RED);
+        painter.circle_filled(centre + offset, 1.5, red());
     }
-    painter.circle_filled(centre, 4.0, GREEN);
+    painter.circle_filled(centre, 4.0, green());
     ui.weak(format!("Up is ahead. The edge is {reach:.1} m away."));
 }
 
@@ -1221,7 +1241,7 @@ pub fn camera(ui: &mut egui::Ui, session: &Session, window: &mut RealWindow) {
             return;
         }
         Some(Err(problem)) => {
-            ui.colored_label(ORANGE, problem);
+            ui.colored_label(orange(), problem);
             return;
         }
         Some(Ok(picture)) => picture,
@@ -1348,7 +1368,7 @@ fn drive(
     }
     if session.cfg.lidar().is_none() && !options.real_scene {
         ui.colored_label(
-            ORANGE,
+            orange(),
             "This robot has no laser scanner. It only avoids obstacles that are in the scene.",
         );
     }
@@ -1530,9 +1550,9 @@ fn who_does_what(
     }
 }
 
-const TOOLBOX_NOTE: &str = "slam_toolbox sends its map on 'map', and where the robot is on 'pose' and in tf. Saving writes the map, and the pose graph to go on mapping from later, on the robot.";
+const TOOLBOX_NOTE: &str = "slam_toolbox sends its map on 'map', and where the robot is in tf, and on 'pose' from version 2.6.1 on. Saving writes the map, and the pose graph to go on mapping from later, on the robot.";
 const CARTOGRAPHER_NOTE: &str = "Cartographer tells where the robot is only in tf: choose the robot's tf as Position. Its map comes from cartographer_occupancy_grid_node, on 'map'. Saving writes its state as a .pbstream file on the robot.";
-const RTABMAP_NOTE: &str = "RTAB-Map sends where the robot is on 'localization_pose' and in tf, and its map on 'map' when it is set up to. It can switch between mapping and only localizing. Saving backs up its database.";
+const RTABMAP_NOTE: &str = "RTAB-Map sends where the robot is on 'localization_pose' and in tf, and its map on 'map', or 'rtabmap/map' with its usual launch file. It can switch between mapping and only localizing. Saving backs up its database.";
 const OTHER_NOTE: &str = "Any SLAM that sends 'map', and where the robot is on a topic or in tf, works. Saving uses Nav2's map_saver, which Nav2's slam_launch.py starts.";
 const SAVE_ON_ROBOT: &str = "In the folder where the SLAM was started on the robot, unless the name is a full path. The app can also save the map on this computer, with Save map.";
 

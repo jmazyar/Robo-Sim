@@ -5408,6 +5408,7 @@ dependencies = [
  "bevy",
  "bevy_egui",
  "clap",
+ "image",
  "robo-brain",
  "robo-link",
  "robo-models",
@@ -5417,6 +5418,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+ "winit",
  "winresource",
 ]
 

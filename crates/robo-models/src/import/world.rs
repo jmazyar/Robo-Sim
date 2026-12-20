@@ -6,7 +6,7 @@ use crate::mesh::{self, Triangle};
 use crate::model::{Geometry, Pose, Shape};
 use anyhow::{Context, bail, ensure};
 use nalgebra::{Point3, Vector3};
-use robo_sim::scene::{BoxItem, CylinderItem, MeshItem, Scene};
+use robo_sim::scene::{BoxItem, CylinderItem, MeshItem, Scene, Surface};
 use std::f64::consts::TAU;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -210,6 +210,8 @@ impl Adder<'_> {
             pos: pos.map(|v| v as f32).into(),
             size: size.map(|v| v.max(0.001) as f32),
             yaw: yaw as f32,
+            pitch: 0.0,
+            surface: Surface::Plain,
             mass: mass.map(|m| m as f32),
             color,
             walk_to: None,
@@ -231,6 +233,7 @@ impl Adder<'_> {
                     pos: at.map(|v| v as f32).into(),
                     radius: *radius as f32,
                     height: *length as f32,
+                    surface: Surface::Plain,
                     mass: mass.map(|m| m as f32),
                     color,
                     walk_to: None,
@@ -285,6 +288,7 @@ impl Adder<'_> {
             pos: at.map(|v| v as f32).into(),
             yaw: 0.0,
             scale: 1.0,
+            surface: Surface::Plain,
             color,
         });
         Ok(())

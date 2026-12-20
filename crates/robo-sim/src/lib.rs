@@ -18,12 +18,14 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
-    Command, Header, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Step, Twist,
+    Command, Header, Imu, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Step, Twist,
 };
 use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
+use scene::{FLOOR_GRIP, Surface, Surfaces};
 use skin::Skin;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 
 /// Physics steps per second.
 pub const STEPS_PER_SECOND: u32 = 240;
@@ -45,6 +47,13 @@ pub struct Simulation {
     steps: u64,
     noise: Noise,
     sensors: FaultySensors,
+    /// What a turning laser scanner has measured of its turn so far.
+    turned: Vec<f32>,
+    /// Commands on their way to the motors, and when they arrive.
+    sent: VecDeque<(f64, Command)>,
+    surfaces: Surfaces,
+    /// The robot's velocity at the last IMU reading.
+    velocity: Vector,
 }
 
 /// Something to draw: a triangle mesh attached to a moving frame.
@@ -59,7 +68,7 @@ impl Simulation {
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, 0.0, -9.81);
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
-        let (walkers, mut colors) = scene.build(&mut world)?;
+        let (walkers, mut colors, surfaces) = scene.build(&mut world)?;
         let scenery = colors.len();
         let robot = match &cfg.kind {
             RobotKind::Mobile(m) => {
@@ -74,6 +83,8 @@ impl Simulation {
             }
         };
         let skin = Skin::of(cfg)?;
+        let mut sensors = FaultySensors::new(1);
+        sensors.imu = cfg.imu();
         world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut world.colliders);
@@ -90,21 +101,45 @@ impl Simulation {
             scenery,
             steps: 0,
             noise: Noise(1),
-            sensors: FaultySensors::new(1),
+            sensors,
+            turned: Vec::new(),
+            sent: VecDeque::new(),
+            surfaces,
+            velocity: Vector::ZERO,
         })
     }
 
     /// Call it before the first step. The same seed gives the same run.
     pub fn set_seed(&mut self, seed: u64) {
         self.noise = Noise::new(seed);
-        let faults = self.sensors.faults;
+        let (faults, imu) = (self.sensors.faults, self.sensors.imu);
         self.sensors = FaultySensors::new(seed);
         self.sensors.faults = faults;
+        self.sensors.imu = imu;
     }
 
     /// What the sensors do wrong from now on.
     pub fn set_faults(&mut self, faults: Faults) {
         self.sensors.faults = faults;
+        // A smooth floor: the floor's grip decides, not the wheels'.
+        let floor = self.colors[0].0;
+        if let Some(floor) = self.world.colliders.get_mut(floor) {
+            let rule = match faults.slip > 0.0 {
+                true => CoefficientCombineRule::Min,
+                false => CoefficientCombineRule::Average,
+            };
+            floor.set_friction(FLOOR_GRIP * (1.0 - faults.slip as f32));
+            floor.set_friction_combine_rule(rule);
+        }
+    }
+
+    /// The size of the floor, which is centred on 0, in metres.
+    pub fn floor(&self) -> [f32; 2] {
+        let floor = self.colors[0].0;
+        match self.world.colliders[floor].shape().as_cuboid() {
+            Some(c) => [c.half_extents.x * 2.0, c.half_extents.y * 2.0],
+            None => [0.0; 2],
+        }
     }
 
     /// Whether things move by themselves, such as people.
@@ -132,12 +167,28 @@ impl Simulation {
 
     pub fn command(&mut self, cmd: &Command) -> anyhow::Result<()> {
         let now = self.time();
-        self.robot.command(cmd, now)
+        if self.sensors.cut_off(now) {
+            // Lost on the way.
+            return Ok(());
+        }
+        let cmd = self.sensors.sloppy(cmd);
+        let delay = self.sensors.faults.command_delay;
+        if delay > 0.0 {
+            self.sent.push_back((now + delay, cmd));
+            return Ok(());
+        }
+        self.robot.command(&cmd, now)
     }
 
     /// Advances by one physics step and returns the measurements that are due.
     pub fn step(&mut self) -> Option<Sensors> {
         let now = self.time();
+        while self.sent.front().is_some_and(|(due, _)| *due <= now + 1e-9)
+            && let Some((_, cmd)) = self.sent.pop_front()
+        {
+            // A late command that the robot does not understand is dropped.
+            let _ = self.robot.command(&cmd, now);
+        }
         self.robot.actuate(&mut self.world, now);
         let robot = self.world.bodies[self.robot.base().0].translation();
         let dt = 1.0 / STEPS_PER_SECOND as f32;
@@ -147,6 +198,7 @@ impl Simulation {
         self.world.step();
         self.steps += 1;
         self.animate(1.0 / STEPS_PER_SECOND as f32);
+        self.turn_scanner();
         if !self.steps.is_multiple_of(STATE_EVERY) {
             return None;
         }
@@ -160,8 +212,10 @@ impl Simulation {
             header: header("odom"),
             ..self.truth()
         };
+        let tick = STATE_EVERY as f32 / STEPS_PER_SECOND as f32;
         self.sensors.disturb_odom(&mut odom);
         out.odom = Some(odom);
+        out.imu = self.imu(tick, Header::new(self.time(), "imu"));
         if let Robot::Mobile(m) = &self.robot
             && m.cfg.bumper
         {
@@ -175,6 +229,50 @@ impl Simulation {
             out.scan = Some(scan);
         }
         Some(self.sensors.deliver(out, self.time()))
+    }
+
+    /// What the IMU measures now, if the robot has one. `tick`: seconds since
+    /// the last reading.
+    fn imu(&mut self, tick: f32, header: Header) -> Option<Imu> {
+        let body = &self.world.bodies[self.robot.base().0];
+        let (velocity, back) = (body.linvel(), body.position().rotation.inverse());
+        let accel = (velocity - self.velocity) / tick + Vector::Z * 9.81;
+        let turning = back * body.angvel();
+        self.velocity = velocity;
+        let (turning, accel) = self.sensors.imu(turning, back * accel, tick)?;
+        let cfg = self.sensors.imu?;
+        let mut unknown = [0.0; 9];
+        unknown[0] = -1.0;
+        Some(Imu {
+            header,
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            orientation_covariance: unknown,
+            angular_velocity: turning.to_array().map(f64::from),
+            angular_velocity_covariance: diagonal(cfg.noise),
+            linear_acceleration: accel.to_array().map(f64::from),
+            linear_acceleration_covariance: diagonal(cfg.accel_noise),
+        })
+    }
+
+    /// Picks the robot up and puts it down `by` metres further, turned by
+    /// `turn` rad. Its odometry does not notice: the robot is lost.
+    pub fn carry(&mut self, by: [f32; 2], turn: f32) {
+        let from = self.world.bodies[self.robot.base().0].translation();
+        let to = from + Vector::new(by[0], by[1], 0.0);
+        let moved = Pose::from_parts(to, Rotation::from_rotation_z(turn))
+            * Pose::from_translation(-from);
+        for body in self.robot.bodies(&self.world) {
+            let body = &mut self.world.bodies[body];
+            let mut pose = moved * *body.position();
+            pose.rotation = pose.rotation.normalize();
+            body.set_position(pose, true);
+            body.set_linvel(Vector::ZERO, true);
+            body.set_angvel(Vector::ZERO, true);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.sensors.carried(moved);
     }
 
     /// Moves the simulated robot to where a real one says it is, without any
@@ -227,33 +325,83 @@ impl Simulation {
         }
     }
 
-    fn scan(&mut self, lidar: &Lidar) -> LaserScan {
+    /// A turning laser scanner measures its rays one after the other: in each
+    /// step the share of its turn, from where the robot is then.
+    fn turn_scanner(&mut self) {
+        let Some(lidar) = self.robot.lidar().filter(|l| l.spinning).cloned() else {
+            return;
+        };
+        // Steps into the turn, from 1 to SCAN_EVERY, when it is complete.
+        let into = (self.steps - 1) % SCAN_EVERY + 1;
+        if into == 1 {
+            self.turned.clear();
+        }
+        let until = lidar.rays * into as usize / SCAN_EVERY as usize;
+        let from = self.turned.len().min(until);
+        let ranges = self.cast(&lidar, from..until);
+        self.turned.extend(ranges);
+    }
+
+    /// What `lidar`'s rays `which` measure now, without noise.
+    fn cast(&self, lidar: &Lidar, which: Range<usize>) -> Vec<f32> {
         let (body, height) = self.robot.base();
         let pose = *self.world.bodies[body].position();
         let p = lidar.position.map(|v| v as f32);
         let origin = pose * Vector::new(p[0], p[1], p[2] - height);
-        let not_self = |_: ColliderHandle, c: &Collider| c.user_data != ROBOT;
+        let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
         let query = self
             .world
-            .query_pipeline_with_filter(QueryFilter::new().predicate(&not_self));
+            .query_pipeline_with_filter(QueryFilter::new().predicate(&stops));
         let step = TAU / lidar.rays as f32;
-        let mut ranges: Vec<f32> = (0..lidar.rays)
+        which
             .map(|i| {
                 let a = -PI + i as f32 * step;
                 let dir = pose.rotation * Vector::new(a.cos(), a.sin(), 0.0);
                 let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
-                hit.map_or(f32::INFINITY, |(_, d)| d)
+                match hit {
+                    Some((h, d)) if self.reflects(h) => d,
+                    _ => f32::INFINITY,
+                }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Whether the light of a laser or camera stops at this collider: not at
+    /// the robot itself, and not at glass.
+    fn stops_light(&self, handle: ColliderHandle, c: &Collider) -> bool {
+        c.user_data != ROBOT && self.surfaces.get(&handle) != Some(&Surface::Glass)
+    }
+
+    /// Whether a laser or depth camera gets its light back from it.
+    fn reflects(&self, handle: ColliderHandle) -> bool {
+        self.surfaces.get(&handle) != Some(&Surface::Dark)
+    }
+
+    fn scan(&mut self, lidar: &Lidar) -> LaserScan {
+        let scan_time = SCAN_EVERY as f32 / STEPS_PER_SECOND as f32;
+        let step = TAU / lidar.rays as f32;
+        // As real drivers do, a turning scanner's scan is stamped with when
+        // its first ray was measured, and says how long each ray took.
+        let (mut ranges, stamp, time_increment) = if lidar.spinning {
+            let first = self.steps + 1 - SCAN_EVERY;
+            let stamp = first as f64 / STEPS_PER_SECOND as f64;
+            let ranges = std::mem::take(&mut self.turned);
+            (ranges, stamp, scan_time / lidar.rays as f32)
+        } else {
+            (self.cast(lidar, 0..lidar.rays), self.time(), 0.0)
+        };
+        // A turn that began before the start lacks its first rays.
+        ranges.resize(lidar.rays, f32::INFINITY);
         for r in ranges.iter_mut().filter(|r| r.is_finite()) {
             *r = (*r + self.noise.gauss() * lidar.noise as f32).max(0.0);
         }
         LaserScan {
-            header: Header::new(self.time(), "laser"),
+            header: Header::new(stamp, "laser"),
             angle_min: -PI,
             angle_max: PI - step,
             angle_increment: step,
-            scan_time: SCAN_EVERY as f32 / STEPS_PER_SECOND as f32,
+            time_increment,
+            scan_time,
             range_min: lidar.min_range as f32,
             range_max: lidar.range as f32,
             ranges,
@@ -366,6 +514,15 @@ fn triangulate(
     triangles.extend(t.into_iter().map(|t| t.map(|i| i + first)));
 }
 
+/// A covariance with the same spread on every axis.
+fn diagonal(sd: f64) -> [f64; 9] {
+    let mut c = [0.0; 9];
+    for i in [0, 4, 8] {
+        c[i] = sd * sd;
+    }
+    c
+}
+
 /// Repeatable sensor noise.
 pub(crate) struct Noise(u64);
 
@@ -405,6 +562,19 @@ pub struct Runner {
     pub goals: VecDeque<Step>,
     /// What it is doing, if that came from `goals`.
     pub goal: Option<Step>,
+    /// The robot is to be picked up and put down elsewhere, once.
+    pub carry: Option<Carry>,
+}
+
+/// When and how far a robot is carried away, as if somebody had moved it.
+pub struct Carry {
+    /// In simulated seconds.
+    pub(crate) at: f64,
+    /// The farthest, in metres.
+    pub(crate) far: f32,
+    /// Where there is room for the robot.
+    pub(crate) scene: Scene,
+    pub(crate) random: Noise,
 }
 
 /// The brain thinks at 20 Hz.
@@ -420,6 +590,7 @@ impl Runner {
             manual: None,
             goals: VecDeque::new(),
             goal: None,
+            carry: None,
         })
     }
 
@@ -439,6 +610,9 @@ impl Runner {
         }
         let sensors = self.sim.step();
         let now = self.sim.time();
+        if let Some(carry) = self.carry.take_if(|c| now >= c.at) {
+            self.carry_away(carry);
+        }
         if let Some(s) = &sensors {
             self.brain.sense(s, now);
         }
@@ -451,6 +625,34 @@ impl Runner {
             self.sim.command(&cmd)?;
         }
         Ok(sensors)
+    }
+
+    /// Picks the robot up now and puts it down up to `far` metres away, where
+    /// there is room for it in `scene`. Its odometry does not notice.
+    pub fn carry_now(&mut self, scene: &Scene, far: f32) {
+        let carry = Carry {
+            at: self.sim.time(),
+            far,
+            scene: scene.clone(),
+            random: Noise::new(self.sim.steps),
+        };
+        self.carry_away(carry);
+    }
+
+    /// Puts the robot down where there is room for it.
+    fn carry_away(&mut self, carry: Carry) {
+        let Carry {
+            far,
+            scene,
+            mut random,
+            ..
+        } = carry;
+        let at = self.sim.truth().pose.position.map(|v| v as f32);
+        let from = [at[0], at[1]];
+        let size = self.sim.radius + 0.1;
+        let to = scene.nearby(from, size, far, |_| true, &mut random);
+        let turn = PI * (2.0 * random.uniform() - 1.0);
+        self.sim.carry([to[0] - from[0], to[1] - from[1]], turn);
     }
 
     /// Runs until the goal is reached or `timeout` simulated seconds have

@@ -3,6 +3,7 @@
 use super::changes::Item;
 use bevy_egui::egui;
 use robo_sim::Scene;
+use robo_sim::scene::Surface;
 
 /// A number to drag or type. Returns whether it is still changing.
 pub fn number(
@@ -35,25 +36,26 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
             }
             ui.end_row();
         };
-        let mut degrees = |ui: &mut egui::Ui, yaw: &mut f32| {
-            let before = yaw.to_degrees();
+        let mut degrees = |ui: &mut egui::Ui, name: &str, angle: &mut f32| {
+            let before = angle.to_degrees();
             let mut value = before;
-            row(ui, "Turn", &mut [&mut value], -360.0..=360.0, "°");
+            row(ui, name, &mut [&mut value], -360.0..=360.0, "°");
             if value != before {
-                *yaw = value.to_radians();
+                *angle = value.to_radians();
             }
         };
         match item {
             Item::Start => {
                 let [x, y, yaw] = &mut scene.start;
-                degrees(ui, yaw);
+                degrees(ui, "Turn", yaw);
                 row(ui, "Start", &mut [x, y], place, " m");
             }
             Item::Box(i) => {
                 let Some(b) = scene.boxes.get_mut(i) else {
                     return;
                 };
-                degrees(ui, &mut b.yaw);
+                degrees(ui, "Turn", &mut b.yaw);
+                degrees(ui, "Tilt", &mut b.pitch);
                 let [x, y, z] = &mut b.pos;
                 row(ui, "Centre", &mut [x, y, z], place.clone(), " m");
                 let (height, stands) = (b.size[2], on_floor(b.pos[2], b.size[2]));
@@ -62,6 +64,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                 if stands && b.size[2] != height {
                     b.pos[2] = b.size[2] / 2.0;
                 }
+                surface(ui, &mut b.surface);
                 let target = (&mut b.walk_to, &mut b.speed);
                 busy |= motion(ui, b.pos, &mut b.mass, target);
             }
@@ -77,6 +80,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                 if stands && c.height != height {
                     c.pos[2] = c.height / 2.0;
                 }
+                surface(ui, &mut c.surface);
                 let target = (&mut c.walk_to, &mut c.speed);
                 busy |= motion(ui, c.pos, &mut c.mass, target);
             }
@@ -86,6 +90,21 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
         gone = ui.button("Remove").clicked();
     }
     (busy, gone)
+}
+
+/// How lasers and depth cameras see it.
+fn surface(ui: &mut egui::Ui, surface: &mut Surface) {
+    let hint = "Glass: lasers and depth cameras see through it. \
+                Dark: they get nothing back from it, as from black or shiny things.";
+    ui.label("Surface").on_hover_text(hint);
+    egui::ComboBox::from_id_salt("surface")
+        .selected_text(surface.name())
+        .show_ui(ui, |ui| {
+            for s in Surface::ALL {
+                ui.selectable_value(surface, s, s.name());
+            }
+        });
+    ui.end_row();
 }
 
 /// Things on the floor stay on it when they grow.

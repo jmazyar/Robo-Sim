@@ -78,6 +78,12 @@ enum Request {
     Faults {
         faults: Faults,
     },
+    /// Picks a simulated robot up and puts it down up to `far` metres away,
+    /// turned. Its odometry does not notice.
+    Carry {
+        #[serde(default = "two")]
+        far: f32,
+    },
 }
 
 fn one() -> u64 {
@@ -86,6 +92,10 @@ fn one() -> u64 {
 
 fn slow() -> f64 {
     0.2
+}
+
+fn two() -> f32 {
+    2.0
 }
 
 /// A simulation, or a real robot.
@@ -97,6 +107,8 @@ enum Run {
 struct Running {
     runner: Runner,
     robot: RobotConfig,
+    /// Where there is room to put a carried robot down.
+    scene: Scene,
     chain: Option<Chain>,
     seen: Sensors,
     touched: bool,
@@ -187,9 +199,9 @@ fn round(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
 }
 
-/// What the sensors measured last: odometry, laser, joints, and where an
-/// arm's tool is.
-fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 4] {
+/// What the sensors measured last: odometry, laser, joints, where an arm's
+/// tool is, and the IMU.
+fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 5] {
     let odom = seen.odom.as_ref().map(|o| {
         json!({
             "position": o.pose.position.map(round),
@@ -226,7 +238,13 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 4] {
         let at: [f64; 3] = chain.tool(&q?).translation.vector.into();
         Some(at.map(round))
     });
-    [json!(odom), json!(scan), json!(joints), json!(tool)]
+    let imu = seen.imu.as_ref().map(|i| {
+        json!({
+            "turn": i.angular_velocity.map(round),
+            "accel": i.linear_acceleration.map(round),
+        })
+    });
+    [json!(odom), json!(scan), json!(joints), json!(tool), json!(imu)]
 }
 
 impl Running {
@@ -257,6 +275,7 @@ impl Running {
         let mut run = Self {
             runner,
             robot,
+            scene,
             chain,
             seen: Sensors::default(),
             touched: false,
@@ -327,6 +346,14 @@ impl Running {
                 faults.check()?;
                 self.runner.sim.set_faults(faults);
             }
+            Request::Carry { far } => {
+                ensure!(self.chain.is_none(), "arms stand where they are fixed");
+                ensure!(
+                    (0.0..=20.0).contains(&far),
+                    "far must be between 0 and 20 m"
+                );
+                self.runner.carry_now(&self.scene, far);
+            }
         }
         Ok(())
     }
@@ -371,7 +398,7 @@ impl Running {
 
     fn state(&self) -> Value {
         let truth = self.runner.sim.truth();
-        let [odom, scan, joints, tool] = readings(&self.seen, self.chain.as_ref());
+        let [odom, scan, joints, tool, imu] = readings(&self.seen, self.chain.as_ref());
         let estimate = (self.runner.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         json!({
@@ -387,6 +414,7 @@ impl Running {
             "scan": scan,
             "joints": joints,
             "tool": tool,
+            "imu": imu,
             "touching": self.touched,
         })
     }
@@ -530,6 +558,7 @@ impl Real {
                 self.driver.stop();
             }
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
+            Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
         }
         // Commands go out at once.
         self.wait(0.0);
@@ -537,7 +566,7 @@ impl Real {
     }
 
     fn state(&self) -> Value {
-        let [odom, scan, joints, tool] = readings(&self.seen, self.chain.as_ref());
+        let [odom, scan, joints, tool, imu] = readings(&self.seen, self.chain.as_ref());
         let view = &self.report.view;
         let estimate = (view.pose.as_ref())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
@@ -556,6 +585,7 @@ impl Real {
             "scan": scan,
             "joints": joints,
             "tool": tool,
+            "imu": imu,
             "touching": false,
             "silence": self.report.silence,
             "error": self.error,
@@ -672,6 +702,22 @@ mod tests {
         let x = state["position"][0].as_f64().unwrap();
         assert!((x - 1.0).abs() < 0.2, "{x}");
         assert_eq!(replies[3]["ok"], false);
+    }
+
+    #[test]
+    fn carries_a_robot_away() {
+        let replies = talk(
+            r#"{"do":"start","robot":"amr","scene":"empty"}
+            {"do":"carry","far":1}"#,
+        );
+        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+        let at = |r: &Value| {
+            let p = &r["state"]["position"];
+            [0, 1].map(|i| p[i].as_f64().unwrap())
+        };
+        let (a, b) = (at(&replies[0]), at(&replies[1]));
+        let moved = (a[0] - b[0]).hypot(a[1] - b[1]);
+        assert!((0.4..=1.1).contains(&moved), "carried {moved} m");
     }
 
     #[test]

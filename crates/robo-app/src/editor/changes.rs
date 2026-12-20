@@ -2,7 +2,7 @@
 
 use bevy::math::{Quat, Vec2, Vec3};
 use robo_sim::Scene;
-use robo_sim::scene::{BoxItem, CylinderItem};
+use robo_sim::scene::{BoxItem, CylinderItem, Surface};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,12 +16,16 @@ pub enum Item {
 const CRATE: [f32; 3] = [0.76, 0.58, 0.36];
 const SHELF: [f32; 3] = [0.25, 0.42, 0.68];
 const PERSON: [f32; 3] = [0.90, 0.45, 0.20];
+/// How steep a ready-made ramp is, in rad: about 7 degrees.
+const RAMP: f32 = 0.12;
 
 pub fn new_box(at: Vec2, size: [f32; 3]) -> BoxItem {
     BoxItem {
         pos: [at.x, at.y, size[2] / 2.0],
         size,
         yaw: 0.0,
+        pitch: 0.0,
+        surface: Surface::Plain,
         mass: None,
         color: None,
         walk_to: None,
@@ -35,6 +39,7 @@ pub fn new_cylinder(at: Vec2, radius: f32, height: f32) -> CylinderItem {
         pos: [at.x, at.y, height / 2.0],
         radius,
         height,
+        surface: Surface::Plain,
         mass: None,
         color: None,
         walk_to: None,
@@ -60,6 +65,17 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
         "Wall" => scene.boxes.push(new_box(at, [4.0, 0.2, 2.0])),
         "Shelf" => scene.boxes.push(colored([4.0, 1.0, 2.0], SHELF)),
         "Table" => scene.boxes.push(new_box(at, [1.2, 0.8, 0.75])),
+        // A tilted plate, with its lower edge on the floor.
+        "Ramp" => scene.boxes.push(BoxItem {
+            pitch: RAMP,
+            pos: [at.x, at.y, RAMP.sin() + 0.03 * RAMP.cos()],
+            ..new_box(at, [2.0, 1.2, 0.06])
+        }),
+        "Sill" => scene.boxes.push(new_box(at, [0.1, 1.0, 0.03])),
+        "Glass wall" => scene.boxes.push(BoxItem {
+            surface: Surface::Glass,
+            ..new_box(at, [4.0, 0.05, 2.0])
+        }),
         _ => scene.boxes.push(BoxItem {
             mass: Some(8.0),
             ..colored([0.5; 3], CRATE)

@@ -37,6 +37,7 @@ These are the usual ROS 2 topics. If your robot uses other names, the app finds 
 odom = "odometry/filtered"
 cmd_vel = "diff_drive_controller/cmd_vel"
 cmd_vel_stamped = true   # the default of ros2_control since ROS 2 Jazzy
+imu = "imu/data"         # sensor_msgs/Imu, for robots with an imu in their file
 ```
 
 The brain corrects small errors in `odom` with the laser scanner, as long as the robot drives on the ground. If the robot runs its own localization, such as AMCL from Nav2, the brain can use it instead:
@@ -88,7 +89,7 @@ motion = "moveit"      # arms: "app": this app plans and sends trajectories (the
   | `rtabmap` | a backup of its database | pause, go on, only localize, map again |
   | `other` | the map, with Nav2's map_saver, which Nav2's `slam_launch.py` starts | |
 
-  Files are saved in the folder where the SLAM was started on the robot, unless the name is a full path. The app uses each package's usual service names, such as `slam_toolbox/save_map`, `rtabmap/set_mode_localization`, `write_state`, and `map_saver/save_map`. When the services are elsewhere, put their place under `[topics]` as `slam_services = "..."`, such as `"robot1/slam_toolbox"`. **Save map** still saves the map on this computer too.
+  Files are saved in the folder where the SLAM was started on the robot, unless the name is a full path. The app uses each package's usual service names, such as `slam_toolbox/save_map`, `rtabmap/rtabmap/set_mode_localization` (as RTAB-Map's usual launch file starts it, with its map on `rtabmap/map`), `write_state`, and `map_saver/save_map`. When the services are elsewhere, put their place under `[topics]` as `slam_services = "..."`, such as `"robot1/slam_toolbox"`. **Save map** still saves the map on this computer too.
 - **Motion**, for arms. With `moveit`, this app works out the joint values for each goal, as in the simulation, and MoveIt's `move_action` plans a way there around what MoveIt knows, and moves the arm. Straight moves use MoveIt's Pilz planner (`LIN`), which the robot's MoveIt configuration must load. The planning group is `manipulator` unless the robot file says otherwise, under `[type.arm]` as `moveit_group = "..."`, or the page does. When MoveIt gives up, the app shows why, for example a goal that MoveIt sees in collision. STOP cancels MoveIt's goal. The gripper is still told directly, as below. Another action name goes under `[topics]` as `move_group = "..."`. This works with the MoveIt of ROS 2 Humble, Jazzy and Kilted. Rolling's newer MoveIt messages differ.
 
 Without `[roles]`, the robot's position and map are used when the topics `pose` and `map` are set, and this app drives.

@@ -11,6 +11,8 @@ start = 0.5       # metres
 heading = 3.0     # rad
 boxes = 4         # more boxes in the way
 people = true     # start elsewhere on their way
+# shift = 0.5     # move loose objects (with a mass), metres
+# carry = 2.0     # pick the robot up once and put it elsewhere, metres
 
 # A run is a success if:
 [pass]

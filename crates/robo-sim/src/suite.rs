@@ -2,8 +2,8 @@
 //! little different. Every run follows from its seed, so a failed one can be
 //! repeated exactly.
 
-use crate::scene::{BoxItem, Scene};
-use crate::{Faults, Noise, Runner};
+use crate::scene::{BoxItem, Scene, Surface};
+use crate::{Carry, Faults, Noise, Runner};
 use anyhow::{Context, ensure};
 use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{Pose, RobotConfig, RobotKind, Step};
@@ -81,6 +81,13 @@ pub struct Vary {
     pub boxes: u32,
     /// People start somewhere else on their way.
     pub people: bool,
+    /// Moves loose objects, those with a mass, between half and all of this
+    /// far, in metres, away from the start and the goals.
+    pub shift: f32,
+    /// Once in every run, picks the robot up and puts it down between half and
+    /// all of this far, turned, in metres. Its odometry does not notice: the
+    /// robot is lost and has to find itself again.
+    pub carry: f32,
 }
 
 /// What counts as a success.
@@ -172,6 +179,10 @@ impl Suite {
             !arm || self.vary.boxes == 0,
             "boxes in the way only work for robots that drive, walk or fly"
         );
+        ensure!(
+            !arm || self.vary.carry == 0.0,
+            "only robots that drive, walk or fly can be carried away"
+        );
         let mut spread = |max: f32| max * (2.0 * random.uniform() - 1.0);
         scene.start[0] += spread(self.vary.start);
         scene.start[1] += spread(self.vary.start);
@@ -198,24 +209,76 @@ impl Suite {
                 }
             }
         }
+        self.shift_items(&mut scene, width, &mut random);
         self.add_boxes(&mut scene, width, &mut random);
         let mut runner = Runner::new(robot, &scene)?;
         runner.sim.set_seed(seed);
         runner.sim.set_faults(self.faults);
         runner.goals = self.goals.iter().map(Goal::step).collect();
+        if self.vary.carry > 0.0 {
+            let mut random = Noise::new(seed ^ 0xca22);
+            // Early in the mission, while there is still a way to go.
+            let spare = (self.pass.max_time / 4.0 - 3.0).max(0.0);
+            runner.carry = Some(Carry {
+                at: 3.0 + spare * f64::from(random.uniform()),
+                far: self.vary.carry,
+                scene: scene.clone(),
+                random,
+            });
+        }
         Ok(Run { scene, runner })
     }
 
-    fn add_boxes(&self, scene: &mut Scene, width: f32, random: &mut Noise) {
-        const SIZE: f32 = 0.4;
-        let keep: Vec<[f32; 2]> = std::iter::once([scene.start[0], scene.start[1]])
+    /// The start and the goals, where nothing may be put.
+    fn kept(&self, scene: &Scene) -> Vec<[f32; 2]> {
+        std::iter::once([scene.start[0], scene.start[1]])
             .chain(
                 self.goals
                     .iter()
                     .filter_map(Goal::point)
                     .map(|g| [g[0] as f32, g[1] as f32]),
             )
-            .collect();
+            .collect()
+    }
+
+    /// Moves what is loose, and does not walk, somewhere near. Fixed things,
+    /// such as the many pieces of a wall drawn from a map, stay.
+    fn shift_items(&self, scene: &mut Scene, width: f32, random: &mut Noise) {
+        let far = self.vary.shift;
+        if far <= 0.0 {
+            return;
+        }
+        let keep = self.kept(scene);
+        let gap = width / 2.0 + 0.3;
+        let clear = |p: [f32; 2], size: f32| {
+            (keep.iter()).all(|k| (k[0] - p[0]).hypot(k[1] - p[1]) > size + gap)
+        };
+        // Taken out while it moves, so that it is not in its own way.
+        for i in 0..scene.boxes.len() {
+            let mut item = scene.boxes.remove(i);
+            let size = item.size[0].hypot(item.size[1]) / 2.0;
+            if item.walk_to.is_none() && item.mass.is_some() {
+                let from = [item.pos[0], item.pos[1]];
+                let to = scene.nearby(from, size, far, |p| clear(p, size), random);
+                item.pos[..2].copy_from_slice(&to);
+            }
+            scene.boxes.insert(i, item);
+        }
+        for i in 0..scene.cylinders.len() {
+            let mut item = scene.cylinders.remove(i);
+            let size = item.radius;
+            if item.walk_to.is_none() && item.mass.is_some() {
+                let from = [item.pos[0], item.pos[1]];
+                let to = scene.nearby(from, size, far, |p| clear(p, size), random);
+                item.pos[..2].copy_from_slice(&to);
+            }
+            scene.cylinders.insert(i, item);
+        }
+    }
+
+    fn add_boxes(&self, scene: &mut Scene, width: f32, random: &mut Noise) {
+        const SIZE: f32 = 0.4;
+        let keep = self.kept(scene);
         // Wide enough to pass on every side, even when the map is not exact.
         let gap = width + 0.8;
         let height = (self.goals.iter().filter_map(Goal::point))
@@ -234,6 +297,8 @@ impl Suite {
                     pos: [at[0], at[1], height / 2.0],
                     size: [SIZE, SIZE, height],
                     yaw: random.uniform(),
+                    pitch: 0.0,
+                    surface: Surface::Plain,
                     mass: None,
                     color: Some([0.80, 0.66, 0.25]),
                     walk_to: None,
@@ -276,7 +341,12 @@ impl Suite {
                     break 'goals;
                 }
                 // Takes the next goal by itself.
+                let carried = run.carry.is_some();
                 joints = run.step()?.and_then(|s| s.joints).or(joints);
+                if carried && run.carry.is_none() {
+                    // Carried, not driven.
+                    at = run.sim.truth().pose.position;
+                }
                 let touches = run.sim.robot_touches_obstacle();
                 out.collisions += u32::from(touches && !touching);
                 touching = touches;

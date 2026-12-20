@@ -58,6 +58,12 @@ reach = 0.03   # how close the tool point must be to a thing to take it, in metr
 
 A robot on wheels with a bumper gets `bumper = true` under `[type.mobile]`.
 
+A robot with an IMU gets `imu = {}` under its `[type…]` table. The brain then takes the robot's turns from the gyro, and its way from the wheels, as robot_localization does. The simulated robot sends the readings on the `imu` topic (sensor_msgs/Imu), and the app reads them there from a real one. The IMU's axes must be the robot's: x ahead, y left, z up. The values of a common MEMS IMU are the default; set them from the data sheet if you know them:
+
+```toml
+imu = { noise = 0.002, drift = 0.0002, accel_noise = 0.02 }   # rad/s, rad/s per √s, m/s²
+```
+
 Cameras and 3D lidars go under the robot's `[type…]` table too. They are for watching, in **Robot → Sensors…**; the brain does not use them. A robot without them gets a camera at its front and a 3D lidar on top, to try out.
 
 ```toml

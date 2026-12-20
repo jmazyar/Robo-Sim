@@ -1,8 +1,8 @@
-//! What goes wrong with sensors on real robots.
+//! What goes wrong on real robots: with sensors, motors, and the connection.
 
 use crate::Noise;
 use rapier3d::prelude::*;
-use robo_msgs::{LaserScan, Odometry, Sensors};
+use robo_msgs::{Command, Inertial, LaserScan, Odometry, Sensors};
 use serde::Deserialize;
 use std::collections::VecDeque;
 
@@ -21,19 +21,41 @@ pub struct Faults {
     /// How wrong the wheels or feet measure: 0.01 is typically off by 1 cm and
     /// 0.6 degrees for every metre. Has no effect on arms.
     pub drift: f64,
+    /// Seconds until a command reaches the motors.
+    pub command_delay: f64,
+    /// The slowest speed the motors manage, in m/s, and rad/s for turning.
+    /// Slower commands do not move the robot.
+    pub deadband: f64,
+    /// The share of their grip that wheels lose on a smooth floor, from 0 to 1.
+    pub slip: f64,
+    /// The connection breaks this often, in seconds: nothing is measured and
+    /// no command arrives while it is broken.
+    pub outage_every: f64,
+    /// How long it stays broken, in seconds.
+    pub outage_for: f64,
 }
 
 impl Faults {
     pub fn check(&self) -> anyhow::Result<()> {
         let share = 0.0..=1.0;
         anyhow::ensure!(
-            share.contains(&self.lost_rays) && share.contains(&self.lost_messages),
-            "lost_rays and lost_messages must be between 0 and 1"
+            [self.lost_rays, self.lost_messages, self.slip]
+                .iter()
+                .all(|v| share.contains(v)),
+            "lost_rays, lost_messages and slip must be between 0 and 1"
+        );
+        anyhow::ensure!(
+            self.outage_for <= self.outage_every,
+            "outage_for must not be longer than outage_every"
         );
         for (name, v, max) in [
             ("laser_noise", self.laser_noise, 10.0),
             ("delay", self.delay, 10.0),
             ("drift", self.drift, 1.0),
+            ("command_delay", self.command_delay, 5.0),
+            ("deadband", self.deadband, 1.0),
+            ("outage_every", self.outage_every, 3600.0),
+            ("outage_for", self.outage_for, 600.0),
         ] {
             anyhow::ensure!(
                 (0.0..=max).contains(&v),
@@ -52,6 +74,10 @@ pub(crate) struct FaultySensors {
     /// Where the robot really was, and where it thinks it was.
     last: Option<(Pose, Pose)>,
     late: VecDeque<(f64, Sensors)>,
+    /// The robot's IMU, if it has one.
+    pub imu: Option<Inertial>,
+    /// The gyro's error around z now, in rad/s.
+    bias: f32,
 }
 
 impl FaultySensors {
@@ -64,6 +90,8 @@ impl FaultySensors {
             character,
             last: None,
             late: VecDeque::new(),
+            imu: None,
+            bias: 0.0,
         }
     }
 
@@ -108,8 +136,56 @@ impl FaultySensors {
         odom.pose.orientation = guess.rotation.to_array().map(f64::from);
     }
 
+    /// What the IMU reads, from how the robot really turns and accelerates in
+    /// its own frame. None without an IMU. `dt`: seconds since the last time.
+    pub fn imu(&mut self, turning: Vector, accel: Vector, dt: f32) -> Option<(Vector, Vector)> {
+        let imu = self.imu?;
+        // The gyro's error wanders, as real ones do.
+        self.bias += imu.drift as f32 * dt.sqrt() * self.noise.gauss();
+        let mut noise = |sd: f64| {
+            let n = &mut self.noise;
+            Vector::new(n.gauss(), n.gauss(), n.gauss()) * sd as f32
+        };
+        let turning = turning + Vector::Z * self.bias + noise(imu.noise);
+        let accel = accel + noise(imu.accel_noise);
+        Some((turning, accel))
+    }
+
+    /// The robot was moved by hand. Wheels do not notice that.
+    pub fn carried(&mut self, moved: Pose) {
+        if let Some((was, _)) = &mut self.last {
+            *was = moved * *was;
+        }
+    }
+
+    /// Whether the connection is broken now.
+    pub fn cut_off(&self, now: f64) -> bool {
+        let (every, length) = (self.faults.outage_every, self.faults.outage_for);
+        every > 0.0 && length > 0.0 && now % every >= every - length
+    }
+
+    /// A command as the motors carry it out: not slower than they manage.
+    pub fn sloppy(&self, command: &Command) -> Command {
+        let least = self.faults.deadband;
+        match command {
+            Command::Velocity(t) if least > 0.0 => {
+                let mut t = *t;
+                for v in t.linear.iter_mut().chain(&mut t.angular) {
+                    if v.abs() < least {
+                        *v = 0.0;
+                    }
+                }
+                Command::Velocity(t)
+            }
+            other => other.clone(),
+        }
+    }
+
     /// Takes what was measured now and returns what arrives now.
     pub fn deliver(&mut self, mut new: Sensors, now: f64) -> Sensors {
+        if self.cut_off(now) {
+            return Sensors::default();
+        }
         let lost = self.faults.lost_messages;
         if lost > 0.0 {
             if self.noise.chance(lost) {

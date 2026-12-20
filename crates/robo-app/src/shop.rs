@@ -3,7 +3,7 @@
 
 use crate::importer::Importer;
 use crate::library::id;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, use_robot};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, blue, green, orange, red, use_robot};
 use crate::session::Session;
 use crate::{Options, restart, update};
 use bevy::prelude::*;
@@ -261,11 +261,7 @@ pub fn window(
                     ui.label(work.progress.lock().map_or(String::new(), |p| p.clone()));
                 });
             } else if !shop.message.is_empty() {
-                let color = if shop.failed {
-                    Color32::from_rgb(255, 120, 110)
-                } else {
-                    Color32::from_rgb(255, 180, 90)
-                };
+                let color = if shop.failed { red() } else { orange() };
                 ui.colored_label(color, &shop.message);
             }
             import(ui, &mut shop, &files);
@@ -326,13 +322,10 @@ fn list(
                         });
                         let (support, color) = match r.support {
                             Support::Simulated => ("Tested in simulation only", Color32::GRAY),
-                            Support::Protocol => (
-                                "Connection tested with the maker's simulator",
-                                Color32::from_rgb(120, 180, 255),
-                            ),
-                            Support::Hardware => {
-                                ("Tested on the real robot", Color32::from_rgb(120, 220, 140))
+                            Support::Protocol => {
+                                ("Connection tested with the maker's simulator", blue())
                             }
+                            Support::Hardware => ("Tested on the real robot", green()),
                         };
                         ui.label(RichText::new(support).small().color(color));
                         if !r.notes.is_empty() {

@@ -17,6 +17,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 bevy_egui = { version = "0.43", default-features = false, features = ["manage_clipboard", "default_fonts", "render"] }
 clap.workspace = true
+# Both come with Bevy already: for the window's icon.
+image = { version = "0.25", default-features = false, features = ["png"] }
 robo-brain.workspace = true
 robo-link.workspace = true
 robo-models.workspace = true
@@ -26,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 toml.workspace = true
+winit = { version = "0.30", default-features = false }
 
 [dependencies.bevy]
 version = "0.20"

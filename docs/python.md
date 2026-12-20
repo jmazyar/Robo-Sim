@@ -36,13 +36,15 @@ Time passes only in `sim.step(seconds)`. So a program may think as long as it li
 
 `time_limit=60` ends a run after 60 simulated seconds: `step` then returns False, and `run_until_done` stops. `answer_timeout=10` gives up when the simulation, or the connection to the real robot, has not answered for 10 seconds on top of the time a step takes: robo-serve is then ended, and `RoboSimError` raised. Without it, the program waits as long as an answer takes.
 
-## Sensor errors
+## Faults
 
 ```python
 robosim.Simulation("amr", faults={"drift": 0.01, "lost_messages": 0.1, "delay": 0.1})
 ```
 
-[suites/bad-sensors.toml](../suites/bad-sensors.toml) lists all of them. `robot.position` is where the robot really is, `robot.odometry` what it measured, and `robot.estimate` where its own program thinks it is.
+Sensors, motors and the connection can go wrong, as on real robots. [suites/bad-sensors.toml](../suites/bad-sensors.toml) lists all of them. `robot.position` is where the robot really is, `robot.odometry` what it measured, and `robot.estimate` where its own program thinks it is.
+
+`sim.carry(far=2)` picks the robot up and puts it down up to 2 m away, turned, where there is room. Its odometry does not notice, so it has to find where it stands again: `robot.status` is `locating` meanwhile. For a robot with an IMU in its file, `robot.imu` gives its turn rates and accelerations.
 
 ## On the real robot
 
@@ -63,5 +65,5 @@ What is different from a simulation:
 - The robot moves only when your program tells it to, at `speed` times its speed limits. Start low.
 - It stops by itself when no command and no `step` comes for two seconds, such as when the program ends or fails. Keep the emergency stop at hand all the same.
 - `robot.position` is where the robot believes it is, counted from where it was switched on, or on its own map. Nobody knows where it really is.
-- Arms move with `move_tool`, which avoids obstacles, and not with `move_joints`. Sensor errors cannot be added, and `reset` does not exist.
+- Arms move with `move_tool`, which avoids obstacles, and not with `move_joints`. Faults cannot be added, and `reset` does not exist.
 - `sim.silence` says how long the robot has not been heard, and `sim.problem` what went wrong, such as a lost connection.

@@ -3,11 +3,12 @@
 use crate::editor::Editor;
 use crate::graphs::Graphs;
 use crate::importer::Importer;
-use crate::library::{Graphics, Library, Settings, id, label};
+use crate::library::{Graphics, Library, Settings, Theme, id, label};
 use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
+use crate::view::{Pace, Shapes};
 use crate::{Options, Show, ViewMode, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -18,25 +19,67 @@ use robo_msgs::RobotKind;
 use robo_sim::Scene;
 use robo_sim::suite::{Goal, Hand};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const PANEL_WIDTH: f32 = 310.0;
 /// Of the menu bar above everything, and the status bar below.
 pub const MENU_HEIGHT: f32 = 30.0;
 pub const STATUS_HEIGHT: f32 = 28.0;
 
-pub const GREEN: Color32 = Color32::from_rgb(120, 220, 140);
-pub const ORANGE: Color32 = Color32::from_rgb(255, 180, 90);
-pub const RED: Color32 = Color32::from_rgb(255, 120, 110);
+/// The panel is drawn light instead of dark.
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_theme(ctx: &egui::Context, theme: Theme) {
+    LIGHT.store(theme == Theme::Light, Ordering::Relaxed);
+    ctx.set_theme(match theme {
+        Theme::Dark => egui::Theme::Dark,
+        Theme::Light => egui::Theme::Light,
+    });
+}
+
+/// `dark` on the dark panel, and `light` on the light one, so that both can
+/// be read.
+pub fn themed(dark: Color32, light: Color32) -> Color32 {
+    let light_panel = LIGHT.load(Ordering::Relaxed);
+    if light_panel { light } else { dark }
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+pub fn green() -> Color32 {
+    themed(rgb(120, 220, 140), rgb(25, 135, 60))
+}
+
+pub fn orange() -> Color32 {
+    themed(rgb(255, 180, 90), rgb(190, 100, 0))
+}
+
+pub fn red() -> Color32 {
+    themed(rgb(255, 120, 110), rgb(200, 40, 30))
+}
+
+pub fn blue() -> Color32 {
+    themed(rgb(120, 180, 255), rgb(30, 100, 200))
+}
+
 /// The colours of the "built with" badges, as on the project page.
-const RUST: Color32 = Color32::from_rgb(0xCE, 0x42, 0x2B);
-const BEVY: Color32 = Color32::from_rgb(0x23, 0x23, 0x26);
+const RUST: Color32 = rgb(0xCE, 0x42, 0x2B);
+const BEVY: Color32 = rgb(0x23, 0x23, 0x26);
+const EGUI: Color32 = rgb(0x4B, 0x6E, 0xAF);
+const RAPIER: Color32 = rgb(0x2F, 0x85, 0x5A);
+const ZENOH: Color32 = rgb(0x0A, 0x5B, 0xAA);
+
+/// The scenes that come with the app as examples, apart from the empty floor.
+const SAMPLES: [&str; 2] = ["warehouse", "workcell"];
 
 #[derive(Resource)]
 pub struct Files(pub Library, pub Settings);
 
-pub fn style(mut contexts: EguiContexts) -> Result {
+pub fn style(mut contexts: EguiContexts, files: Res<Files>) -> Result {
     let ctx = contexts.ctx_mut()?;
-    ctx.set_theme(egui::Theme::Dark);
+    set_theme(ctx, files.1.theme);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(8.0, 7.0);
         s.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -60,6 +103,8 @@ pub fn panel(
     mut mode: ResMut<ViewMode>,
     mut importer: ResMut<Importer>,
     mut exit: MessageWriter<AppExit>,
+    pace: Res<Pace>,
+    shapes: Res<Shapes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     // Space stops the robot. It must not also press the button that has the
@@ -135,7 +180,7 @@ pub fn panel(
         });
     if show.faults && !session.is_real() {
         let mut open = true;
-        egui::Window::new("Sensor errors")
+        egui::Window::new("Faults")
             .open(&mut open)
             .resizable(false)
             .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
@@ -158,7 +203,10 @@ pub fn panel(
             .resizable(false)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [PANEL_WIDTH / 2.0, 0.0])
-            .show(ctx, credits);
+            .show(ctx, |ui| {
+                credits(ui);
+                performance(ui, &pace, &shapes, &session);
+            });
         show.about = open;
     }
     if show.welcome {
@@ -226,13 +274,53 @@ fn credits(ui: &mut egui::Ui) {
     ui.heading(version());
     ui.label("Simulate your robot, then run the same mission on the real one.");
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         badge(ui, "Rust", RUST, "https://www.rust-lang.org/");
         badge(ui, "Bevy", BEVY, "https://bevy.org/");
+        badge(ui, "egui", EGUI, "https://www.egui.rs/");
+        badge(ui, "Rapier", RAPIER, "https://rapier.rs/");
+        badge(ui, "Zenoh", ZENOH, "https://zenoh.io/");
     });
     ui.add_space(8.0);
     ui.label("By Javad Mazyar");
     ui.hyperlink("https://github.com/jmazyar/Robo-Sim");
+}
+
+/// How much the app does now, to see what costs the most.
+fn performance(ui: &mut egui::Ui, pace: &Pace, shapes: &Shapes, session: &Session) {
+    let simulation = if session.is_real() {
+        "Off: the real robot is shown"
+    } else if session.paused {
+        "Paused"
+    } else if session.rests() {
+        "Resting, as nothing moves"
+    } else {
+        "Running"
+    };
+    let triangles = match shapes.detailed {
+        d if d > shapes.triangles => format!("{} (the models have {d})", shapes.triangles),
+        _ => shapes.triangles.to_string(),
+    };
+    let shared = format!(
+        "{} meshes and {} paints for {} shapes",
+        shapes.meshes, shapes.paints, shapes.count
+    );
+    ui.add_space(8.0);
+    egui::CollapsingHeader::new("Performance").show(ui, |ui| {
+        egui::Grid::new("performance").show(ui, |ui| {
+            let rows = [
+                ("Frames drawn", format!("{} a second", pace.per_second)),
+                ("Simulation", simulation.to_owned()),
+                ("Triangles", triangles),
+                ("Shared", shared),
+            ];
+            for (name, value) in rows {
+                ui.label(name);
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+    });
 }
 
 /// A "built with" sign like the badges on the project page, which opens `url`.
@@ -297,6 +385,9 @@ impl Menus<'_> {
         let mut quit = false;
         let real = self.session.is_real();
         let editing = self.editor.open;
+        if let Some(icon) = crate::icon::texture(ui.ctx()) {
+            ui.add(egui::Image::from_texture((icon.id(), egui::vec2(18.0, 18.0))));
+        }
         ui.menu_button("File", |ui| {
             let free = !real && !editing;
             ui.add_enabled_ui(free, |ui| {
@@ -374,8 +465,14 @@ impl Menus<'_> {
             if entry(ui, true, "Stop", "Space") {
                 self.session.stop();
             }
-            if entry(ui, !real, "Sensor errors…", "") {
+            if entry(ui, !real, "Faults…", "") {
                 self.show.faults = true;
+            }
+            let carry = !real && !editing && !self.session.is_arm();
+            if entry(ui, carry, "Carry it elsewhere", "")
+                && let Ok(scene) = self.options.scene()
+            {
+                self.session.carry_away(&scene);
             }
             if entry(ui, true, "Sensors…", "") {
                 self.show.sensors = true;
@@ -445,6 +542,7 @@ impl Menus<'_> {
             ui.checkbox(&mut self.show.path, "Path");
             ui.checkbox(&mut self.show.frames, "Frames (tf)");
             ui.checkbox(&mut self.show.costmaps, "Costmaps and plan");
+            ui.checkbox(&mut self.show.grid, "Floor grid");
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;
@@ -458,6 +556,15 @@ impl Menus<'_> {
             if graphics != self.files.1.graphics {
                 self.files.1.graphics = graphics;
                 self.files.0.save_settings(&self.files.1);
+            }
+            ui.label("Panels");
+            let mut theme = self.files.1.theme;
+            ui.radio_value(&mut theme, Theme::Dark, "Dark");
+            ui.radio_value(&mut theme, Theme::Light, "Light");
+            if theme != self.files.1.theme {
+                self.files.1.theme = theme;
+                self.files.0.save_settings(&self.files.1);
+                set_theme(ui.ctx(), theme);
             }
             ui.separator();
             if entry(ui, true, "Zoom to robot", "") {
@@ -592,9 +699,20 @@ fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: 
             .width(200.0)
             .selected_text(label(chosen))
             .show_ui(ui, |ui| {
-                for file in all {
-                    if ui.selectable_label(file == chosen, label(file)).clicked() {
-                        new = Some(file.clone());
+                let sample = |f: &&PathBuf| SAMPLES.contains(&id(f).as_str());
+                let (samples, own): (Vec<_>, Vec<_>) = all.iter().partition(sample);
+                for (group, files) in [("", own), ("Samples", samples)] {
+                    if files.is_empty() {
+                        continue;
+                    }
+                    if !group.is_empty() {
+                        ui.separator();
+                        ui.weak(group);
+                    }
+                    for file in files {
+                        if ui.selectable_label(file == chosen, label(file)).clicked() {
+                            new = Some(file.clone());
+                        }
                     }
                 }
             });
@@ -710,13 +828,13 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
         });
     }
     if let Some(error) = session.error.clone() {
-        ui.colored_label(RED, error);
+        ui.colored_label(red(), error);
         if ui.small_button("Dismiss").clicked() {
             session.error = None;
         }
     }
     if let Some(notice) = session.notice.clone() {
-        ui.colored_label(GREEN, notice);
+        ui.colored_label(green(), notice);
         if ui.small_button("OK").clicked() {
             session.notice = None;
         }
@@ -885,7 +1003,7 @@ fn map_tools(
             }
             Some(false) => {
                 let text = "The robot's map has arrived. It is shown once the robot says where it is on it.";
-                ui.colored_label(ORANGE, text);
+                ui.colored_label(orange(), text);
             }
             None if !topic.is_empty() => {
                 ui.weak(format!("Waiting for the robot's own map, on '{topic}'."));
@@ -1058,14 +1176,14 @@ fn program(ui: &mut egui::Ui, session: &mut Session) {
 }
 
 fn state_text(session: &Session) -> (&'static str, Color32) {
-    let blue = Color32::from_rgb(120, 180, 255);
+    let blue = blue();
     match session.view.state {
         _ if !session.can_move() => ("Listening", blue),
-        State::Idle => ("Ready", GREEN),
+        State::Idle => ("Ready", green()),
         State::Moving => ("Moving", blue),
-        State::Reached => ("Goal reached", GREEN),
-        State::Blocked => ("No way to the goal", ORANGE),
-        State::NoSensors => ("No sensor data", ORANGE),
+        State::Reached => ("Goal reached", green()),
+        State::Blocked => ("No way to the goal", orange()),
+        State::NoSensors => ("No sensor data", orange()),
         State::Locating => ("Finding where it stands", blue),
     }
 }
@@ -1074,12 +1192,12 @@ fn status(ui: &mut egui::Ui, session: &Session) {
     let (text, color) = state_text(session);
     ui.label(RichText::new(text).strong().size(17.0).color(color));
     if let Some(reason) = &session.view.reason {
-        ui.colored_label(ORANGE, reason);
+        ui.colored_label(orange(), reason);
     } else if session.view.state == State::Blocked {
         ui.weak("Is the goal too close to something, or a gap too narrow for this robot?");
     }
     if let Some(status) = session.real_robot().and_then(|r| r.status.as_ref()) {
-        ui.colored_label(ORANGE, status);
+        ui.colored_label(orange(), status);
     }
     let tips = crate::why::tips(session);
     if !tips.is_empty() {
@@ -1114,17 +1232,32 @@ fn percent(v: &mut f64, max: f64) -> egui::Slider<'_> {
     .max_decimals(1)
 }
 
-/// Makes the simulated sensors as bad as real ones, or worse.
+/// Makes the simulated robot as imperfect as real ones, or worse: its sensors,
+/// its motors, and the connection to it.
 fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     {
         let before = options.faults;
         let f = &mut options.faults;
+        ui.strong("Sensors");
         ui.add(egui::Slider::new(&mut f.laser_noise, 0.0..=0.1).text("laser noise  m"));
         ui.add(percent(&mut f.lost_rays, 50.0).text("lost rays  %"));
         ui.add(percent(&mut f.lost_messages, 50.0).text("lost data  %"));
         ui.add(egui::Slider::new(&mut f.delay, 0.0..=0.4).text("delay  s"));
         ui.add(percent(&mut f.drift, 5.0).text("drift  %"))
             .on_hover_text("How wrong the wheels or feet measure the way");
+        ui.add_space(6.0);
+        ui.strong("Motors");
+        ui.add(egui::Slider::new(&mut f.command_delay, 0.0..=0.5).text("command delay  s"));
+        ui.add(egui::Slider::new(&mut f.deadband, 0.0..=0.2).text("slowest speed"))
+            .on_hover_text("Slower commands do not move the robot: m/s, and rad/s for turning");
+        ui.add(percent(&mut f.slip, 90.0).text("slip  %"))
+            .on_hover_text("How much grip the wheels lose on a smooth floor");
+        ui.add_space(6.0);
+        ui.strong("Connection");
+        ui.add(egui::Slider::new(&mut f.outage_every, 0.0..=120.0).text("breaks every  s"))
+            .on_hover_text("Nothing is measured and no command arrives while it is broken");
+        ui.add(egui::Slider::new(&mut f.outage_for, 0.0..=10.0).text("for  s"));
+        f.outage_for = f.outage_for.min(f.outage_every);
         if ui.button("None").clicked() {
             *f = Default::default();
         }
@@ -1159,9 +1292,9 @@ fn real_robot(
     );
     match about.silence {
         None => ui.label("Connected to the network. Waiting for the robot."),
-        Some(s) if s > 0.5 => ui.colored_label(RED, format!("Nothing heard for {s:.0} s")),
-        Some(_) if about.driving => ui.colored_label(GREEN, "Receiving data. It may move."),
-        Some(_) => ui.colored_label(GREEN, "Receiving data. It gets no commands yet."),
+        Some(s) if s > 0.5 => ui.colored_label(red(), format!("Nothing heard for {s:.0} s")),
+        Some(_) if about.driving => ui.colored_label(green(), "Receiving data. It may move."),
+        Some(_) => ui.colored_label(green(), "Receiving data. It gets no commands yet."),
     };
     // For a robot whose own navigation, such as AMCL, says where it is.
     if !session.cfg.topics.pose.is_empty() {
@@ -1206,7 +1339,7 @@ fn update_banner(
         return;
     };
     egui::Frame::group(ui.style())
-        .fill(Color32::from_rgb(30, 60, 90))
+        .fill(themed(rgb(30, 60, 90), rgb(214, 230, 245)))
         .show(ui, |ui| {
             ui.label(RichText::new(format!("Version {} is available", release.version)).strong());
             if updater.busy() {

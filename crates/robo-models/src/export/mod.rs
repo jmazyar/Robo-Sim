@@ -124,9 +124,12 @@ impl<'a> Export<'a> {
         let mut moving = 0;
         for (i, b) in scene.boxes.iter().enumerate() {
             moving += usize::from(b.walk_to.is_some());
+            let mut pose = at(b.pos.map(f64::from), b.yaw.into());
+            // A ramp.
+            pose.rotation *= UnitQuaternion::from_euler_angles(0.0, b.pitch.into(), 0.0);
             things.push(Object {
                 name: format!("box_{}", i + 1),
-                pose: at(b.pos.map(f64::from), b.yaw.into()),
+                pose,
                 geometry: Geometry::Box(b.size.map(f64::from)),
                 color: color(b.color),
                 mass: b.mass.map(f64::from).filter(|_| b.walk_to.is_none()),

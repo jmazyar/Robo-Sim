@@ -2,11 +2,11 @@
 //! into the world. Robots without them in their file get one each to try out.
 
 use crate::Simulation;
-use crate::robots::ROBOT;
 use rapier3d::prelude::*;
 use robo_msgs::{Camera, Lidar3d};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
+use std::ops::Range;
 
 /// Where a camera sees nothing.
 const SKY: [u8; 4] = [178, 200, 222, 255];
@@ -36,40 +36,53 @@ impl Simulation {
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
         let colors: HashMap<ColliderHandle, [f32; 3]> = self.colors.iter().copied().collect();
-        let not_self = |_: ColliderHandle, c: &Collider| c.user_data != ROBOT;
-        let query = self
-            .world
-            .query_pipeline_with_filter(QueryFilter::new().predicate(&not_self));
         let light = Vector::from(LIGHT).normalize();
         let range = camera.range as f32;
+        let rows = |rows: Range<usize>| {
+            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
+            let filter = QueryFilter::new().predicate(&stops);
+            let query = self.world.query_pipeline_with_filter(filter);
+            let mut part = Look::default();
+            for v in rows {
+                for u in 0..width {
+                    // x ahead, y left, z up.
+                    let (left, up) = (half_w - u as f32 - 0.5, half_h - v as f32 - 0.5);
+                    let pixel = Vector::new(focal, left, up);
+                    let along = pixel.normalize();
+                    let dir = turn * along;
+                    let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);
+                    match hit {
+                        Some((id, hit)) => {
+                            let color = colors.get(&id).copied().unwrap_or([0.6; 3]);
+                            let lit = 0.4 + 0.6 * hit.normal.dot(light).max(0.0);
+                            let distance = hit.time_of_impact;
+                            part.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
+                            part.rgba.push(255);
+                            if self.reflects(id) {
+                                part.depth.push(distance * along.x);
+                                part.points.push((origin + dir * distance).to_array());
+                            } else {
+                                part.depth.push(0.0);
+                            }
+                        }
+                        None => {
+                            part.rgba.extend(SKY);
+                            part.depth.push(0.0);
+                        }
+                    }
+                }
+            }
+            part
+        };
         let mut look = Look {
             width,
             height,
             ..Default::default()
         };
-        for v in 0..height {
-            for u in 0..width {
-                // x ahead, y left, z up.
-                let pixel = Vector::new(focal, half_w - u as f32 - 0.5, half_h - v as f32 - 0.5);
-                let along = pixel.normalize();
-                let dir = turn * along;
-                let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);
-                match hit {
-                    Some((id, hit)) => {
-                        let color = colors.get(&id).copied().unwrap_or([0.6; 3]);
-                        let lit = 0.4 + 0.6 * hit.normal.dot(light).max(0.0);
-                        let distance = hit.time_of_impact;
-                        look.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
-                        look.rgba.push(255);
-                        look.depth.push(distance * along.x);
-                        look.points.push((origin + dir * distance).to_array());
-                    }
-                    None => {
-                        look.rgba.extend(SKY);
-                        look.depth.push(0.0);
-                    }
-                }
-            }
+        for part in in_parallel(height, rows) {
+            look.rgba.extend(part.rgba);
+            look.depth.extend(part.depth);
+            look.points.extend(part.points);
         }
         look
     }
@@ -80,25 +93,30 @@ impl Simulation {
         let channels = lidar.channels.clamp(1, 128);
         let rays = lidar.rays.clamp(1, 4096);
         let [down, up] = lidar.spread.map(|d| d.to_radians() as f32);
-        let not_self = |_: ColliderHandle, c: &Collider| c.user_data != ROBOT;
-        let query = self
-            .world
-            .query_pipeline_with_filter(QueryFilter::new().predicate(&not_self));
         let range = lidar.range as f32;
-        let mut out = Vec::new();
-        for c in 0..channels {
-            let share = c as f32 / (channels - 1).max(1) as f32;
-            let pitch = -down + share * (up + down);
-            for r in 0..rays {
-                let a = -PI + r as f32 * TAU / rays as f32;
-                let level = Vector::new(a.cos(), a.sin(), 0.0) * pitch.cos();
-                let dir = rotation * (level + Vector::new(0.0, 0.0, pitch.sin()));
-                if let Some((_, d)) = query.cast_ray(&Ray::new(origin, dir), range, true) {
-                    out.push((origin + dir * d).to_array());
+        let some_channels = |channels_here: Range<usize>| {
+            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
+            let filter = QueryFilter::new().predicate(&stops);
+            let query = self.world.query_pipeline_with_filter(filter);
+            let mut out = Vec::new();
+            for c in channels_here {
+                let share = c as f32 / (channels - 1).max(1) as f32;
+                let pitch = -down + share * (up + down);
+                for r in 0..rays {
+                    let a = -PI + r as f32 * TAU / rays as f32;
+                    let level = Vector::new(a.cos(), a.sin(), 0.0) * pitch.cos();
+                    let dir = rotation * (level + Vector::new(0.0, 0.0, pitch.sin()));
+                    let hit = query.cast_ray(&Ray::new(origin, dir), range, true);
+                    if let Some((h, d)) = hit
+                        && self.reflects(h)
+                    {
+                        out.push((origin + dir * d).to_array());
+                    }
                 }
             }
-        }
-        out
+            out
+        };
+        in_parallel(channels, some_channels).concat()
     }
 
     /// Where something at `position` on the robot is in the world, and how
@@ -110,4 +128,19 @@ impl Simulation {
         let at = pose * Vector::new(p[0], p[1], p[2] - height);
         (at, pose.rotation)
     }
+}
+
+/// Splits `0..count` into a few runs, one for each thread, and returns what
+/// `work` makes of them, in order.
+fn in_parallel<T: Send>(count: usize, work: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let size = count.div_ceil(threads.min(4)).max(1);
+    let work = &work;
+    std::thread::scope(|s| {
+        let runs: Vec<_> = (0..count)
+            .step_by(size)
+            .map(|start| s.spawn(move || work(start..(start + size).min(count))))
+            .collect();
+        runs.into_iter().map(|run| run.join().unwrap()).collect()
+    })
 }

@@ -2,7 +2,7 @@
 //! map. Wheels slip and feet slide, so without this the error keeps growing.
 
 use crate::GridMap;
-use nalgebra::{Isometry2, Matrix3, Vector2, Vector3};
+use nalgebra::{Isometry2, Matrix3, Point2, Vector2, Vector3};
 
 /// How exact one laser point is against the map, in metres. Larger than the
 /// scanner's own noise, because neighbouring points have similar errors.
@@ -79,6 +79,25 @@ pub fn align(
     let moved = (at.translation.vector - guess.translation.vector).norm();
     let turned = (guess.rotation.inverse() * at.rotation).angle().abs();
     (moved < 0.2 && turned < 0.1).then_some(at)
+}
+
+/// Whether the scan says that the robot is not at `at` at all: most of its
+/// `points` that land on known ground fall where the map has long been free.
+/// Then it was carried away, or slipped far.
+pub fn contradicts(map: &GridMap, points: &[Vector2<f64>], at: Isometry2<f64>) -> bool {
+    let (mut free, mut known) = (0, 0);
+    for p in points {
+        let on_map = (at * Point2::from(*p)).coords;
+        match map.surface(on_map) {
+            Some((wall, _)) if (wall - on_map).norm() < NEW => known += 1,
+            _ if map.is_free([on_map.x, on_map.y]) => {
+                free += 1;
+                known += 1;
+            }
+            _ => {}
+        }
+    }
+    known >= 2 * MIN_POINTS && 2 * free > known
 }
 
 #[cfg(test)]

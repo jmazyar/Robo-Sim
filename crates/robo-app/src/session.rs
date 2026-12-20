@@ -8,7 +8,7 @@ use robo_brain::{GridMap, State, View};
 use robo_link::{
     Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
 };
-use robo_msgs::{LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
+use robo_msgs::{Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 use std::path::{Path, PathBuf};
@@ -85,6 +85,8 @@ pub struct Session {
     pub generation: u32,
     pub odom: Option<Odometry>,
     pub scan: Option<LaserScan>,
+    /// For robots with an IMU in their file.
+    pub imu: Option<Imu>,
     pub joints: Vec<(String, f64)>,
     pub goal: Option<[f64; 3]>,
     /// What it was told last, one after the other.
@@ -113,6 +115,14 @@ impl Session {
             due: 0.0,
         };
         Self::new(cfg, name, mode)
+    }
+
+    /// Picks the simulated robot up and puts it down elsewhere, to see whether
+    /// it finds itself again.
+    pub fn carry_away(&mut self, scene: &Scene) {
+        if let Mode::Simulated { run, .. } = &mut self.mode {
+            run.carry_now(scene, 2.0);
+        }
     }
 
     pub fn set_faults(&mut self, faults: Faults) {
@@ -209,6 +219,7 @@ impl Session {
             generation: 0,
             odom: None,
             scan: None,
+            imu: None,
             joints: Vec::new(),
             goal: None,
             mission: Vec::new(),
@@ -509,6 +520,12 @@ impl Session {
                 let nearest = nearest.unwrap_or(f64::NAN);
                 values.push(("Nearest obstacle m".into(), nearest));
             }
+            if let Some(imu) = &self.imu {
+                let [x, y, _] = imu.linear_acceleration;
+                let turn = imu.angular_velocity[2].to_degrees();
+                values.push(("Gyro, turning deg/s".into(), turn));
+                values.push(("IMU, acceleration m/s²".into(), x.hypot(y)));
+            }
             if let (false, Some(pose)) = (self.is_real(), self.pose()) {
                 let (a, b) = (pose.position, self.sim().truth().pose.position);
                 let off = (a[0] - b[0]).hypot(a[1] - b[1]);
@@ -620,6 +637,7 @@ impl Session {
                 }
                 self.odom = seen.odom.or(self.odom.take());
                 self.scan = seen.scan.or(self.scan.take());
+                self.imu = seen.imu.or(self.imu.take());
                 if let Some(j) = seen.joints {
                     self.joints = j.name.into_iter().zip(j.position).collect();
                 }

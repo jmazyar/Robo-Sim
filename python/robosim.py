@@ -116,6 +116,13 @@ class Robot:
         return t and tuple(t)
 
     @property
+    def imu(self):
+        """What its IMU measured: turn rates (rad/s) and accelerations (m/s²,
+        with gravity), each x, y, z in its own frame. None without an IMU."""
+        i = self._sim._state.get("imu")
+        return i and (tuple(i["turn"]), tuple(i["accel"]))
+
+    @property
     def status(self):
         """idle, moving, reached, blocked, driving, locating, or no sensors."""
         return self._sim._state["status"]
@@ -318,6 +325,12 @@ class Simulation(_Program):
     def set_faults(self, **faults):
         self._start["faults"] = faults
         self._ask("faults", faults=faults)
+
+    def carry(self, far=2.0):
+        """Picks the robot up and puts it down up to `far` metres away, turned,
+        where there is room. Its odometry does not notice, so it is lost and
+        has to find where it stands again."""
+        self._ask("carry", far=far)
 
     def reset(self, seed=None):
         """Starts again from the beginning, with another seed if given."""

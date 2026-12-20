@@ -1,5 +1,6 @@
 //! The world around the robot (`scenes/*.toml`).
 
+use crate::Noise;
 use crate::robots::Colors;
 use anyhow::{Context, ensure};
 use rapier3d::parry::shape::TypedShape;
@@ -7,6 +8,7 @@ use rapier3d::prelude::*;
 use rapier3d_meshloader::load_from_path;
 use robo_msgs::{Obstacle, ObstacleShape, RobotConfig, RobotKind};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -33,6 +35,11 @@ pub struct BoxItem {
     pub size: [f32; 3],
     #[serde(default, skip_serializing_if = "is_zero")]
     pub yaw: f32,
+    /// Tilts it about its width, in rad: a ramp, when it is flat.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pitch: f32,
+    #[serde(default, skip_serializing_if = "Surface::is_plain")]
+    pub surface: Surface,
     /// In kg. Without it the object cannot be moved.
     pub mass: Option<f32>,
     pub color: Option<[f32; 3]>,
@@ -51,6 +58,8 @@ pub struct CylinderItem {
     pub pos: [f32; 3],
     pub radius: f32,
     pub height: f32,
+    #[serde(default, skip_serializing_if = "Surface::is_plain")]
+    pub surface: Surface,
     pub mass: Option<f32>,
     pub color: Option<[f32; 3]>,
     pub walk_to: Option<[f32; 2]>,
@@ -74,8 +83,51 @@ pub struct MeshItem {
     /// 0.001 for models in millimetres.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub scale: f32,
+    #[serde(default, skip_serializing_if = "Surface::is_plain")]
+    pub surface: Surface,
     pub color: Option<[f32; 3]>,
 }
+
+/// How lasers and depth cameras see a surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Surface {
+    /// As it is.
+    #[default]
+    Plain,
+    /// They see through it, as through glass walls and doors.
+    Glass,
+    /// They get nothing back from it, as from black or shiny things.
+    Dark,
+}
+
+impl Surface {
+    pub const ALL: [Surface; 3] = [Surface::Plain, Surface::Glass, Surface::Dark];
+
+    fn is_plain(&self) -> bool {
+        *self == Surface::Plain
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Surface::Plain => "Plain",
+            Surface::Glass => "Glass",
+            Surface::Dark => "Dark",
+        }
+    }
+
+    /// Its colour, unless the scene gives one.
+    fn color(self) -> [f32; 3] {
+        match self {
+            Surface::Plain => GREY,
+            Surface::Glass => [0.72, 0.86, 0.95],
+            Surface::Dark => [0.09, 0.09, 0.10],
+        }
+    }
+}
+
+/// The objects whose surface is not plain.
+pub(crate) type Surfaces = HashMap<ColliderHandle, Surface>;
 
 impl MeshItem {
     fn load(&self) -> anyhow::Result<Vec<(Pose, SharedShape)>> {
@@ -93,6 +145,9 @@ impl MeshItem {
             .map_err(|e| anyhow::anyhow!("in {name}: {e}"))
     }
 }
+
+/// How well things grip the floor.
+pub(crate) const FLOOR_GRIP: f32 = 0.8;
 
 fn walking_speed() -> f32 {
     1.0
@@ -222,6 +277,8 @@ impl Scene {
                     ],
                     size: [size[0], size[1], MAP_WALL],
                     yaw: 0.0,
+                    pitch: 0.0,
+                    surface: Surface::Plain,
                     mass: None,
                     color: None,
                     walk_to: None,
@@ -249,6 +306,7 @@ impl Scene {
                 pos: [x, y, MAP_WALL / 2.0],
                 radius: cell as f32 / 2.0,
                 height: MAP_WALL,
+                surface: Surface::Plain,
                 mass: None,
                 color: None,
                 walk_to: None,
@@ -321,7 +379,8 @@ impl Scene {
         let known = |mass: Option<f32>, walks: bool| !walks && !(arm && mass.is_some());
         let mut out = Vec::new();
         for b in &self.boxes {
-            if known(b.mass, b.walk_to.is_some()) {
+            // Ramps are driven over.
+            if known(b.mass, b.walk_to.is_some()) && b.pitch == 0.0 {
                 out.push(Obstacle {
                     position: b.pos.map(f64::from),
                     yaw: b.yaw.into(),
@@ -399,16 +458,44 @@ impl Scene {
         boxes.chain(cylinders).fold(f32::INFINITY, f32::min)
     }
 
-    /// Returns the walkers, and the colour of every object.
-    pub(crate) fn build(&self, world: &mut PhysicsWorld) -> anyhow::Result<(Vec<Walker>, Colors)> {
+    /// A place between half and all of `far` metres from `from`, with room for
+    /// something `size` metres around it, or `from` itself if there is none.
+    pub(crate) fn nearby(
+        &self,
+        from: [f32; 2],
+        size: f32,
+        far: f32,
+        free: impl Fn([f32; 2]) -> bool,
+        random: &mut Noise,
+    ) -> [f32; 2] {
+        let half = self.floor.map(|f| f / 2.0 - size);
+        for _ in 0..50 {
+            let (sin, cos) = (std::f32::consts::TAU * random.uniform()).sin_cos();
+            let length = far * (0.5 + 0.5 * random.uniform());
+            let to = [from[0] + length * cos, from[1] + length * sin];
+            let inside = to[0].abs() < half[0] && to[1].abs() < half[1];
+            if inside && free(to) && self.clearance(to) > size + 0.05 {
+                return to;
+            }
+        }
+        from
+    }
+
+    /// Returns the walkers, the colour of every object, and the surfaces that
+    /// are not plain.
+    pub(crate) fn build(
+        &self,
+        world: &mut PhysicsWorld,
+    ) -> anyhow::Result<(Vec<Walker>, Colors, Surfaces)> {
         let mut walkers = Vec::new();
         let mut colors = Vec::new();
+        let mut surfaces = Surfaces::new();
 
         let [fx, fy] = self.floor;
         ensure!(fx > 0.0 && fy > 0.0, "floor must be larger than 0");
         let floor = ColliderBuilder::cuboid(fx / 2.0, fy / 2.0, 0.1)
             .translation(Vector::new(0.0, 0.0, -0.1))
-            .friction(0.8);
+            .friction(FLOOR_GRIP);
         colors.push((
             world.insert(RigidBodyBuilder::fixed(), floor).1,
             [0.32, 0.34, 0.37],
@@ -418,10 +505,10 @@ impl Scene {
             let s = b.size.map(|s| s / 2.0);
             (
                 b.pos,
-                b.yaw,
+                (b.yaw, b.pitch),
                 SharedShape::cuboid(s[0], s[1], s[2]),
                 b.mass,
-                b.color,
+                (b.color, b.surface),
                 b.walk_to,
                 (b.speed, b.walked),
             )
@@ -430,15 +517,17 @@ impl Scene {
             let shape = upright_cylinder(c.radius, c.height);
             (
                 c.pos,
-                0.0,
+                (0.0, 0.0),
                 shape,
                 c.mass,
-                c.color,
+                (c.color, c.surface),
                 c.walk_to,
                 (c.speed, c.walked),
             )
         });
-        for (pos, yaw, shape, mass, color, walk_to, (speed, walked)) in boxes.chain(cylinders) {
+        for part in boxes.chain(cylinders) {
+            let (pos, (yaw, pitch), shape, mass, look, walk_to, (speed, walked)) = part;
+            let (color, surface) = look;
             ensure!(mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
             let pos = Vector::from(pos);
             let radius = shape.compute_local_bounding_sphere().radius;
@@ -454,13 +543,17 @@ impl Scene {
                 (None, Some(_)) => RigidBodyBuilder::dynamic(),
                 (None, None) => RigidBodyBuilder::fixed(),
             };
+            let turn = Rotation::from_rotation_z(yaw) * Rotation::from_rotation_y(pitch);
             let (body, collider) = world.insert(
-                body.translation(pos).rotation(Vector::Z * yaw),
+                body.translation(pos).rotation(turn.to_scaled_axis()),
                 ColliderBuilder::new(shape)
                     .mass(mass.unwrap_or(1.0))
                     .friction(0.6),
             );
-            colors.push((collider, color.unwrap_or(GREY)));
+            colors.push((collider, color.unwrap_or(surface.color())));
+            if surface != Surface::Plain {
+                surfaces.insert(collider, surface);
+            }
             if let Some([x, y]) = walk_to {
                 let walker = Walker {
                     body,
@@ -486,10 +579,13 @@ impl Scene {
                 let handle = world
                     .colliders
                     .insert_with_parent(c, body, &mut world.bodies);
-                colors.push((handle, m.color.unwrap_or(GREY)));
+                colors.push((handle, m.color.unwrap_or(m.surface.color())));
+                if m.surface != Surface::Plain {
+                    surfaces.insert(handle, m.surface);
+                }
             }
         }
-        Ok((walkers, colors))
+        Ok((walkers, colors, surfaces))
     }
 }
 

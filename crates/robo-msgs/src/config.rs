@@ -155,6 +155,8 @@ pub struct Topics {
     /// Where the services of the robot's SLAM are, such as "slam_toolbox".
     /// Empty: where the package chosen as `slam` keeps them.
     pub slam_services: String,
+    /// The IMU's readings (sensor_msgs/Imu), for robots with `imu`.
+    pub imu: String,
 }
 
 impl Topics {
@@ -187,6 +189,7 @@ impl Default for Topics {
             navigate: "navigate_to_pose".into(),
             move_group: "move_action".into(),
             slam_services: String::new(),
+            imu: "imu".into(),
         }
     }
 }
@@ -349,6 +352,10 @@ pub struct Mobile {
     /// A lidar that measures in 3D. Without one, the app shows what one on
     /// top would see.
     pub lidar_3d: Option<Lidar3d>,
+    /// Turn rates and accelerations, from an IMU whose axes are the robot's.
+    /// The brain then takes the robot's turns from its gyro, not its wheels.
+    #[serde(default)]
+    pub imu: Option<Inertial>,
     /// Whether it has a bumper. It then finds obstacles by touching them.
     #[serde(default)]
     pub bumper: bool,
@@ -387,6 +394,10 @@ pub struct Drone {
     /// A lidar that measures in 3D. Without one, the app shows what one on
     /// top would see.
     pub lidar_3d: Option<Lidar3d>,
+    /// Turn rates and accelerations, from an IMU whose axes are the robot's.
+    /// The brain then takes the robot's turns from its gyro, not its wheels.
+    #[serde(default)]
+    pub imu: Option<Inertial>,
     #[serde(default)]
     pub skin: Skin,
 }
@@ -413,6 +424,10 @@ pub struct Legged {
     /// A lidar that measures in 3D. Without one, the app shows what one on
     /// top would see.
     pub lidar_3d: Option<Lidar3d>,
+    /// Turn rates and accelerations, from an IMU whose axes are the robot's.
+    /// The brain then takes the robot's turns from its gyro, not its wheels.
+    #[serde(default)]
+    pub imu: Option<Inertial>,
     #[serde(default)]
     pub skin: Skin,
     #[serde(default)]
@@ -524,6 +539,40 @@ pub struct Lidar {
     /// Standard deviation of the distance, in metres.
     #[serde(default)]
     pub noise: f64,
+    /// It turns, as most laser scanners do, and measures one ray after the
+    /// other while the robot moves. Without it, all rays are measured at once.
+    #[serde(default = "Lidar::spins")]
+    pub spinning: bool,
+}
+
+impl Lidar {
+    fn spins() -> bool {
+        true
+    }
+}
+
+/// An inertial measurement unit at the robot's centre.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Inertial {
+    /// Standard deviation of the turn rate, in rad/s.
+    pub noise: f64,
+    /// How fast the turn rate's error wanders, in rad/s per √s. The heading's
+    /// error grows with it.
+    pub drift: f64,
+    /// Standard deviation of the acceleration, in m/s².
+    pub accel_noise: f64,
+}
+
+impl Default for Inertial {
+    /// About a common MEMS IMU.
+    fn default() -> Self {
+        Self {
+            noise: 0.002,
+            drift: 0.0002,
+            accel_noise: 0.02,
+        }
+    }
 }
 
 /// A camera on the robot. It sees colours and, as depth and stereo cameras
@@ -629,6 +678,15 @@ impl RobotConfig {
             RobotKind::Mobile(m) => Some(&mut m.skin),
             RobotKind::Drone(d) => Some(&mut d.skin),
             RobotKind::Legged(l) => Some(&mut l.skin),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    pub fn imu(&self) -> Option<Inertial> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.imu,
+            RobotKind::Drone(d) => d.imu,
+            RobotKind::Legged(l) => l.imu,
             RobotKind::Arm(_) => None,
         }
     }

@@ -346,6 +346,20 @@ pub struct Odometry {
     pub twist_covariance: Covariance,
 }
 
+/// `sensor_msgs/Imu`: how fast the robot turns and how it accelerates, in its
+/// own frame. The acceleration includes gravity: 9.81 m/s² up while it stands
+/// still. A first covariance of -1 means that the value is not measured.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Imu {
+    pub header: Header,
+    pub orientation: [f64; 4],
+    pub orientation_covariance: [f64; 9],
+    pub angular_velocity: [f64; 3],
+    pub angular_velocity_covariance: [f64; 9],
+    pub linear_acceleration: [f64; 3],
+    pub linear_acceleration_covariance: [f64; 9],
+}
+
 /// `sensor_msgs/LaserScan`. A ray that hits nothing reads infinity.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LaserScan {
@@ -371,14 +385,21 @@ impl LaserScan {
 
     /// Angle, distance, and whether something was hit, for every valid ray.
     pub fn rays(&self) -> impl Iterator<Item = (f64, f64, bool)> + '_ {
+        self.timed_rays().map(|(_, angle, range, hit)| (angle, range, hit))
+    }
+
+    /// As `rays`, with when each ray was measured, in seconds after the stamp.
+    /// A scanner that turns measures one ray after the other.
+    pub fn timed_rays(&self) -> impl Iterator<Item = (f64, f64, f64, bool)> + '_ {
         self.ranges.iter().enumerate().filter_map(|(i, &r)| {
             let angle = (self.angle_min + i as f32 * self.angle_increment) as f64;
+            let after = f64::from(self.time_increment) * i as f64;
             if r.is_nan() || r < self.range_min {
                 None
             } else if r <= self.range_max {
-                Some((angle, r as f64, true))
+                Some((after, angle, r as f64, true))
             } else {
-                Some((angle, self.range_max as f64, false))
+                Some((after, angle, self.range_max as f64, false))
             }
         })
     }
@@ -423,6 +444,8 @@ pub struct Sensors {
     pub located: Option<PoseStamped>,
     /// Whether the bumper is pressed, for robots that have one.
     pub bumper: Option<bool>,
+    /// Turn rates and accelerations, for robots that have an IMU.
+    pub imu: Option<Imu>,
 }
 
 impl Sensors {
@@ -433,6 +456,7 @@ impl Sensors {
         self.joints = new.joints.or(self.joints.take());
         self.located = new.located.or(self.located.take());
         self.bumper = new.bumper.or(self.bumper.take());
+        self.imu = new.imu.or(self.imu.take());
     }
 }
 

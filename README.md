@@ -47,7 +47,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
 - **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself. A ROS robot's own map, such as from slam_toolbox, can be used live.
 - **A scene editor**, and scenes and robots in short text files, with STL, OBJ, and DAE models.
-- **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail. Any run can be watched again.
+- **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail, motors that slip, connections that drop, and robots carried away. Any run can be watched again.
 - **[Python](docs/python.md)** for your own experiments and robot brains.
 - **Runs without a window** too, many times faster than real time.
 
@@ -90,7 +90,7 @@ The **[user guide](docs/guide.md)** goes from the first start to a real robot, s
 - Above the view, **Look**, **Drive**, **Map**, and **Edit scene** decide what a click does. **Edit scene** opens the scene editor: drag things to move them, and change sizes and weights in its window.
 - **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
 - **View → Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
-- **Robot → Sensor errors** makes the simulated sensors worse, to see what the robot makes of it.
+- **Robot → Faults** makes the simulated robot as imperfect as a real one: noisy sensors, sloppy motors, a slippery floor, a connection that breaks. See what the robot makes of it.
 - **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
 - **Help → Check for updates**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
 
@@ -178,7 +178,7 @@ It exits with 0 only if enough runs succeeded, so it can guard your own project.
 robo-sim --suite suites/bad-sensors.toml --seed 7
 ```
 
-The [included suites](suites/) explain every setting.
+The [included suites](suites/) explain every setting. [lost.toml](suites/lost.toml) moves loose things and carries the robot away once in every run, to see whether it finds itself again.
 
 ## Limits
 

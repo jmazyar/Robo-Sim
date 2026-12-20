@@ -111,6 +111,19 @@ impl Editor {
     }
 }
 
+/// The ready-made things to add, three to a row.
+const READY_MADE: [&str; 9] = [
+    "Wall",
+    "Shelf",
+    "Table",
+    "Crate",
+    "Pillar",
+    "Person",
+    "Ramp",
+    "Sill",
+    "Glass wall",
+];
+
 /// Selects and drags things in the 3D view.
 #[allow(clippy::too_many_arguments)]
 pub fn mouse(
@@ -266,8 +279,7 @@ pub fn window(
             ui.label(RichText::new("Add").strong());
             let middle = view::to_bevy().inverse() * orbit.target;
             egui::Grid::new("add").show(ui, |ui| {
-                let all = ["Wall", "Shelf", "Table", "Crate", "Pillar", "Person"];
-                for (i, what) in all.into_iter().enumerate() {
+                for (i, what) in READY_MADE.into_iter().enumerate() {
                     let button = egui::Button::new(what).min_size(egui::vec2(72.0, 0.0));
                     if ui.add(button).clicked() {
                         let at = rounded(middle.truncate(), editor.snap.max(0.1));

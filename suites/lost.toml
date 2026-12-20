@@ -1,0 +1,22 @@
+# Run it with: robo-test suites/lost.toml
+# The warehouse as it changes from day to day, and a robot that somebody
+# picks up and puts down elsewhere on its way. It must notice that it is lost,
+# find where it stands, and go on.
+name = "Warehouse, robot carried away"
+robot = "../robots/amr.toml"
+scene = "../scenes/warehouse.toml"
+runs = 20
+goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]
+
+[vary]
+start = 0.5
+heading = 3.0
+people = true
+shift = 0.5       # loose objects move up to this far, metres
+carry = 1.5       # once in every run, metres
+
+[pass]
+max_time = 240.0
+tolerance = 0.3
+max_collisions = 0
+rate = 0.8          # finding itself again does not always work at once

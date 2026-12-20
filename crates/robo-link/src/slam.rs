@@ -65,7 +65,9 @@ pub(crate) fn calls(
     let empty = || encode(&0u8);
     let usual = match slam {
         Slam::SlamToolbox => "slam_toolbox",
-        Slam::Rtabmap => "rtabmap",
+        // Its usual launch file starts the node "rtabmap" in the namespace
+        // "rtabmap", and the node puts its services under its own name.
+        Slam::Rtabmap => "rtabmap/rtabmap",
         Slam::Cartographer => "",
         Slam::Other => "map_saver",
     };
@@ -165,6 +167,8 @@ mod tests {
         assert_eq!(toolbox[1].service, "slam_toolbox/serialize_map");
         let other = calls(Slam::Other, "", "map", &save)?;
         assert_eq!(other[0].service, "map_saver/save_map");
+        let rtabmap = calls(Slam::Rtabmap, "", "map", &SlamOrder::Pause)?;
+        assert_eq!(rtabmap[0].service, "rtabmap/rtabmap/pause");
         let moved = calls(Slam::Rtabmap, "r1/rtabmap", "map", &SlamOrder::Localize)?;
         assert_eq!(moved[0].service, "r1/rtabmap/set_mode_localization");
         // An empty request is one byte, after the CDR header.

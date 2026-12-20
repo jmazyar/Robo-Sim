@@ -25,7 +25,7 @@ The menus at the top hold everything. The panel on the left holds what you need 
 
 Turn the view with the right mouse button, move it with the middle button, and zoom with the wheel. **Space** stops the robot at any time.
 
-The app draws only as often as something changes, and stops simulating while nothing moves. It starts with light graphics: no shadows, and very detailed robot models drawn with fewer triangles. That way it runs well on slow computers and saves battery. **View → Graphics → Full** adds shadows and smooth edges, and draws models in full detail.
+The app draws only as often as something changes, and stops simulating while nothing moves. It starts with light graphics: no shadows, and very detailed robot models drawn with fewer triangles. That way it runs well on slow computers and saves battery. **View → Graphics → Full** adds shadows and smooth edges, and draws models in full detail. **View → Panels** switches the panels between dark and light, and **View → Floor grid** shows lines every metre. **Help → About Robo-Sim → Performance** shows how often the app draws, whether the simulation rests, and how many triangles it draws.
 
 Above the view, choose what a click does:
 
@@ -54,6 +54,8 @@ Choose **File → Get robots**, search for yours, and choose **Get**. The app do
 
 Choose **Edit scene** above the view. Add walls, shelves, tables, and people with the buttons, drag them to their places, and set exact sizes in the window. **R** turns a thing, **Ctrl+D** copies it, and **Ctrl+Z** undoes a change.
 
+Real places are not flat and not all walls are seen. **Ramp** and **Sill** add a slope and a low threshold for the robot to drive over: any box becomes a slope with **Tilt**. **Glass wall** adds a wall that laser scanners and depth cameras look through, though the robot still bumps into it. **Surface** in the window makes any box or pillar glass, or dark and shiny: lasers then get no echo from it, as from black or mirror-like surfaces.
+
 Measure the real place with a tape, and build it the same way: the closer it is, the more the simulation says about the real robot. Set the robot's start where the real one will stand. Then save the scene.
 
 A robot with a laser scanner also avoids things that are not in the scene. A robot without one knows only the scene, and the same is true for arms.
@@ -72,7 +74,7 @@ A map made with ROS, such as with slam_toolbox, works too: choose **File → Imp
 
 A robot with a laser scanner draws a map while it drives. **Save map**, under **Map**, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
 
-Open **Robot → Sensor errors** and make the sensors worse, to see whether the robot still manages. **View → Graphs** shows its speed and its distance from obstacles.
+Open **Robot → Faults** and make the robot as imperfect as real ones, to see whether it still manages: noisy and lost sensor data, motors that react late, do not manage very slow speeds, or slip on a smooth floor, and a connection that breaks now and then. **Robot → Carry it elsewhere** picks the robot up and puts it down up to 2 m away, turned, as when somebody moves it by hand: its wheels do not notice. When what its laser sees no longer fits its map, it stops, finds where it stands, and goes on. **View → Graphs** shows its speed, its distance from obstacles, and what its IMU measures. Laser scanners turn, as real ones do: each ray is measured a little later than the one before, so a scan taken while the robot moves or turns is slightly bent. The robot corrects this with the time of each ray, as it does on the real robot. For a scanner that measures all rays at once, write `spinning = false` in the `lidar` of the robot's file. A robot with an IMU in its file (see [Add a robot](add-a-robot.md)) takes its heading from the gyro, as most real robots do: wheels that slip then no longer turn its idea of where it faces, but the gyro drifts slowly with time.
 
 **Robot → Sensors…** shows what the robot's camera sees, how far away everything is, as a depth or stereo camera measures it, and the points of a 3D lidar, seen from above. The points are also drawn in the 3D view, blue low down and red high up. A robot whose file has no camera or 3D lidar gets one to try out; **Put it somewhere else** in the window shows the lines to add to its file.
 
@@ -88,7 +90,7 @@ To only see what a robot senses, choose **Robot → Connect to a real robot…**
 
 ### Page 1: test the mission
 
-**Test it 20 times** repeats your mission with other starts and with sensors as bad as real ones. If a run fails, choose **Watch** beside it to see why. Usually a gap is too narrow or a goal is too close to a wall. Change the mission or the scene, and test again.
+**Test it 20 times** repeats your mission with other starts and with sensors as bad as real ones. Two choices make it harder: **Move loose things a little**, those with a mass, in every run, and **Carry the robot elsewhere once**, early in every run. If a run fails, choose **Watch** beside it to see why. Usually a gap is too narrow or a goal is too close to a wall. Change the mission or the scene, and test again.
 
 ### Page 2: connect
 

@@ -3,7 +3,7 @@
 //! robot from its topics.
 
 use crate::Show;
-use crate::panel::{MENU_HEIGHT, ORANGE, PANEL_WIDTH};
+use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, orange};
 use crate::real::RealWindow;
 use crate::session::{RealRobot, Session};
 use bevy::prelude::*;
@@ -217,7 +217,7 @@ fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
         about_simulated(ui, session, seen.sensor);
     }
     if let Some(problem) = &seen.problem {
-        ui.colored_label(ORANGE, problem);
+        ui.colored_label(orange(), problem);
     }
     if seen.sensor == Sensor::Points {
         top_view(ui, session, &seen.points);

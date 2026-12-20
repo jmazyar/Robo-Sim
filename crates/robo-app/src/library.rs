@@ -35,6 +35,16 @@ pub struct Settings {
     /// The first-start tips were shown and closed.
     pub welcomed: bool,
     pub graphics: Graphics,
+    pub theme: Theme,
+}
+
+/// The colours of the panels and menus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
 }
 
 /// How much the 3D view draws.
@@ -56,6 +66,7 @@ impl Default for Settings {
             namespace: String::new(),
             welcomed: false,
             graphics: Graphics::Light,
+            theme: Theme::Dark,
         }
     }
 }
