@@ -2,7 +2,7 @@
 # Renders the README pictures on a virtual screen, without a graphics card.
 set -euo pipefail
 cargo build --release --locked -p robo-app -p robo-models
-target/release/robo-check install --to /tmp/data/robots unitree_go2 abb_irb120
+target/release/robo-check install --to /tmp/data/robots unitree_go2 unitree_g1 abb_irb120
 mkdir -p docs/screenshots
 shot() {
   local file=$1
@@ -22,3 +22,8 @@ shot editor --robot amr --scene warehouse --edit
 shot graphs --robot amr --scene warehouse --goal 10,6,0 --skip 25 --graphs
 shot real --robot amr --scene warehouse --goal 10,6,0 --skip 5 --real
 shot library --library
+shot humanoid --robot unitree_g1 --scene warehouse --goal 10,6,0 --skip 4.2 --close-up
+shot sensors --robot amr --scene warehouse --goal 10,6,0 --skip 8 --sensors
+shot faults --suite suites/bad-sensors.toml --skip 10 --faults
+shot light --robot agv_omni --scene warehouse --goal -10,2,0 --skip 12 --light
+shot welcome --robot amr --scene empty --welcome

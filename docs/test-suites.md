@@ -1,0 +1,118 @@
+# Test suites
+
+One good run proves little: the next start, a person in another place, or a noisier sensor may be enough to make it fail. A test suite repeats a mission many times, each time a little different, and counts how often it works. The same suites can guard your own project: `robo-test` exits with 0 only if enough runs succeeded.
+
+- [Running a suite](#running-a-suite)
+- [Writing a suite](#writing-a-suite)
+- [What changes in every run](#what-changes-in-every-run)
+- [What counts as a success](#what-counts-as-a-success)
+- [Watching a run again](#watching-a-run-again)
+- [The included suites](#the-included-suites)
+
+## Running a suite
+
+```sh
+robo-test suites/bad-sensors.toml
+```
+
+```text
+Warehouse with bad sensors: 50 runs
+  Success rate      100.0 %, 90.0 % needed
+  Time              52.5 s on average, 81.3 s at most
+  Way               33.1 m on average
+  Error at a goal   0.145 m at most
+  PASSED
+```
+
+Several suites can be given at once, such as `suites/*.toml`. The runs share the computer's processor cores, and each one runs many times faster than real time.
+
+| Option | What it does |
+| --- | --- |
+| `--runs 200` | Another number of runs than in the file |
+| `--seed 7` | Start with run 7 instead of 1. With `--runs 1`, only that run. |
+| `--json results.json` | Write every run's result to a file: whether it worked, why not, its time, its way, its collisions, and how far from each goal it stopped |
+
+In the app, **Run on the real robot → Test it 20 times** makes a suite from your mission and runs it in the background.
+
+## Writing a suite
+
+A suite is a short text file. Paths are relative to it.
+
+```toml
+name = "Warehouse"
+robot = "../robots/amr.toml"
+scene = "../scenes/warehouse.toml"
+runs = 50
+goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]   # x, y, z, one after the other
+
+[vary]
+start = 0.5       # metres
+heading = 3.0     # rad
+boxes = 4
+people = true
+
+[faults]
+laser_noise = 0.03
+drift = 0.005
+
+[pass]
+max_time = 180.0
+tolerance = 0.2
+rate = 0.9
+```
+
+**Goals** are visited one after the other. For robots on wheels and legs, the height is ignored; drones fly at it. For an arm, a goal is where its tool goes, from the arm's base. `{ line = [x, y, z] }` moves the tool along a straight line, and `"close"` and `"open"` work its gripper:
+
+```toml
+goals = [[0.5, 0.2, 0.3], { line = [0.5, 0.2, 0.12] }, "close", [0.5, -0.2, 0.3], "open"]
+```
+
+## What changes in every run
+
+Under `[vary]`. All are off unless given.
+
+| Setting | What it does |
+| --- | --- |
+| `start` | Moves the start up to this far, in metres |
+| `heading` | Turns the start up to this far, in rad. 3.0 is almost any direction. |
+| `boxes` | Puts this many boxes in the way, at random places. There is always a way around them, and none stands on the start or a goal. |
+| `people` | People start somewhere else on their way |
+| `shift` | Moves loose objects, those with a `mass`, by up to this far in metres, as a warehouse changes from day to day. Fixed things such as walls stay. |
+| `carry` | Once in every run, early in the mission, picks the robot up and puts it down up to this far away, in metres, and turned. Its odometry doesn't notice: it has to find out where it is again. |
+
+Under `[faults]`, the sensors, motors, and connection can be made as imperfect as on a real robot. [How the simulation works](simulation.md#making-it-as-imperfect-as-a-real-robot) lists every setting.
+
+## What counts as a success
+
+Under `[pass]`:
+
+| Setting | Default | What it means |
+| --- | --- | --- |
+| `max_time` | 120 | Simulated seconds for the whole mission |
+| `tolerance` | 0.3 | Metres between every goal and where the robot really stopped |
+| `max_collisions` | 0 | How often it may touch something |
+| `rate` | 1.0 | The share of runs that must succeed |
+
+A run fails at the first of these that goes wrong, and its result says which: a goal not reached in time, and why if the brain knows (no way, no sensor data, too slow), a touch, or a stop too far from a goal.
+
+## Watching a run again
+
+Every run has a number, its seed, and the same seed gives exactly the same run. To watch run 7 in the app:
+
+```sh
+robo-sim --suite suites/bad-sensors.toml --seed 7
+```
+
+In the app's test window, **Watch** beside a failed run does the same.
+
+## The included suites
+
+| Suite | What it tests |
+| --- | --- |
+| [warehouse.toml](../suites/warehouse.toml) | A robot on wheels crosses the warehouse twice, with other starts, boxes in the way, and people |
+| [bad-sensors.toml](../suites/bad-sensors.toml) | The same with noisy, lossy, late, and drifting sensors |
+| [lost.toml](../suites/lost.toml) | Loose things move, and the robot is carried away once in every run |
+| [drone.toml](../suites/drone.toml) | A drone flies through the warehouse past boxes and people |
+| [arm.toml](../suites/arm.toml) | An arm reaches three places over a table, with late and lost messages |
+
+The files explain every setting they use.

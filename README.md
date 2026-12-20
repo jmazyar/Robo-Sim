@@ -16,23 +16,40 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
   <sub>Simulate your robot, then run the same mission on the real one.</sub>
 </p>
 
-![A warehouse robot drives around shelves to its goal. Laser hits are red, the map it draws is purple, and its planned path is green](docs/screenshots/amr.png)
+<p align="center">
+  <img src="docs/screenshots/amr.png" width="49%" alt="A warehouse robot drives around shelves to its goal. Laser hits are red, the map it draws is purple, and its planned path is green">
+  <img src="docs/screenshots/arm.png" width="49%" alt="A six-axis arm moves its tool over a table, with its joint angles in the panel">
+</p>
 
-| Drone | Robot arm |
-| --- | --- |
-| ![A quadcopter flies between the shelves of the same warehouse](docs/screenshots/drone.png) | ![A six-axis arm moves its tool over a table, with its joint angles in the panel](docs/screenshots/arm.png) |
+<details>
+<summary>More screenshots</summary>
 
-| Unitree Go2, from the library | ABB IRB 120, from the library |
-| --- | --- |
-| ![A Unitree Go2 walks through the warehouse](docs/screenshots/walking.png) | ![An ABB IRB 120 arm on an empty floor](docs/screenshots/market-arm.png) |
+<p align="center">
+  <img src="docs/screenshots/drone.png" width="49%" alt="A quadcopter flies between the shelves of the warehouse">
+  <img src="docs/screenshots/walking.png" width="49%" alt="A Unitree Go2 from the library walks through the warehouse">
+</p>
+<p align="center">
+  <img src="docs/screenshots/humanoid.png" width="49%" alt="A Unitree G1 humanoid from the library walks through the warehouse">
+  <img src="docs/screenshots/market-arm.png" width="49%" alt="An ABB IRB 120 arm from the library on an empty floor">
+</p>
+<p align="center">
+  <img src="docs/screenshots/sensors.png" width="49%" alt="What the robot's camera sees, its depth picture, and the points of a 3D lidar">
+  <img src="docs/screenshots/faults.png" width="49%" alt="The Faults window, with noisy sensors, sloppy motors, and a connection that breaks">
+</p>
+<p align="center">
+  <img src="docs/screenshots/editor.png" width="49%" alt="The scene editor, with buttons to add walls, shelves, tables, crates, pillars, people, ramps, sills, and glass walls">
+  <img src="docs/screenshots/graphs.png" width="49%" alt="Graphs of speed, turning, and the distance to the nearest obstacle">
+</p>
+<p align="center">
+  <img src="docs/screenshots/real.png" width="49%" alt="A window with four steps: test the mission, connect, check what the robot sends, and let it drive">
+  <img src="docs/screenshots/library.png" width="49%" alt="The robot library, with a search box and a button for every robot">
+</p>
+<p align="center">
+  <img src="docs/screenshots/light.png" width="49%" alt="The light theme, with an omnidirectional robot in the warehouse">
+  <img src="docs/screenshots/welcome.png" width="49%" alt="The tips for the first start">
+</p>
 
-| The scene editor | Live graphs |
-| --- | --- |
-| ![The scene editor, with buttons to add walls, shelves, tables, crates, pillars, and people](docs/screenshots/editor.png) | ![Graphs of speed, turning, and the distance to the nearest obstacle](docs/screenshots/graphs.png) |
-
-| From the simulation to the real robot | The robot library |
-| --- | --- |
-| ![A window with four steps: test the mission, connect, check what the robot sends, and let it drive](docs/screenshots/real.png) | ![The robot library, with a search box and a button for every robot](docs/screenshots/library.png) |
+</details>
 
 - **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
 - **Works with other simulators.** A wizard imports robots and scenes from Gazebo, MuJoCo, and everything that writes URDF, and ROS maps. It can also read a robot from a real ROS 2 robot, from what it tells about itself. You can [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
@@ -55,6 +72,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 
 - [Download](#download)
 - [Using the app](#using-the-app)
+- [How it works](#how-it-works)
 - [Robots in the library](#robots-in-the-library)
 - [Add a robot or a scene of your own](#add-a-robot-or-a-scene-of-your-own)
 - [Run without a window](#run-without-a-window)
@@ -107,6 +125,63 @@ The **[user guide](docs/guide.md)** goes from the first start to a real robot, s
 **Help → Keyboard shortcuts** shows them all in the app.
 
 The app keeps everything in **Robo-Sim Data** beside it: `robots/`, `scenes/`, `maps/`, and `settings.toml`. **File → Open data folder** shows it.
+
+## How it works
+
+Robo-Sim has three parts: the **simulation**, which stands in for the robot and its surroundings; the **brain**, which decides what the robot does; and the **connections**, which put a real robot where the simulation was. The brain gets sensor messages and returns commands, in the layouts of ROS 2. It cannot tell whether they come from the simulation or from a real robot, so a mission that works in the simulation runs unchanged on the real one.
+
+```mermaid
+flowchart LR
+    sim["Simulation<br>physics, sensors, faults"]
+    brain["Brain<br>map, place, path, driving"]
+    real["Real robot<br>ROS 2, Unitree, PX4, UR,<br>Roomba, Arduino, your own"]
+    sim -- "odometry, laser, joints, IMU" --> brain
+    brain -- "velocities, trajectories" --> sim
+    real -. "the same messages" .-> brain
+    brain -. "the same commands" .-> real
+```
+
+### The simulation
+
+[Rapier](https://rapier.rs/) simulates the physics at 240 steps per second: wheels that grip the floor, drones held up by four rotors, arms whose joints follow a trajectory, and boxes that can be pushed or picked up. Each kind of robot has a small controller that turns a command into motor forces, as the maker's controller does on the real robot. Sensors are made by casting rays into the scene: a laser scanner that turns as real ones do, cameras, depth cameras, 3D lidars, a bumper, and an IMU. Time passes only in the simulation's own steps, so every run can be repeated exactly, and without a window it runs many times faster than real time.
+
+To prepare a robot for reality, **Robot → Faults** adds what goes wrong there: noisy and lost sensor data, drifting wheels, motors that react late or not at all at low speeds, a slippery floor, and a connection that breaks. Scenes can have ramps and sills to drive over, glass that lasers see through, and dark surfaces that send no light back. **Robot → Carry it elsewhere** moves the robot without its wheels noticing, to see whether it finds itself again.
+
+**[More about the simulation](docs/simulation.md)**
+
+### The brain
+
+A robot with a laser scanner draws a map of 10 cm cells as it drives, and lays every new scan over it to correct the drift of its wheels or feet. A robot with an IMU takes its turns from the gyro. On a saved map, the robot finds where it stands by itself, and it notices when it was carried away. The way to a goal is planned with A* three times per second, keeping a larger distance from people, and a separate check on the latest scan brakes for anything that suddenly appears. Drones plan the same way at their flight height. Arms find joint angles for a tool position and plan a way there around obstacles and around themselves with RRT-Connect, or move along a straight line.
+
+Many ROS robots have their own navigation already. The brain can leave driving to Nav2, localization to AMCL, mapping to slam_toolbox, Cartographer, or RTAB-Map, and arms to MoveIt, and only watch.
+
+**[More about the brain](docs/brain.md)**
+
+### Real robots
+
+ROS 2 robots and Unitree's connect through Zenoh, PX4 drones by MAVLink, Universal Robots arms directly, a Roomba or an Arduino robot on a cable, and anything else through a small adapter program that speaks JSON. The app leads through four steps: test the mission in the simulation, connect, check what the robot sends, and let it drive. Until then it only listens, and it stops the robot if the window hangs. **Practise with a virtual robot** puts the simulation behind a real network connection, to try all of it without a robot.
+
+**[Run on a real robot](docs/real-robots.md)**
+
+### Testing
+
+A test suite repeats a mission many times, each time a little different: another start, boxes in the way, people elsewhere, moved objects, worse sensors, or a robot carried away. It counts how often the mission works. Every run can be watched again.
+
+**[Test suites](docs/test-suites.md)**
+
+### All documents
+
+| Document | For |
+| --- | --- |
+| [User guide](docs/guide.md) | Everything in the app, from the first start to a real robot, step by step |
+| [How the simulation works](docs/simulation.md) | Physics, robots, sensors, scenes, faults, and graphics |
+| [How the brain works](docs/brain.md) | Mapping, finding its place, planning, driving, drones, and arms |
+| [Run on a real robot](docs/real-robots.md) | Every kind of connection, topics, and the robot's own Nav2, AMCL, SLAM, and MoveIt |
+| [Test suites](docs/test-suites.md) | Writing and running suites, and what each setting does |
+| [Add a robot](docs/add-a-robot.md) | Robot files, sensors, and adding a robot to the library |
+| [Other simulators](docs/other-simulators.md) | Import from and export to Gazebo, MuJoCo, and URDF |
+| [Python](docs/python.md) | Controlling robots from Python, in the simulation and for real |
+| [Design](dev/design.md) | For developers: the code and the choices behind it |
 
 ## Robots in the library
 
@@ -172,13 +247,7 @@ Warehouse with bad sensors: 50 runs
   PASSED
 ```
 
-It exits with 0 only if enough runs succeeded, so it can guard your own project. `--json` writes all results to a file. Every run has a number, and the same number gives the same run. To watch one:
-
-```sh
-robo-sim --suite suites/bad-sensors.toml --seed 7
-```
-
-The [included suites](suites/) explain every setting. [lost.toml](suites/lost.toml) moves loose things and carries the robot away once in every run, to see whether it finds itself again.
+It exits with 0 only if enough runs succeeded, so it can guard your own project. Every run has a number, and the same number gives the same run: `robo-sim --suite suites/bad-sensors.toml --seed 7` shows run 7 in the app. [Test suites](docs/test-suites.md) explains how to write one and every setting.
 
 ## Limits
 

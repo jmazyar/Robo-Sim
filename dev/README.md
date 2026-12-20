@@ -46,4 +46,4 @@ Builds use at most 4 processor cores and 8 GB of memory, to leave room for other
 | [dev](./) | This folder: the Docker setup, tests of every connection, the [design](design.md) of the code, and [releasing](releases.md) |
 | [suites](../suites/) | Test suites |
 | [python](../python/) | The Python module |
-| [docs](../docs/) | [User guide](../docs/guide.md), [other simulators](../docs/other-simulators.md), [Python](../docs/python.md), [adding robots](../docs/add-a-robot.md), and [real robots](../docs/real-robots.md) |
+| [docs](../docs/) | [User guide](../docs/guide.md), [the simulation](../docs/simulation.md), [the brain](../docs/brain.md), [test suites](../docs/test-suites.md), [other simulators](../docs/other-simulators.md), [Python](../docs/python.md), [adding robots](../docs/add-a-robot.md), and [real robots](../docs/real-robots.md) |

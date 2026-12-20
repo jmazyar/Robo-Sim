@@ -1,0 +1,95 @@
+# How the simulation works
+
+The simulation stands in for the real robot and the place it works in. It takes the same commands as a real robot and sends the same sensor messages, so the [brain](brain.md) cannot tell the difference.
+
+- [Time and physics](#time-and-physics)
+- [The robots](#the-robots)
+- [Sensors](#sensors)
+- [The scene](#the-scene)
+- [Making it as imperfect as a real robot](#making-it-as-imperfect-as-a-real-robot)
+- [Drawing it](#drawing-it)
+
+## Time and physics
+
+The physics is [Rapier](https://rapier.rs/), at 240 steps per simulated second. Bodies have masses, wheels grip the floor, loose boxes can be pushed, and things fall.
+
+Simulated time moves only when a step is taken. Nothing in the simulation looks at the computer's clock, so:
+
+- the same robot, scene, and seed always give exactly the same run;
+- without a window, a mission runs many times faster than real time;
+- a slow computer makes the window slower, not the robot's driving worse.
+
+While nothing moves, the app stops simulating, and draws about once a second. A robot that stands still and a scene without people cost almost nothing.
+
+## The robots
+
+Each kind of robot has its own small controller, which does what the maker's controller does on the real robot: it turns a command into motor forces.
+
+| Kind | Command | What the simulation does with it |
+| --- | --- | --- |
+| On wheels, differential drive | Speed ahead and turn rate | Motors turn the left and right wheel. The body rides on them, and the wheels' grip on the floor decides how well that works. |
+| On wheels, omnidirectional | Speed ahead, sideways, and turn rate | The body is pushed towards the commanded velocity, as fast as its acceleration allows. |
+| Drones | Velocity and turn rate | Four rotors whose thrust lags behind, as real motors do. A flight controller tilts the drone to reach the velocity and holds its height. |
+| Robot dogs and humanoids | Speed ahead, sideways, and turn rate | The body moves as commanded, with limited acceleration. The legs move in the right rhythm, but only for show: the makers' walking controllers are not public. |
+| Arms | Joint trajectories | Every joint follows the trajectory with a motor, and the arm's links collide with what is around them. |
+
+Without a new command for half a second, robots stop, and drones hover. That is what real robots do when the connection is lost.
+
+A robot's 3D model is only for show. The physics uses simple shapes: a box on wheels, a body with four rotors, and the links of an arm.
+
+## Sensors
+
+| Sensor | How often | How it is made |
+| --- | --- | --- |
+| Odometry: where the wheels or feet think the robot is | 60 per second | From the robot's true position, with the errors set under [faults](#making-it-as-imperfect-as-a-real-robot) |
+| 2D laser scanner | 10 scans per second | Rays cast into the scene from the scanner's place on the robot |
+| Joint angles of arms | 60 per second | From the joints |
+| Bumper | 60 per second | Whether the robot touches something |
+| IMU, for robots with `imu` in their file | 60 per second | Turn rates and accelerations, gravity included |
+| Camera, depth camera, 3D lidar | While **Robot → Sensors…** is open | Rays cast into the scene |
+
+**Laser scanners turn**, as real ones do: each ray is measured a little later than the one before, from where the robot is at that moment. A scan taken while the robot drives or turns is therefore slightly bent, and its message says when each ray was taken, as real drivers do. The brain uses that to straighten it. For a scanner that measures all rays at once, write `spinning = false` in the `lidar` of the robot's file.
+
+**The IMU** measures how fast the robot turns and how it accelerates, in the robot's own axes. Its turn rate has noise, and an error that slowly wanders, as on real MEMS IMUs. How much is set in the robot's file; see [Add a robot](add-a-robot.md).
+
+**Cameras** see the plain colours of the shapes used for physics, without textures or shadows. Depth cameras and 3D lidars measure distances the same way. They are for watching what a robot would see: the brain does not use them.
+
+## The scene
+
+A scene is a floor with boxes, cylinders, people, and 3D models of buildings or machines, in a short text file. The scene editor writes the same file.
+
+- **Fixed or loose.** A box or cylinder with a `mass` is loose: the robot can push it, and an arm can pick it up. Without one it stays where it is, like a wall.
+- **People** walk between two places, back and forth. They stop when the robot is in their way, as people do.
+- **Ramps and sills.** A box with a **Tilt** (`pitch` in the file) is a slope that robots drive up. **Ramp** and **Sill** in the scene editor add ready-made ones.
+- **Glass and dark surfaces.** A box, cylinder, or 3D model can be made of glass: lasers and depth cameras see through it, though the robot still bumps into it. A dark surface, such as black plastic or polished metal, sends no laser light back, so the scanner sees nothing there. Choose the **Surface** in the editor's window, or write `surface = "glass"` or `surface = "dark"` in the file.
+- **3D models** of halls and machines are STL, OBJ, or DAE files. Their shape is used as it is, so a model with many triangles makes the simulation slower.
+
+## Making it as imperfect as a real robot
+
+A robot that works in a perfect simulation may still fail on the real one. **Robot → Faults** adds what goes wrong in reality, in three groups. The same settings go under `[faults]` in a [test suite](test-suites.md), and in Python's `faults=`.
+
+| Setting | In the window | What happens |
+| --- | --- | --- |
+| `laser_noise` | Sensors | Every laser distance is off by this much, in metres (standard deviation) |
+| `lost_rays` | Sensors | This share of the laser's rays returns nothing |
+| `lost_messages` | Sensors | This share of all sensor messages is lost |
+| `delay` | Sensors | Seconds until a measurement arrives |
+| `drift` | Sensors | How wrong the wheels or feet measure: 0.01 is typically 1 cm and 0.6 degrees off for every metre. Every robot gets its own, so some drift left and some right. |
+| `command_delay` | Motors | Seconds until a command reaches the motors |
+| `deadband` | Motors | The slowest speed the motors manage, in m/s, and rad/s for turning. Slower commands don't move the robot. |
+| `slip` | Motors | The share of their grip that wheels lose on a smooth floor |
+| `outage_every`, `outage_for` | Connection | The connection breaks every so many seconds, for so long. Nothing is measured and no command arrives meanwhile. |
+
+Two more things happen only on purpose:
+
+- **Robot → Carry it elsewhere** picks the robot up and puts it down up to 2 m away, turned, where there is room. Its wheels don't notice, so it is lost and has to find where it stands again. In a test suite, `carry` does this once in every run.
+- **Things move between runs.** In a test suite, `shift` moves loose objects a little in every run, as a warehouse changes from day to day.
+
+## Drawing it
+
+The 3D view is drawn with [Bevy](https://bevy.org/). **View → Graphics** has two settings:
+
+- **Light**, the default: no shadows, no smoothed edges, and detailed 3D models simplified to a few thousand triangles. It runs well on any computer.
+- **Full**: shadows, smoothed edges, and every triangle of the models.
+
+Both show the same simulation; only the picture differs. The panels and menus are drawn with [egui](https://www.egui.rs/), in a light or a dark theme.

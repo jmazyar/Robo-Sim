@@ -78,6 +78,15 @@ struct Args {
     /// Open the steps to the real robot
     #[arg(long)]
     real: bool,
+    /// Open the window with the camera, depth, and 3D points
+    #[arg(long)]
+    sensors: bool,
+    /// Open the window that makes the robot imperfect
+    #[arg(long)]
+    faults: bool,
+    /// Use the light theme
+    #[arg(long)]
+    light: bool,
     /// Show one run of this test suite, such as suites/warehouse.toml
     #[arg(long)]
     suite: Option<PathBuf>,
@@ -216,6 +225,9 @@ fn main() -> anyhow::Result<()> {
         // The pictures for the README show everything the app can draw.
         settings.graphics = library::Graphics::Full;
     }
+    if args.light {
+        settings.theme = library::Theme::Light;
+    }
     // Not in pictures for the README.
     let welcome = args.welcome || (!settings.welcomed && args.screenshot.is_none());
     update::clean_up(&library.update_dir());
@@ -318,10 +330,10 @@ fn main() -> anyhow::Result<()> {
             map: true,
             path: true,
             follow: false,
-            faults: false,
+            faults: args.faults,
             keys: false,
             welcome,
-            sensors: false,
+            sensors: args.sensors,
             frames: false,
             costmaps: true,
             grid: true,
