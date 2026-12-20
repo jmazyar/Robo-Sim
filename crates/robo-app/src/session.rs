@@ -37,8 +37,8 @@ enum Mode {
 pub struct RealRobot {
     /// False while the app only listens.
     pub driving: bool,
-    /// Messages per second: position, laser, and joints.
-    pub rates: [f64; 3],
+    /// Messages per second: position, laser, joints, and IMU.
+    pub rates: [f64; 4],
     /// Seconds since anything was heard. None if never.
     pub silence: Option<f64>,
     pub offers: Vec<Offer>,

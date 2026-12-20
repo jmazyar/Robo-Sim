@@ -119,8 +119,8 @@ fn flat(pose: &Pose) -> Isometry2<f64> {
 pub struct Report {
     /// What arrived since the last report.
     pub sensors: Sensors,
-    /// Messages per second: position, laser, and joints.
-    pub rates: [f64; 3],
+    /// Messages per second: position, laser, joints, and IMU.
+    pub rates: [f64; 4],
     /// Seconds since anything was heard. None if never.
     pub silence: Option<f64>,
     /// False while it only listens.
@@ -386,7 +386,7 @@ enum Next {
 impl Work {
     fn run(mut self) {
         let mut next = Instant::now();
-        let mut counts = [0u32; 3];
+        let mut counts = [0u32; 4];
         let (mut counted_at, mut heard_at) = (0.0, None);
         for tick in 0u64.. {
             let now = self.start.elapsed().as_secs_f64();
@@ -399,6 +399,7 @@ impl Work {
                 seen.odom.is_some(),
                 seen.scan.is_some(),
                 seen.joints.is_some(),
+                seen.imu.is_some(),
             ];
             for (n, a) in counts.iter_mut().zip(arrived) {
                 *n += u32::from(a);
@@ -512,7 +513,7 @@ impl Work {
             }
             let new_rates = (now - counted_at >= 1.0).then(|| {
                 let rates = counts.map(|n| f64::from(n) / (now - counted_at));
-                (counts, counted_at) = ([0; 3], now);
+                (counts, counted_at) = ([0; 4], now);
                 rates
             });
             self.report(
@@ -894,7 +895,7 @@ impl Work {
         &self,
         seen: Sensors,
         error: Option<String>,
-        rates: Option<[f64; 3]>,
+        rates: Option<[f64; 4]>,
         silence: Option<f64>,
         new_map: bool,
     ) {

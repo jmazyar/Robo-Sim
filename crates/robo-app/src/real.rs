@@ -656,7 +656,7 @@ struct Need {
     kind: &'static str,
 }
 
-fn needs(cfg: &RobotConfig, rates: [f64; 3]) -> Vec<Need> {
+fn needs(cfg: &RobotConfig, rates: [f64; 4]) -> Vec<Need> {
     let t = &cfg.topics;
     let need = |i: usize, name, enough, key, topic: &String, kind| Need {
         name,
@@ -679,6 +679,9 @@ fn needs(cfg: &RobotConfig, rates: [f64; 3]) -> Vec<Need> {
     let mut all = vec![need(0, "Position", 4.0, "odom", &t.odom, "Odometry")];
     if cfg.lidar().is_some() {
         all.push(need(1, "Laser scanner", 3.0, "scan", &t.scan, "LaserScan"));
+    }
+    if cfg.imu().is_some() {
+        all.push(need(3, "IMU", 10.0, "imu", &t.imu, "Imu"));
     }
     all
 }
@@ -824,6 +827,9 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
         _ if cfg.lidar().is_some() => vec!["odom", "scan", "cmd_vel", "goal", "pose", "map"],
         _ => vec!["odom", "cmd_vel", "goal", "pose", "map"],
     };
+    if cfg.imu().is_some() {
+        all.push("imu");
+    }
     all.extend(["camera", "depth", "cloud"]);
     if !matches!(cfg.kind, RobotKind::Arm(_)) {
         all.extend(["costmap", "local_costmap", "plan"]);
@@ -869,6 +875,7 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "costmap" => ("Costmap", &["/OccupancyGrid"], true),
         "local_costmap" => ("Local costmap", &["/OccupancyGrid"], true),
         "plan" => ("Planned path", &["/Path"], true),
+        "imu" => ("IMU", &["/Imu"], true),
         _ => ("", &[], false),
     }
 }
@@ -891,6 +898,7 @@ pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "costmap" => &t.costmap,
         "local_costmap" => &t.local_costmap,
         "plan" => &t.plan,
+        "imu" => &t.imu,
         _ => "",
     }
 }
@@ -1120,6 +1128,16 @@ fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
             ui.label(format!("{speed:.2} m/s, turning {turning:.0}°/s"));
             ui.end_row();
         }
+        if let Some(imu) = &session.imu {
+            let turning = imu.angular_velocity[2].to_degrees();
+            let [x, y, up] = imu.linear_acceleration;
+            let level = x.hypot(y);
+            ui.label("IMU");
+            ui.label(format!(
+                "turning {turning:.0}°/s, accelerating {level:.2} m/s², {up:.1} m/s² up"
+            ));
+            ui.end_row();
+        }
         if let Some(scan) = &session.scan {
             let rays = scan.ranges.len();
             let nearest = (scan.ranges.iter())
@@ -1143,9 +1161,13 @@ fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
             });
             ui.end_row();
         }
-        let [position, laser, joints] = real.rates;
+        let [position, laser, joints, imu] = real.rates;
+        let imu = match session.cfg.imu() {
+            Some(_) => format!(", {imu:.0} IMU readings"),
+            None => String::new(),
+        };
         let text = format!(
-            "{position:.0} positions, {laser:.0} laser scans and {joints:.0} joint readings a second"
+            "{position:.0} positions, {laser:.0} laser scans{imu} and {joints:.0} joint readings a second"
         );
         ui.label("Messages");
         ui.label(text);

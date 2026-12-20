@@ -367,6 +367,23 @@ impl Simulation {
             .collect()
     }
 
+    /// Whether an upright cylinder of `radius` around `at` stays clear of all
+    /// but the floor and the robot. With `meshes`, only 3D models count.
+    pub(crate) fn has_room(&self, at: [f32; 2], radius: f32, meshes: bool) -> bool {
+        const TALL: f32 = 1.0;
+        let floor = self.colors[0].0;
+        let counts = |h: ColliderHandle, c: &Collider| {
+            h != floor && c.user_data != ROBOT && (!meshes || c.shape().as_trimesh().is_some())
+        };
+        let query = self
+            .world
+            .query_pipeline_with_filter(QueryFilter::new().predicate(&counts));
+        let shape = scene::upright_cylinder(radius, TALL);
+        // Just above the floor, so that only what stands on it counts.
+        let pose = Pose::from_translation(Vector::new(at[0], at[1], 0.05 + TALL / 2.0));
+        query.intersect_shape(pose, &*shape).next().is_none()
+    }
+
     /// Whether the light of a laser or camera stops at this collider: not at
     /// the robot itself, and not at glass.
     fn stops_light(&self, handle: ColliderHandle, c: &Collider) -> bool {
@@ -651,7 +668,8 @@ impl Runner {
         let at = self.sim.truth().pose.position.map(|v| v as f32);
         let from = [at[0], at[1]];
         let size = self.sim.radius + 0.1;
-        let to = scene.nearby(from, size, far, |_| true, &mut random);
+        let free = |p| self.sim.has_room(p, size, false);
+        let to = scene.nearby(from, size, far, free, &mut random);
         let turn = PI * (2.0 * random.uniform() - 1.0);
         self.sim.carry([to[0] - from[0], to[1] - from[1]], turn);
     }

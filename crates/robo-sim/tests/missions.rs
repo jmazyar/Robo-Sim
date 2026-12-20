@@ -3,7 +3,7 @@
 
 use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{Command, Inertial, Pose, RobotConfig, RobotKind, Step, Twist};
-use robo_sim::scene::Surface;
+use robo_sim::scene::{BoxItem, Surface};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 
 fn load(robot: &str, scene: &str) -> (RobotConfig, Scene) {
@@ -51,6 +51,146 @@ fn laser_scanners_turn() {
     let took = f64::from(scan.time_increment) * scan.ranges.len() as f64;
     assert!((took - f64::from(scan.scan_time)).abs() < 1e-3);
     assert!(scan.header.stamp.secs() < sim.time(), "stamped when it began");
+}
+
+/// A fixed box, as the scene editor makes it.
+fn plain_box(pos: [f32; 3], size: [f32; 3]) -> BoxItem {
+    BoxItem {
+        pos,
+        size,
+        yaw: 0.0,
+        pitch: 0.0,
+        surface: Surface::Plain,
+        mass: None,
+        color: None,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    }
+}
+
+/// The empty scene with these things in it, and the AMR at its centre.
+fn amr_with(boxes: Vec<BoxItem>) -> Simulation {
+    let (cfg, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    scene.boxes.extend(boxes);
+    Simulation::new(&cfg, &scene).unwrap()
+}
+
+/// How far the laser scanner sees straight ahead, in its second scan.
+fn ahead(sim: &mut Simulation) -> f32 {
+    let scan = (0..2 * STEPS_PER_SECOND)
+        .filter_map(|_| sim.step().and_then(|s| s.scan))
+        .nth(1)
+        .expect("two scans");
+    scan.ranges[scan.ranges.len() / 2]
+}
+
+/// Lasers see through glass, and get nothing back from dark, shiny things.
+#[test]
+fn lasers_see_through_glass_and_not_dark_things() {
+    for surface in Surface::ALL {
+        let wall = BoxItem {
+            surface,
+            ..plain_box([2.0, 0.0, 0.5], [0.2, 2.0, 1.0])
+        };
+        let seen = ahead(&mut amr_with(vec![wall]));
+        match surface {
+            Surface::Plain => assert!((seen - 1.9).abs() < 0.1, "saw {seen} m"),
+            _ => assert!(seen.is_infinite() || seen > 2.5, "{surface:?} saw {seen}"),
+        }
+    }
+}
+
+/// The robot drives up a ramp and over a sill, as the scene editor makes
+/// them.
+#[test]
+fn robots_drive_up_ramps_and_over_sills() {
+    // Low at x = 1, high at x = 3.
+    let tilt: f32 = 0.12;
+    let middle = tilt.sin() + 0.03 * tilt.cos();
+    let ramp = BoxItem {
+        pitch: -tilt,
+        ..plain_box([2.0, 0.0, middle], [2.0, 1.2, 0.06])
+    };
+    let mut sim = amr_with(vec![ramp]);
+    let start = position(&sim);
+    drive(&mut sim, [0.5, 0.0, 0.0], 0.0, 5.0);
+    let at = position(&sim);
+    assert!(at[0] > 1.8, "stopped at {at:?}");
+    assert!(at[2] - start[2] > 0.08, "did not climb: {at:?}");
+
+    let mut sim = amr_with(vec![plain_box([1.0, 0.0, 0.015], [0.1, 1.0, 0.03])]);
+    drive(&mut sim, [0.5, 0.0, 0.0], 0.0, 5.0);
+    let at = position(&sim);
+    assert!(at[0] > 1.8, "stopped at the sill: {at:?}");
+}
+
+/// Motors that react late, that do not manage slow speeds, and wheels that
+/// slip on a smooth floor.
+#[test]
+fn sloppy_motors_and_a_smooth_floor() {
+    let moved = |faults: Faults, speed: f64, seconds: f64| {
+        let mut sim = amr_with(Vec::new());
+        sim.set_faults(faults);
+        drive(&mut sim, [speed, 0.0, 0.0], 0.0, seconds);
+        position(&sim)[0]
+    };
+    let good = Faults::default();
+    assert!(moved(good, 0.1, 2.0) > 0.1, "it should creep");
+    let deadband = Faults {
+        deadband: 0.2,
+        ..good
+    };
+    let crept = moved(deadband, 0.1, 2.0);
+    assert!(crept.abs() < 0.02, "crept {crept} m");
+
+    let late = Faults {
+        command_delay: 1.0,
+        ..good
+    };
+    let early = moved(late, 0.5, 0.8);
+    assert!(early.abs() < 0.02, "moved {early} m too early");
+    assert!(moved(late, 0.5, 2.0) > 0.2, "the command never arrived");
+
+    let normal = moved(good, 1.0, 1.0);
+    let smooth = Faults {
+        slip: 0.95,
+        ..Faults::default()
+    };
+    let slipped = moved(smooth, 1.0, 1.0);
+    assert!(slipped < 0.7 * normal, "{slipped} m, not {normal} m");
+}
+
+/// While the connection is broken, nothing arrives in either direction.
+#[test]
+fn a_broken_connection_loses_everything() {
+    let mut sim = amr_with(Vec::new());
+    sim.set_faults(Faults {
+        outage_every: 2.0,
+        outage_for: 1.0,
+        ..Faults::default()
+    });
+    let forward = Command::Velocity(Twist {
+        linear: [0.5, 0.0, 0.0],
+        ..Twist::default()
+    });
+    let mut heard = [0; 2];
+    // Until just before it works again, at 2 s.
+    for _ in 0..2 * STEPS_PER_SECOND - 10 {
+        let broken = sim.time() >= 1.0;
+        if broken {
+            // Lost on the way, so the robot stays.
+            sim.command(&forward).unwrap();
+        }
+        if sim.step().is_some_and(|s| s.odom.is_some()) {
+            heard[usize::from(broken)] += 1;
+        }
+    }
+    assert!(heard[0] > 30, "{heard:?}");
+    assert_eq!(heard[1], 0, "{heard:?}");
+    let at = position(&sim);
+    assert!(at[0].abs() < 0.02, "a lost command moved it to {at:?}");
 }
 
 /// Where the robot's odometry says it is, at its next message.

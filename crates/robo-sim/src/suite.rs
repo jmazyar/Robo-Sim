@@ -3,7 +3,7 @@
 //! repeated exactly.
 
 use crate::scene::{BoxItem, Scene, Surface};
-use crate::{Carry, Faults, Noise, Runner};
+use crate::{Carry, Faults, Noise, Runner, Simulation};
 use anyhow::{Context, ensure};
 use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{Pose, RobotConfig, RobotKind, Step};
@@ -209,7 +209,13 @@ impl Suite {
                 }
             }
         }
-        self.shift_items(&mut scene, width, &mut random);
+        // 3D models are known only to the physics.
+        let probe = if self.vary.shift > 0.0 && !scene.meshes.is_empty() {
+            Some(Simulation::new(robot, &scene)?)
+        } else {
+            None
+        };
+        self.shift_items(&mut scene, width, probe.as_ref(), &mut random);
         self.add_boxes(&mut scene, width, &mut random);
         let mut runner = Runner::new(robot, &scene)?;
         runner.sim.set_seed(seed);
@@ -243,7 +249,13 @@ impl Suite {
 
     /// Moves what is loose, and does not walk, somewhere near. Fixed things,
     /// such as the many pieces of a wall drawn from a map, stay.
-    fn shift_items(&self, scene: &mut Scene, width: f32, random: &mut Noise) {
+    fn shift_items(
+        &self,
+        scene: &mut Scene,
+        width: f32,
+        probe: Option<&Simulation>,
+        random: &mut Noise,
+    ) {
         let far = self.vary.shift;
         if far <= 0.0 {
             return;
@@ -252,6 +264,7 @@ impl Suite {
         let gap = width / 2.0 + 0.3;
         let clear = |p: [f32; 2], size: f32| {
             (keep.iter()).all(|k| (k[0] - p[0]).hypot(k[1] - p[1]) > size + gap)
+                && probe.is_none_or(|s| s.has_room(p, size, true))
         };
         // Taken out while it moves, so that it is not in its own way.
         for i in 0..scene.boxes.len() {
