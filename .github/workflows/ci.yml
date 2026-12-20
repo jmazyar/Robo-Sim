@@ -47,7 +47,7 @@ on:
           - simulators
         default: none
       screenshots:
-        description: Render the README images, to download from this run
+        description: Render the README images and save them in docs/screenshots
         type: boolean
         default: false
   # Every push starts a run, but without ", check" at the end of the last
@@ -226,8 +226,14 @@ jobs:
     if: needs.plan.outputs.connections != '' || needs.plan.outputs.screenshots == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions:
+      # To save new screenshots.
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # To put the screenshots on top of commits pushed during the run.
+          fetch-depth: 0
       - name: Build the programs in the development image
         run: env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build
       - name: Connection tests
@@ -262,3 +268,20 @@ jobs:
         with:
           name: screenshots
           path: docs/screenshots/
+      # Saves the pictures that changed, as a commit of their own. Pushes made
+      # with this run's token start no new runs.
+      - name: Save the screenshots
+        if: needs.plan.outputs.screenshots == 'true'
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          git add docs/screenshots
+          if git diff --cached --quiet; then
+            echo "The screenshots did not change."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update the screenshots"
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"

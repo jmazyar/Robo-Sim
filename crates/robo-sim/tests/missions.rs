@@ -106,9 +106,9 @@ fn lasers_see_through_glass_and_not_dark_things() {
 /// them.
 #[test]
 fn robots_drive_up_ramps_and_over_sills() {
-    // Low at x = 1, high at x = 3.
+    // Level with the floor at x = 1, high at x = 3, like a real ramp.
     let tilt: f32 = 0.12;
-    let middle = tilt.sin() + 0.03 * tilt.cos();
+    let middle = tilt.sin() - 0.03 * tilt.cos();
     let ramp = BoxItem {
         pitch: -tilt,
         ..plain_box([2.0, 0.0, middle], [2.0, 1.2, 0.06])

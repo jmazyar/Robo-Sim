@@ -2,7 +2,7 @@
 
 ## On GitHub
 
-Everything below can also run on GitHub's computers instead of your own. Under **Actions**, choose **Check**, then **Run workflow**, and pick what to run, one or several at once: formatting and Clippy, the tests on Linux, the tests on Windows, the test suites, robots of the library (`all`, or names such as `therobotstudio_so101 unitree_go2`), the connection tests (all, or one of them), and the screenshots, which you can then download from the run ([ci.yml](../.github/workflows/ci.yml)). When something fails, the run's summary page shows what: the failed tests with their messages, or the last lines of a connection test.
+Everything below can also run on GitHub's computers instead of your own. Under **Actions**, choose **Check**, then **Run workflow**, and pick what to run, one or several at once: formatting and Clippy, the tests on Linux, the tests on Windows, the test suites, robots of the library (`all`, or names such as `therobotstudio_so101 unitree_go2`), the connection tests (all, or one of them), and the screenshots, which the run saves in `docs/screenshots/` as a commit of their own ([ci.yml](../.github/workflows/ci.yml)). When something fails, the run's summary page shows what: the failed tests with their messages, or the last lines of a connection test.
 
 ## Build and test locally
 
