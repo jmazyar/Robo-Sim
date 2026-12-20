@@ -25,5 +25,5 @@ shot library --library
 shot humanoid --robot unitree_g1 --scene warehouse --goal 10,6,0 --skip 4.2 --close-up
 shot sensors --robot amr --scene warehouse --goal 10,6,0 --skip 8 --sensors
 shot faults --suite suites/bad-sensors.toml --skip 10 --faults
-shot light --robot agv_omni --scene warehouse --goal -10,2,0 --skip 12 --light
+shot light --robot agv_omni --scene warehouse --goal=-10,2,0 --skip 12 --light
 shot welcome --robot amr --scene empty --welcome
