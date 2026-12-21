@@ -314,6 +314,7 @@ impl Suite {
                     surface: Surface::Plain,
                     mass: None,
                     color: Some([0.80, 0.66, 0.25]),
+                    name: None,
                     walk_to: None,
                     speed: 1.0,
                     walked: 0.0,

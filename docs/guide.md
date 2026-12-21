@@ -31,10 +31,11 @@ Above the view, choose what a click does:
 
 | Mode | A click | Use it to |
 | --- | --- | --- |
-| **Look** | Nothing moves. Drag with the left button to turn the view, with **Shift** to move it. | look around, also with a touchpad |
-| **Drive** | Sends the robot there. | give it goals |
-| **Map** | Sends the robot there. | draw a map of a place, save it, and make a scene of it |
+| **Look** | Nothing moves. | look around without sending the robot by mistake |
+| **Drive** | Sends the robot there. **Shift**-click adds a stop. | give it goals, and draw a map |
 | **Edit scene** | Selects a thing. | change the scene |
+
+In **Look** and **Drive**, drag with the left button to turn the view, and with **Shift** to move it, also on a touchpad. Only a click without a drag sends the robot. The right mouse button turns the view too, the middle one moves it, and the wheel zooms.
 
 ## 2. Choose your robot
 
@@ -54,7 +55,7 @@ Choose **File → Get robots**, search for yours, and choose **Get**. The app do
 
 Choose **Edit scene** above the view. Add walls, shelves, tables, and people with the buttons, drag them to their places, and set exact sizes in the window. **R** turns a thing, **Ctrl+D** copies it, and **Ctrl+Z** undoes a change.
 
-Real places are not flat and not all walls are seen. **Ramp** and **Sill** add a slope and a low threshold for the robot to drive over: any box becomes a slope with **Tilt**. **Glass wall** adds a wall that laser scanners and depth cameras look through, though the robot still bumps into it. **Surface** in the window makes any box or pillar glass, or dark and shiny: lasers then get no echo from it, as from black or mirror-like surfaces.
+Real places are not flat and not all walls are seen. **Ramp** and **Sill** add a slope and a low threshold for the robot to drive over: any box becomes a slope with **Tilt**. **Glass wall** adds a wall that laser scanners and depth cameras look through, though the robot still bumps into it. **Surface** in the window makes any box or pillar glass, or dark and shiny: lasers then get no echo from it, as from black or mirror-like surfaces. **Shape → A person** turns a pillar into a person with legs, arms and a head; **Person** adds one who walks. **Name**, such as crate or person, is what a simulated camera recognizes the thing as, for [programs that see](ai.md).
 
 Measure the real place with a tape, and build it the same way: the closer it is, the more the simulation says about the real robot. Set the robot's start where the real one will stand. Then save the scene.
 
@@ -62,7 +63,7 @@ A robot with a laser scanner also avoids things that are not in the scene. A rob
 
 ### A scene from a map
 
-Instead of measuring, let a robot with a laser scanner draw the place. Choose **Map**, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), **Map** shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Making it again keeps the earlier scene, and the new one gets a number after its name. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
+Instead of measuring, let a robot with a laser scanner draw the place. Choose **Drive**, open **Map** in the panel on the left, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), the app shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Making it again keeps the earlier scene, and the new one gets a number after its name. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
 
 A map made with ROS, such as with slam_toolbox, works too: choose **File → Import…**, then **A map that a ROS robot drew**, or drop its `.yaml` file on the window. The image file must be next to it. A Gazebo world or a MuJoCo scene becomes a scene the same way, with **A place from another simulator**.
 
@@ -72,7 +73,7 @@ A map made with ROS, such as with slam_toolbox, works too: choose **File → Imp
 - **Arms:** click where the tool should go: it goes there at the height set in the panel, and Shift+click adds it as the next step. Or set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step, and **Then straight** too, but the tool moves along a straight line, as MoveL does in ABB's RAPID: for welding, gluing, or going straight down into a box. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. The steps make up the arm's **Program** in the panel: **✖** removes a step, and **Run it** runs them all again. In a test suite, a straight move is written `{ line = [x, y, z] }`.
 - **By hand:** the arrow keys drive the robot.
 
-A robot with a laser scanner draws a map while it drives. **Save map**, under **Map**, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
+A robot with a laser scanner draws a map while it drives. **Save map**, under **Map** in the panel, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
 
 Open **Robot → Faults** and make the robot as imperfect as real ones, to see whether it still manages: noisy and lost sensor data, motors that react late, do not manage very slow speeds, or slip on a smooth floor, and a connection that breaks now and then. **Robot → Carry it elsewhere** picks the robot up and puts it down up to 2 m away, turned, as when somebody moves it by hand: its wheels do not notice. When what its laser sees no longer fits its map, it stops, finds where it stands, and goes on. **View → Graphs** shows its speed, its distance from obstacles, and what its IMU measures. Laser scanners turn, as real ones do: each ray is measured a little later than the one before, so a scan taken while the robot moves or turns is slightly bent. The robot corrects this with the time of each ray, as it does on the real robot. For a scanner that measures all rays at once, write `spinning = false` in the `lidar` of the robot's file. A robot with an IMU in its file (see [Add a robot](add-a-robot.md)) takes its heading from the gyro, as most real robots do: wheels that slip then no longer turn its idea of where it faces, but the gyro drifts slowly with time.
 

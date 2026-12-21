@@ -46,22 +46,23 @@ A robot's 3D model is only for show. The physics uses simple shapes: a box on wh
 | Joint angles of arms | 60 per second | From the joints |
 | Bumper | 60 per second | Whether the robot touches something |
 | IMU, for robots with `imu` in their file | 60 per second | Turn rates and accelerations, gravity included |
-| Camera, depth camera, 3D lidar | While **Robot → Sensors…** is open | Rays cast into the scene |
+| Camera, depth camera, 3D lidar | While **Robot → Sensors…** is open, or when a Python program looks | Rays cast into the scene |
 
 **Laser scanners turn**, as real ones do: each ray is measured a little later than the one before, from where the robot is at that moment. A scan taken while the robot drives or turns is therefore slightly bent, and its message says when each ray was taken, as real drivers do. The brain uses that to straighten it. For a scanner that measures all rays at once, write `spinning = false` in the `lidar` of the robot's file.
 
 **The IMU** measures how fast the robot turns and how it accelerates, in the robot's own axes. Its turn rate has noise, and an error that slowly wanders, as on real MEMS IMUs. How much is set in the robot's file; see [Add a robot](add-a-robot.md).
 
-**Cameras** see the plain colours of the shapes used for physics, without textures or shadows. Depth cameras and 3D lidars measure distances the same way. They are for watching what a robot would see: the brain does not use them.
+**Cameras** see the plain colours of the shapes used for physics, without textures or shadows. Depth cameras and 3D lidars measure distances the same way. The brain does not use them, but [Python programs](ai.md) do: the camera also tells which of the scene's named things each picture shows.
 
 ## The scene
 
 A scene is a floor with boxes, cylinders, people, and 3D models of buildings or machines, in a short text file. The scene editor writes the same file.
 
 - **Fixed or loose.** A box or cylinder with a `mass` is loose: the robot can push it, and an arm can pick it up. Without one it stays where it is, like a wall.
-- **People** walk between two places, back and forth. They stop when the robot is in their way, as people do.
+- **People** walk between two places, back and forth. They stop when the robot is in their way, as people do. A person has legs, arms and a head, so a laser scanner at knee height sees two legs, as on a real robot, and a camera sees a person's shape. A walking person faces where they go and swings their arms and legs. In the file, a person is a cylinder with `person = true`: as tall as its `height`, with its `color` as the shirt's. In the editor, it is **Shape → A person**.
 - **Ramps and sills.** A box with a **Tilt** (`pitch` in the file) is a slope that robots drive up. **Ramp** and **Sill** in the scene editor add ready-made ones.
 - **Glass and dark surfaces.** A box, cylinder, or 3D model can be made of glass: lasers and depth cameras see through it, though the robot still bumps into it. A dark surface, such as black plastic or polished metal, sends no laser light back, so the scanner sees nothing there. Choose the **Surface** in the editor's window, or write `surface = "glass"` or `surface = "dark"` in the file.
+- **Names.** A box or cylinder can have a `name`, such as `crate` or `person`. A simulated camera recognizes it by that name, as a trained detector would on the real robot. See [AI](ai.md).
 - **3D models** of halls and machines are STL, OBJ, or DAE files. Their shape is used as it is, so a model with many triangles makes the simulation slower.
 
 ## Making it as imperfect as a real robot

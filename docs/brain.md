@@ -53,7 +53,7 @@ The way is planned with A* on the map, three times per second, so new obstacles 
 
 ## Driving
 
-The robot follows the path by aiming at a point a little ahead on it, closer for small robots, because they also pass closer to corners. Robots with differential drive turn towards their path first; omnidirectional ones and robot dogs move sideways when that is shorter.
+The robot follows the path by aiming at a point a little ahead on it, closer for small robots, because they also pass closer to corners. Robots with differential drive turn towards their path first; omnidirectional ones move sideways when that is shorter.
 
 Separately from the map, the brain checks the latest laser scan before every command. It limits the speed so that the robot could stop before anything in its way, allowing 0.2 s for the scan, the network, and the motors. So it brakes for something that suddenly appears, even when the map is wrong.
 
@@ -63,7 +63,7 @@ In a place too tight to turn, it backs out first. A robot without a laser scanne
 
 **Drones** use the same map and planning at their flight height, and climb or descend to the height of the goal. They map one layer: what lies above or below that height is not seen. They must know their own position, as real drones do with satellites or cameras, so the brain does not correct it with scans.
 
-**Walking robots** are steered like omnidirectional robots on wheels. Their own controller does the walking.
+**Walking robots** are steered as their makers' controllers walk them in their usual mode. Most, such as Unitree's Go2, walk ahead and back and turn, like robots with differential drive. Those with `max_sideways` in their file, such as Spot, also step sideways, at most that fast, and face where they go until they are near the goal. Their own controller does the walking.
 
 ## Arms
 

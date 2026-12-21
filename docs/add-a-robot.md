@@ -75,6 +75,8 @@ Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` i
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
+For walking robots, `max_sideways` in `[type.legged]` says how fast the brain may let it walk sideways, in m/s. Leave it at 0, the default, when the robot's usual mode walks only ahead and back and turns, as a Go2's sport mode does best: the brain then turns it instead. The robot's own controller may still step sideways when a program tells it to.
+
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.
 
 ## 3. List the files it needs

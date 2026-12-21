@@ -21,22 +21,27 @@ size = [0.2, 16.0, 2.0]
 pos = [-5.0, 4.0, 1.0]
 size = [8.0, 1.0, 2.0]
 color = [0.25, 0.42, 0.68]
+name = "shelf"
 [[box]]
 pos = [5.0, 4.0, 1.0]
 size = [6.0, 1.0, 2.0]
 color = [0.25, 0.42, 0.68]
+name = "shelf"
 [[box]]
 pos = [-5.0, 0.0, 1.0]
 size = [8.0, 1.0, 2.0]
 color = [0.25, 0.42, 0.68]
+name = "shelf"
 [[box]]
 pos = [5.0, 0.0, 1.0]
 size = [6.0, 1.0, 2.0]
 color = [0.25, 0.42, 0.68]
+name = "shelf"
 [[box]]
 pos = [-3.0, -4.0, 1.0]
 size = [6.0, 1.0, 2.0]
 color = [0.25, 0.42, 0.68]
+name = "shelf"
 
 # Pillars
 [[cylinder]]
@@ -48,17 +53,20 @@ pos = [7.0, -4.5, 1.0]
 radius = 0.3
 height = 2.0
 
-# Loose boxes that can be pushed
+# Loose boxes that can be pushed. A name is what a simulated camera
+# recognizes a thing as.
 [[box]]
 pos = [9.0, -2.0, 0.25]
 size = [0.5, 0.5, 0.5]
 mass = 8.0
 color = [0.76, 0.58, 0.36]
+name = "crate"
 [[box]]
 pos = [9.6, -2.1, 0.25]
 size = [0.5, 0.5, 0.5]
 mass = 8.0
 color = [0.76, 0.58, 0.36]
+name = "crate"
 
 # A person walking up and down an aisle
 [[cylinder]]
@@ -66,5 +74,7 @@ pos = [-4.0, -2.0, 0.9]
 radius = 0.25
 height = 1.8
 color = [0.90, 0.45, 0.20]
+name = "person"
+person = true
 walk_to = [4.0, -2.0]
 speed = 0.7

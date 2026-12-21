@@ -89,6 +89,7 @@ fn simulate(session: &Session, seen: &mut Seen) {
                     width: look.width,
                     height: look.height,
                     rgba: look.rgba,
+                    metres: Vec::new(),
                 },
             };
             seen.picture = Some(Arc::new(picture));

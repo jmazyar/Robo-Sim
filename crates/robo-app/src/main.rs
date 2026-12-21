@@ -1,6 +1,7 @@
 // No console window beside the app on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chrome;
 mod editor;
 mod graphs;
 mod icon;
@@ -177,10 +178,8 @@ fn restart(session: &mut Session, options: &Options) {
 pub enum ViewMode {
     /// Nothing moves the robot; the left button turns the view.
     Look,
-    /// A click sends the robot there.
+    /// A click sends the robot there; a drag turns the view.
     Drive,
-    /// As Drive, with the tools to save a map and make a scene of it.
-    Map,
     /// The scene editor.
     Edit,
 }
@@ -208,6 +207,11 @@ pub struct Show {
     grid: bool,
     /// Who made the app.
     about: bool,
+    /// Opens the map's tools in the panel once.
+    open_map: bool,
+    /// What the window should do, from its buttons in the menu bar.
+    window: Option<chrome::Ask>,
+    maximized: bool,
 }
 
 #[derive(Resource)]
@@ -289,6 +293,12 @@ fn main() -> anyhow::Result<()> {
             title: "Robo-Sim".into(),
             resolution: (1280, 800).into(),
             visible: args.screenshot.is_none(),
+            // The menu bar holds the window's buttons, so the window needs
+            // no title bar. macOS keeps its own buttons, over the menu bar.
+            decorations: !chrome::OWN_BUTTONS,
+            titlebar_transparent: true,
+            titlebar_show_title: false,
+            fullsize_content_view: true,
             ..default()
         }),
         ..default()
@@ -324,7 +334,7 @@ fn main() -> anyhow::Result<()> {
         .insert_resource(editor)
         .insert_resource(Graphs::new(args.graphs))
         .insert_resource(RealWindow::new(args.real))
-        .insert_resource(ViewMode::Drive)
+        .insert_resource(ViewMode::Look)
         .insert_resource(Show {
             laser: true,
             map: true,
@@ -338,6 +348,9 @@ fn main() -> anyhow::Result<()> {
             costmaps: true,
             grid: true,
             about: false,
+            open_map: false,
+            window: None,
+            maximized: false,
         })
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()
@@ -348,7 +361,15 @@ fn main() -> anyhow::Result<()> {
             egui.auto_create_primary_context = false;
         })
         .add_systems(Startup, view::setup)
-        .add_systems(Update, (view::graphics, view::count_frames, icon::window_icon))
+        .add_systems(
+            Update,
+            (
+                view::graphics,
+                view::count_frames,
+                icon::window_icon,
+                chrome::apply,
+            ),
+        )
         .add_systems(
             Update,
             (

@@ -65,6 +65,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                     b.pos[2] = b.size[2] / 2.0;
                 }
                 surface(ui, &mut b.surface);
+                busy |= name(ui, &mut b.name);
                 let target = (&mut b.walk_to, &mut b.speed);
                 busy |= motion(ui, b.pos, &mut b.mass, target);
             }
@@ -80,7 +81,9 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                 if stands && c.height != height {
                     c.pos[2] = c.height / 2.0;
                 }
+                person(ui, &mut c.person);
                 surface(ui, &mut c.surface);
+                busy |= name(ui, &mut c.name);
                 let target = (&mut c.walk_to, &mut c.speed);
                 busy |= motion(ui, c.pos, &mut c.mass, target);
             }
@@ -90,6 +93,15 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
         gone = ui.button("Remove").clicked();
     }
     (busy, gone)
+}
+
+/// A person instead of a cylinder.
+fn person(ui: &mut egui::Ui, person: &mut bool) {
+    let hint = "Legs, arms and a head, as tall as the cylinder, for the view and the sensors. \
+                Its colour is the shirt's. A person who walks swings them.";
+    ui.label("Shape").on_hover_text(hint);
+    ui.checkbox(person, "A person");
+    ui.end_row();
 }
 
 /// How lasers and depth cameras see it.
@@ -105,6 +117,20 @@ fn surface(ui: &mut egui::Ui, surface: &mut Surface) {
             }
         });
     ui.end_row();
+}
+
+/// What a simulated camera recognizes it as. Returns whether it is being typed.
+fn name(ui: &mut egui::Ui, name: &mut Option<String>) -> bool {
+    let hint = "What a simulated camera recognizes it as, such as crate or person. \
+                Empty: it is not recognized.";
+    ui.label("Name").on_hover_text(hint);
+    let mut text = name.clone().unwrap_or_default();
+    let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0));
+    if field.changed() {
+        *name = (!text.trim().is_empty()).then_some(text);
+    }
+    ui.end_row();
+    field.has_focus()
 }
 
 /// Things on the floor stay on it when they grow.

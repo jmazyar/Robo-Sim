@@ -50,6 +50,8 @@ pub struct Navigator {
     /// Half the length and width, for robots that are not round.
     half: Option<[f64; 2]>,
     max_speed: f64,
+    /// For robots that walk sideways more slowly than ahead.
+    max_sideways: f64,
     max_accel: f64,
     max_turn: f64,
     max_climb: f64,
@@ -124,12 +126,19 @@ impl Navigator {
     }
 
     pub fn for_legged(l: &Legged) -> Self {
+        // Most walk only forward and back in their usual mode, and turn.
+        let motion = if l.max_sideways > 0.0 {
+            Motion::Omni
+        } else {
+            Motion::Differential
+        };
         Self {
+            max_sideways: l.max_sideways,
             height: l.size[2],
             half: Some([l.size[0] / 2.0, l.size[1] / 2.0]),
             gyro: l.imu.map(|_| Gyro::default()),
             ..Self::new(
-                Motion::Omni,
+                motion,
                 l.radius(),
                 l.max_speed,
                 l.max_accel,
@@ -167,6 +176,7 @@ impl Navigator {
             radius,
             half: None,
             max_speed: speed,
+            max_sideways: f64::INFINITY,
             max_accel: accel,
             max_turn: turn,
             max_climb: 0.0,
@@ -665,9 +675,16 @@ impl Navigator {
                 }
             }
         } else {
-            // Turn to the final heading on the way.
-            out.angular[2] = (1.5 * yaw_error).clamp(-self.max_turn, self.max_turn);
-            if yaw_error.abs() > YAW_TOLERANCE && !self.can_turn(yaw_error) {
+            // Turn to the final heading on the way. A robot that walks
+            // sideways slowly faces where it goes until it is near.
+            let slow_aside = self.max_sideways < self.max_speed && remaining > 1.0;
+            let facing = if slow_aside {
+                dir.y.atan2(dir.x)
+            } else {
+                yaw_error
+            };
+            out.angular[2] = (1.5 * facing).clamp(-self.max_turn, self.max_turn);
+            if facing.abs() > YAW_TOLERANCE && !self.can_turn(facing) {
                 out.angular[2] = 0.0;
             }
             // It may still slide in another direction than it wants to go.
@@ -685,10 +702,12 @@ impl Navigator {
                         .find(|d| self.speed_limit(*d, &tilt) > BACK_OFF)
                 })
                 .flatten();
-            match aside {
+            let want = match aside {
                 Some(aside) => aside * BACK_OFF,
                 None => dir * speed.min(limit),
-            }
+            };
+            // Slower when that is sideways.
+            want * (self.max_sideways / want.y.abs()).min(1.0)
         };
 
         // Speed up gently; braking is always allowed at once. The robot never

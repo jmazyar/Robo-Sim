@@ -1,9 +1,9 @@
 //! Whole missions: real physics, real sensors, and the brain that also runs on
 //! the robot.
 
-use robo_brain::{State, kinematics::Chain};
+use robo_brain::{Brain, State, kinematics::Chain};
 use robo_msgs::{Command, Inertial, Pose, RobotConfig, RobotKind, Step, Twist};
-use robo_sim::scene::{BoxItem, Surface};
+use robo_sim::scene::{BoxItem, CylinderItem, Surface};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 
 fn load(robot: &str, scene: &str) -> (RobotConfig, Scene) {
@@ -63,6 +63,7 @@ fn plain_box(pos: [f32; 3], size: [f32; 3]) -> BoxItem {
         surface: Surface::Plain,
         mass: None,
         color: None,
+        name: None,
         walk_to: None,
         speed: 1.0,
         walked: 0.0,
@@ -638,6 +639,7 @@ fn a_blind_robot_with_a_bumper_finds_its_way_around_a_box() {
         surface: Surface::Plain,
         mass: None,
         color: None,
+        name: None,
         walk_to: None,
         speed: 1.0,
         walked: 0.0,
@@ -716,6 +718,7 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
         surface: Surface::Plain,
         mass: None,
         color: None,
+        name: None,
         walk_to: None,
         speed: 1.0,
         walked: 0.0,
@@ -742,4 +745,105 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
     assert!(on_box > 50, "{on_box} points on the box");
     let near = points.iter().filter(|p| p[0].hypot(p[1]) < 0.5).count();
     assert_eq!(near, 0, "the lidar saw the robot");
+}
+
+/// A camera tells which named things it sees, and where in the picture.
+#[test]
+fn cameras_tell_named_things() {
+    let named = |name: &str, x: f32| BoxItem {
+        name: Some(name.into()),
+        ..plain_box([x, 0.0, 0.25], [0.5, 0.5, 0.5])
+    };
+    let unnamed = plain_box([0.0, 2.0, 0.25], [0.5, 0.5, 0.5]);
+    let sim = amr_with(vec![named("crate", 2.0), named("table", -2.0), unnamed]);
+    let (cfg, _) = load("amr", "empty");
+    let (camera, _) = cfg.camera();
+    let look = sim.look(&camera);
+    // The table is behind the robot.
+    assert_eq!(look.things.len(), 1, "{:?}", look.things);
+    let seen = &look.things[0];
+    assert_eq!(seen.name, "crate");
+    let [left, top, right, bottom] = seen.area;
+    let middle = (left + right) / 2;
+    let [w, h] = camera.size;
+    assert!(middle.abs_diff(w / 2) <= 2, "at {:?}", seen.area);
+    assert!(top < bottom && bottom <= h && seen.pixels > 100);
+    let far = look.depth[(top + bottom) / 2 * w + middle];
+    assert!((1.2..2.0).contains(&far), "the crate is {far} m away");
+}
+
+/// A legged robot steps sideways only as fast as its file allows. Most walk
+/// ahead and turn instead, as in their makers' usual mode.
+#[test]
+fn legged_robots_step_sideways_only_if_they_may() {
+    let (_, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    for allowed in [0.0, 0.3] {
+        let text = format!(
+            "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
+             max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.5\nmax_sideways = {allowed}\n"
+        );
+        let cfg = RobotConfig::parse(&text).unwrap();
+        let mut run = Runner::new(&cfg, &scene).unwrap();
+        for _ in 0..STEPS_PER_SECOND / 2 {
+            run.step().unwrap();
+        }
+        run.brain.set_goal(Pose::at([0.0, 3.0, 0.0]));
+        let mut sideways: f64 = 0.0;
+        let mut last = run.sim.truth().pose;
+        // Over quarter seconds, so that the gait's sway does not count.
+        let dt = 0.25;
+        for _ in 0..60 {
+            for _ in 0..STEPS_PER_SECOND / 4 {
+                run.step().unwrap();
+            }
+            let now = run.sim.truth().pose;
+            let [dx, dy] = [0, 1].map(|i| now.position[i] - last.position[i]);
+            let yaw = now.yaw();
+            sideways = sideways.max((dy * yaw.cos() - dx * yaw.sin()).abs() / dt);
+            last = now;
+        }
+        let at = position(&run.sim);
+        assert!(distance(at, [0.0, 3.0, 0.0]) < 0.3, "{allowed}: at {at:?}");
+        assert!(sideways <= allowed + 0.08, "{allowed}: {sideways} m/s sideways");
+    }
+}
+
+/// A person has legs, arms and a head, for the view and the sensors alike,
+/// and faces where it walks: its legs are side by side across its way.
+#[test]
+fn people_have_legs_and_face_where_they_walk() {
+    let (cfg, mut scene) = load("amr", "empty");
+    let alone = Simulation::new(&cfg, &scene).unwrap().visuals().len();
+    scene.cylinders.push(CylinderItem {
+        pos: [3.0, 3.0, 0.9],
+        radius: 0.25,
+        height: 1.8,
+        surface: Surface::Plain,
+        mass: None,
+        color: None,
+        name: Some("person".into()),
+        person: true,
+        walk_to: Some([3.0, 8.0]),
+        speed: 1.0,
+        walked: 0.0,
+    });
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    assert_eq!(sim.visuals().len(), alone + 7);
+    let before = sim.poses();
+    for _ in 0..STEPS_PER_SECOND {
+        sim.step();
+    }
+    // Only the person walks so far; the robot only settles.
+    let mut moved: Vec<[f32; 3]> = (sim.poses().iter().zip(&before))
+        .filter(|(now, then)| now.0[1] - then.0[1] > 0.5)
+        .map(|(now, _)| now.0)
+        .collect();
+    assert_eq!(moved.len(), 7, "{moved:?}");
+    let y = moved.iter().map(|p| p[1]).sum::<f32>() / 7.0;
+    assert!((3.7..4.3).contains(&y), "walked to y = {y}");
+    // The lowest two are the legs.
+    moved.sort_by(|a, b| a[2].total_cmp(&b[2]));
+    let apart = (moved[0][0] - moved[1][0]).abs();
+    assert!(apart > 0.15, "the legs are {apart} m apart across the way");
 }

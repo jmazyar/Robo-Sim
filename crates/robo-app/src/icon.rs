@@ -1,4 +1,4 @@
-//! The app's icon in the window's title bar and before its menus.
+//! The app's icon for the taskbar and the window, and before its menus.
 
 use bevy::ecs::system::NonSendMarker;
 use bevy::prelude::*;

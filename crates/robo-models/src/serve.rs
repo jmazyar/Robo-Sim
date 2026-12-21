@@ -7,8 +7,8 @@ use robo_brain::State;
 use robo_brain::kinematics::Chain;
 use robo_link::{Address, Driver, Report, Terms};
 use robo_msgs::{
-    Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors, Step,
-    Time, Twist,
+    Camera, Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors,
+    Step, Time, Twist,
 };
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
 use serde::Deserialize;
@@ -84,6 +84,8 @@ enum Request {
         #[serde(default = "two")]
         far: f32,
     },
+    /// The camera's picture, in the answer's `picture`.
+    Look,
 }
 
 fn one() -> u64 {
@@ -134,6 +136,7 @@ pub fn serve(data: &Path, input: impl BufRead, mut output: impl Write) -> anyhow
 
 fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<Value> {
     let request = serde_json::from_str(line).context("not a valid request")?;
+    let look = matches!(request, Request::Look);
     match request {
         Request::Start {
             robot,
@@ -165,10 +168,69 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             Run::Real(run) => run.answer(request)?,
         },
     }
-    match running.as_ref().context("not started")? {
-        Run::Sim(run) => Ok(run.state()),
-        Run::Real(run) => Ok(run.state()),
+    let run = running.as_ref().context("not started")?;
+    let mut state = match run {
+        Run::Sim(run) => run.state(),
+        Run::Real(run) => run.state(),
+    };
+    if look {
+        state["picture"] = match run {
+            Run::Sim(run) => run.picture(),
+            Run::Real(run) => run.picture()?,
+        };
     }
+    Ok(state)
+}
+
+/// What a program gets of a camera's picture: the colour of every pixel, and
+/// how far it is in millimetres if that is known, both in base64; and the
+/// camera, as the robot file puts it.
+fn picture(size: [usize; 2], rgba: &[u8], depth: Option<&[f32]>, camera: &Camera) -> Value {
+    let [width, height] = size;
+    json!({
+        "width": width,
+        "height": height,
+        "rgb": base64(&rgb(rgba)),
+        "depth": depth.map(|d| base64(&millimetres(d))),
+        "fov": camera.fov,
+        "position": camera.position,
+        "tilt": camera.tilt,
+        "things": [],
+    })
+}
+
+/// The colours of pixels, without their opacity.
+fn rgb(rgba: &[u8]) -> Vec<u8> {
+    let pixels = rgba.chunks_exact(4);
+    pixels.flat_map(|p| [p[0], p[1], p[2]]).collect()
+}
+
+/// Distances in metres as millimetres, two bytes each with the low one first,
+/// as depth cameras send them.
+fn millimetres(metres: &[f32]) -> Vec<u8> {
+    let mm = |m: f32| (m * 1000.0).round().clamp(0.0, 65535.0) as u16;
+    metres.iter().flat_map(|m| mm(*m).to_le_bytes()).collect()
+}
+
+/// Bytes as text that JSON can carry.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for three in bytes.chunks(3) {
+        let mut n = 0u32;
+        for (i, b) in three.iter().enumerate() {
+            n |= u32::from(*b) << (16 - 8 * i);
+        }
+        for i in 0..4 {
+            let c = if i <= three.len() {
+                ABC[((n >> (18 - 6 * i)) & 63) as usize]
+            } else {
+                b'='
+            };
+            out.push(char::from(c));
+        }
+    }
+    out
 }
 
 /// Where to go, as the brain takes it.
@@ -354,8 +416,22 @@ impl Running {
                 );
                 self.runner.carry_now(&self.scene, far);
             }
+            Request::Look => {}
         }
         Ok(())
+    }
+
+    /// What the camera sees, with the scene's named things in it.
+    fn picture(&self) -> Value {
+        let (camera, _) = self.robot.camera();
+        let look = self.runner.sim.look(&camera);
+        let size = [look.width, look.height];
+        let mut out = picture(size, &look.rgba, Some(look.depth.as_slice()), &camera);
+        let things: Vec<Value> = (look.things.iter())
+            .map(|t| json!({"name": t.name, "area": t.area, "pixels": t.pixels}))
+            .collect();
+        out["things"] = json!(things);
+        out
     }
 
     fn move_joints(&mut self, to: BTreeMap<String, f64>, seconds: f64) -> anyhow::Result<()> {
@@ -559,10 +635,28 @@ impl Real {
             }
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
             Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
+            Request::Look => {}
         }
         // Commands go out at once.
         self.wait(0.0);
         Ok(())
+    }
+
+    /// The camera's newest picture, with the depth camera's if it is as large.
+    fn picture(&self) -> anyhow::Result<Value> {
+        let (camera, _) = self.robot.camera();
+        let shown = match &self.report.picture {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("no picture came from the camera, whose topic is camera in [topics]"),
+        };
+        let size = [shown.width, shown.height];
+        let depth = match &self.report.depth {
+            Some(Ok(d)) if [d.width, d.height] == size && !d.metres.is_empty() => Some(&d.metres),
+            _ => None,
+        };
+        let depth = depth.map(|d| d.as_slice());
+        Ok(picture(size, &shown.rgba, depth, &camera))
     }
 
     fn state(&self) -> Value {
@@ -718,6 +812,29 @@ mod tests {
         let (a, b) = (at(&replies[0]), at(&replies[1]));
         let moved = (a[0] - b[0]).hypot(a[1] - b[1]);
         assert!((0.4..=1.1).contains(&moved), "carried {moved} m");
+    }
+
+    #[test]
+    fn looks_and_tells_named_things() {
+        let scene = r#"name = "Crate"
+floor = [10.0, 10.0]
+
+[[box]]
+pos = [2.0, 0.0, 0.25]
+size = [0.5, 0.5, 0.5]
+name = "crate"
+"#;
+        let start = json!({"do": "start", "robot": "amr", "scene": scene});
+        let replies = talk(&format!("{start}\n{{\"do\":\"look\"}}"));
+        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+        assert!(replies[0]["state"].get("picture").is_none());
+        let picture = &replies[1]["state"]["picture"];
+        let [w, h] = ["width", "height"].map(|k| picture[k].as_u64().unwrap() as usize);
+        assert_eq!(picture["rgb"].as_str().unwrap().len(), w * h * 4);
+        let depth = (w * h * 2).div_ceil(3) * 4;
+        assert_eq!(picture["depth"].as_str().unwrap().len(), depth);
+        assert_eq!(picture["things"][0]["name"], "crate");
+        assert_eq!(base64(b"Robot"), "Um9ib3Q=");
     }
 
     #[test]
