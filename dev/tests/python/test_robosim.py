@@ -103,6 +103,16 @@ class Test(unittest.TestCase):
             x, y, _ = sim.robot.position
             self.assertTrue(0.5 < math.hypot(2.75 - x, 0.5 - y) < 1.4, (x, y))
 
+    def test_thermal_camera_and_range_sensors(self):
+        with robosim.Simulation("amr", "empty") as sim:
+            heat = sim.robot.thermal()
+            self.assertEqual(len(heat.celsius), heat.width * heat.height)
+            u, v, warmest = heat.warmest()
+            self.assertAlmostEqual(warmest, 21.0, delta=0.5)
+            self.assertEqual(heat.warmth(u, v), warmest)
+            # Its file has no range sensors.
+            self.assertEqual(sim.robot.ranges, [])
+
     def test_ai_helpers(self):
         import robosim_ai
 

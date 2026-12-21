@@ -62,7 +62,7 @@ robosim.Simulation("amr", faults={"drift": 0.01, "lost_messages": 0.1, "delay": 
 
 Sensors, motors and the connection can go wrong, as on real robots. [suites/bad-sensors.toml](../suites/bad-sensors.toml) lists all of them. `robot.position` is where the robot really is, `robot.odometry` what it measured, and `robot.estimate` where its own program thinks it is.
 
-`sim.carry(far=2)` picks the robot up and puts it down up to 2 m away, turned, where there is room. Its odometry does not notice, so it has to find where it stands again: `robot.status` is `locating` meanwhile. For a robot with an IMU in its file, `robot.imu` gives its turn rates and accelerations.
+`sim.carry(far=2)` picks the robot up and puts it down up to 2 m away, turned, where there is room. Its odometry does not notice, so it has to find where it stands again: `robot.status` is `locating` meanwhile. For a robot with an IMU in its file, `robot.imu` gives its turn rates and accelerations. `robot.ranges` gives what its range sensors measure, in metres, in the order of its file's `ranges`: `inf` where nothing is within reach. `robot.thermal()` gives what its thermal camera feels: `heat.celsius` has how warm every pixel is, and `heat.warmest()` the warmest pixel, such as a person. A real thermal camera's picture does not say how warm it is, so `celsius` is None there.
 
 ## On the real robot
 

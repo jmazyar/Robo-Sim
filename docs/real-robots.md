@@ -60,7 +60,7 @@ With `map` too, the brain plans on the robot's own map, and the app shows it, as
 
 `camera`, `depth` and `cloud` are for watching, in **Robot → Sensors…**, and `camera` and `depth` also for [Python programs that see](ai.md). `camera` is a sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network. `depth` is a depth or stereo camera's sensor_msgs/Image in millimetres (16UC1) or metres (32FC1). `cloud` is a sensor_msgs/PointCloud2 from a 3D lidar or a depth camera. Its points are drawn where the robot's tf puts the sensor. Without tf, they are drawn from where the robot file puts its `lidar_3d`, or its `camera` when the points' frame has `camera` or `optical` in its name, and points in a frame whose name starts with `base` from the robot's centre.
 
-`thermal` is a thermal camera's sensor_msgs/Image or CompressedImage, as its driver sends it. `ranges` lists a sensor_msgs/Range topic for each of the robot file's `ranges`, in the same order. The brain slows down and stops for what they measure, as it does for the laser scanner. On the **Check** page, under **Topics**, each range sensor gets its own choice.
+`thermal` is a thermal camera's sensor_msgs/Image or CompressedImage, as its driver sends it. `ranges` lists a sensor_msgs/Range topic for each of the robot file's `ranges`, in the same order. The brain slows down and stops for what they measure, as it does for the laser scanner. On the **Check** page, under **Topics**, each range sensor gets its own choice. For a robot whose `camera` has `scan = true`, the app makes laser scans of the `depth` pictures itself, until scans arrive on `scan`.
 
 ### tf and Nav2
 

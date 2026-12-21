@@ -86,6 +86,8 @@ enum Request {
     },
     /// The camera's picture, in the answer's `picture`.
     Look,
+    /// The thermal camera's picture, in the answer's `thermal`.
+    Feel,
 }
 
 fn one() -> u64 {
@@ -137,6 +139,7 @@ pub fn serve(data: &Path, input: impl BufRead, mut output: impl Write) -> anyhow
 fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<Value> {
     let request = serde_json::from_str(line).context("not a valid request")?;
     let look = matches!(request, Request::Look);
+    let feel = matches!(request, Request::Feel);
     match request {
         Request::Start {
             robot,
@@ -179,6 +182,12 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             Run::Real(run) => run.picture()?,
         };
     }
+    if feel {
+        state["thermal"] = match run {
+            Run::Sim(run) => run.thermal(),
+            Run::Real(run) => run.thermal()?,
+        };
+    }
     Ok(state)
 }
 
@@ -198,6 +207,14 @@ fn picture(size: [usize; 2], rgba: &[u8], depth: Option<&[f32]>, camera: &Camera
         "things": [],
     })
 }
+
+/// The robot's thermal camera, or one in the place of its camera.
+fn thermal_camera(robot: &RobotConfig) -> Camera {
+    (robot.thermal().cloned()).unwrap_or_else(|| robot.camera().0)
+}
+
+const NO_THERMAL: &str =
+    "no picture came from the thermal camera, whose topic is thermal in [topics]";
 
 /// The colours of pixels, without their opacity.
 fn rgb(rgba: &[u8]) -> Vec<u8> {
@@ -263,7 +280,7 @@ fn round(v: f64) -> f64 {
 
 /// What the sensors measured last: odometry, laser, joints, where an arm's
 /// tool is, and the IMU.
-fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 5] {
+fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
     let odom = seen.odom.as_ref().map(|o| {
         json!({
             "position": o.pose.position.map(round),
@@ -306,7 +323,24 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 5] {
             "accel": i.linear_acceleration.map(round),
         })
     });
-    [json!(odom), json!(scan), json!(joints), json!(tool), json!(imu)]
+    // In the order of the robot file's range sensors.
+    let ranges: Vec<Value> = (seen.ranges.iter())
+        .map(|r| {
+            let range = match r.range {
+                d if d.is_nan() => Value::Null,
+                d if d.is_infinite() => json!(-1),
+                d => json!(round(f64::from(d))),
+            };
+            json!({
+                "range": range,
+                "min": round(f64::from(r.min_range)),
+                "max": round(f64::from(r.max_range)),
+                "fov": round(f64::from(r.field_of_view)),
+            })
+        })
+        .collect();
+    let ranges = json!(ranges);
+    [json!(odom), json!(scan), json!(joints), json!(tool), json!(imu), ranges]
 }
 
 impl Running {
@@ -416,7 +450,7 @@ impl Running {
                 );
                 self.runner.carry_now(&self.scene, far);
             }
-            Request::Look => {}
+            Request::Look | Request::Feel => {}
         }
         Ok(())
     }
@@ -431,6 +465,23 @@ impl Running {
             .map(|t| json!({"name": t.name, "area": t.area, "pixels": t.pixels}))
             .collect();
         out["things"] = json!(things);
+        out
+    }
+
+    /// What the thermal camera feels: how warm each pixel is, in °C, and a
+    /// picture that is white where it is warm.
+    fn thermal(&self) -> Value {
+        let camera = thermal_camera(&self.robot);
+        let heat = self.runner.sim.feel(&camera);
+        let grey = |c: f32| ((c - 15.0) / 22.0 * 255.0).clamp(0.0, 255.0) as u8;
+        let rgba: Vec<u8> = (heat.celsius.iter())
+            .flat_map(|c| [grey(*c), grey(*c), grey(*c), 255])
+            .collect();
+        let mut out = picture([heat.width, heat.height], &rgba, None, &camera);
+        let celsius: Vec<f64> = (heat.celsius.iter())
+            .map(|c| (f64::from(*c) * 10.0).round() / 10.0)
+            .collect();
+        out["celsius"] = json!(celsius);
         out
     }
 
@@ -474,7 +525,7 @@ impl Running {
 
     fn state(&self) -> Value {
         let truth = self.runner.sim.truth();
-        let [odom, scan, joints, tool, imu] = readings(&self.seen, self.chain.as_ref());
+        let [odom, scan, joints, tool, imu, ranges] = readings(&self.seen, self.chain.as_ref());
         let estimate = (self.runner.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         json!({
@@ -491,6 +542,7 @@ impl Running {
             "joints": joints,
             "tool": tool,
             "imu": imu,
+            "ranges": ranges,
             "touching": self.touched,
         })
     }
@@ -635,7 +687,7 @@ impl Real {
             }
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
             Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
-            Request::Look => {}
+            Request::Look | Request::Feel => {}
         }
         // Commands go out at once.
         self.wait(0.0);
@@ -659,8 +711,23 @@ impl Real {
         Ok(picture(size, &shown.rgba, depth, &camera))
     }
 
+    /// The thermal camera's newest picture. Real thermal cameras send
+    /// pictures, in which how warm each pixel is is not known.
+    fn thermal(&self) -> anyhow::Result<Value> {
+        let camera = thermal_camera(&self.robot);
+        let shown = match &self.report.thermal {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!(NO_THERMAL),
+        };
+        let size = [shown.width, shown.height];
+        let mut out = picture(size, &shown.rgba, None, &camera);
+        out["celsius"] = Value::Null;
+        Ok(out)
+    }
+
     fn state(&self) -> Value {
-        let [odom, scan, joints, tool, imu] = readings(&self.seen, self.chain.as_ref());
+        let [odom, scan, joints, tool, imu, ranges] = readings(&self.seen, self.chain.as_ref());
         let view = &self.report.view;
         let estimate = (view.pose.as_ref())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
@@ -680,6 +747,7 @@ impl Real {
             "joints": joints,
             "tool": tool,
             "imu": imu,
+            "ranges": ranges,
             "touching": false,
             "silence": self.report.silence,
             "error": self.error,
@@ -835,6 +903,23 @@ name = "crate"
         assert_eq!(picture["depth"].as_str().unwrap().len(), depth);
         assert_eq!(picture["things"][0]["name"], "crate");
         assert_eq!(base64(b"Robot"), "Um9ib3Q=");
+    }
+
+    #[test]
+    fn feels_warmth_and_tells_ranges() {
+        let start = json!({"do": "start", "robot": "amr", "scene": "empty"});
+        let replies = talk(&format!("{start}\n{{\"do\":\"feel\"}}"));
+        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+        let state = &replies[1]["state"];
+        // The robot file has no range sensors.
+        assert_eq!(state["ranges"], json!([]));
+        let thermal = &state["thermal"];
+        let [w, h] = ["width", "height"].map(|k| thermal[k].as_u64().unwrap() as usize);
+        let celsius = thermal["celsius"].as_array().unwrap();
+        assert_eq!(celsius.len(), w * h);
+        // Nothing in an empty scene is warmer than the room.
+        let room = f64::from(robo_sim::ROOM);
+        assert!(celsius.iter().all(|c| (c.as_f64().unwrap() - room).abs() < 0.5));
     }
 
     #[test]

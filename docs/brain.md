@@ -23,7 +23,7 @@ If no odometry or laser scan has arrived for half a second, the brain stops the 
 
 ## The map
 
-A robot with a laser scanner draws its own map while it drives: a grid of 10 cm cells, 80 m on each side, around where it started.
+A robot with a laser scanner draws its own map while it drives: a grid of 10 cm cells, 80 m on each side, around where it started. A depth camera can serve as the scanner. A robot with only range sensors, such as sonars, draws a coarse map with them: everything in a sensor's cone is free up to what it measured, and that is drawn in the middle of the cone. It cannot find itself on such a map, so it trusts its odometry.
 
 - Every laser ray makes the cells it passes more likely free, and the cell where it ends more likely occupied. The rays add up, so a cell that was seen free many times needs several hits before it counts as a wall, and a single wrong ray does little harm.
 - Unknown cells count as free, so the robot drives into new places.

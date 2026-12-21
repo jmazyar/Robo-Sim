@@ -10,7 +10,7 @@ mod skin;
 pub mod suite;
 
 pub use faults::Faults;
-pub use look::{Heat, Look, Thing};
+pub use look::{Heat, Look, ROOM, Thing};
 pub use scene::Scene;
 
 use faults::FaultySensors;
