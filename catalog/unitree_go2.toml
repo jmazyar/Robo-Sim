@@ -39,7 +39,7 @@ mass = 15.0
 max_speed = 1.5
 max_accel = 1.0
 max_turn = 1.5
-max_sideways = 0.0   # its sport mode can step sideways, but not smoothly
+max_sideways = 0.6   # its sport mode steps sideways, but not smoothly, so the brain does not
 
 [type.legged.lidar]
 position = [0.2, 0.0, 0.3]
@@ -47,6 +47,17 @@ rays = 360
 min_range = 0.1
 range = 12.0
 noise = 0.01
+
+# The L1 lidar in its chin: 360° around and 90° up and down, about 21,600
+# points a second, so some 2,000 in each of its turns.
+[type.legged.lidar_3d]
+position = [0.29, 0.0, 0.18]
+channels = 18
+rays = 120
+spread = [30.0, 60.0]
+min_range = 0.05
+range = 30.0
+noise = 0.02
 
 [type.legged.skin]
 model = "model.urdf"

@@ -71,7 +71,7 @@ camera = { position = [0.35, 0.0, 0.3], tilt = 10.0, fov = 70.0, size = [160, 12
 lidar_3d = { position = [0.0, 0.0, 0.4], channels = 16, rays = 720, spread = [15.0, 15.0], range = 20.0 }
 ```
 
-Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down and `fov` how wide it sees, both in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
+Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down and `fov` how wide it sees, both in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up, and a 3D lidar's `noise` how far off its distances may be, 1.5 cm unless set. Like real ones, it measures nothing nearer than `min_range`, 30 cm unless set, and nothing from surfaces that its laser only grazes. `channels` times `rays` is how many points one turn gives: take it from the data sheet's points per second, divided by its turns per second. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
 
 A robot with a depth or stereo camera and no laser scanner, such as one with a RealSense, ZED, or OAK-D camera, can use the camera's depth as its scanner: add `scan = true` to its `camera`. The camera's middle row then serves as a laser scan as wide as the camera sees, as `depthimage_to_laserscan` makes one in ROS, and the robot avoids obstacles and draws maps with it. On a real robot, the app makes the scans itself, of the pictures on the `depth` topic, until the robot sends scans of its own on `scan`, such as from `depthimage_to_laserscan`. The row it uses is the one that looks level, so a camera that looks down still sees walls, not the floor. Any `lidar` can also see less than all the way around: `fov = 270.0` for a scanner that sees 270 degrees, centred ahead.
 
@@ -97,7 +97,7 @@ A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
-For walking robots, `max_sideways` in `[type.legged]` says how fast the brain may let it walk sideways, in m/s. Leave it at 0, the default, when the robot's usual mode walks only ahead and back and turns, as a Go2's sport mode does best: the brain then turns it instead. The robot's own controller may still step sideways when a program tells it to.
+For walking robots, `max_sideways` in `[type.legged]` says how fast it can walk sideways when told to, in m/s: with **Q** and **E**, or by a program. 0, the default, means not at all. The brain itself walks it sideways on its way only with `plan_sideways = true`, as for Spot. Leave that out when the robot's usual mode walks best ahead and back and turns, as a Go2's sport mode does: the brain then turns it instead.
 
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.
 

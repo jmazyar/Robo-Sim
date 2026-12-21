@@ -742,7 +742,8 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
     let (lidar, own) = cfg.lidar_3d().unwrap();
     assert!(!own);
     let points = sim.sweep(&lidar);
-    let on_box = points.iter().filter(|p| (p[0] - 1.9).abs() < 0.02).count();
+    // About as far off as a real one's.
+    let on_box = points.iter().filter(|p| (p[0] - 1.9).abs() < 0.06).count();
     assert!(on_box > 50, "{on_box} points on the box");
     let near = points.iter().filter(|p| p[0].hypot(p[1]) < 0.5).count();
     assert_eq!(near, 0, "the lidar saw the robot");
@@ -773,16 +774,19 @@ fn cameras_tell_named_things() {
     assert!((1.2..2.0).contains(&far), "the crate is {far} m away");
 }
 
-/// A legged robot steps sideways only as fast as its file allows. Most walk
-/// ahead and turn instead, as in their makers' usual mode.
+/// The brain lets a legged robot step sideways only if its file says so, and
+/// only as fast as it allows. Most walk ahead and turn instead, as in their
+/// makers' usual mode, even if they can step sideways when told to.
 #[test]
 fn legged_robots_step_sideways_only_if_they_may() {
     let (_, mut scene) = load("amr", "empty");
     scene.start = [0.0, 0.0, 0.0];
-    for allowed in [0.0, 0.3] {
+    for (can, plans) in [(0.6, false), (0.3, true)] {
+        let allowed = if plans { can } else { 0.0 };
         let text = format!(
             "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
-             max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.5\nmax_sideways = {allowed}\n"
+             max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.5\nmax_sideways = {can}\n\
+             plan_sideways = {plans}\n"
         );
         let cfg = RobotConfig::parse(&text).unwrap();
         let mut run = Runner::new(&cfg, &scene).unwrap();

@@ -439,10 +439,15 @@ pub struct Legged {
     pub max_speed: f64,
     pub max_accel: f64,
     pub max_turn: f64,
-    /// How fast it walks sideways, in m/s. 0: it walks forward and back and
-    /// turns, as most legged robots do in their usual mode.
+    /// How fast it can walk sideways when told to, in m/s, such as with the
+    /// keys or by a program. 0: not at all.
     #[serde(default)]
     pub max_sideways: f64,
+    /// Whether the brain lets it walk sideways on its way. Without, it walks
+    /// ahead and back and turns, as most legged robots do best in their usual
+    /// mode.
+    #[serde(default)]
+    pub plan_sideways: bool,
     pub lidar: Option<Lidar>,
     /// A camera, which also measures depth. Without one, the app shows what a
     /// camera at the front would see.
@@ -768,6 +773,13 @@ pub struct Lidar3d {
     /// The farthest it measures, in metres.
     #[serde(default = "Lidar3d::default_range")]
     pub range: f64,
+    /// How far off a distance may be, in metres: the standard deviation.
+    #[serde(default = "Lidar3d::default_noise")]
+    pub noise: f64,
+    /// The nearest it measures, in metres: nearer, its light comes back too
+    /// soon.
+    #[serde(default = "Lidar3d::default_min_range")]
+    pub min_range: f64,
 }
 
 impl Lidar3d {
@@ -787,6 +799,15 @@ impl Lidar3d {
         20.0
     }
 
+    /// As a Velodyne VLP-16's ±3 cm.
+    fn default_noise() -> f64 {
+        0.015
+    }
+
+    fn default_min_range() -> f64 {
+        0.3
+    }
+
     /// One at `position`, and usual otherwise.
     pub fn at(position: [f64; 3]) -> Self {
         Self {
@@ -795,6 +816,8 @@ impl Lidar3d {
             rays: Self::default_rays(),
             spread: Self::default_spread(),
             range: Self::default_range(),
+            noise: Self::default_noise(),
+            min_range: Self::default_min_range(),
         }
     }
 }

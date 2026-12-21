@@ -131,14 +131,15 @@ impl Navigator {
     }
 
     pub fn for_legged(l: &Legged) -> Self {
-        // Most walk only forward and back in their usual mode, and turn.
-        let motion = if l.max_sideways > 0.0 {
+        // Most walk best forward and back in their usual mode, and turn.
+        let sideways = if l.plan_sideways { l.max_sideways } else { 0.0 };
+        let motion = if sideways > 0.0 {
             Motion::Omni
         } else {
             Motion::Differential
         };
         Self {
-            max_sideways: l.max_sideways,
+            max_sideways: sideways,
             height: l.size[2],
             range_sensors: l.ranges.clone(),
             half: Some([l.size[0] / 2.0, l.size[1] / 2.0]),

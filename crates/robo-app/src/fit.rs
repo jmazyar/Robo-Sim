@@ -69,9 +69,9 @@ const TICK: &str =
     "Tick what the robot has. The app writes it into the robot's file and starts again.";
 const REAL: &str = "On a real robot, choose where each comes from in Robot > Run on the real \
                     robot…, on the Check page.";
-const SCAN: &str = "Its middle row serves as a laser scan as wide as it sees, as \
-                    depthimage_to_laserscan makes one in ROS. On a real robot, run \
-                    depthimage_to_laserscan there and choose its topic as the scan.";
+const SCAN: &str = "Its row that looks level serves as a laser scan as wide as it sees, as \
+                    depthimage_to_laserscan makes one in ROS. On a real robot, the app makes \
+                    the scans of its depth pictures itself.";
 const RANGES: &str = "Each measures one distance, to the nearest thing in a narrow cone. The \
                       robot brakes for what they find. Sound comes back from glass and dark \
                       things; infrared light does not.";
@@ -88,6 +88,51 @@ const DIRECTIONS: [(f64, &str); 8] = [
     (-135.0, "Back right"),
     (-90.0, "Right"),
     (-45.0, "Front right"),
+];
+
+const MODELS: &str = "Measures from the makers' data sheets. Simulated cameras make smaller \
+                      pictures than real ones, to stay light.";
+
+/// Laser scanners: how wide they see in degrees, rays, nearest and farthest
+/// in metres, and noise.
+const SCANNERS: [(&str, f64, usize, f64, f64, f64); 7] = [
+    ("Slamtec RPLIDAR A1", 360.0, 360, 0.15, 12.0, 0.01),
+    ("Slamtec RPLIDAR A2M8", 360.0, 400, 0.15, 12.0, 0.01),
+    ("Slamtec RPLIDAR S2", 360.0, 3200, 0.05, 30.0, 0.03),
+    ("LDS-01 (TurtleBot3)", 360.0, 360, 0.12, 3.5, 0.015),
+    ("LDRobot LD19", 360.0, 450, 0.02, 12.0, 0.01),
+    ("Hokuyo UST-10LX", 270.0, 1081, 0.06, 10.0, 0.02),
+    ("SICK TiM571", 270.0, 811, 0.05, 25.0, 0.02),
+];
+
+/// 3D lidars: lines, rays on each, how far down and up in degrees, and
+/// nearest and farthest in metres. Lines times rays is about how many points
+/// one turn gives.
+const LIDARS_3D: [(&str, usize, usize, [f64; 2], f64, f64); 6] = [
+    ("Velodyne VLP-16", 16, 1800, [15.0, 15.0], 0.5, 100.0),
+    ("Ouster OS1-32", 32, 1024, [22.5, 22.5], 0.5, 90.0),
+    ("Ouster OS1-64", 64, 1024, [22.5, 22.5], 0.5, 90.0),
+    ("Hesai PandarXT-32", 32, 1000, [16.0, 15.0], 0.05, 120.0),
+    ("Livox Mid-360", 20, 1000, [7.0, 52.0], 0.1, 40.0),
+    ("Unitree L1 (Go2)", 18, 120, [30.0, 60.0], 0.05, 30.0),
+];
+
+/// Depth cameras: how wide they see, pixels as simulated, and farthest.
+const CAMERAS: [(&str, f64, [usize; 2], f64); 6] = [
+    ("Intel RealSense D435", 87.0, [212, 120], 10.0),
+    ("Intel RealSense D455", 87.0, [192, 108], 20.0),
+    ("Stereolabs ZED 2i", 110.0, [192, 108], 20.0),
+    ("Luxonis OAK-D Pro", 72.0, [160, 100], 12.0),
+    ("Orbbec Astra", 60.0, [160, 120], 8.0),
+    ("Azure Kinect", 75.0, [160, 144], 5.5),
+];
+
+/// Thermal cameras: how wide they see, and pixels.
+const THERMALS: [(&str, f64, [usize; 2]); 4] = [
+    ("FLIR Lepton 3.5", 57.0, [160, 120]),
+    ("FLIR Boson 320", 50.0, [320, 256]),
+    ("InfiRay P2 Pro", 56.0, [256, 192]),
+    ("Seek Mosaic Core", 56.0, [320, 240]),
 ];
 
 pub fn window(
@@ -141,6 +186,9 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
             ui.label(kind.about);
             ui.weak(format!("ROS 2: {}", kind.ros));
             ui.weak(format!("Elsewhere: {}", kind.other));
+            if had && let Some(value) = model(ui, &cfg, kind.key) {
+                change = Some((kind.key, Some(value)));
+            }
             if kind.key == "camera" && had && !has(&cfg, "lidar") {
                 let (mut camera, _) = cfg.camera();
                 let scan = ui.checkbox(&mut camera.scan, "Use its depth as the laser scanner");
@@ -287,6 +335,93 @@ fn kind_names(kind: RangeKind) -> (&'static str, &'static str) {
         RangeKind::Ultrasonic => ("ultrasonic", "Ultrasonic (sonar)"),
         RangeKind::TimeOfFlight => ("time_of_flight", "Time-of-flight"),
     }
+}
+
+/// Real sensors of this kind to choose from. Returns the robot file's new
+/// value when one is chosen. The one in the file now is found by its
+/// measures; where it sits stays.
+fn model(ui: &mut egui::Ui, cfg: &RobotConfig, key: &str) -> Option<String> {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    let (names, now): (Vec<&str>, Option<usize>) = match key {
+        "lidar" => {
+            let l = cfg.lidar()?;
+            let now = (SCANNERS.iter())
+                .position(|m| m.2 == l.rays && near(m.1, l.fov) && near(m.4, l.range));
+            (SCANNERS.iter().map(|m| m.0).collect(), now)
+        }
+        "lidar_3d" => {
+            let (l, _) = cfg.lidar_3d()?;
+            let now = (LIDARS_3D.iter())
+                .position(|m| m.1 == l.channels && m.2 == l.rays && near(m.5, l.range));
+            (LIDARS_3D.iter().map(|m| m.0).collect(), now)
+        }
+        "camera" => {
+            let (c, _) = cfg.camera();
+            let now = (CAMERAS.iter()).position(|m| near(m.1, c.fov) && m.2 == c.size);
+            (CAMERAS.iter().map(|m| m.0).collect(), now)
+        }
+        "thermal" => {
+            let c = cfg.thermal()?;
+            let now = (THERMALS.iter()).position(|m| near(m.1, c.fov) && m.2 == c.size);
+            (THERMALS.iter().map(|m| m.0).collect(), now)
+        }
+        _ => return None,
+    };
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.label("Like");
+        let shown = now.map_or("its own measures", |i| names[i]);
+        egui::ComboBox::from_id_salt(("model", key))
+            .width(220.0)
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    let item = ui.selectable_label(now == Some(i), *name);
+                    if item.clicked() && now != Some(i) {
+                        chosen = Some(i);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(MODELS);
+    });
+    let i = chosen?;
+    let text = match key {
+        "lidar" => {
+            let l = cfg.lidar()?;
+            let (_, fov, rays, nearest, range, noise) = SCANNERS[i];
+            let [x, y, z] = l.position;
+            let parts = [
+                format!("position = [{x:?}, {y:?}, {z:?}]"),
+                format!("rays = {rays}, min_range = {nearest:?}, range = {range:?}"),
+                format!("noise = {noise:?}, fov = {fov:?}, spinning = {}", l.spinning),
+            ];
+            format!("{{ {} }}", parts.join(", "))
+        }
+        "lidar_3d" => {
+            let (l, _) = cfg.lidar_3d()?;
+            let (_, channels, rays, [down, up], nearest, range) = LIDARS_3D[i];
+            let [x, y, z] = l.position;
+            let parts = [
+                format!("position = [{x:?}, {y:?}, {z:?}]"),
+                format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
+                format!("min_range = {nearest:?}, range = {range:?}"),
+            ];
+            format!("{{ {} }}", parts.join(", "))
+        }
+        "camera" => {
+            let (mut c, _) = cfg.camera();
+            (_, c.fov, c.size, c.range) = CAMERAS[i];
+            camera_text(&c)
+        }
+        _ => {
+            let mut c = cfg.thermal()?.clone();
+            (_, c.fov, c.size) = THERMALS[i];
+            c.range = 30.0;
+            camera_text(&c)
+        }
+    };
+    Some(text)
 }
 
 fn camera_text(c: &Camera) -> String {
