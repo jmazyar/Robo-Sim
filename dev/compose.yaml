@@ -1,10 +1,7 @@
-# Build, test and render screenshots without installing anything on the host.
-# From the project folder:
-#   docker compose -f dev/compose.yaml run --rm check         format check, Clippy, Windows check and tests
+# The Docker image that the Check workflow builds the programs and renders the
+# screenshots in (.github/workflows/ci.yml):
 #   docker compose -f dev/compose.yaml run --rm build         optimized Linux programs in target/release/
-#   docker compose -f dev/compose.yaml run --rm windows       optimized Windows programs
 #   docker compose -f dev/compose.yaml run --rm screenshots   README images in docs/screenshots/
-#   docker compose -f dev/compose.yaml run --rm shell         a shell with the toolchain
 
 name: robo-sim
 
@@ -13,10 +10,6 @@ x-rust: &rust
   image: robo-sim-dev
   user: "${UID:-1000}:${GID:-1000}"
   working_dir: /work
-  # Leave room for the rest of the computer. More: CPUS=8 MEMORY=12g docker compose -f dev/compose.yaml ...
-  cpus: ${CPUS:-4}
-  mem_limit: ${MEMORY:-8g}
-  memswap_limit: ${MEMORY:-8g}
   # No crash dumps in the project folder.
   ulimits:
     core: 0
@@ -28,26 +21,10 @@ x-rust: &rust
     HOME: /tmp
 
 services:
-  check:
-    <<: *rust
-    command: >-
-      sh -c "cargo fmt --check
-      && cargo clippy --workspace --all-targets --locked -- -D warnings
-      && cargo check --workspace --locked --target x86_64-pc-windows-gnu
-      && cargo test --workspace --locked"
-
   build:
     <<: *rust
     command: cargo build --workspace --release --locked
 
-  windows:
-    <<: *rust
-    command: cargo build --workspace --release --locked --target x86_64-pc-windows-gnu
-
   screenshots:
     <<: *rust
     command: dev/screenshots.sh
-
-  shell:
-    <<: *rust
-    command: bash
