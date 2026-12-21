@@ -18,8 +18,9 @@ pub struct Picture {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
-    /// How far each pixel is, in metres, for depth pictures: 0 where nothing
-    /// was measured. Empty for other pictures.
+    /// How far each pixel is, in metres, along the camera's axis, for depth
+    /// pictures and simulated cameras: 0 where nothing was measured. Empty
+    /// when it is not known.
     pub metres: Vec<f32>,
 }
 

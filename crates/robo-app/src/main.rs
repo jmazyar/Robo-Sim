@@ -32,7 +32,7 @@ use library::Library;
 use panel::Files;
 use real::RealWindow;
 use robo_link::Address;
-use robo_msgs::{RobotKind, Twist};
+use robo_msgs::{Drive, RobotKind, Twist};
 use robo_sim::suite::Suite;
 use robo_sim::{Faults, Scene};
 use session::Session;
@@ -448,7 +448,8 @@ fn keys(
     }
 }
 
-/// The arrow keys move a robot on the ground, as long as they are held.
+/// The arrow keys, or W A S D, move a robot on the ground as long as they are
+/// held. Q and E move it sideways, if it can go that way.
 fn drive_by_hand(
     mut session: ResMut<Session>,
     editor: Res<Editor>,
@@ -456,23 +457,32 @@ fn drive_by_hand(
     egui: Res<EguiWantsInput>,
     mut driving: Local<bool>,
 ) {
-    let (speed, turn) = match &session.cfg.kind {
-        RobotKind::Mobile(m) => (m.max_speed, m.max_turn),
-        RobotKind::Legged(l) => (l.max_speed, l.max_turn),
+    let (speed, turn, sideways) = match &session.cfg.kind {
+        RobotKind::Mobile(m) if m.drive == Drive::Omni => (m.max_speed, m.max_turn, m.max_speed),
+        RobotKind::Mobile(m) => (m.max_speed, m.max_turn, 0.0),
+        RobotKind::Legged(l) => (l.max_speed, l.max_turn, l.max_sideways),
         _ => return,
     };
-    let axis = |plus, minus| f64::from(keys.pressed(plus)) - f64::from(keys.pressed(minus));
-    let (ahead, left) = (
-        axis(KeyCode::ArrowUp, KeyCode::ArrowDown),
-        axis(KeyCode::ArrowLeft, KeyCode::ArrowRight),
+    let held = |codes: [KeyCode; 2]| keys.any_pressed(codes);
+    let axis = |plus, minus| f64::from(held(plus)) - f64::from(held(minus));
+    let ahead = axis(
+        [KeyCode::ArrowUp, KeyCode::KeyW],
+        [KeyCode::ArrowDown, KeyCode::KeyS],
     );
-    let wanted = (ahead != 0.0 || left != 0.0)
+    let left = axis(
+        [KeyCode::ArrowLeft, KeyCode::KeyA],
+        [KeyCode::ArrowRight, KeyCode::KeyD],
+    );
+    let aside = axis([KeyCode::KeyQ; 2], [KeyCode::KeyE; 2]);
+    let aside = if sideways > 0.0 { aside } else { 0.0 };
+    let wanted = (ahead != 0.0 || left != 0.0 || aside != 0.0)
         && session.can_move()
         && !editor.open
         && !egui.wants_any_keyboard_input();
     if wanted {
         let mut twist = Twist::default();
         twist.linear[0] = 0.6 * speed * ahead;
+        twist.linear[1] = 0.6 * sideways * aside;
         twist.angular[2] = 0.5 * turn * left;
         session.manual(Some(twist));
     } else if *driving {
