@@ -3,7 +3,7 @@
 
 use super::Editor;
 use super::fields::number;
-use anyhow::{Context, bail, ensure};
+use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
@@ -90,7 +90,9 @@ fn import(
     ensure!(READ.contains(&ext.as_str()), "only STL, OBJ and DAE files can be added");
     ensure!(file.is_file(), "there is no file {}", file.display());
     std::fs::create_dir_all(folder)?;
-    let name = file.file_name().context("the file has no name")?;
+    let Some(name) = file.file_name() else {
+        bail!("the file has no name");
+    };
     let copy = folder.join(name);
     if std::path::absolute(file)? != std::path::absolute(&copy)? {
         if let Err(e) = std::fs::copy(file, &copy) {

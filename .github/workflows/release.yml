@@ -239,6 +239,20 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$app" dist/robo-sim-macos-universal.zip
           rm -rf "$app"
 
+      # The build again, which only repeats what failed, so that its errors show
+      # on the run's summary page.
+      - name: What failed
+        if: failure()
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo build --release --locked -p robo-app --target ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1 || true
+          bash .github/scripts/show-failures.sh cargo "$RUNNER_TEMP/build.log"
+          if ! grep -q -E '^error' "$RUNNER_TEMP/build.log"; then
+            bash .github/scripts/show-failures.sh tail "$RUNNER_TEMP/build.log" "Build"
+          fi
+
       - name: Report sizes
         shell: bash
         run: |
