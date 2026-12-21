@@ -8,5 +8,11 @@ version = "0.1.0"
 description = "Run robots in Robo-Sim from Python"
 requires-python = ">=3.8"
 
+[project.optional-dependencies]
+# Programs from plain language, and Finder: robosim_ai
+ai = ["anthropic"]
+# Everyday things in real camera pictures: robosim.Yolo
+yolo = ["ultralytics"]
+
 [tool.setuptools]
-py-modules = ["robosim"]
+py-modules = ["robosim", "robosim_ai"]

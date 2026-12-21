@@ -14,22 +14,44 @@ For the real robot, only the first line changes:
 The connection is the same as in the app, so it works with every robot that
 the app can drive: ROS 2, Unitree, Universal Robots, PX4, and the rest.
 
+`robot.see()` finds things in the camera's picture, and `robot.go_to(thing)`
+goes there. `robosim.main(task)` runs a program in a simulation, or with
+--real on the real robot.
+
 Needs only the standard library, and the Robo-Sim app or `robo-serve`.
 Distances are in metres, angles in radians, times in seconds. x points
 forward, y to the left, and z up.
 """
 
+import argparse
+import base64
+import colorsys
 import json
 import math
 import os
 import queue
+import random
 import shutil
+import struct
 import subprocess
 import sys
 import threading
+import zlib
 from pathlib import Path
 
-__all__ = ["Simulation", "Connection", "Robot", "Scan", "RoboSimError"]
+__all__ = [
+    "Simulation",
+    "Connection",
+    "Robot",
+    "Scan",
+    "Picture",
+    "Thing",
+    "Names",
+    "Colors",
+    "Yolo",
+    "main",
+    "RoboSimError",
+]
 
 
 class RoboSimError(Exception):
@@ -57,6 +79,256 @@ class Scan:
             and abs(math.remainder(a - direction, 2 * math.pi)) <= width / 2
         ]
         return min(hits, default=math.inf)
+
+
+class Picture:
+    """What the camera saw. Pixels count from the top left: u to the right,
+    v down."""
+
+    def __init__(self, data, pose, real):
+        self.width = data["width"]
+        self.height = data["height"]
+        #: Red, green and blue of every pixel, row by row: 3 bytes each.
+        self.rgb = base64.b64decode(data["rgb"])
+        #: How far each pixel is ahead of the camera, in metres, row by row:
+        #: 0 where nothing was measured. None without a depth camera.
+        self.depth = None
+        if data.get("depth"):
+            raw = base64.b64decode(data["depth"])
+            millimetres = struct.unpack(f"<{len(raw) // 2}H", raw)
+            self.depth = [m / 1000.0 for m in millimetres]
+        #: How wide the camera sees, in degrees, as the robot file says.
+        self.fov = data["fov"]
+        #: Whether it comes from a real camera.
+        self.real = real
+        self._mount = (tuple(data["position"]), math.radians(data["tilt"]))
+        # Where the robot thought it was when it looked.
+        self._pose = pose
+        self._focal = self.width / 2 / math.tan(math.radians(self.fov) / 2)
+        self._named = [(t["name"], t["area"], t["pixels"]) for t in data["things"]]
+
+    def pixel(self, u, v):
+        """The red, green and blue of a pixel, each from 0 to 255."""
+        i = 3 * (v * self.width + u)
+        return tuple(self.rgb[i : i + 3])
+
+    def distance(self, u, v):
+        """How far a pixel is ahead of the camera, or None if not measured."""
+        if self.depth is None:
+            return None
+        return self.depth[v * self.width + u] or None
+
+    def direction(self, u):
+        """The direction of a column of pixels from straight ahead, in
+        radians: left is positive."""
+        return math.atan2(self.width / 2 - u - 0.5, self._focal)
+
+    def place(self, u, v, distance=None):
+        """Where the spot that a pixel shows is: x, y, z where the robot
+        thinks it is, the same as for `navigate_to`. None if how far it is
+        was not measured."""
+        distance = distance or self.distance(u, v)
+        if not distance:
+            return None
+        left = (self.width / 2 - u - 0.5) * distance / self._focal
+        up = (self.height / 2 - v - 0.5) * distance / self._focal
+        (cx, cy, cz), tilt = self._mount
+        ahead = cx + distance * math.cos(tilt) + up * math.sin(tilt)
+        rise = cz - distance * math.sin(tilt) + up * math.cos(tilt)
+        side = cy + left
+        (x, y, z), heading = self._pose
+        c, s = math.cos(heading), math.sin(heading)
+        return (x + c * ahead - s * side, y + s * ahead + c * side, z + rise)
+
+    def png(self):
+        """The picture as a PNG file's bytes."""
+        line = 3 * self.width
+        rows = b"".join(
+            b"\x00" + self.rgb[r * line : (r + 1) * line] for r in range(self.height)
+        )
+
+        def chunk(kind, data):
+            crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+        header = struct.pack(">IIBBBBB", self.width, self.height, 8, 2, 0, 0, 0)
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(rows))
+            + chunk(b"IEND", b"")
+        )
+
+    def save(self, path):
+        """Saves the picture as a PNG file."""
+        Path(path).write_bytes(self.png())
+
+    def to_numpy(self):
+        """The picture as a NumPy array of height x width x 3 bytes, RGB, as
+        most AI libraries take it. Needs NumPy."""
+        import numpy
+
+        return numpy.frombuffer(self.rgb, numpy.uint8).reshape(self.height, self.width, 3)
+
+
+class Thing:
+    """Something that a detector recognized in a picture."""
+
+    def __init__(self, name, box, score=1.0):
+        self.name = name
+        #: The pixels around it: left, top, right and bottom.
+        self.box = tuple(int(round(v)) for v in box)
+        #: How sure the detector is, from 0 to 1.
+        self.score = score
+        #: How far it is from the camera, in metres. None if not measured.
+        self.distance = None
+        #: Where it is, as for `navigate_to`: x, y, z. None if not measured.
+        self.position = None
+        #: Its direction from straight ahead, in radians: left is positive.
+        self.direction = None
+
+    def __repr__(self):
+        where = self.position and tuple(round(v, 2) for v in self.position)
+        return f"Thing({self.name!r}, score={self.score:.2f}, at={where})"
+
+    def _locate(self, picture):
+        w, h = picture.width, picture.height
+        left, top, right, bottom = self.box
+        left, right = max(0, min(left, w - 1)), max(1, min(right, w))
+        top, bottom = max(0, min(top, h - 1)), max(1, min(bottom, h))
+        u, v = (left + right) // 2, (top + bottom) // 2
+        self.direction = picture.direction(u)
+        if picture.depth is None:
+            return
+        # The middle of the box, where the thing itself most likely is.
+        du, dv = (right - left) // 4, (bottom - top) // 4
+        near = sorted(
+            d
+            for row in range(top + dv, max(bottom - dv, top + dv + 1))
+            for d in picture.depth[row * w + left + du : row * w + max(right - du, left + du + 1)]
+            if d > 0
+        )
+        if near:
+            self.distance = near[len(near) // 2]
+            self.position = picture.place(u, v, self.distance)
+
+
+class Names:
+    """Recognizes the scene's things by their names, in a simulation: what
+    a trained detector does on the real robot. Things smaller than `smallest`
+    pixels are not recognized, and each one is missed with the chance `miss`,
+    as real detectors miss things."""
+
+    def __init__(self, miss=0.0, smallest=30, seed=1):
+        self.miss = miss
+        self.smallest = smallest
+        self._random = random.Random(seed)
+
+    def __call__(self, picture):
+        if picture.real:
+            raise RoboSimError(
+                "Names only recognizes things in a simulation. On a real robot, give "
+                "see() a detector, such as robosim.Yolo() or robosim.Colors(...)."
+            )
+        found = []
+        for name, area, pixels in picture._named:
+            if pixels >= self.smallest and self._random.random() >= self.miss:
+                found.append(Thing(name, area, min(1.0, 0.5 + pixels / 2000)))
+        return found
+
+
+class Colors:
+    """Finds patches of a colour: works the same in a simulation and on the
+    real robot.
+
+        robosim.Colors({"red cube": (220, 60, 50), "crate": (194, 148, 92)})
+
+    hue       how far a pixel's hue may be from the colour's: 0 to 0.5
+    smallest  smaller patches, in pixels, are left out
+    """
+
+    def __init__(self, colors, hue=0.04, smallest=30):
+        self.hue = hue
+        self.smallest = smallest
+        self._wanted = []
+        for name, rgb in colors.items():
+            h, s, v = colorsys.rgb_to_hsv(*(c / 255 for c in rgb))
+            self._wanted.append((name, h, s))
+
+    def __call__(self, picture):
+        # Every pixel of small pictures, and fewer of large ones.
+        step = max(1, picture.width // 320)
+        w, h = picture.width // step, picture.height // step
+        hsv = []
+        for v in range(h):
+            for u in range(w):
+                r, g, b = picture.pixel(u * step, v * step)
+                hsv.append(colorsys.rgb_to_hsv(r / 255, g / 255, b / 255))
+        found = []
+        for name, hue, saturation in self._wanted:
+            near = bytearray(
+                abs((ph - hue + 0.5) % 1.0 - 0.5) <= self.hue
+                and ps >= saturation / 2
+                and pv >= 0.15
+                for ph, ps, pv in hsv
+            )
+            for count, (left, top, right, bottom) in _patches(near, w, h):
+                if count * step * step >= self.smallest:
+                    box = (left * step, top * step, right * step, bottom * step)
+                    found.append(Thing(name, box, min(1.0, count / (w * h) * 50)))
+        return found
+
+
+def _patches(mask, w, h):
+    """The patches of neighbouring pixels set in `mask`: how many pixels, and
+    the box around them."""
+    seen = bytearray(len(mask))
+    for start in range(len(mask)):
+        if not mask[start] or seen[start]:
+            continue
+        seen[start] = 1
+        todo, count = [start], 0
+        left, top, right, bottom = w, h, 0, 0
+        while todo:
+            i = todo.pop()
+            u, v = i % w, i // w
+            count += 1
+            left, top = min(left, u), min(top, v)
+            right, bottom = max(right, u + 1), max(bottom, v + 1)
+            sides = ((i - 1, u > 0), (i + 1, u < w - 1), (i - w, v > 0), (i + w, v < h - 1))
+            for j, inside in sides:
+                if inside and mask[j] and not seen[j]:
+                    seen[j] = 1
+                    todo.append(j)
+        yield count, (left, top, right, bottom)
+
+
+class Yolo:
+    """Recognizes everyday things, such as people, chairs and bottles, with
+    YOLO by Ultralytics: `pip install ultralytics`. Made for real cameras.
+    Simulated pictures show plain shapes, which it does not recognize.
+
+    model     a YOLO model file, downloaded the first time, or one of your own
+    smallest_score  less sure detections are left out
+    """
+
+    def __init__(self, model="yolo11n.pt", smallest_score=0.4):
+        try:
+            from ultralytics import YOLO
+        except ImportError as e:
+            raise RoboSimError("Yolo needs Ultralytics: pip install ultralytics") from e
+        self._model = YOLO(model)
+        self.smallest_score = smallest_score
+
+    def __call__(self, picture):
+        # It takes NumPy pictures as OpenCV stores them: blue first.
+        result = self._model(picture.to_numpy()[:, :, ::-1], verbose=False)[0]
+        boxes = result.boxes
+        found = []
+        for box, kind, score in zip(boxes.xyxy.tolist(), boxes.cls.tolist(), boxes.conf.tolist()):
+            if score >= self.smallest_score:
+                found.append(Thing(result.names[int(kind)], box, score))
+        return found
 
 
 class Robot:
@@ -146,6 +418,58 @@ class Robot:
         s = self._sim._state["scan"]
         return Scan(s) if s else None
 
+    def camera(self):
+        """What the camera sees now. A simulated robot without a camera in its
+        file gets one at its front. A real robot's pictures come from the
+        topic `camera` in [topics] of its file, and how far each pixel is
+        from `depth`."""
+        self._sim._ask("look")
+        pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
+        return Picture(self._sim._state["picture"], pose, self.real)
+
+    def see(self, detector=None, name=None):
+        """The things that the camera sees now, the nearest first.
+
+        detector  what recognizes things in a Picture: robosim.Names(),
+                  robosim.Colors(...), robosim.Yolo(), robosim_ai.Finder(...),
+                  or a function of your own that returns Things, or tuples of
+                  a name, a box and a score. In a simulation, Names() is used
+                  when none is given. A real robot needs one.
+        name      only things whose name contains this
+        """
+        detector = detector or self._sim._names
+        if detector is None:
+            raise RoboSimError("a real robot's camera needs a detector, such as robosim.Yolo()")
+        picture = self.camera()
+        found = []
+        for thing in detector(picture):
+            if not isinstance(thing, Thing):
+                thing = Thing(*thing)
+            if name is None or name.lower() in thing.name.lower():
+                thing._locate(picture)
+                found.append(thing)
+        found.sort(key=lambda t: (t.distance is None, t.distance or 0.0))
+        return found
+
+    def go_to(self, thing, stop=0.8, above=0.1):
+        """Goes to a thing that `see` found, and stops `stop` metres before
+        it, facing it. An arm moves its tool to `above` metres over it. Wait
+        until `reached`."""
+        if thing.position is None:
+            raise RoboSimError(
+                f"where the {thing.name} is was not measured: the camera needs depth"
+            )
+        x, y, z = thing.position
+        if self.tool is not None:
+            self.move_tool(x, y, z + above)
+            return
+        (rx, ry, _), _ = self.estimate or ((0.0, 0.0, 0.0), 0.0)
+        far = math.hypot(x - rx, y - ry)
+        heading = math.atan2(y - ry, x - rx)
+        if far > stop:
+            rx, ry = x - (x - rx) / far * stop, y - (y - ry) / far * stop
+        self.navigate_to(rx, ry, heading=heading)
+
     def navigate_to(self, x, y, z=0.0, heading=None):
         """Plans a way there and drives, walks or flies it.
 
@@ -183,6 +507,8 @@ class _Program:
         self.time_limit = time_limit
         self.answer_timeout = answer_timeout
         self.robot = Robot(self)
+        # What `see` recognizes things with, when not told.
+        self._names = None
         self._process = None
         command = _command(program, data)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -320,6 +646,7 @@ class Simulation(_Program):
             "faults": dict(faults or {}),
         }
         super().__init__(time_limit, data, program, answer_timeout)
+        self._names = Names(seed=seed)
         self._begin("start", **self._start)
 
     def set_faults(self, **faults):
@@ -389,6 +716,40 @@ class Connection(_Program):
     def problem(self):
         """What went wrong with the robot lately, such as a lost connection."""
         return self._state["error"]
+
+
+def main(task, robot="amr", scene="warehouse", **options):
+    """Runs `task(sim)` in a simulation, or on the real robot, as the command
+    line says, and returns what it returns:
+
+        python fetch.py                                in a simulation
+        python fetch.py --robot arm6 --scene workcell  another robot and scene
+        python fetch.py --real tcp/192.168.1.20:7447   on the real robot
+        python fetch.py --real                         one on the local network
+
+    Also --speed for the real robot (0.2 of its limits unless given), --seed,
+    and --time-limit. `options` go to Simulation or Connection.
+    """
+    parser = argparse.ArgumentParser(description=(task.__doc__ or "").strip() or None)
+    parser.add_argument("--robot", default=robot, help="the robot file or name")
+    parser.add_argument("--scene", default=scene, help="the scene, in a simulation")
+    parser.add_argument(
+        "--real", metavar="ADDRESS", nargs="?", const="", help="drive the real robot"
+    )
+    parser.add_argument("--speed", type=float, default=0.2, help="of the real robot's limits")
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--time-limit", type=float, help="in seconds")
+    args = parser.parse_args()
+    if args.real is None:
+        sim = Simulation(
+            args.robot, args.scene, seed=args.seed, time_limit=args.time_limit, **options
+        )
+    else:
+        sim = Connection(
+            args.robot, args.real, speed=args.speed, time_limit=args.time_limit, **options
+        )
+    with sim:
+        return task(sim)
 
 
 def _read_lines(stream, lines):

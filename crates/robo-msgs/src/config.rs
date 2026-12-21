@@ -417,6 +417,10 @@ pub struct Legged {
     pub max_speed: f64,
     pub max_accel: f64,
     pub max_turn: f64,
+    /// How fast it walks sideways, in m/s. 0: it walks forward and back and
+    /// turns, as most legged robots do in their usual mode.
+    #[serde(default)]
+    pub max_sideways: f64,
     pub lidar: Option<Lidar>,
     /// A camera, which also measures depth. Without one, the app shows what a
     /// camera at the front would see.

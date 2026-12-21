@@ -9,6 +9,7 @@ use rapier3d_meshloader::load_from_path;
 use robo_msgs::{Obstacle, ObstacleShape, RobotConfig, RobotKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -43,6 +44,9 @@ pub struct BoxItem {
     /// In kg. Without it the object cannot be moved.
     pub mass: Option<f32>,
     pub color: Option<[f32; 3]>,
+    /// What it is, such as "crate" or "person": what a simulated camera
+    /// recognizes it as.
+    pub name: Option<String>,
     /// The object travels back and forth between `pos` and this x, y.
     pub walk_to: Option<[f32; 2]>,
     #[serde(default = "walking_speed", skip_serializing_if = "is_walking_speed")]
@@ -62,6 +66,13 @@ pub struct CylinderItem {
     pub surface: Surface,
     pub mass: Option<f32>,
     pub color: Option<[f32; 3]>,
+    pub name: Option<String>,
+    /// A person as tall as the cylinder, with legs, arms and a head, instead of
+    /// the cylinder: for the view, the cameras and the laser scanners alike.
+    /// `color` is the colour of the shirt. One that walks swings its arms and
+    /// legs, and faces where it goes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub person: bool,
     pub walk_to: Option<[f32; 2]>,
     #[serde(default = "walking_speed", skip_serializing_if = "is_walking_speed")]
     pub speed: f32,
@@ -128,6 +139,8 @@ impl Surface {
 
 /// The objects whose surface is not plain.
 pub(crate) type Surfaces = HashMap<ColliderHandle, Surface>;
+/// What the scene's objects are called, by their colliders.
+pub(crate) type Names = HashMap<ColliderHandle, String>;
 
 impl MeshItem {
     fn load(&self) -> anyhow::Result<Vec<(Pose, SharedShape)>> {
@@ -162,6 +175,10 @@ fn is_zero(v: &f32) -> bool {
     *v == 0.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn is_one(v: &f32) -> bool {
     *v == 1.0
 }
@@ -182,26 +199,57 @@ pub(crate) struct Walker {
     radius: f32,
     /// Distance walked so far.
     walked: f32,
+    /// A person's arms and legs, and the length of two of its steps. Other
+    /// things have none, and do not turn.
+    limbs: Vec<(ColliderHandle, Limb)>,
+    stride: f32,
+    /// The way a person faces, in rad.
+    yaw: f32,
 }
+
+/// How fast a person turns around, in rad/s.
+const TURN: f32 = 3.0;
 
 impl Walker {
     /// `robot` is the robot's position and radius.
-    pub fn step(&mut self, bodies: &mut RigidBodySet, dt: f32, robot: (Vector, f32)) {
-        let way = self.to - self.from;
-        let length = way.length();
-        if length < 1e-3 {
+    pub fn step(&mut self, world: &mut PhysicsWorld, dt: f32, robot: (Vector, f32)) {
+        let Some(forward) = self.forward() else {
             return;
-        }
-        let back = self.walked.rem_euclid(2.0 * length) > length;
-        let forward = way / length * if back { -1.0 } else { 1.0 };
-        let mut to_robot = robot.0 - bodies[self.body].translation();
+        };
+        let mut to_robot = robot.0 - world.bodies[self.body].translation();
         to_robot.z = 0.0;
         let close = to_robot.length() < self.radius + robot.1 + 0.4;
         if close && to_robot.dot(forward) > 0.0 {
             return;
         }
         self.walked += self.speed * dt;
-        bodies[self.body].set_next_kinematic_translation(self.at());
+        if self.limbs.is_empty() {
+            let at = self.at();
+            world.bodies[self.body].set_next_kinematic_translation(at);
+            return;
+        }
+        // A person turns to where it walks, and swings its arms and legs.
+        let facing = forward.y.atan2(forward.x);
+        let turn = (facing - self.yaw + PI).rem_euclid(TAU) - PI;
+        self.yaw += turn.clamp(-TURN * dt, TURN * dt);
+        let at = Pose::from_parts(self.at(), Rotation::from_rotation_z(self.yaw));
+        world.bodies[self.body].set_next_kinematic_position(at);
+        let phase = (self.walked / self.stride * TAU).sin();
+        for &(id, limb) in &self.limbs {
+            let pose = limb.pose(phase);
+            world.colliders[id].set_position_wrt_parent(pose);
+        }
+    }
+
+    /// The way it walks now, or none when it has nowhere to go.
+    fn forward(&self) -> Option<Vector> {
+        let way = self.to - self.from;
+        let length = way.length();
+        if length < 1e-3 {
+            return None;
+        }
+        let back = self.walked.rem_euclid(2.0 * length) > length;
+        Some(way / length * if back { -1.0 } else { 1.0 })
     }
 
     fn at(&self) -> Vector {
@@ -214,6 +262,60 @@ impl Walker {
         let s = if s > length { 2.0 * length - s } else { s };
         self.from + way * (s / length)
     }
+}
+
+/// A part of a person, which hangs from a point and swings as it walks.
+#[derive(Clone, Copy)]
+struct Limb {
+    /// Where it hangs from, from the middle of the person, which faces x.
+    pivot: Vector,
+    /// How far below that its middle is.
+    hang: f32,
+    /// How far it swings forward, in rad, at the height of a step.
+    swing: f32,
+}
+
+impl Limb {
+    /// `phase` is from -1 to 1 along the step.
+    fn pose(&self, phase: f32) -> Pose {
+        let turn = Rotation::from_rotation_y(-self.swing * phase);
+        let down = Pose::from_translation(Vector::new(0.0, 0.0, -self.hang));
+        Pose::from_parts(self.pivot, turn) * down
+    }
+}
+
+const TROUSERS: [f32; 3] = [0.18, 0.22, 0.32];
+const SKIN: [f32; 3] = [0.80, 0.60, 0.47];
+
+/// The parts of a person `height` tall: legs, body, arms, neck and head. The
+/// sizes are an adult's, scaled.
+fn person(height: f32, shirt: [f32; 3]) -> Vec<(SharedShape, [f32; 3], Limb)> {
+    let k = height / 1.8;
+    // Heights are from the floor here, for an adult of 1.8 m.
+    let at = |x: f32, y: f32, z: f32| Vector::new(x, y, z - 0.9) * k;
+    let limb = |pivot, hang: f32, swing| Limb {
+        pivot,
+        hang: hang * k,
+        swing,
+    };
+    let still = |pivot| limb(pivot, 0.0, 0.0);
+    let mut parts = Vec::new();
+    for side in [1.0, -1.0] {
+        let leg = SharedShape::capsule_z(0.42 * k, 0.075 * k);
+        let hip = at(0.0, 0.1 * side, 0.92);
+        parts.push((leg, TROUSERS, limb(hip, 0.42, 0.35 * side)));
+        // Arms swing against the legs.
+        let arm = SharedShape::capsule_z(0.29 * k, 0.045 * k);
+        let shoulder = at(0.0, 0.235 * side, 1.43);
+        parts.push((arm, shirt, limb(shoulder, 0.29, -0.3 * side)));
+    }
+    let body = SharedShape::cuboid(0.11 * k, 0.18 * k, 0.29 * k);
+    parts.push((body, shirt, still(at(0.0, 0.0, 1.2))));
+    let neck = SharedShape::capsule_z(0.03 * k, 0.05 * k);
+    parts.push((neck, SKIN, still(at(0.0, 0.0, 1.53))));
+    let head = SharedShape::ball(0.11 * k);
+    parts.push((head, SKIN, still(at(0.01, 0.0, 1.67))));
+    parts
 }
 
 /// How high the walls of a scene made from a map are, in metres.
@@ -281,6 +383,7 @@ impl Scene {
                     surface: Surface::Plain,
                     mass: None,
                     color: None,
+                    name: None,
                     walk_to: None,
                     speed: walking_speed(),
                     walked: 0.0,
@@ -309,6 +412,8 @@ impl Scene {
                 surface: Surface::Plain,
                 mass: None,
                 color: None,
+                name: None,
+                person: false,
                 walk_to: None,
                 speed: walking_speed(),
                 walked: 0.0,
@@ -481,15 +586,16 @@ impl Scene {
         from
     }
 
-    /// Returns the walkers, the colour of every object, and the surfaces that
-    /// are not plain.
+    /// Returns the walkers, the colour of every object, the surfaces that are
+    /// not plain, and the names.
     pub(crate) fn build(
         &self,
         world: &mut PhysicsWorld,
-    ) -> anyhow::Result<(Vec<Walker>, Colors, Surfaces)> {
+    ) -> anyhow::Result<(Vec<Walker>, Colors, Surfaces, Names)> {
         let mut walkers = Vec::new();
         let mut colors = Vec::new();
         let mut surfaces = Surfaces::new();
+        let mut names = Names::new();
 
         let [fx, fy] = self.floor;
         ensure!(fx > 0.0 && fy > 0.0, "floor must be larger than 0");
@@ -508,26 +614,26 @@ impl Scene {
                 (b.yaw, b.pitch),
                 SharedShape::cuboid(s[0], s[1], s[2]),
                 b.mass,
-                (b.color, b.surface),
+                (b.color, b.surface, b.name.clone()),
                 b.walk_to,
                 (b.speed, b.walked),
             )
         });
-        let cylinders = self.cylinders.iter().map(|c| {
+        let cylinders = (self.cylinders.iter().filter(|c| !c.person)).map(|c| {
             let shape = upright_cylinder(c.radius, c.height);
             (
                 c.pos,
                 (0.0, 0.0),
                 shape,
                 c.mass,
-                (c.color, c.surface),
+                (c.color, c.surface, c.name.clone()),
                 c.walk_to,
                 (c.speed, c.walked),
             )
         });
         for part in boxes.chain(cylinders) {
             let (pos, (yaw, pitch), shape, mass, look, walk_to, (speed, walked)) = part;
-            let (color, surface) = look;
+            let (color, surface, name) = look;
             ensure!(mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
             let pos = Vector::from(pos);
             let radius = shape.compute_local_bounding_sphere().radius;
@@ -554,6 +660,9 @@ impl Scene {
             if surface != Surface::Plain {
                 surfaces.insert(collider, surface);
             }
+            if let Some(name) = name {
+                names.insert(collider, name);
+            }
             if let Some([x, y]) = walk_to {
                 let walker = Walker {
                     body,
@@ -562,8 +671,65 @@ impl Scene {
                     speed,
                     radius,
                     walked,
+                    limbs: Vec::new(),
+                    stride: 1.0,
+                    yaw: 0.0,
                 };
                 world.bodies[body].set_translation(walker.at(), true);
+                walkers.push(walker);
+            }
+        }
+
+        for c in self.cylinders.iter().filter(|c| c.person) {
+            ensure!(c.height > 0.0, "a person must be taller than 0");
+            ensure!(c.mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
+            let pos = Vector::from(c.pos);
+            let body = match (c.walk_to, c.mass) {
+                (Some(_), _) => RigidBodyBuilder::kinematic_position_based(),
+                (None, Some(_)) => RigidBodyBuilder::dynamic(),
+                (None, None) => RigidBodyBuilder::fixed(),
+            };
+            let body = world.insert_body(body.translation(pos));
+            let parts = person(c.height, c.color.unwrap_or(c.surface.color()));
+            let mass = c.mass.unwrap_or(1.0) / parts.len() as f32;
+            let mut limbs = Vec::new();
+            for (shape, color, limb) in parts {
+                let part = ColliderBuilder::new(shape)
+                    .position(limb.pose(0.0))
+                    .mass(mass)
+                    .friction(0.6);
+                let collider = world
+                    .colliders
+                    .insert_with_parent(part, body, &mut world.bodies);
+                colors.push((collider, color));
+                if c.surface != Surface::Plain {
+                    surfaces.insert(collider, c.surface);
+                }
+                if let Some(name) = &c.name {
+                    names.insert(collider, name.clone());
+                }
+                if limb.swing != 0.0 {
+                    limbs.push((collider, limb));
+                }
+            }
+            if let Some([x, y]) = c.walk_to {
+                let k = c.height / 1.8;
+                let mut walker = Walker {
+                    body,
+                    from: pos,
+                    to: Vector::new(x, y, pos.z),
+                    speed: c.speed,
+                    radius: 0.3 * k,
+                    walked: c.walked,
+                    limbs,
+                    stride: 1.4 * k,
+                    yaw: 0.0,
+                };
+                if let Some(way) = walker.forward() {
+                    walker.yaw = way.y.atan2(way.x);
+                }
+                let at = Pose::from_parts(walker.at(), Rotation::from_rotation_z(walker.yaw));
+                world.bodies[body].set_position(at, true);
                 walkers.push(walker);
             }
         }
@@ -585,7 +751,7 @@ impl Scene {
                 }
             }
         }
-        Ok((walkers, colors, surfaces))
+        Ok((walkers, colors, surfaces, names))
     }
 }
 

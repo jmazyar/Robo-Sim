@@ -73,6 +73,46 @@ class Test(unittest.TestCase):
             self.assertTrue(sim.run_until_done(30))
             self.assertAlmostEqual(sim.robot.position[2], 1.5, delta=0.1)
 
+    def test_sees_and_goes_to_things(self):
+        scene = (
+            'name = "Crate"\nfloor = [12.0, 12.0]\n\n[[box]]\npos = [3.0, 0.5, 0.25]\n'
+            'size = [0.5, 0.5, 0.5]\nmass = 8.0\ncolor = [0.76, 0.58, 0.36]\nname = "crate"\n'
+        )
+        with robosim.Simulation("amr", scene) as sim:
+            picture = sim.robot.camera()
+            self.assertEqual(len(picture.rgb), picture.width * picture.height * 3)
+            self.assertTrue(picture.png().startswith(b"\x89PNG"))
+            things = sim.robot.see()
+            self.assertEqual([t.name for t in things], ["crate"])
+            crate = things[0]
+            x, y, _ = crate.position
+            self.assertAlmostEqual(x, 2.75, delta=0.15)
+            self.assertAlmostEqual(y, 0.5, delta=0.15)
+            self.assertGreater(crate.direction, 0)
+            self.assertEqual(sim.robot.see(name="person"), [])
+            # The same crate, found by its colour.
+            by_color = sim.robot.see(robosim.Colors({"crate": (194, 148, 92)}))
+            self.assertEqual(len(by_color), 1)
+            for a, b in zip(by_color[0].box, crate.box):
+                self.assertLessEqual(abs(a - b), 3)
+            # A detector of one's own.
+            mine = sim.robot.see(lambda picture: [("spot", (70, 50, 90, 70), 0.5)])
+            self.assertEqual((mine[0].name, mine[0].score), ("spot", 0.5))
+            sim.robot.go_to(crate)
+            self.assertTrue(sim.run_until_done(30))
+            x, y, _ = sim.robot.position
+            self.assertTrue(0.5 < math.hypot(2.75 - x, 0.5 - y) < 1.4, (x, y))
+
+    def test_ai_helpers(self):
+        import robosim_ai
+
+        answer = "Here it is:\n```python\nprint(1)\n```\nDone."
+        self.assertEqual(robosim_ai._code(answer), "print(1)\n")
+        self.assertEqual(robosim_ai._resized(640, 480), (640, 480))
+        width, height = robosim_ai._resized(8000, 6000)
+        self.assertLessEqual(width, 2576)
+        self.assertAlmostEqual(width / height, 4 / 3, delta=0.01)
+
     def test_errors_are_exceptions(self):
         with self.assertRaisesRegex(robosim.RoboSimError, "nobody"):
             robosim.Simulation("nobody")

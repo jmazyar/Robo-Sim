@@ -379,8 +379,12 @@ pub fn follow(
     }
 }
 
-/// Right button turns, middle button moves, wheel zooms. In Look mode the
-/// left button turns too, and moves with Shift: easier on a touchpad.
+/// How far the mouse moves, in pixels, before a click becomes a drag.
+const DRAG: f32 = 5.0;
+
+/// Right button turns, middle button moves, wheel zooms. In Look and Drive
+/// a drag with the left button turns too, and moves with Shift: easier on a
+/// touchpad. A click without a drag is left to [`click_goal`].
 #[allow(clippy::too_many_arguments)]
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &mut Camera), With<Camera3d>>,
@@ -391,10 +395,24 @@ pub fn move_camera(
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     egui: Res<EguiWantsInput>,
+    options: Res<Options>,
+    mut pressed: Local<Option<(Vec2, bool)>>,
 ) {
     let (mut orbit, mut at, mut camera) = camera.into_inner();
+    // Where the left button went down, and whether it was dragged since.
+    let free = matches!(*mode, ViewMode::Look | ViewMode::Drive) && !options.place_robot;
+    if !free || !buttons.pressed(MouseButton::Left) {
+        *pressed = None;
+    } else if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+        *pressed = window.cursor_position().map(|p| (p, false));
+    }
+    if let Some((from, dragged)) = &mut *pressed
+        && let Some(now) = window.cursor_position()
+    {
+        *dragged |= now.distance(*from) > DRAG;
+    }
     if !egui.wants_any_pointer_input() {
-        let left = *mode == ViewMode::Look && buttons.pressed(MouseButton::Left);
+        let left = matches!(*pressed, Some((_, true)));
         let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         if buttons.pressed(MouseButton::Right) || (left && !shift) {
             orbit.yaw -= motion.delta.x * 0.006;
@@ -427,8 +445,8 @@ pub fn move_camera(
     });
 }
 
-/// A left click on the floor sends a wheeled robot or drone there, in the
-/// modes for driving and mapping.
+/// A left click on the floor sends a wheeled robot or drone there, in Drive.
+/// A drag turns the view instead, in [`move_camera`].
 #[allow(clippy::too_many_arguments)]
 pub fn click_goal(
     mut session: ResMut<Session>,
@@ -441,6 +459,7 @@ pub fn click_goal(
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
     mut pressed: Local<Option<Vec3>>,
+    mut click: Local<Option<Vec2>>,
 ) {
     let (camera, at) = *camera;
     // Where the mouse points on the plane at `level`, in robot coordinates.
@@ -471,11 +490,19 @@ pub fn click_goal(
         }
         return;
     }
-    if !buttons.just_pressed(MouseButton::Left)
-        || egui.wants_any_pointer_input()
-        || editor.open
-        || !matches!(*mode, ViewMode::Drive | ViewMode::Map)
-    {
+    if editor.open || *mode != ViewMode::Drive {
+        *click = None;
+        return;
+    }
+    if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+        *click = window.cursor_position();
+    }
+    // Where the button is let go again, unless the mouse was dragged.
+    let Some(from) = click.take_if(|_| buttons.just_released(MouseButton::Left)) else {
+        return;
+    };
+    let now = window.cursor_position();
+    if now.is_none_or(|now| now.distance(from) > DRAG) {
         return;
     }
     // An arm's tool goes to the point under the mouse at the height it has.

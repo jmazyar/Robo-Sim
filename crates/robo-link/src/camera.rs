@@ -18,6 +18,9 @@ pub struct Picture {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
+    /// How far each pixel is, in metres, for depth pictures: 0 where nothing
+    /// was measured. Empty for other pictures.
+    pub metres: Vec<f32>,
 }
 
 /// How the pixels of an uncompressed picture are stored.
@@ -66,6 +69,7 @@ impl Picture {
             }
         };
         let mut rgba = Vec::with_capacity(width * height * 4);
+        let mut metres = Vec::new();
         for row in image.data.chunks(step).take(height) {
             for p in row[..width * size].chunks_exact(size) {
                 rgba.extend(match layout {
@@ -78,7 +82,11 @@ impl Picture {
                         let v = (two(p) >> 8) as u8;
                         [v, v, v, 255]
                     }
-                    Millimetres => shade(f32::from(two(p)) / 1000.0),
+                    Millimetres => {
+                        let m = f32::from(two(p)) / 1000.0;
+                        metres.push(m);
+                        shade(m)
+                    }
                     Metres => {
                         let bytes = [p[0], p[1], p[2], p[3]];
                         let m = if big {
@@ -86,7 +94,9 @@ impl Picture {
                         } else {
                             f32::from_le_bytes(bytes)
                         };
-                        shade(if m.is_finite() { m } else { 0.0 })
+                        let m = if m.is_finite() { m } else { 0.0 };
+                        metres.push(m);
+                        shade(m)
                     }
                 });
             }
@@ -95,6 +105,7 @@ impl Picture {
             width,
             height,
             rgba,
+            metres,
         })
     }
 
@@ -105,6 +116,7 @@ impl Picture {
             width,
             height,
             rgba: metres.iter().flat_map(|m| shade(*m)).collect(),
+            metres: metres.to_vec(),
         }
     }
 
@@ -137,6 +149,7 @@ impl Picture {
             width,
             height,
             rgba,
+            metres: Vec::new(),
         })
     }
 }

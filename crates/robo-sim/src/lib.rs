@@ -10,7 +10,7 @@ mod skin;
 pub mod suite;
 
 pub use faults::Faults;
-pub use look::Look;
+pub use look::{Look, Thing};
 pub use scene::Scene;
 
 use faults::FaultySensors;
@@ -21,7 +21,7 @@ use robo_msgs::{
     Command, Header, Imu, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Step, Twist,
 };
 use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
-use scene::{FLOOR_GRIP, Surface, Surfaces};
+use scene::{FLOOR_GRIP, Names, Surface, Surfaces};
 use skin::Skin;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
@@ -52,6 +52,7 @@ pub struct Simulation {
     /// Commands on their way to the motors, and when they arrive.
     sent: VecDeque<(f64, Command)>,
     surfaces: Surfaces,
+    names: Names,
     /// The robot's velocity at the last IMU reading.
     velocity: Vector,
 }
@@ -68,7 +69,7 @@ impl Simulation {
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, 0.0, -9.81);
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
-        let (walkers, mut colors, surfaces) = scene.build(&mut world)?;
+        let (walkers, mut colors, surfaces, names) = scene.build(&mut world)?;
         let scenery = colors.len();
         let robot = match &cfg.kind {
             RobotKind::Mobile(m) => {
@@ -106,6 +107,7 @@ impl Simulation {
             turned: Vec::new(),
             sent: VecDeque::new(),
             surfaces,
+            names,
             velocity: Vector::ZERO,
         })
     }
@@ -194,7 +196,7 @@ impl Simulation {
         let robot = self.world.bodies[self.robot.base().0].translation();
         let dt = 1.0 / STEPS_PER_SECOND as f32;
         for w in &mut self.walkers {
-            w.step(&mut self.world.bodies, dt, (robot, self.radius));
+            w.step(&mut self.world, dt, (robot, self.radius));
         }
         self.world.step();
         self.steps += 1;

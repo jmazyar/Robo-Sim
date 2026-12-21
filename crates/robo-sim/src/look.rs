@@ -25,6 +25,19 @@ pub struct Look {
     pub depth: Vec<f32>,
     /// Every pixel that was measured, in the world. z is up.
     pub points: Vec<[f32; 3]>,
+    /// The scene's named things in the picture, the largest first.
+    pub things: Vec<Thing>,
+}
+
+/// Something with a name in the scene, as a camera sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thing {
+    pub name: String,
+    /// The pixels around it: left, top, right and bottom. The last two are
+    /// just outside.
+    pub area: [usize; 4],
+    /// How many pixels show it.
+    pub pixels: usize,
 }
 
 impl Simulation {
@@ -42,7 +55,7 @@ impl Simulation {
             let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
             let filter = QueryFilter::new().predicate(&stops);
             let query = self.world.query_pipeline_with_filter(filter);
-            let mut part = Look::default();
+            let (mut part, mut named) = (Look::default(), Vec::new());
             for v in rows {
                 for u in 0..width {
                     // x ahead, y left, z up.
@@ -58,6 +71,9 @@ impl Simulation {
                             let distance = hit.time_of_impact;
                             part.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
                             part.rgba.push(255);
+                            if self.names.contains_key(&id) {
+                                named.push(([u, v], id));
+                            }
                             if self.reflects(id) {
                                 part.depth.push(distance * along.x);
                                 part.points.push((origin + dir * distance).to_array());
@@ -72,18 +88,33 @@ impl Simulation {
                     }
                 }
             }
-            part
+            (part, named)
         };
         let mut look = Look {
             width,
             height,
             ..Default::default()
         };
-        for part in in_parallel(height, rows) {
+        let mut seen: HashMap<ColliderHandle, ([usize; 2], [usize; 2], usize)> = HashMap::new();
+        for (part, named) in in_parallel(height, rows) {
             look.rgba.extend(part.rgba);
             look.depth.extend(part.depth);
             look.points.extend(part.points);
+            for ([u, v], id) in named {
+                let (low, high, count) = seen.entry(id).or_insert(([u, v], [u, v], 0));
+                *low = [low[0].min(u), low[1].min(v)];
+                *high = [high[0].max(u), high[1].max(v)];
+                *count += 1;
+            }
         }
+        look.things = (seen.into_iter())
+            .map(|(id, (low, high, pixels))| Thing {
+                name: self.names[&id].clone(),
+                area: [low[0], low[1], high[0] + 1, high[1] + 1],
+                pixels,
+            })
+            .collect();
+        (look.things).sort_by(|a, b| b.pixels.cmp(&a.pixels).then(a.area.cmp(&b.area)));
         look
     }
 

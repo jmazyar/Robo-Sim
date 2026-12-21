@@ -66,6 +66,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **A scene editor**, and scenes and robots in short text files, with STL, OBJ, and DAE models.
 - **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail, motors that slip, connections that drop, and robots carried away. Any run can be watched again.
 - **[Python](docs/python.md)** for your own experiments and robot brains.
+- **[AI](docs/ai.md):** programs that see things with the camera and go to them, and programs written from a task in plain language. They run the same in the simulation and on the real robot.
 - **Runs without a window** too, many times faster than real time.
 
 ## Contents
@@ -104,13 +105,13 @@ The **[user guide](docs/guide.md)** goes from the first start to a real robot, s
 - The menus hold everything; the panel on the left holds what you need while the robot runs; the line at the bottom shows where it is and how it is doing.
 - **File → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
 - To import a robot, a scene, or a map, choose **File → Import…**, or drop its file on the window. For a robot, then check the sizes and speeds in its `robot.toml`.
-- Choose a robot and a scene. Click on the floor to send a wheeled robot or a drone there, and **Shift**-click to add more stops. For an arm, set the tool position and choose **Go**.
-- Above the view, **Look**, **Drive**, **Map**, and **Edit scene** decide what a click does. **Edit scene** opens the scene editor: drag things to move them, and change sizes and weights in its window.
+- Choose a robot and a scene. Choose **Drive** above the view and click on the floor to send a wheeled robot or a drone there, and **Shift**-click to add more stops. For an arm, set the tool position and choose **Go**.
+- Above the view, **Look**, **Drive**, and **Edit scene** decide what a click does. In **Look** and **Drive**, a drag turns the view, and **Shift**+drag moves it. A robot with a laser scanner draws a map as it drives; **Map**, in the panel, saves it and makes a scene of it. **Edit scene** opens the scene editor: drag things to move them, and change sizes and weights in its window.
 - **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
 - **View → Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
 - **Robot → Faults** makes the simulated robot as imperfect as a real one: noisy sensors, sloppy motors, a slippery floor, a connection that breaks. See what the robot makes of it.
 - **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
-- **Help → Check for updates**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
+- **Check for updates** in **Help → About Robo-Sim**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
 
 | | |
 | --- | --- |
@@ -169,6 +170,12 @@ A test suite repeats a mission many times, each time a little different: another
 
 **[Test suites](docs/test-suites.md)**
 
+### AI
+
+A Python program can ask what the camera sees and go there: `robot.see()` returns the things that a detector recognized, with their distance and position, and `robot.go_to(thing)` drives to them. In the simulation, things are recognized by the names that the scene gives them, because detectors trained on photos do not recognize plain shapes. On the real robot, a detector such as YOLO, a colour finder, or Claude, which finds what you describe in words, takes their place. `python -m robosim_ai "find the crate"` has a language model write the whole program. `robosim.main` runs the same file in the simulation, or with `--real` on the robot.
+
+**[AI](docs/ai.md)**
+
 ### All documents
 
 | Document | For |
@@ -181,6 +188,7 @@ A test suite repeats a mission many times, each time a little different: another
 | [Add a robot](docs/add-a-robot.md) | Robot files, sensors, and adding a robot to the library |
 | [Other simulators](docs/other-simulators.md) | Import from and export to Gazebo, MuJoCo, and URDF |
 | [Python](docs/python.md) | Controlling robots from Python, in the simulation and for real |
+| [AI](docs/ai.md) | Seeing things with the camera, detectors, and programs from plain language |
 | [Design](dev/design.md) | For developers: the code and the choices behind it |
 
 ## Robots in the library

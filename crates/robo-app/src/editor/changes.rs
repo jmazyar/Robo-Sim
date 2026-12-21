@@ -28,6 +28,7 @@ pub fn new_box(at: Vec2, size: [f32; 3]) -> BoxItem {
         surface: Surface::Plain,
         mass: None,
         color: None,
+        name: None,
         walk_to: None,
         speed: 1.0,
         walked: 0.0,
@@ -42,6 +43,8 @@ pub fn new_cylinder(at: Vec2, radius: f32, height: f32) -> CylinderItem {
         surface: Surface::Plain,
         mass: None,
         color: None,
+        name: None,
+        person: false,
         walk_to: None,
         speed: 1.0,
         walked: 0.0,
@@ -58,6 +61,7 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
         "Pillar" => scene.cylinders.push(new_cylinder(at, 0.3, 2.0)),
         "Person" => scene.cylinders.push(CylinderItem {
             color: Some(PERSON),
+            person: true,
             walk_to: Some([at.x + 3.0, at.y]),
             speed: 0.7,
             ..new_cylinder(at, 0.25, 1.8)
@@ -85,6 +89,16 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
         "Pillar" | "Person" => Item::Cylinder(scene.cylinders.len() - 1),
         _ => Item::Box(scene.boxes.len() - 1),
     };
+    // What a simulated camera recognizes them as.
+    let name = match what {
+        "Person" | "Shelf" | "Table" | "Crate" => Some(what.to_lowercase()),
+        _ => None,
+    };
+    match item {
+        Item::Box(i) => scene.boxes[i].name = name,
+        Item::Cylinder(i) => scene.cylinders[i].name = name,
+        Item::Start => {}
+    }
     if let Some(free) = free_place(scene, item, at) {
         place(scene, item, free);
     }
@@ -270,6 +284,8 @@ mod tests {
         place(&mut s, person, rounded(Vec2::new(2.313, -0.48), 0.1));
         assert_eq!(s.cylinders[0].pos, [2.3, -0.5, 0.9]);
         assert_eq!(s.cylinders[0].walk_to, Some([5.3, -0.5]));
+        assert_eq!(s.cylinders[0].name.as_deref(), Some("person"));
+        assert!(s.cylinders[0].person);
         let crate_ = add(&mut s, "Crate", Vec2::ZERO);
         let copy = duplicate(&mut s, crate_).unwrap();
         remove(&mut s, crate_);

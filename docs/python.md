@@ -30,6 +30,24 @@ Robots of the library are downloaded when they are first used.
 
 `robot.move_tool(x, y, z, straight=True)` moves the tool along a straight line, as MoveL does in ABB's RAPID. Without it the tool takes any free path, as MoveJ does.
 
+## Seeing, and one program for both places
+
+```python
+import robosim
+
+def task(sim):
+    """Goes to the nearest crate."""
+    crates = sim.robot.see(name="crate")
+    if crates:
+        sim.robot.go_to(crates[0])
+        sim.run_until_done(60)
+
+if __name__ == "__main__":
+    robosim.main(task)
+```
+
+`robot.see()` finds things in the camera's picture, with their distance and position, and `robot.go_to(thing)` goes there. `robot.camera()` gives the picture itself. `robosim.main(task)` runs `task` in a simulation, or on the real robot with `--real ADDRESS`, so one file serves both. `--robot`, `--scene`, `--speed`, `--seed`, and `--time-limit` change the rest. [AI](ai.md) explains detectors, names in scenes, and programs written from a task in plain language.
+
 ## Time
 
 Time passes only in `sim.step(seconds)`. So a program may think as long as it likes, and a run can be many times faster than real time. The same `seed` gives exactly the same run. `sim.reset(seed=2)` starts again.

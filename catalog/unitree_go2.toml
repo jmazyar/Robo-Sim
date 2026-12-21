@@ -39,6 +39,7 @@ mass = 15.0
 max_speed = 1.5
 max_accel = 1.0
 max_turn = 1.5
+max_sideways = 0.0   # its sport mode can step sideways, but not smoothly
 
 [type.legged.lidar]
 position = [0.2, 0.0, 0.3]
