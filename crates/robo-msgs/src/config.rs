@@ -157,6 +157,12 @@ pub struct Topics {
     pub slam_services: String,
     /// The IMU's readings (sensor_msgs/Imu), for robots with `imu`.
     pub imu: String,
+    /// A thermal camera (sensor_msgs/Image, or CompressedImage if the name
+    /// ends in "compressed"), to watch in the app. Empty: not used.
+    pub thermal: String,
+    /// One for each of the robot's `ranges`, in their order
+    /// (sensor_msgs/Range). Empty: not used.
+    pub ranges: Vec<String>,
 }
 
 impl Topics {
@@ -190,6 +196,8 @@ impl Default for Topics {
             move_group: "move_action".into(),
             slam_services: String::new(),
             imu: "imu".into(),
+            thermal: String::new(),
+            ranges: Vec::new(),
         }
     }
 }
@@ -352,6 +360,13 @@ pub struct Mobile {
     /// A lidar that measures in 3D. Without one, the app shows what one on
     /// top would see.
     pub lidar_3d: Option<Lidar3d>,
+    /// Infrared, ultrasonic and time-of-flight sensors, which each measure
+    /// one distance in a narrow cone.
+    #[serde(default)]
+    pub ranges: Vec<RangeSensor>,
+    /// A thermal camera: people are warm, the rest is as warm as the room.
+    #[serde(default)]
+    pub thermal: Option<Camera>,
     /// Turn rates and accelerations, from an IMU whose axes are the robot's.
     /// The brain then takes the robot's turns from its gyro, not its wheels.
     #[serde(default)]
@@ -394,6 +409,13 @@ pub struct Drone {
     /// A lidar that measures in 3D. Without one, the app shows what one on
     /// top would see.
     pub lidar_3d: Option<Lidar3d>,
+    /// Infrared, ultrasonic and time-of-flight sensors, which each measure
+    /// one distance in a narrow cone.
+    #[serde(default)]
+    pub ranges: Vec<RangeSensor>,
+    /// A thermal camera: people are warm, the rest is as warm as the room.
+    #[serde(default)]
+    pub thermal: Option<Camera>,
     /// Turn rates and accelerations, from an IMU whose axes are the robot's.
     /// The brain then takes the robot's turns from its gyro, not its wheels.
     #[serde(default)]
@@ -428,6 +450,13 @@ pub struct Legged {
     /// A lidar that measures in 3D. Without one, the app shows what one on
     /// top would see.
     pub lidar_3d: Option<Lidar3d>,
+    /// Infrared, ultrasonic and time-of-flight sensors, which each measure
+    /// one distance in a narrow cone.
+    #[serde(default)]
+    pub ranges: Vec<RangeSensor>,
+    /// A thermal camera: people are warm, the rest is as warm as the room.
+    #[serde(default)]
+    pub thermal: Option<Camera>,
     /// Turn rates and accelerations, from an IMU whose axes are the robot's.
     /// The brain then takes the robot's turns from its gyro, not its wheels.
     #[serde(default)]
@@ -547,11 +576,99 @@ pub struct Lidar {
     /// other while the robot moves. Without it, all rays are measured at once.
     #[serde(default = "Lidar::spins")]
     pub spinning: bool,
+    /// How wide it looks, in degrees, around straight ahead. 360: all the way
+    /// around.
+    #[serde(default = "Lidar::all_around")]
+    pub fov: f64,
 }
 
 impl Lidar {
     fn spins() -> bool {
         true
+    }
+
+    fn all_around() -> f64 {
+        360.0
+    }
+
+    /// The scanner that a depth camera makes of its middle row, as
+    /// depthimage_to_laserscan does in ROS.
+    pub fn from_camera(camera: &Camera) -> Self {
+        Self {
+            position: camera.position,
+            rays: camera.size[0].max(8),
+            min_range: 0.2,
+            range: camera.range,
+            noise: 0.01,
+            spinning: false,
+            fov: camera.fov,
+        }
+    }
+}
+
+/// A sensor that measures one distance, to the nearest thing in a narrow cone,
+/// as sensor_msgs/Range tells it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangeSensor {
+    pub kind: RangeKind,
+    /// Where it sits on the robot, as for the lidar.
+    pub position: [f64; 3],
+    /// Which way it looks, in degrees: 0 ahead, 90 to the left, 180 back.
+    #[serde(default)]
+    pub yaw: f64,
+    /// How far it looks down, in degrees.
+    #[serde(default)]
+    pub tilt: f64,
+    /// How wide its cone is, in degrees, and the nearest and farthest it
+    /// measures, in metres. Without them, those of a usual sensor of its kind.
+    pub fov: Option<f64>,
+    pub min_range: Option<f64>,
+    pub range: Option<f64>,
+}
+
+impl RangeSensor {
+    /// Its cone in degrees, and its nearest and farthest distance.
+    pub fn reach(&self) -> (f64, f64, f64) {
+        let (fov, near, far) = self.kind.usual();
+        (
+            self.fov.unwrap_or(fov),
+            self.min_range.unwrap_or(near),
+            self.range.unwrap_or(far),
+        )
+    }
+}
+
+/// How a range sensor measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeKind {
+    /// Infrared light, as Sharp's sensors. It gets nothing back from dark
+    /// things and sees through glass.
+    Infrared,
+    /// Sound, as sonar. Glass and dark things echo it too, so it finds them.
+    Ultrasonic,
+    /// An infrared laser that times its light, such as the VL53L1X. As
+    /// infrared, but farther.
+    TimeOfFlight,
+}
+
+impl RangeKind {
+    pub const ALL: [RangeKind; 3] = [Self::Infrared, Self::Ultrasonic, Self::TimeOfFlight];
+
+    /// Cone in degrees, nearest and farthest distance in metres: of the
+    /// Sharp GP2Y0A21, the HC-SR04 and the VL53L1X.
+    pub fn usual(self) -> (f64, f64, f64) {
+        match self {
+            Self::Infrared => (5.0, 0.1, 0.8),
+            Self::Ultrasonic => (30.0, 0.02, 4.0),
+            Self::TimeOfFlight => (27.0, 0.04, 4.0),
+        }
+    }
+
+    /// Whether it works with light, which glass lets through.
+    pub fn is_light(self) -> bool {
+        self != Self::Ultrasonic
     }
 }
 
@@ -598,6 +715,11 @@ pub struct Camera {
     /// The farthest it measures, in metres.
     #[serde(default = "Camera::default_range")]
     pub range: f64,
+    /// Its depth also serves as a laser scanner, from its middle row, for a
+    /// robot without one: as depthimage_to_laserscan makes one in ROS. The
+    /// robot then avoids obstacles and draws maps with it.
+    #[serde(default)]
+    pub scan: bool,
 }
 
 impl Camera {
@@ -622,6 +744,7 @@ impl Camera {
             fov: Self::default_fov(),
             size: Self::default_size(),
             range: Self::default_range(),
+            scan: false,
         }
     }
 }
@@ -691,6 +814,26 @@ impl RobotConfig {
             RobotKind::Mobile(m) => m.imu,
             RobotKind::Drone(d) => d.imu,
             RobotKind::Legged(l) => l.imu,
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    /// The robot's range sensors.
+    pub fn ranges(&self) -> &[RangeSensor] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.ranges,
+            RobotKind::Drone(d) => &d.ranges,
+            RobotKind::Legged(l) => &l.ranges,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's thermal camera, if it has one.
+    pub fn thermal(&self) -> Option<&Camera> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.thermal.as_ref(),
+            RobotKind::Drone(d) => d.thermal.as_ref(),
+            RobotKind::Legged(l) => l.thermal.as_ref(),
             RobotKind::Arm(_) => None,
         }
     }
@@ -797,6 +940,40 @@ impl RobotConfig {
         Ok(text)
     }
 
+    /// Takes `key` out of `[table]` in the text of a robot file, also when its
+    /// value spans lines or is a table of its own, `[table.key]`. Nothing else
+    /// changes.
+    pub fn remove(text: &str, table: &str, key: &str) -> anyhow::Result<String> {
+        let mut out: Vec<&str> = Vec::new();
+        let (head, own) = (format!("[{table}]"), format!("[{table}.{key}"));
+        let (mut inside, mut skipping, mut open) = (false, false, 0i32);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if open > 0 {
+                open += depth(line);
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                inside = trimmed == head;
+                // `[table.key]` and `[table.key.more]`, but not `[table.keys]`.
+                let rest = trimmed.strip_prefix(&own);
+                skipping = rest.is_some_and(|r| r.starts_with(']') || r.starts_with('.'));
+            }
+            if skipping {
+                continue;
+            }
+            let is_it = line.split('=').next().is_some_and(|k| k.trim() == key);
+            if inside && line.contains('=') && is_it {
+                open = depth(line);
+                continue;
+            }
+            out.push(line);
+        }
+        let text = out.join("\n") + "\n";
+        RobotConfig::parse(&text)?;
+        Ok(text)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path)
@@ -815,8 +992,20 @@ impl RobotConfig {
 
     /// Reads a robot file's text. Paths in it stay as they are.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let cfg: Self = toml::from_str(text)?;
+        let mut cfg: Self = toml::from_str(text)?;
         cfg.validate()?;
+        // A depth camera that serves as a scanner is the robot's scanner.
+        let (lidar, camera) = match &mut cfg.kind {
+            RobotKind::Mobile(m) => (&mut m.lidar, &m.camera),
+            RobotKind::Drone(d) => (&mut d.lidar, &d.camera),
+            RobotKind::Legged(l) => (&mut l.lidar, &l.camera),
+            RobotKind::Arm(_) => return Ok(cfg),
+        };
+        if lidar.is_none()
+            && let Some(camera) = camera.as_ref().filter(|c| c.scan)
+        {
+            *lidar = Some(Lidar::from_camera(camera));
+        }
         Ok(cfg)
     }
 
@@ -829,6 +1018,8 @@ impl RobotConfig {
             let Some(l) = l else { return Ok(()) };
             anyhow::ensure!(l.rays >= 8, "lidar.rays must be at least 8");
             anyhow::ensure!(l.noise >= 0.0, "lidar.noise must not be negative");
+            let fov = l.fov > 0.0 && l.fov <= 360.0;
+            anyhow::ensure!(fov, "lidar.fov must be greater than 0 and at most 360");
             positive("lidar.range", l.range - l.min_range.max(0.0))
         };
         match &self.kind {
@@ -920,6 +1111,22 @@ pub enum ObstacleShape {
     },
 }
 
+/// How many more brackets a line opens than it closes, outside of strings.
+fn depth(line: &str) -> i32 {
+    let mut quoted = false;
+    let mut open = 0;
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => break,
+            '[' | '{' if !quoted => open += 1,
+            ']' | '}' if !quoted => open -= 1,
+            _ => {}
+        }
+    }
+    open
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +1145,30 @@ mod tests {
         );
         assert!(both.contains(text.lines().next().unwrap()));
         assert!(Topics::change(text, "nonsense", "1").is_err());
+    }
+
+    #[test]
+    fn sensors_come_out_of_the_file_whole() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let blind = RobotConfig::remove(amr, "type.mobile", "lidar")?;
+        assert!(RobotConfig::parse(&blind)?.lidar().is_none());
+        assert_eq!(blind.lines().count() + 1, amr.lines().count());
+        let ranges = "ranges = [\n  { kind = \"infrared\", position = [0.3, 0.0, 0.2] },\n]";
+        let thermal = "{ position = [0.3, 0.0, 0.3] }";
+        let with = RobotConfig::change(&blind, "type.mobile", "thermal", thermal)?;
+        let with = with.replace("[type.mobile]", &format!("[type.mobile]\n{ranges}"));
+        let cfg = RobotConfig::parse(&with)?;
+        assert_eq!((cfg.ranges().len(), cfg.thermal().is_some()), (1, true));
+        let without = RobotConfig::remove(&with, "type.mobile", "ranges")?;
+        let without = RobotConfig::remove(&without, "type.mobile", "thermal")?;
+        assert_eq!(without, blind);
+        let table = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+                     max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.0\n\
+                     [type.legged.lidar]\nposition = [0.0, 0.0, 0.4]\nrays = 360\n\
+                     min_range = 0.1\nrange = 8.0\n";
+        let blind = RobotConfig::remove(table, "type.legged", "lidar")?;
+        assert!(!blind.contains("rays") && RobotConfig::parse(&blind)?.lidar().is_none());
+        Ok(())
     }
 
     #[test]
@@ -989,3 +1220,4 @@ mod tests {
         Ok(())
     }
 }
+

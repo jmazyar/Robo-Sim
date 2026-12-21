@@ -13,7 +13,7 @@ pub(crate) use mobile::MobileSim;
 
 use anyhow::bail;
 use rapier3d::prelude::*;
-use robo_msgs::{Command, Lidar, Twist};
+use robo_msgs::{Command, Lidar, RangeSensor, Twist};
 
 /// Marks the robot's own colliders, which its laser scanner does not see.
 pub(crate) const ROBOT: u128 = 1;
@@ -81,6 +81,15 @@ impl Robot {
             Robot::Legged(r) => vec![r.body],
             // Arms are bolted down.
             Robot::Arm(_) => Vec::new(),
+        }
+    }
+
+    pub fn ranges(&self) -> &[RangeSensor] {
+        match self {
+            Robot::Mobile(r) => &r.cfg.ranges,
+            Robot::Drone(r) => &r.cfg.ranges,
+            Robot::Legged(r) => &r.cfg.ranges,
+            Robot::Arm(_) => &[],
         }
     }
 

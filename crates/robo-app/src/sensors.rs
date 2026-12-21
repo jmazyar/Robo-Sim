@@ -24,6 +24,7 @@ pub enum Sensor {
     Camera,
     Depth,
     Points,
+    Thermal,
 }
 
 /// What the sensors window shows, and the points for the 3D view.
@@ -106,6 +107,40 @@ fn simulate(session: &Session, seen: &mut Seen) {
                 None => Vec::new(),
             };
         }
+        Sensor::Thermal => {
+            let own = session.cfg.thermal().cloned();
+            let heat = sim.feel(&own.unwrap_or_else(|| session.cfg.camera().0));
+            seen.picture = Some(Arc::new(thermal_picture(&heat)));
+            seen.points = Vec::new();
+        }
+    }
+}
+
+/// Warmth in the colours of thermal cameras: black and purple are cold,
+/// orange and white are warm.
+fn thermal_picture(heat: &robo_sim::Heat) -> Picture {
+    const COLD: f32 = 15.0;
+    const HOT: f32 = 37.0;
+    let stops = [
+        [0.0, 0.0, 0.0],
+        [0.35, 0.0, 0.55],
+        [0.85, 0.15, 0.2],
+        [1.0, 0.6, 0.0],
+        [1.0, 1.0, 0.85],
+    ];
+    let colour = |celsius: f32| {
+        let t = ((celsius - COLD) / (HOT - COLD)).clamp(0.0, 1.0) * 4.0;
+        let i = (t as usize).min(3);
+        let f = t - i as f32;
+        let [a, b] = [stops[i], stops[i + 1]];
+        let mix = |k: usize| ((a[k] + (b[k] - a[k]) * f) * 255.0) as u8;
+        [mix(0), mix(1), mix(2), 255]
+    };
+    Picture {
+        width: heat.width,
+        height: heat.height,
+        rgba: heat.celsius.iter().flat_map(|c| colour(*c)).collect(),
+        metres: Vec::new(),
     }
 }
 
@@ -124,6 +159,7 @@ fn from_robot(session: &Session, robot: &RealRobot, seen: &mut Seen, due: bool) 
     let (topic, arrived) = match seen.sensor {
         Sensor::Camera => (&topics.camera, robot.picture.as_ref()),
         Sensor::Depth => (&topics.depth, robot.depth.as_ref()),
+        Sensor::Thermal => (&topics.thermal, robot.thermal.as_ref()),
         Sensor::Points => {
             if !topics.cloud.is_empty() {
                 seen.problem = match &robot.cloud {
@@ -214,6 +250,7 @@ fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
         ui.selectable_value(&mut seen.sensor, Sensor::Camera, "Camera");
         ui.selectable_value(&mut seen.sensor, Sensor::Depth, "Depth");
         ui.selectable_value(&mut seen.sensor, Sensor::Points, "3D points");
+        ui.selectable_value(&mut seen.sensor, Sensor::Thermal, "Thermal");
     });
     ui.separator();
     if session.real_robot().is_some() && !session.is_practice() {
@@ -236,6 +273,9 @@ fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
 }
 
 const OWN_CAMERA: &str = "What the robot's camera sees.";
+const OWN_THERMAL: &str = "What the robot's thermal camera feels: people are warm.";
+const NO_THERMAL: &str = "The robot's file has no thermal camera, so this is what one in the \
+     place of its camera would feel: people are warm, the rest is as warm as the room.";
 const NO_CAMERA: &str =
     "The robot's file has no camera, so this is what one at its front would see.";
 const DEPTH: &str =
@@ -248,7 +288,7 @@ const MADE_UP_LIDAR: &str =
 const COLOURS: &str = "Seen from above: blue is low, red is high.";
 const PLACES: &str =
     "Positions are x ahead, y left and z up, in metres. Tilt and fov are in degrees.";
-const EDIT: &str = "Edit the file in any text editor, then load the robot again.";
+const EDIT: &str = "Robot > Choose sensors… writes the file for you. Or edit it in any text editor, then load the robot again.";
 
 /// What a simulated sensor is, and how to put it somewhere else.
 fn about_simulated(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
@@ -261,6 +301,8 @@ fn about_simulated(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
         (Sensor::Points, None) => NO_LIDAR,
         (Sensor::Points, Some((_, true))) => OWN_LIDAR,
         (Sensor::Points, Some((_, false))) => MADE_UP_LIDAR,
+        (Sensor::Thermal, _) if session.cfg.thermal().is_some() => OWN_THERMAL,
+        (Sensor::Thermal, _) => NO_THERMAL,
     };
     ui.label(text);
     if sensor == Sensor::Depth {
@@ -298,10 +340,11 @@ fn about_real(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
     let (topic, key, what) = match sensor {
         Sensor::Camera => (&topics.camera, "camera", "camera"),
         Sensor::Depth => (&topics.depth, "depth", "depth camera"),
+        Sensor::Thermal => (&topics.thermal, "thermal", "thermal camera"),
         Sensor::Points => (&topics.cloud, "cloud", "3D points"),
     };
     let kind = match sensor {
-        Sensor::Camera => "Image or CompressedImage",
+        Sensor::Camera | Sensor::Thermal => "Image or CompressedImage",
         Sensor::Depth => "Image, such as 16UC1",
         Sensor::Points => "PointCloud2",
     };
@@ -313,9 +356,11 @@ fn about_real(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
         return;
     }
     let text = match sensor {
-        Sensor::Camera => format!("From '{topic}'."),
+        Sensor::Camera | Sensor::Thermal => format!("From '{topic}'."),
         Sensor::Depth => format!("From '{topic}'. Light is near, dark is far, black is unknown."),
-        Sensor::Points => format!("From '{topic}', seen from above: blue is low, red is high."),
+        Sensor::Points => {
+            format!("From '{topic}', seen from above: blue is low, red is high.")
+        }
     };
     ui.label(text);
 }

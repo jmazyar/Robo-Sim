@@ -10,7 +10,7 @@ mod skin;
 pub mod suite;
 
 pub use faults::Faults;
-pub use look::{Look, Thing};
+pub use look::{Heat, Look, Thing};
 pub use scene::Scene;
 
 use faults::FaultySensors;
@@ -18,10 +18,11 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
-    Command, Header, Imu, LaserScan, Lidar, Odometry, RobotConfig, RobotKind, Sensors, Step, Twist,
+    Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind, Sensors,
+    Step, Twist,
 };
 use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
-use scene::{FLOOR_GRIP, Names, Surface, Surfaces};
+use scene::{FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
 use skin::Skin;
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
@@ -53,6 +54,7 @@ pub struct Simulation {
     sent: VecDeque<(f64, Command)>,
     surfaces: Surfaces,
     names: Names,
+    warmth: Warmth,
     /// The robot's velocity at the last IMU reading.
     velocity: Vector,
 }
@@ -69,7 +71,7 @@ impl Simulation {
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, 0.0, -9.81);
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
-        let (walkers, mut colors, surfaces, names) = scene.build(&mut world)?;
+        let (walkers, mut colors, surfaces, names, warmth) = scene.build(&mut world)?;
         let scenery = colors.len();
         let robot = match &cfg.kind {
             RobotKind::Mobile(m) => {
@@ -108,6 +110,7 @@ impl Simulation {
             sent: VecDeque::new(),
             surfaces,
             names,
+            warmth,
             velocity: Vector::ZERO,
         })
     }
@@ -230,6 +233,9 @@ impl Simulation {
             let mut scan = self.scan(&lidar);
             self.sensors.disturb_scan(&mut scan);
             out.scan = Some(scan);
+        }
+        if self.steps.is_multiple_of(SCAN_EVERY) {
+            out.ranges = self.ranges();
         }
         Some(self.sensors.deliver(out, self.time()))
     }
@@ -355,10 +361,10 @@ impl Simulation {
         let query = self
             .world
             .query_pipeline_with_filter(QueryFilter::new().predicate(&stops));
-        let step = TAU / lidar.rays as f32;
+        let (start, step) = fan(lidar);
         which
             .map(|i| {
-                let a = -PI + i as f32 * step;
+                let a = start + i as f32 * step;
                 let dir = pose.rotation * Vector::new(a.cos(), a.sin(), 0.0);
                 let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
                 match hit {
@@ -399,7 +405,7 @@ impl Simulation {
 
     fn scan(&mut self, lidar: &Lidar) -> LaserScan {
         let scan_time = SCAN_EVERY as f32 / STEPS_PER_SECOND as f32;
-        let step = TAU / lidar.rays as f32;
+        let (start, step) = fan(lidar);
         // As real drivers do, a turning scanner's scan is stamped with when
         // its first ray was measured, and says how long each ray took.
         let (mut ranges, stamp, time_increment) = if lidar.spinning {
@@ -417,8 +423,8 @@ impl Simulation {
         }
         LaserScan {
             header: Header::new(stamp, "laser"),
-            angle_min: -PI,
-            angle_max: PI - step,
+            angle_min: start,
+            angle_max: start + step * (lidar.rays - 1) as f32,
             angle_increment: step,
             time_increment,
             scan_time,
@@ -427,6 +433,69 @@ impl Simulation {
             ranges,
             ..Default::default()
         }
+    }
+
+    /// What the range sensors measure now: the nearest thing in each one's
+    /// cone. Sound comes back from glass and dark things, light does not.
+    fn ranges(&mut self) -> Vec<robo_msgs::Range> {
+        let sensors: Vec<RangeSensor> = self.robot.ranges().to_vec();
+        let (body, height) = self.robot.base();
+        let pose = *self.world.bodies[body].position();
+        let now = self.time();
+        let mut out = Vec::new();
+        for (i, sensor) in sensors.iter().enumerate() {
+            let (fov, near, far) = sensor.reach();
+            let light = sensor.kind.is_light();
+            let p = sensor.position.map(|v| v as f32);
+            let origin = pose * Vector::new(p[0], p[1], p[2] - height);
+            let yaw = Rotation::from_rotation_z(sensor.yaw.to_radians() as f32);
+            let tilt = Rotation::from_rotation_y(sensor.tilt.to_radians() as f32);
+            let turn = pose.rotation * yaw * tilt;
+            // The floor counts only for a sensor that looks down at it.
+            let floor = self.colors[0].0;
+            let stops = |h: ColliderHandle, c: &Collider| {
+                let floor_ok = h != floor || sensor.tilt > 0.0;
+                floor_ok && c.user_data != ROBOT && (!light || self.stops_light(h, c))
+            };
+            let query = self
+                .world
+                .query_pipeline_with_filter(QueryFilter::new().predicate(&stops));
+            // The middle of the cone, and eight rays around its edge.
+            let wide = (fov.to_radians() as f32 / 2.0).tan();
+            let rays = (0..9).map(|k| {
+                let around = k as f32 * TAU / 8.0;
+                let edge = if k == 0 { 0.0 } else { wide };
+                let ray = Vector::new(1.0, edge * around.cos(), edge * around.sin());
+                ray.normalize()
+            });
+            let nearest = rays
+                .filter_map(|ray| {
+                    let ray = Ray::new(origin, turn * ray);
+                    let (h, d) = query.cast_ray(&ray, far as f32, true)?;
+                    (!light || self.reflects(h)).then_some(d)
+                })
+                .filter(|d| *d >= near as f32)
+                .fold(f32::INFINITY, f32::min);
+            let spread = if light { 0.02 } else { 0.01 };
+            let range = if nearest.is_finite() {
+                (nearest * (1.0 + spread * self.noise.gauss())).max(near as f32)
+            } else {
+                f32::INFINITY
+            };
+            out.push(robo_msgs::Range {
+                header: Header::new(now, &format!("range_{i}")),
+                radiation_type: if light {
+                    robo_msgs::Range::INFRARED
+                } else {
+                    robo_msgs::Range::ULTRASOUND
+                },
+                field_of_view: fov.to_radians() as f32,
+                min_range: near as f32,
+                max_range: far as f32,
+                range,
+            });
+        }
+        out
     }
 
     /// True while the robot touches something other than the floor. What its
@@ -532,6 +601,17 @@ fn triangulate(
     let first = vertices.len() as u32;
     vertices.extend(v.into_iter().map(|p| (at * p).to_array()));
     triangles.extend(t.into_iter().map(|t| t.map(|i| i + first)));
+}
+
+/// Where a scanner's first ray points, and the angle between its rays: all
+/// the way around from behind, or across its view from the right.
+fn fan(lidar: &Lidar) -> (f32, f32) {
+    let wide = lidar.fov.to_radians() as f32;
+    if wide >= TAU - 1e-4 {
+        (-PI, TAU / lidar.rays as f32)
+    } else {
+        (-wide / 2.0, wide / (lidar.rays - 1).max(1) as f32)
+    }
 }
 
 /// A covariance with the same spread on every axis.

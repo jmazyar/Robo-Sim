@@ -97,6 +97,10 @@ pub trait RobotLink: Send + Sync {
     fn depth(&mut self) -> Option<anyhow::Result<Picture>> {
         None
     }
+    /// The thermal camera's newest picture, if one arrived since the last call.
+    fn thermal(&mut self) -> Option<anyhow::Result<Picture>> {
+        None
+    }
     /// The newest points of a 3D lidar or depth camera, if some arrived since
     /// the last call.
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {

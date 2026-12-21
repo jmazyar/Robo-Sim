@@ -405,6 +405,24 @@ impl LaserScan {
     }
 }
 
+/// `sensor_msgs/Range`: one distance, to the nearest thing in a cone. Nothing
+/// within reach reads infinity.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Range {
+    pub header: Header,
+    /// 0 for ultrasound, 1 for infrared light.
+    pub radiation_type: u8,
+    pub field_of_view: f32,
+    pub min_range: f32,
+    pub max_range: f32,
+    pub range: f32,
+}
+
+impl Range {
+    pub const ULTRASOUND: u8 = 0;
+    pub const INFRARED: u8 = 1;
+}
+
 /// `sensor_msgs/JointState`
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JointState {
@@ -446,6 +464,8 @@ pub struct Sensors {
     pub bumper: Option<bool>,
     /// Turn rates and accelerations, for robots that have an IMU.
     pub imu: Option<Imu>,
+    /// The range sensors' newest distances, in the order of the robot's file.
+    pub ranges: Vec<Range>,
 }
 
 impl Sensors {
@@ -457,6 +477,9 @@ impl Sensors {
         self.located = new.located.or(self.located.take());
         self.bumper = new.bumper.or(self.bumper.take());
         self.imu = new.imu.or(self.imu.take());
+        if !new.ranges.is_empty() {
+            self.ranges = new.ranges;
+        }
     }
 }
 

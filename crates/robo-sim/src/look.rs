@@ -29,6 +29,18 @@ pub struct Look {
     pub things: Vec<Thing>,
 }
 
+/// What a thermal camera sees.
+#[derive(Clone, Debug, Default)]
+pub struct Heat {
+    pub width: usize,
+    pub height: usize,
+    /// How warm each pixel is, in °C, row by row from the top left.
+    pub celsius: Vec<f32>,
+}
+
+/// How warm the room and everything in it is, in °C.
+pub const ROOM: f32 = 21.0;
+
 /// Something with a name in the scene, as a camera sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Thing {
@@ -152,6 +164,38 @@ impl Simulation {
 
     /// Where something at `position` on the robot is in the world, and how
     /// the robot is turned.
+    /// What a thermal camera sees now. Glass stops warmth, as it does for
+    /// real thermal cameras, though light goes through.
+    pub fn feel(&self, camera: &Camera) -> Heat {
+        let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
+        let (origin, rotation) = self.mount(camera.position);
+        let turn = rotation * Rotation::from_rotation_y(camera.tilt.to_radians() as f32);
+        let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
+        let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
+        let range = camera.range as f32;
+        let rows = |rows: Range<usize>| {
+            let stops = |_: ColliderHandle, c: &Collider| c.user_data != crate::robots::ROBOT;
+            let filter = QueryFilter::new().predicate(&stops);
+            let query = self.world.query_pipeline_with_filter(filter);
+            let mut part = Vec::new();
+            for v in rows {
+                for u in 0..width {
+                    let (left, up) = (half_w - u as f32 - 0.5, half_h - v as f32 - 0.5);
+                    let dir = turn * Vector::new(focal, left, up).normalize();
+                    let hit = query.cast_ray(&Ray::new(origin, dir), range, true);
+                    let warm = hit.and_then(|(id, _)| self.warmth.get(&id).copied());
+                    part.push(warm.unwrap_or(ROOM));
+                }
+            }
+            part
+        };
+        Heat {
+            width,
+            height,
+            celsius: in_parallel(height, rows).concat(),
+        }
+    }
+
     fn mount(&self, position: [f64; 3]) -> (Vector, Rotation) {
         let (body, height) = self.robot.base();
         let pose = *self.world.bodies[body].position();

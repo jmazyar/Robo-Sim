@@ -141,6 +141,8 @@ impl Surface {
 pub(crate) type Surfaces = HashMap<ColliderHandle, Surface>;
 /// What the scene's objects are called, by their colliders.
 pub(crate) type Names = HashMap<ColliderHandle, String>;
+/// How warm the objects are that are warmer than the room, in °C.
+pub(crate) type Warmth = HashMap<ColliderHandle, f32>;
 
 impl MeshItem {
     fn load(&self) -> anyhow::Result<Vec<(Pose, SharedShape)>> {
@@ -587,11 +589,12 @@ impl Scene {
     }
 
     /// Returns the walkers, the colour of every object, the surfaces that are
-    /// not plain, and the names.
+    /// not plain, the names, and what is warm.
     pub(crate) fn build(
         &self,
         world: &mut PhysicsWorld,
-    ) -> anyhow::Result<(Vec<Walker>, Colors, Surfaces, Names)> {
+    ) -> anyhow::Result<(Vec<Walker>, Colors, Surfaces, Names, Warmth)> {
+        let mut warmth = Warmth::new();
         let mut walkers = Vec::new();
         let mut colors = Vec::new();
         let mut surfaces = Surfaces::new();
@@ -702,6 +705,8 @@ impl Scene {
                     .colliders
                     .insert_with_parent(part, body, &mut world.bodies);
                 colors.push((collider, color));
+                // Skin is warmer than clothes.
+                warmth.insert(collider, if color == SKIN { 34.0 } else { 30.0 });
                 if c.surface != Surface::Plain {
                     surfaces.insert(collider, c.surface);
                 }
@@ -751,7 +756,7 @@ impl Scene {
                 }
             }
         }
-        Ok((walkers, colors, surfaces, names))
+        Ok((walkers, colors, surfaces, names, warmth))
     }
 }
 
