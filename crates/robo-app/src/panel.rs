@@ -590,7 +590,8 @@ fn shortcuts(ui: &mut egui::Ui) {
     // A row without a key is a heading.
     let keys = [
         ("Space", "Stop the robot"),
-        ("Arrow keys", "Drive it by hand"),
+        ("Arrow keys, W A S D", "Drive it by hand"),
+        ("Q, E", "Step sideways, if it can"),
         (SEND, "Send it there"),
         (ADD_STOP, "Add another stop"),
         ("P", "Pause or continue"),
@@ -867,13 +868,17 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         program(ui, session);
     } else {
         ui.label(format!("{SEND} on the floor to send the robot there."))
-            .on_hover_text("With Shift too, it adds a stop. The arrow keys drive it by hand.");
+            .on_hover_text("With Shift too, it adds a stop.");
+        ui.weak(BY_HAND);
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
         }
         mission(ui, session);
     }
 }
+
+const BY_HAND: &str = "Or drive it with the arrow keys or W A S D, and Q and E to step \
+     sideways if it can. A robot with a laser scanner draws a map as it goes: see Map below.";
 
 /// How long the hint on sending the robot stays, after a plain click.
 const HINT_TIME: Duration = Duration::from_secs(3);

@@ -72,6 +72,7 @@ A map made with ROS, such as with slam_toolbox, works too: choose **File → Imp
 ## 4. Give it a mission
 
 - **Wheels, legs, drones:** **Ctrl**+click on the floor (**Cmd**+click on a Mac). **Ctrl+Shift**+click adds more stops.
+- **By hand:** hold the arrow keys or **W A S D** to drive a robot on wheels or legs, and **Q** and **E** to step sideways if it can. A robot with a laser scanner draws a map of the place as it goes, also when driven by hand: open **Map** in the panel to save it or make a scene of it.
 - **Arms:** **Ctrl**+click where the tool should go: it goes there at the height set in the panel, and **Ctrl+Shift**+click adds it as the next step. Or set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step, and **Then straight** too, but the tool moves along a straight line, as MoveL does in ABB's RAPID: for welding, gluing, or going straight down into a box. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. The steps make up the arm's **Program** in the panel: **✖** removes a step, and **Run it** runs them all again. In a test suite, a straight move is written `{ line = [x, y, z] }`.
 - **By hand:** the arrow keys drive the robot.
 

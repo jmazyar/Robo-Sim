@@ -40,6 +40,9 @@ pub struct Seen {
     texture: Option<(egui::TextureHandle, Arc<Picture>)>,
     /// When it was measured last, and with which sensor.
     made: Option<(Instant, Sensor)>,
+    /// Points clicked in the picture, to measure between: where in the
+    /// picture, from 0 to 1, and where in front of the camera, in metres.
+    marks: Vec<([f32; 2], [f32; 3])>,
 }
 
 impl Seen {
@@ -85,11 +88,12 @@ fn simulate(session: &Session, seen: &mut Seen) {
             let look = sim.look(&session.cfg.camera().0);
             let picture = match seen.sensor {
                 Sensor::Depth => Picture::from_depth(look.width, look.height, &look.depth),
+                // The simulated camera also knows how far each pixel is.
                 _ => Picture {
                     width: look.width,
                     height: look.height,
                     rgba: look.rgba,
-                    metres: Vec::new(),
+                    metres: look.depth,
                 },
             };
             seen.picture = Some(Arc::new(picture));
@@ -223,7 +227,7 @@ fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
     if seen.sensor == Sensor::Points {
         top_view(ui, session, &seen.points);
     } else if let Some(picture) = seen.picture.clone() {
-        show_picture(ui, seen, &picture);
+        show_picture(ui, seen, &picture, session.cfg.camera().0.fov);
     }
     let mut shown = !seen.hide_points;
     let count = seen.points.len();
@@ -316,7 +320,14 @@ fn about_real(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
     ui.label(text);
 }
 
-fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>) {
+const POINT_AT: &str =
+    "Point at the picture to see how far that is. Click two points to measure between them.";
+const AS_CLICKED: &str =
+    "As measured when clicked. For a real camera, its fov in the robot's file must be right.";
+
+/// The picture, and the distances in it, where they are known: under the
+/// mouse, and between two clicked points.
+fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>, fov: f64) {
     let shown = seen.texture.as_ref().map(|(_, shown)| shown);
     if shown.is_none_or(|shown| !Arc::ptr_eq(shown, picture)) {
         let size = [picture.width, picture.height];
@@ -333,14 +344,85 @@ fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>) {
             }
         }
     }
+    let (w, h) = (picture.width, picture.height);
+    let measured = picture.metres.len() == w * h && w > 0;
     if let Some((texture, _)) = &seen.texture {
         let width = ui.available_width().max(160.0);
-        let tall = picture.height as f32 / picture.width.max(1) as f32;
+        let tall = h as f32 / w.max(1) as f32;
         let size = egui::vec2(width, width * tall);
-        ui.add(egui::Image::new(texture).fit_to_exact_size(size));
+        let image = egui::Image::new(texture)
+            .fit_to_exact_size(size)
+            .sense(egui::Sense::click());
+        let mut response = ui.add(image);
+        let rect = response.rect;
+        // Where the mouse is in the picture, from 0 to 1, and that point.
+        let at = |pos: egui::Pos2| {
+            let along = (pos - rect.min) / rect.size();
+            let u = ((along.x * w as f32) as usize).min(w - 1);
+            let v = ((along.y * h as f32) as usize).min(h - 1);
+            let metres = picture.metres[v * w + u];
+            let point = (metres > 0.0).then(|| place_pixel([u, v], [w, h], fov, metres));
+            ([along.x, along.y], point)
+        };
+        if measured && let Some(pos) = response.hover_pos() {
+            let (_, point) = at(pos);
+            let text = match point {
+                Some([ahead, ..]) => format!("{ahead:.2} m away"),
+                None => "Nothing measured here".to_owned(),
+            };
+            response = response.on_hover_text_at_pointer(text);
+            if response.clicked()
+                && let (spot, Some(point)) = at(pos)
+            {
+                if seen.marks.len() >= 2 {
+                    seen.marks.clear();
+                }
+                seen.marks.push((spot, point));
+            }
+        }
+        let painter = ui.painter_at(rect);
+        let place = |[x, y]: [f32; 2]| rect.min + egui::vec2(x, y) * rect.size();
+        let mark = Color32::from_rgb(255, 210, 0);
+        if let [(a, _), (b, _)] = seen.marks[..] {
+            painter.line_segment([place(a), place(b)], egui::Stroke::new(2.0, mark));
+        }
+        for (spot, _) in &seen.marks {
+            painter.circle_filled(place(*spot), 4.0, mark);
+        }
     }
-    let (w, h) = (picture.width, picture.height);
     ui.weak(format!("{w} x {h} pixels"));
+    if !measured {
+        return;
+    }
+    match seen.marks[..] {
+        [] => {
+            ui.weak(POINT_AT);
+        }
+        [_] => {
+            ui.weak("Click a second point.");
+        }
+        [(_, a), (_, b), ..] => {
+            let d = [0, 1, 2].map(|i| a[i] - b[i]);
+            let between = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            ui.horizontal(|ui| {
+                let text = format!("{between:.2} m between the two points");
+                ui.label(RichText::new(text).strong());
+                if ui.small_button("Clear").clicked() {
+                    seen.marks.clear();
+                }
+            });
+            ui.weak(AS_CLICKED);
+        }
+    }
+}
+
+/// Where a pixel `metres` ahead is, in front of a camera that sees `fov`
+/// degrees wide: ahead, left and up, in metres.
+fn place_pixel([u, v]: [usize; 2], [w, h]: [usize; 2], fov: f64, metres: f32) -> [f32; 3] {
+    let focal = w as f32 / 2.0 / (fov.to_radians() as f32 / 2.0).tan();
+    let left = (w as f32 / 2.0 - u as f32 - 0.5) / focal;
+    let up = (h as f32 / 2.0 - v as f32 - 0.5) / focal;
+    [metres, left * metres, up * metres]
 }
 
 /// The points seen from above, with the robot in the middle facing up.
