@@ -61,7 +61,7 @@ In a place too tight to turn, it backs out first. A robot without a laser scanne
 
 ## Drones and walking robots
 
-**Drones** use the same map and planning at their flight height, and climb or descend to the height of the goal. They map one layer: what lies above or below that height is not seen. They must know their own position, as real drones do with satellites or cameras, so the brain does not correct it with scans.
+**Drones** use the same map and planning at their flight height, and climb or descend to the height of the goal. They map one layer: what lies above or below that height is not seen. They must know their own position, as real drones do with satellites or cameras, so the brain does not correct it with scans. A drone can fly sideways as fast as ahead, but on longer ways it turns to face where it flies, as its camera and obstacle sensors look ahead, and takes the goal's heading near the end.
 
 **Walking robots** are steered as their makers' controllers walk them in their usual mode. Most, such as Unitree's Go2, walk ahead and back and turn, like robots with differential drive. Those with `max_sideways` in their file, such as Spot, also step sideways, at most that fast, and face where they go until they are near the goal. Their own controller does the walking.
 

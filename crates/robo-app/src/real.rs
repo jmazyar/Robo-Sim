@@ -342,7 +342,7 @@ fn rehearse(
         ui.label(if session.is_arm() {
             "Move the tool somewhere first, in the panel on the left."
         } else {
-            "Choose Drive above the view and click on the floor. Shift+click adds more stops."
+            "Ctrl+click on the floor, Cmd+click on a Mac. With Shift too, it adds more stops."
         });
     } else {
         let places = if stops == 1 { "stop" } else { "stops" };
@@ -1459,7 +1459,7 @@ fn drive(
         ui.label(if session.is_arm() {
             "or move the tool with the panel."
         } else {
-            "or choose Drive and click on the floor."
+            "or Ctrl+click on the floor."
         });
     });
 }

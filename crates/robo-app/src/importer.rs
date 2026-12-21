@@ -6,7 +6,7 @@ use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, green, orange, red};
 use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::{Made, Shop, import_map, is_map};
-use crate::{Options, ViewMode};
+use crate::Options;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -77,7 +77,6 @@ pub fn window(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut real: ResMut<RealWindow>,
-    mut mode: ResMut<ViewMode>,
 ) -> Result {
     if !this.open {
         return Ok(());
@@ -119,7 +118,6 @@ pub fn window(
                     &mut session,
                     &mut options,
                     &mut files,
-                    &mut mode,
                 ),
                 _ => done(ui, &mut this, &shop, &mut files, &mut real),
             }
@@ -344,7 +342,6 @@ fn check(
     session: &mut Session,
     options: &mut Options,
     files: &mut Files,
-    mode: &mut ViewMode,
 ) {
     let file = PathBuf::from(shop.file.trim().trim_matches('"'));
     let folder = files.0.folder().to_owned();
@@ -388,9 +385,6 @@ fn check(
                 shop.made = None;
                 shop.failed = result.is_err();
                 shop.message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
-                if !shop.failed {
-                    *mode = ViewMode::Drive;
-                }
                 this.page = 3;
             }
         }
