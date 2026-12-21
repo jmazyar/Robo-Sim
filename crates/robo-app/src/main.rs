@@ -3,6 +3,7 @@
 
 mod chrome;
 mod editor;
+mod fit;
 mod graphs;
 mod icon;
 mod importer;
@@ -198,6 +199,8 @@ pub struct Show {
     about: bool,
     /// Opens the map's tools in the panel once.
     open_map: bool,
+    /// The window to choose the robot's sensors.
+    fit: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -340,6 +343,7 @@ fn main() -> anyhow::Result<()> {
             grid: true,
             about: false,
             open_map: false,
+            fit: false,
             click_hint: None,
             window: None,
             maximized: false,
@@ -395,6 +399,7 @@ fn main() -> anyhow::Result<()> {
                 graphs::window,
                 real::window,
                 sensors::window,
+                fit::window,
                 editor::window,
             )
                 .chain(),

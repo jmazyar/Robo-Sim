@@ -830,7 +830,9 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
     if cfg.imu().is_some() {
         all.push("imu");
     }
-    all.extend(["camera", "depth", "cloud"]);
+    all.extend(["camera", "depth", "cloud", "thermal"]);
+    let ranges = cfg.ranges().len().min(RANGE_KEYS.len());
+    all.extend(&RANGE_KEYS[..ranges]);
     if !matches!(cfg.kind, RobotKind::Arm(_)) {
         all.extend(["costmap", "local_costmap", "plan"]);
     }
@@ -838,16 +840,38 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
 }
 
 /// Settings under `[topics]` that may be left empty.
-const OPTIONAL: [&str; 8] = [
+const OPTIONAL: [&str; 9] = [
     "pose",
     "map",
     "camera",
     "depth",
     "cloud",
+    "thermal",
     "costmap",
     "local_costmap",
     "plan",
 ];
+
+/// The settings for the topics of the robot's range sensors, in their order
+/// in the robot file. They are kept together, as `ranges = [...]`.
+const RANGE_KEYS: [&str; 8] = [
+    "range_0", "range_1", "range_2", "range_3", "range_4", "range_5", "range_6", "range_7",
+];
+const RANGE_NAMES: [&str; 8] = [
+    "Range sensor 1",
+    "Range sensor 2",
+    "Range sensor 3",
+    "Range sensor 4",
+    "Range sensor 5",
+    "Range sensor 6",
+    "Range sensor 7",
+    "Range sensor 8",
+];
+
+/// Which range sensor a setting such as "range_0" is for.
+fn range_index(key: &str) -> Option<usize> {
+    RANGE_KEYS.iter().position(|k| *k == key)
+}
 
 /// Nav2's usual names for its costmaps: the setting, what it is, and how
 /// the topic ends.
@@ -876,7 +900,11 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "local_costmap" => ("Local costmap", &["/OccupancyGrid"], true),
         "plan" => ("Planned path", &["/Path"], true),
         "imu" => ("IMU", &["/Imu"], true),
-        _ => ("", &[], false),
+        "thermal" => ("Thermal camera", &["/Image", "/CompressedImage"], true),
+        _ => match range_index(key) {
+            Some(i) => (RANGE_NAMES[i], &["/Range"], true),
+            None => ("", &[], false),
+        },
     }
 }
 
@@ -899,7 +927,11 @@ pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "local_costmap" => &t.local_costmap,
         "plan" => &t.plan,
         "imu" => &t.imu,
-        _ => "",
+        "thermal" => &t.thermal,
+        _ => match range_index(key) {
+            Some(i) => t.ranges.get(i).map_or("", String::as_str),
+            None => "",
+        },
     }
 }
 
@@ -920,7 +952,7 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
         egui::Grid::new("topics").num_columns(3).show(ui, |ui| {
             for key in roles(cfg) {
                 let (name, kinds, sends) = role(key);
-                let optional = OPTIONAL.contains(&key);
+                let optional = OPTIONAL.contains(&key) || range_index(key).is_some();
                 let now = topic_of(&cfg.topics, key);
                 let fit = fitting(real, kinds, sends);
                 ui.label(name);
@@ -960,7 +992,17 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
 
 fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&options.robot)?;
-    std::fs::write(&options.robot, Topics::change(&text, key, value)?)?;
+    let text = match range_index(key) {
+        // One topic in the list of all the range sensors' topics.
+        Some(i) => {
+            let mut ranges = RobotConfig::parse(&text)?.topics.ranges;
+            ranges.resize(ranges.len().max(i + 1), String::new());
+            ranges[i] = value.trim_matches('"').to_owned();
+            Topics::change(&text, "ranges", &format!("{ranges:?}"))?
+        }
+        None => Topics::change(&text, key, value)?,
+    };
+    std::fs::write(&options.robot, text)?;
     Ok(())
 }
 
@@ -1007,7 +1049,7 @@ fn own_camera<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
     let picked = (small.iter())
         .filter(|o| o.topic.ends_with("/compressed"))
         .chain(raw.iter())
-        .find(|o| !o.topic.contains("depth"))
+        .find(|o| !o.topic.contains("depth") && !o.topic.contains("thermal"))
         .copied();
     picked.map(|o| o.topic.as_str())
 }
@@ -1027,6 +1069,13 @@ fn new_sensors<'a>(
         && let Some(o) = pictures.into_iter().find(|o| o.topic.contains("depth"))
     {
         out.push(("depth", "a depth camera", o.topic.as_str()));
+    }
+    let thermal = fitting(real, &["/Image", "/CompressedImage"], true);
+    let warm = |o: &&Offer| o.topic.contains("thermal");
+    if cfg.topics.thermal.is_empty()
+        && let Some(o) = thermal.into_iter().find(warm)
+    {
+        out.push(("thermal", "a thermal camera", o.topic.as_str()));
     }
     let clouds = fitting(real, &["/PointCloud2"], true);
     if cfg.topics.cloud.is_empty()

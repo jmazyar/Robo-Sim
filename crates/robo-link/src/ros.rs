@@ -404,7 +404,11 @@ pub struct ToRobot {
     map: Option<Latest<OccupancyGrid>>,
     camera: Option<Camera>,
     depth: Option<Latest<Image>>,
+    thermal: Option<Camera>,
     cloud: Option<Latest<PointCloud2>>,
+    /// The range sensors' topics, and their newest readings.
+    ranges: Vec<Option<Latest<robo_msgs::Range>>>,
+    ranges_heard: Vec<robo_msgs::Range>,
     frames: Arc<Mutex<Frames>>,
     /// Nav2's global and local costmaps.
     costmaps: [Option<Latest<OccupancyGrid>>; 2],
@@ -457,6 +461,21 @@ impl ToRobot {
                 "" => None,
                 topic => Some(link.latest(topic)?),
             },
+            thermal: match topics.thermal.trim() {
+                "" => None,
+                topic if topic.ends_with("compressed") => {
+                    Some(Camera::Compressed(link.latest(topic)?))
+                }
+                topic => Some(Camera::Raw(link.latest(topic)?)),
+            },
+            ranges: (0..cfg.ranges().len())
+                .map(|i| {
+                    let topic = topics.ranges.get(i).map_or("", String::as_str);
+                    maybe(&link, topic, false)
+                })
+                .collect::<anyhow::Result<_>>()?,
+            // Nothing is known until something is heard.
+            ranges_heard: vec![robo_msgs::Range::default(); cfg.ranges().len()],
             cloud: match topics.cloud.trim() {
                 "" => None,
                 topic => Some(link.latest(topic)?),
@@ -563,6 +582,18 @@ impl ToRobot {
 
 impl RobotLink for ToRobot {
     fn sensors(&mut self) -> Sensors {
+        let mut heard = false;
+        for (latest, last) in self.ranges.iter().zip(&mut self.ranges_heard) {
+            if let Some(new) = latest.as_ref().and_then(Latest::take) {
+                *last = new;
+                heard = true;
+            }
+        }
+        let ranges = if heard {
+            self.ranges_heard.clone()
+        } else {
+            Vec::new()
+        };
         let (odom, scan, joints) = &self.sensors;
         Sensors {
             odom: odom.take(),
@@ -577,6 +608,7 @@ impl RobotLink for ToRobot {
             // ROS has no common message for bumpers.
             bumper: None,
             imu: self.imu.as_ref().and_then(Latest::take),
+            ranges,
         }
     }
 
@@ -594,6 +626,13 @@ impl RobotLink for ToRobot {
     fn depth(&mut self) -> Option<anyhow::Result<Picture>> {
         let picture = self.depth.as_ref()?.take()?;
         Some(Picture::from_image(&picture))
+    }
+
+    fn thermal(&mut self) -> Option<anyhow::Result<Picture>> {
+        match self.thermal.as_ref()? {
+            Camera::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
+            Camera::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
+        }
     }
 
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
@@ -847,6 +886,11 @@ impl ToBrain {
             && !self.topics.imu.trim().is_empty()
         {
             self.link.publish(self.topics.imu.trim(), m, false)?;
+        }
+        for (m, topic) in sensors.ranges.iter().zip(&self.topics.ranges) {
+            if !topic.trim().is_empty() {
+                self.link.publish(topic.trim(), m, false)?;
+            }
         }
         Ok(())
     }

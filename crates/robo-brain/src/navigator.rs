@@ -6,7 +6,7 @@ use crate::{Brain, Found, GridMap, SENSOR_TIMEOUT, State};
 use nalgebra::{Isometry2, Point2, Quaternion, Rotation2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
-    Pose, Sensors, Twist,
+    Pose, RangeSensor, Sensors, Twist,
 };
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -61,6 +61,10 @@ pub struct Navigator {
     height: f64,
     /// Only used without a laser scanner.
     obstacles: Vec<Obstacle>,
+    /// The range sensors, and where their newest readings found something,
+    /// in the robot's frame.
+    range_sensors: Vec<RangeSensor>,
+    near: Vec<Vector2<f64>>,
 
     /// Recent poses, to know where the robot was when a scan was taken.
     odoms: VecDeque<Odometry>,
@@ -112,6 +116,7 @@ impl Navigator {
         };
         Self {
             height: m.size[2] + 0.4 * m.wheel_radius,
+            range_sensors: m.ranges.clone(),
             half: Some([m.size[0] / 2.0, m.size[1] / 2.0]),
             gyro: m.imu.map(|_| Gyro::default()),
             ..Self::new(
@@ -135,6 +140,7 @@ impl Navigator {
         Self {
             max_sideways: l.max_sideways,
             height: l.size[2],
+            range_sensors: l.ranges.clone(),
             half: Some([l.size[0] / 2.0, l.size[1] / 2.0]),
             gyro: l.imu.map(|_| Gyro::default()),
             ..Self::new(
@@ -152,6 +158,7 @@ impl Navigator {
         Self {
             max_climb: d.max_climb,
             cruise_height: d.cruise_height,
+            range_sensors: d.ranges.clone(),
             ..Self::new(
                 Motion::Flying,
                 d.radius(),
@@ -184,6 +191,8 @@ impl Navigator {
             lidar: lidar.clone(),
             height: 0.3,
             obstacles: Vec::new(),
+            range_sensors: Vec::new(),
+            near: Vec::new(),
             odoms: VecDeque::new(),
             gyro: None,
             fused: None,
@@ -384,22 +393,27 @@ impl Navigator {
     /// The fastest safe speed in direction `dir` (robot frame), judged from the
     /// latest scan alone. Works even if the map or the plan is wrong.
     fn speed_limit(&self, dir: Vector2<f64>, tilt: &UnitQuaternion<f64>) -> f64 {
-        let Some(lidar) = &self.lidar else {
+        // What the scanner and the range sensors see around the robot.
+        let mut seen = self.near.clone();
+        if let Some(lidar) = &self.lidar {
+            let Some(scan) = &self.scan else { return 0.0 };
+            for [x, y] in scan.hits() {
+                let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
+                if self.motion == Motion::Flying && (p.z - lidar.position[2]).abs() > 0.4 {
+                    continue;
+                }
+                seen.push(p.xy());
+            }
+        } else if seen.is_empty() {
             return f64::INFINITY;
-        };
-        let Some(scan) = &self.scan else { return 0.0 };
+        }
         let (shrink, margin) = match self.motion {
             // It stops less exactly.
             Motion::Flying => (0.0, 2.0 * BRAKE_MARGIN),
             _ => ((0.1 * self.radius).min(0.03), BRAKE_MARGIN),
         };
         let mut free = f64::INFINITY;
-        for [x, y] in scan.hits() {
-            let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
-            if self.motion == Motion::Flying && (p.z - lidar.position[2]).abs() > 0.4 {
-                continue;
-            }
-            let p = p.xy();
+        for p in seen {
             if let (Motion::Omni, Some(half)) = (self.motion, self.half) {
                 free = free.min(free_way(p, dir, half.map(|h| h + 0.03)));
                 continue;
@@ -761,6 +775,21 @@ impl Brain for Navigator {
             self.add_scan_to_map(scan, now);
             self.scan = Some(scan.clone());
         }
+        if !sensors.ranges.is_empty() {
+            // Only what is within reach counts. A sensor not heard from yet
+            // has no reach.
+            let within = |r: &robo_msgs::Range| {
+                r.max_range > 0.0 && (r.min_range..=r.max_range).contains(&r.range)
+            };
+            self.near = (sensors.ranges.iter().zip(&self.range_sensors))
+                .filter(|(r, _)| within(r))
+                .map(|(r, s)| {
+                    let a = s.yaw.to_radians();
+                    let at = Vector2::new(s.position[0], s.position[1]);
+                    at + Vector2::new(a.cos(), a.sin()) * f64::from(r.range)
+                })
+                .collect();
+        }
         if let Some(pressed) = sensors.bumper {
             if pressed && !self.pressed {
                 self.bumped(now);
@@ -909,6 +938,8 @@ mod tests {
             bumper: false,
             camera: None,
             lidar_3d: None,
+            ranges: Vec::new(),
+            thermal: None,
             imu: None,
             lidar: Some(Lidar {
                 position: [0.0, 0.0, 0.2],
@@ -917,6 +948,7 @@ mod tests {
                 range: 8.0,
                 noise: 0.0,
                 spinning: false,
+                fov: 360.0,
             }),
         })
     }
@@ -988,6 +1020,39 @@ mod tests {
         b.set_goal(Pose::at([5.0, 0.0, 0.0]));
         b.sense(&sensors(0.1, 0.4), 0.1);
         assert_eq!(speed(b.think(0.1)), 0.0);
+    }
+
+    #[test]
+    fn range_sensors_stop_it_without_a_scanner() {
+        let mut b = brain();
+        b.lidar = None;
+        b.range_sensors = vec![RangeSensor {
+            kind: robo_msgs::RangeKind::Ultrasonic,
+            position: [0.3, 0.0, 0.2],
+            yaw: 0.0,
+            tilt: 0.0,
+            fov: None,
+            min_range: None,
+            range: None,
+        }];
+        let reading = |t: f64, range: f32| Sensors {
+            scan: None,
+            ranges: vec![robo_msgs::Range {
+                header: Header::new(t, "range_0"),
+                max_range: 4.0,
+                range,
+                ..Default::default()
+            }],
+            ..sensors(t, f32::INFINITY)
+        };
+        b.set_goal(Pose::at([5.0, 0.0, 0.0]));
+        b.sense(&reading(0.0, f32::INFINITY), 0.0);
+        b.think(0.0);
+        b.sense(&reading(0.1, f32::INFINITY), 0.1);
+        assert!(speed(b.think(0.1)) > 0.0);
+        // It stops, or backs off.
+        b.sense(&reading(0.2, 0.2), 0.2);
+        assert!(speed(b.think(0.2)) <= 0.0);
     }
 
     #[test]

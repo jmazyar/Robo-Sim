@@ -481,6 +481,9 @@ impl Menus<'_> {
             if entry(ui, true, "Sensors…", "") {
                 self.show.sensors = true;
             }
+            if entry(ui, !real, "Choose sensors…", "") {
+                self.show.fit = true;
+            }
             if entry(ui, true, "Graphs…", "") {
                 self.graphs.open = true;
             }

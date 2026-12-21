@@ -848,3 +848,58 @@ fn people_have_legs_and_face_where_they_walk() {
     let apart = (moved[0][0] - moved[1][0]).abs();
     assert!(apart > 0.15, "the legs are {apart} m apart across the way");
 }
+
+/// Sound comes back from glass, light goes through it. A depth camera serves
+/// as a narrow scanner, and a thermal camera feels people.
+#[test]
+fn range_sensors_depth_scanners_and_thermal_cameras() {
+    let text = "name = \"Rover\"\n[type.mobile]\ndrive = \"differential\"\n\
+        size = [0.7, 0.5, 0.25]\nmass = 45.0\nwheel_radius = 0.09\ntrack = 0.44\n\
+        max_speed = 1.2\nmax_accel = 0.8\nmax_turn = 1.5\n\
+        camera = { position = [0.3, 0.0, 0.3], scan = true }\n\
+        thermal = { position = [0.3, 0.0, 0.3], fov = 120.0 }\n\
+        ranges = [{ kind = \"ultrasonic\", position = [0.35, 0.0, 0.2] }, \
+        { kind = \"time_of_flight\", position = [0.35, 0.0, 0.2] }]\n";
+    let cfg = RobotConfig::parse(text).unwrap();
+    let (_, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    let glass = BoxItem {
+        surface: Surface::Glass,
+        ..plain_box([1.0, 0.0, 1.0], [0.1, 3.0, 2.0])
+    };
+    scene.boxes = vec![glass, plain_box([3.0, 0.0, 1.0], [0.1, 3.0, 2.0])];
+    scene.cylinders.push(CylinderItem {
+        pos: [0.8, -0.6, 0.9],
+        radius: 0.25,
+        height: 1.8,
+        surface: Surface::Plain,
+        mass: None,
+        color: None,
+        name: None,
+        person: true,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    });
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    let (mut ranges, mut scan) = (Vec::new(), None);
+    for _ in 0..STEPS_PER_SECOND {
+        if let Some(s) = sim.step() {
+            if !s.ranges.is_empty() {
+                ranges = s.ranges;
+            }
+            scan = s.scan.or(scan);
+        }
+    }
+    let [sonar, tof] = [0, 1].map(|i| ranges[i].range);
+    assert!((0.5..0.7).contains(&sonar), "sonar: {sonar} m");
+    assert!((2.4..2.8).contains(&tof), "time of flight: {tof} m");
+    let scan = scan.expect("a scan from the depth camera");
+    assert_eq!(scan.ranges.len(), 160);
+    assert!((scan.angle_min + 35f32.to_radians()).abs() < 0.01);
+    let ahead = scan.ranges[80];
+    assert!((2.5..2.8).contains(&ahead), "the depth camera's scan: {ahead} m");
+    let heat = sim.feel(cfg.thermal().unwrap());
+    let warmest = heat.celsius.iter().copied().fold(0.0, f32::max);
+    assert!(warmest > 30.0, "the person is {warmest} °C");
+}

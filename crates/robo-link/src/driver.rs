@@ -137,6 +137,8 @@ pub struct Report {
     pub picture: Option<Result<Arc<Picture>, String>>,
     /// The same for the depth camera.
     pub depth: Option<Result<Arc<Picture>, String>>,
+    /// The same for the thermal camera.
+    pub thermal: Option<Result<Arc<Picture>, String>>,
     /// The newest points in 3D, or why they cannot be shown.
     pub cloud: Option<Result<Arc<Cloud>, String>>,
     /// Where the robot's parts are, if it sends ROS's tf.
@@ -222,6 +224,7 @@ impl Driver {
             robot_map: None,
             picture: None,
             depth: None,
+            thermal: None,
             cloud: None,
             frames: None,
             costmaps: [None, None],
@@ -350,6 +353,7 @@ struct Work {
     robot_map: Option<(OccupancyGrid, bool)>,
     picture: Option<Result<Arc<Picture>, String>>,
     depth: Option<Result<Arc<Picture>, String>>,
+    thermal: Option<Result<Arc<Picture>, String>>,
     cloud: Option<Result<Arc<Cloud>, String>>,
     frames: Option<Arc<Frames>>,
     costmaps: [Option<Arc<Costmap>>; 2],
@@ -427,6 +431,9 @@ impl Work {
             }
             if let Some(picture) = self.robot.depth() {
                 self.depth = Some(picture.map(Arc::new).map_err(|e| format!("{e:#}")));
+            }
+            if let Some(picture) = self.robot.thermal() {
+                self.thermal = Some(picture.map(Arc::new).map_err(|e| format!("{e:#}")));
             }
             if let Some(cloud) = self.robot.cloud() {
                 self.cloud = Some(cloud.map(Arc::new).map_err(|e| format!("{e:#}")));
@@ -928,6 +935,7 @@ impl Work {
         r.robot_map = self.robot_map.as_ref().map(|(_, used)| *used);
         r.picture.clone_from(&self.picture);
         r.depth.clone_from(&self.depth);
+        r.thermal.clone_from(&self.thermal);
         r.cloud.clone_from(&self.cloud);
         r.frames.clone_from(&self.frames);
         r.costmaps.clone_from(&self.costmaps);

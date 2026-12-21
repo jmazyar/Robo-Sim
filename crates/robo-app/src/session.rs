@@ -54,6 +54,8 @@ pub struct RealRobot {
     pub picture: Option<Result<Arc<Picture>, String>>,
     /// The same for the depth camera.
     pub depth: Option<Result<Arc<Picture>, String>>,
+    /// The same for the thermal camera.
+    pub thermal: Option<Result<Arc<Picture>, String>>,
     /// The newest points in 3D, or why they cannot be shown.
     pub cloud: Option<Result<Arc<Cloud>, String>>,
     /// Where the robot's parts are, from ROS's tf.
@@ -612,6 +614,7 @@ impl Session {
                     robot_map: report.robot_map,
                     picture: report.picture,
                     depth: report.depth,
+                    thermal: report.thermal,
                     cloud: report.cloud,
                     frames: report.frames,
                     costmaps: report.costmaps,

@@ -64,7 +64,7 @@ A robot with an IMU gets `imu = {}` under its `[type…]` table. The brain then 
 imu = { noise = 0.002, drift = 0.0002, accel_noise = 0.02 }   # rad/s, rad/s per √s, m/s²
 ```
 
-Cameras and 3D lidars go under the robot's `[type…]` table too. They are for watching, in **Robot → Sensors…**; the brain does not use them. A robot without them gets a camera at its front and a 3D lidar on top, to try out.
+Cameras, 3D lidars, range sensors, and thermal cameras go under the robot's `[type…]` table too. They are for watching, in **Robot → Sensors…**, and for programs in Python; the brain uses only a camera that serves as a scanner, and range sensors, below. A robot without them gets a camera at its front and a 3D lidar on top, to try out. **Robot → Choose sensors…** adds and removes them for you, with the usual ROS 2 topic of each, and writes the robot's file.
 
 ```toml
 camera = { position = [0.35, 0.0, 0.3], tilt = 10.0, fov = 70.0, size = [160, 120], range = 8.0 }
@@ -72,6 +72,28 @@ lidar_3d = { position = [0.0, 0.0, 0.4], channels = 16, rays = 720, spread = [15
 ```
 
 Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down and `fov` how wide it sees, both in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
+
+A robot with a depth or stereo camera and no laser scanner, such as one with a RealSense, ZED, or OAK-D camera, can use the camera's depth as its scanner: add `scan = true` to its `camera`. The camera's middle row then serves as a laser scan as wide as the camera sees, as `depthimage_to_laserscan` makes one in ROS, and the robot avoids obstacles and draws maps with it. On a real robot, run `depthimage_to_laserscan` there, and choose its topic as the robot's scan. Any `lidar` can also see less than all the way around: `fov = 270.0` for a scanner that sees 270 degrees, centred ahead.
+
+Range sensors measure one distance each, to the nearest thing in a narrow cone, as `sensor_msgs/Range` tells it:
+
+```toml
+ranges = [
+  { kind = "ultrasonic", position = [0.35, 0.0, 0.2] },
+  { kind = "infrared", position = [0.3, 0.2, 0.2], yaw = 45.0 },
+  { kind = "time_of_flight", position = [-0.35, 0.0, 0.2], yaw = 180.0 },
+]
+```
+
+| `kind` | Like | Cone | Reach | Sees glass | Sees dark things |
+| --- | --- | --- | --- | --- | --- |
+| `infrared` | Sharp GP2Y0A21 | 5° | 0.1 to 0.8 m | no | no |
+| `ultrasonic` | HC-SR04, sonar | 30° | 0.02 to 4 m | yes | yes |
+| `time_of_flight` | VL53L1X | 27° | 0.04 to 4 m | no | no |
+
+`yaw` is where it looks, in degrees: 0 ahead, 90 left. `fov`, `min_range`, and `range` change the cone and the reach from those of the usual sensor. A sensor that looks straight ahead ignores the floor, as real ones are mounted to; one with a `tilt` down sees it. The brain slows down and stops for what range sensors measure, so a robot without a laser scanner still stops before it bumps into things.
+
+A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [160, 120] }`, has the same settings as a camera. People are warm in it, and everything else is as warm as the room. Glass stops warmth, as for real thermal cameras, though light goes through it.
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 

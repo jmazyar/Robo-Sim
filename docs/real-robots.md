@@ -49,6 +49,8 @@ map = "map"          # nav_msgs/OccupancyGrid, from slam_toolbox or Nav2's map_s
 camera = "camera/image_raw/compressed"   # to watch in the app
 depth = "camera/depth/image_rect_raw"      # also to watch
 cloud = "lidar/points"                     # also to watch
+thermal = "thermal/image_raw"              # a thermal camera, to watch
+ranges = ["sonar/front", "ir/left"]        # sensor_msgs/Range, one for each of the file's ranges
 costmap = "global_costmap/costmap"         # Nav2's, to watch
 local_costmap = "local_costmap/costmap"    # also Nav2's
 plan = "plan"                              # the path that Nav2 plans
@@ -57,6 +59,8 @@ plan = "plan"                              # the path that Nav2 plans
 With `map` too, the brain plans on the robot's own map, and the app shows it, as it changes. Use `map` only together with `pose`: the robot's place on its map decides where the map lies in the scene. Maps that are sent only once, as map_server does, arrive too, from the Zenoh bridge's cache.
 
 `camera`, `depth` and `cloud` are for watching, in **Robot → Sensors…**, and `camera` and `depth` also for [Python programs that see](ai.md). `camera` is a sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network. `depth` is a depth or stereo camera's sensor_msgs/Image in millimetres (16UC1) or metres (32FC1). `cloud` is a sensor_msgs/PointCloud2 from a 3D lidar or a depth camera. Its points are drawn where the robot's tf puts the sensor. Without tf, they are drawn from where the robot file puts its `lidar_3d`, or its `camera` when the points' frame has `camera` or `optical` in its name, and points in a frame whose name starts with `base` from the robot's centre.
+
+`thermal` is a thermal camera's sensor_msgs/Image or CompressedImage, as its driver sends it. `ranges` lists a sensor_msgs/Range topic for each of the robot file's `ranges`, in the same order. The brain slows down and stops for what they measure, as it does for the laser scanner. On the **Check** page, under **Topics**, each range sensor gets its own choice.
 
 ### tf and Nav2
 
