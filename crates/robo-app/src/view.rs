@@ -19,6 +19,7 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{PrimaryEguiContext, input::EguiWantsInput};
 use robo_link::Costmap;
 use robo_msgs::RobotKind;
+use robo_sim::suite::Goal;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -388,6 +389,10 @@ pub const SEND: &str = "Cmd+click";
 #[cfg(not(target_os = "macos"))]
 pub const SEND: &str = "Ctrl+click";
 #[cfg(target_os = "macos")]
+pub const AIM: &str = "Cmd+drag";
+#[cfg(not(target_os = "macos"))]
+pub const AIM: &str = "Ctrl+drag";
+#[cfg(target_os = "macos")]
 pub const ADD_STOP: &str = "Cmd+Shift+click";
 #[cfg(not(target_os = "macos"))]
 pub const ADD_STOP: &str = "Ctrl+Shift+click";
@@ -411,9 +416,14 @@ pub fn move_camera(
     let (mut orbit, mut at, mut camera) = camera.into_inner();
     // Where the left button went down, and whether it was dragged since.
     let free = !editor.open && !options.place_robot;
+    // A drag with Ctrl (Cmd on a Mac) is for the goal, in [`click_goal`].
+    let command = keys.any_pressed(COMMAND);
     if !free || !buttons.pressed(MouseButton::Left) {
         *pressed = None;
-    } else if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+    } else if buttons.just_pressed(MouseButton::Left)
+        && !egui.wants_any_pointer_input()
+        && !command
+    {
         *pressed = window.cursor_position().map(|p| (p, false));
     }
     if let Some((from, dragged)) = &mut *pressed
@@ -497,7 +507,14 @@ pub fn click_goal(
             } else {
                 now
             };
-            session.set_pose([f64::from(from.x), f64::from(from.y), yaw]);
+            let at = [f64::from(from.x), f64::from(from.y), yaw];
+            if session.is_real() {
+                session.set_pose(at);
+            } else {
+                // With Shift, it is not told: does it find itself?
+                let secret = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+                session.put(at, !secret);
+            }
             options.place_robot = false;
         }
         return;
@@ -506,46 +523,59 @@ pub fn click_goal(
         *click = None;
         return;
     }
-    if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
-        *click = window.cursor_position();
-    }
-    // Where the button is let go again, unless the mouse was dragged.
-    let Some(from) = click.take_if(|_| buttons.just_released(MouseButton::Left)) else {
-        return;
-    };
-    let now = window.cursor_position();
-    if now.is_none_or(|now| now.distance(from) > DRAG) {
-        return;
-    }
-    let command = [
-        KeyCode::ControlLeft,
-        KeyCode::ControlRight,
-        KeyCode::SuperLeft,
-        KeyCode::SuperRight,
-    ];
-    if !keys.any_pressed(command) {
-        show.click_hint = Some(Instant::now());
-        return;
-    }
     // An arm's tool goes to the point under the mouse at the height it has.
     let height = match session.cfg.kind {
         RobotKind::Drone(_) => options.height,
         RobotKind::Arm(_) => options.tool[2],
         _ => 0.0,
     };
-    let level = if session.is_arm() { height } else { 0.0 };
-    if let Some(p) = under_mouse(level as f32) {
-        let goal = [p.x as f64, p.y as f64, height];
-        if session.is_arm() {
-            options.tool = goal;
+    let level = if session.is_arm() { height as f32 } else { 0.0 };
+    if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+        *click = window.cursor_position();
+        *pressed = under_mouse(level);
+    }
+    // Where the button is let go again.
+    let Some(from) = click.take_if(|_| buttons.just_released(MouseButton::Left)) else {
+        return;
+    };
+    let dragged = (window.cursor_position()).is_none_or(|now| now.distance(from) > DRAG);
+    if !keys.any_pressed(COMMAND) {
+        // A plain drag turned the view.
+        if !dragged {
+            show.click_hint = Some(Instant::now());
         }
-        if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
-            session.go_later(goal);
-        } else {
-            session.go(goal);
-        }
+        return;
+    }
+    let Some(p) = pressed.take() else {
+        return;
+    };
+    let goal = [p.x as f64, p.y as f64, height];
+    if session.is_arm() {
+        options.tool = goal;
+    }
+    // Dragged on: the way it is to face there.
+    let way = under_mouse(level).map(|to| to - p);
+    let goal = match way.filter(|w| dragged && w.length() > 0.1 && !session.is_arm()) {
+        Some(w) => Goal::Facing {
+            at: goal,
+            heading: f64::from(w.y.atan2(w.x)).to_degrees(),
+        },
+        None => Goal::At(goal),
+    };
+    if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+        session.then(goal);
+    } else {
+        session.go_to(goal);
     }
 }
+
+/// Ctrl, or Cmd on a Mac: with a click, it sends the robot.
+const COMMAND: [KeyCode; 4] = [
+    KeyCode::ControlLeft,
+    KeyCode::ControlRight,
+    KeyCode::SuperLeft,
+    KeyCode::SuperRight,
+];
 
 /// Draws the map, the costmaps and the 3D points again, but only when they
 /// have changed. They can have many thousands of lines.

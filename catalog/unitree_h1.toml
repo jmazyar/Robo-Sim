@@ -42,7 +42,7 @@ mass = 47.0
 max_speed = 1.0
 max_accel = 1.0
 max_turn = 1.0
-max_sideways = 0.0   # no published sideways speed
+max_sideways = 0.3   # side-steps slowly; no published limit, so the brain does not
 
 [type.legged.lidar]
 position = [0.05, 0.0, 0.5]

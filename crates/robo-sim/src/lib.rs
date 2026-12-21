@@ -664,6 +664,8 @@ pub struct Runner {
     pub goal: Option<Step>,
     /// The robot is to be picked up and put down elsewhere, once.
     pub carry: Option<Carry>,
+    /// The brain is to be told where the robot was put.
+    tell: bool,
 }
 
 /// When and how far a robot is carried away, as if somebody had moved it.
@@ -691,6 +693,7 @@ impl Runner {
             goals: VecDeque::new(),
             goal: None,
             carry: None,
+            tell: false,
         })
     }
 
@@ -708,10 +711,20 @@ impl Runner {
             }
             self.goal = Some(step);
         }
-        let sensors = self.sim.step();
+        let mut sensors = self.sim.step();
         let now = self.sim.time();
         if let Some(carry) = self.carry.take_if(|c| now >= c.at) {
             self.carry_away(carry);
+        }
+        if self.tell
+            && let Some(s) = &mut sensors
+            && let Some(odom) = &s.odom
+        {
+            // As RViz's 2D Pose Estimate tells a real robot's navigation.
+            let header = odom.header.clone();
+            let pose = self.sim.truth().pose;
+            s.located = Some(robo_msgs::PoseStamped { header, pose });
+            self.tell = false;
         }
         if let Some(s) = &sensors {
             self.brain.sense(s, now);
@@ -737,6 +750,22 @@ impl Runner {
             random: Noise::new(self.sim.steps),
         };
         self.carry_away(carry);
+    }
+
+    /// Picks the robot up and puts it down at `at`, facing `yaw`, if there is
+    /// room for it there. Its odometry does not notice. With `tell`, the brain
+    /// is told where it stands; without, it has to find itself. Returns
+    /// whether there was room.
+    pub fn put(&mut self, at: [f32; 2], yaw: f32, tell: bool) -> bool {
+        if !self.sim.has_room(at, self.sim.radius + 0.05, false) {
+            return false;
+        }
+        let pose = self.sim.truth().pose;
+        let from = pose.position.map(|v| v as f32);
+        let turn = yaw - pose.yaw() as f32;
+        self.sim.carry([at[0] - from[0], at[1] - from[1]], turn);
+        self.tell = tell;
+        true
     }
 
     /// Puts the robot down where there is room for it.

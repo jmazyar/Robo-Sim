@@ -38,6 +38,9 @@ pub enum Goal {
     At([f64; 3]),
     /// An arm's tool along a straight line, written `{ line = [x, y, z] }`.
     Line { line: [f64; 3] },
+    /// A place to stand, facing `heading` degrees there: 0 along x, 90 along
+    /// y. Written `{ at = [x, y, z], heading = 90.0 }`.
+    Facing { at: [f64; 3], heading: f64 },
     Hand(Hand),
 }
 
@@ -53,15 +56,25 @@ impl Goal {
         match self {
             Goal::At(p) => Step::Go(Pose::at(*p)),
             Goal::Line { line } => Step::Line(Pose::at(*line)),
+            Goal::Facing { at, heading } => Step::Go(facing(*at, *heading)),
             Goal::Hand(h) => Step::Grip(matches!(h, Hand::Close)),
         }
     }
 
     pub fn point(&self) -> Option<[f64; 3]> {
         match self {
-            Goal::At(p) | Goal::Line { line: p } => Some(*p),
+            Goal::At(p) | Goal::Line { line: p } | Goal::Facing { at: p, .. } => Some(*p),
             Goal::Hand(_) => None,
         }
+    }
+}
+
+/// A pose at `at` that faces `heading` degrees.
+pub fn facing(at: [f64; 3], heading: f64) -> Pose {
+    let half = heading.to_radians() / 2.0;
+    Pose {
+        position: at,
+        orientation: [0.0, 0.0, half.sin(), half.cos()],
     }
 }
 

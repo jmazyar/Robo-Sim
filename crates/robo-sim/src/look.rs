@@ -1,7 +1,7 @@
 //! What a camera and a 3D lidar on the robot measure, found by casting rays
 //! into the world. Robots without them in their file get one each to try out.
 
-use crate::Simulation;
+use crate::{Noise, Simulation};
 use rapier3d::prelude::*;
 use robo_msgs::{Camera, Lidar3d};
 use std::collections::HashMap;
@@ -28,6 +28,10 @@ pub struct Look {
     /// The scene's named things in the picture, the largest first.
     pub things: Vec<Thing>,
 }
+
+/// Below this cosine between the laser and a surface, too little light comes
+/// back: about 84° from straight on.
+const GRAZING: f32 = 0.1;
 
 /// What a thermal camera sees.
 #[derive(Clone, Debug, Default)]
@@ -137,6 +141,8 @@ impl Simulation {
         let rays = lidar.rays.clamp(1, 4096);
         let [down, up] = lidar.spread.map(|d| d.to_radians() as f32);
         let range = lidar.range as f32;
+        let spread = lidar.noise as f32;
+        let nearest = lidar.min_range as f32;
         let some_channels = |channels_here: Range<usize>| {
             let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
             let filter = QueryFilter::new().predicate(&stops);
@@ -145,16 +151,24 @@ impl Simulation {
             for c in channels_here {
                 let share = c as f32 / (channels - 1).max(1) as f32;
                 let pitch = -down + share * (up + down);
+                // Each line's own noise, new in every sweep.
+                let mut noise = Noise::new(self.steps.wrapping_mul(131) + c as u64);
                 for r in 0..rays {
                     let a = -PI + r as f32 * TAU / rays as f32;
                     let level = Vector::new(a.cos(), a.sin(), 0.0) * pitch.cos();
                     let dir = rotation * (level + Vector::new(0.0, 0.0, pitch.sin()));
-                    let hit = query.cast_ray(&Ray::new(origin, dir), range, true);
-                    if let Some((h, d)) = hit
-                        && self.reflects(h)
-                    {
-                        out.push((origin + dir * d).to_array());
+                    let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);
+                    let Some((h, hit)) = hit else {
+                        continue;
+                    };
+                    // Too near to measure, or too little light comes back:
+                    // from dark things, and from surfaces the laser grazes.
+                    let grazes = hit.normal.dot(dir).abs() < GRAZING;
+                    if hit.time_of_impact < nearest || grazes || !self.reflects(h) {
+                        continue;
                     }
+                    let d = hit.time_of_impact + noise.gauss() * spread;
+                    out.push((origin + dir * d).to_array());
                 }
             }
             out

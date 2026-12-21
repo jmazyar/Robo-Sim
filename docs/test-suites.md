@@ -61,7 +61,7 @@ tolerance = 0.2
 rate = 0.9
 ```
 
-**Goals** are visited one after the other. For robots on wheels and legs, the height is ignored; drones fly at it. For an arm, a goal is where its tool goes, from the arm's base. `{ line = [x, y, z] }` moves the tool along a straight line, and `"close"` and `"open"` work its gripper:
+**Goals** are visited one after the other. For robots on wheels and legs, the height is ignored; drones fly at it. `{ at = [x, y, z], heading = 90.0 }` also says which way the robot is to face there, in degrees: 0 along x, 90 along y. For an arm, a goal is where its tool goes, from the arm's base. `{ line = [x, y, z] }` moves the tool along a straight line, and `"close"` and `"open"` work its gripper:
 
 ```toml
 goals = [[0.5, 0.2, 0.3], { line = [0.5, 0.2, 0.12] }, "close", [0.5, -0.2, 0.3], "open"]

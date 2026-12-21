@@ -46,6 +46,7 @@ max_speed = 1.0
 max_accel = 1.0
 max_turn = 1.0
 max_sideways = 0.5   # steps sideways
+plan_sideways = true
 
 [type.legged.lidar]
 position = [0.0, 0.0, 0.5]

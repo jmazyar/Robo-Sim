@@ -9,7 +9,7 @@ use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
 use crate::view::{Pace, Shapes};
-use crate::view::{ADD_STOP, SEND};
+use crate::view::{ADD_STOP, AIM, SEND};
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -472,11 +472,16 @@ impl Menus<'_> {
             if entry(ui, !real, "Faults…", "") {
                 self.show.faults = true;
             }
-            let carry = !real && !editing && !self.session.is_arm();
-            if entry(ui, carry, "Carry it elsewhere", "")
-                && let Ok(scene) = self.options.scene()
-            {
-                self.session.carry_away(&scene);
+            let put = !real && !editing && !self.session.is_arm();
+            let text = if self.options.place_robot {
+                "Click where, drag the way it faces"
+            } else {
+                "Put it somewhere…"
+            };
+            let item = ui.add_enabled(put, egui::Button::new(text));
+            if item.on_hover_text(PUT).clicked() {
+                self.options.place_robot = !self.options.place_robot;
+                ui.close();
             }
             if entry(ui, true, "Sensors…", "") {
                 self.show.sensors = true;
@@ -596,6 +601,7 @@ fn shortcuts(ui: &mut egui::Ui) {
         ("Arrow keys, W A S D", "Drive it by hand"),
         ("Q, E", "Step sideways, if it can"),
         (SEND, "Send it there"),
+        (AIM, "Send it there, to face the way dragged"),
         (ADD_STOP, "Add another stop"),
         ("P", "Pause or continue"),
         (".", "One small step while paused"),
@@ -871,7 +877,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         program(ui, session);
     } else {
         ui.label(format!("{SEND} on the floor to send the robot there."))
-            .on_hover_text("With Shift too, it adds a stop.");
+            .on_hover_text(FACING);
         ui.weak(BY_HAND);
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
@@ -880,6 +886,8 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     }
 }
 
+const FACING: &str = "With Shift too, it adds a stop. Drag on instead of letting go, to choose the way it faces there.";
+const PUT: &str = "Click where the robot is to stand, and drag the way it is to face. It knows where it was put. Hold Shift as you let go to keep that from it, as when somebody carries a real robot away: can it find itself?";
 const BY_HAND: &str = "Or drive it with the arrow keys or W A S D, and Q and E to step \
      sideways if it can. A robot with a laser scanner draws a map as it goes: see Map below.";
 
@@ -1075,6 +1083,10 @@ fn step_text(goal: &Goal, arm: bool) -> String {
         Goal::At([x, y, z]) if arm => format!("Go to {x:.2} {y:.2} {z:.2}"),
         Goal::Line { line: [x, y, z] } => format!("Straight to {x:.2} {y:.2} {z:.2}"),
         Goal::At([x, y, _]) => format!("{x:.1} {y:.1}"),
+        Goal::Facing {
+            at: [x, y, _],
+            heading,
+        } => format!("{x:.1} {y:.1}, facing {heading:.0}°"),
         Goal::Hand(Hand::Close) => "Close the gripper".into(),
         Goal::Hand(Hand::Open) => "Open the gripper".into(),
     }

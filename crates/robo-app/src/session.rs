@@ -119,11 +119,22 @@ impl Session {
         Self::new(cfg, name, mode)
     }
 
-    /// Picks the simulated robot up and puts it down elsewhere, to see whether
-    /// it finds itself again.
-    pub fn carry_away(&mut self, scene: &Scene) {
+    /// Picks the simulated robot up and puts it down at x, y and heading.
+    /// With `tell`, its brain is told where it now stands; without, it has
+    /// to find itself, as when somebody carries a real robot away.
+    pub fn put(&mut self, at: [f64; 3], tell: bool) {
         if let Mode::Simulated { run, .. } = &mut self.mode {
-            run.carry_now(scene, 2.0);
+            let to = [at[0] as f32, at[1] as f32];
+            let text = match (run.put(to, at[2] as f32, tell), tell) {
+                (false, _) => "There is no room for the robot there.",
+                (true, true) => "The robot was put there, and knows it.",
+                (true, false) => "The robot was put there, unaware: can it find itself?",
+            };
+            self.notice = Some(text.into());
+        }
+        // Its sensors see the new place at once.
+        if self.paused {
+            self.step();
         }
     }
 
@@ -333,6 +344,8 @@ impl Session {
     fn step_for(&self, goal: &Goal) -> Step {
         match goal {
             Goal::Line { line } => Step::Line(self.pose_for(*line)),
+            // Only robots that stand on the floor or fly face a way.
+            Goal::Facing { .. } if !self.is_arm() => goal.step(),
             _ => match goal.point() {
                 Some(p) => Step::Go(self.pose_for(p)),
                 None => goal.step(),
@@ -341,8 +354,13 @@ impl Session {
     }
 
     pub fn go(&mut self, position: [f64; 3]) {
+        self.go_to(Goal::At(position));
+    }
+
+    /// Does this one goal, instead of what it does now.
+    pub fn go_to(&mut self, goal: Goal) {
         if self.can_move() {
-            self.mission = vec![Goal::At(position)];
+            self.mission = vec![goal];
             self.run_mission();
         }
     }
