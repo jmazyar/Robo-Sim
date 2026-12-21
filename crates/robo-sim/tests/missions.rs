@@ -1,7 +1,7 @@
 //! Whole missions: real physics, real sensors, and the brain that also runs on
 //! the robot.
 
-use robo_brain::{Brain, State, kinematics::Chain};
+use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{Command, Inertial, Pose, RobotConfig, RobotKind, Step, Twist};
 use robo_sim::scene::{BoxItem, CylinderItem, Surface};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
@@ -107,9 +107,10 @@ fn lasers_see_through_glass_and_not_dark_things() {
 /// them.
 #[test]
 fn robots_drive_up_ramps_and_over_sills() {
-    // Level with the floor at x = 1, high at x = 3, like a real ramp.
+    // High at x = 3, and its top 1 cm below the floor at x = 1, as the edge of
+    // a real ramp is thin: castors meet its slope and not its edge.
     let tilt: f32 = 0.12;
-    let middle = tilt.sin() - 0.03 * tilt.cos();
+    let middle = tilt.sin() - 0.03 * tilt.cos() - 0.01;
     let ramp = BoxItem {
         pitch: -tilt,
         ..plain_box([2.0, 0.0, middle], [2.0, 1.2, 0.06])
