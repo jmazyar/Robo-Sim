@@ -69,10 +69,11 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
         "Wall" => scene.boxes.push(new_box(at, [4.0, 0.2, 2.0])),
         "Shelf" => scene.boxes.push(colored([4.0, 1.0, 2.0], SHELF)),
         "Table" => scene.boxes.push(new_box(at, [1.2, 0.8, 0.75])),
-        // A tilted plate, sunk until its top meets the floor at the low end.
+        // A tilted plate, sunk until its top is 1 cm below the floor at the low
+        // end, as the edge of a real ramp is thin: castors meet its slope.
         "Ramp" => scene.boxes.push(BoxItem {
             pitch: RAMP,
-            pos: [at.x, at.y, RAMP.sin() - 0.03 * RAMP.cos()],
+            pos: [at.x, at.y, RAMP.sin() - 0.03 * RAMP.cos() - 0.01],
             ..new_box(at, [2.0, 1.2, 0.06])
         }),
         "Sill" => scene.boxes.push(new_box(at, [0.1, 1.0, 0.03])),
