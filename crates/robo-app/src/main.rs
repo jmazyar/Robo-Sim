@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chrome;
+mod displays;
 mod editor;
 mod fit;
 mod graphs;
@@ -201,6 +202,8 @@ pub struct Show {
     open_map: bool,
     /// The window to choose the robot's sensors.
     fit: bool,
+    /// The window that lists what the 3D view shows.
+    displays: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -344,6 +347,7 @@ fn main() -> anyhow::Result<()> {
             about: false,
             open_map: false,
             fit: false,
+            displays: false,
             click_hint: None,
             window: None,
             maximized: false,
@@ -352,6 +356,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<view::Pace>()
         .init_resource::<importer::Importer>()
         .init_resource::<sensors::Seen>()
+        .init_resource::<displays::Displays>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -383,6 +388,7 @@ fn main() -> anyhow::Result<()> {
                 view::follow,
                 view::move_camera,
                 sensors::update,
+                displays::measure,
                 view::draw_kept,
                 view::draw_overlays,
                 editor::outline,
@@ -400,6 +406,7 @@ fn main() -> anyhow::Result<()> {
                 real::window,
                 sensors::window,
                 fit::window,
+                displays::window,
                 editor::window,
             )
                 .chain(),

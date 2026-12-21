@@ -1,6 +1,7 @@
 //! The 3D view. Robots use z up and Bevy uses y up, so everything hangs under
 //! one root that is turned by 90 degrees.
 
+use crate::displays::{DEPTH_COLOUR, Displays, LIDAR_COLOUR};
 use crate::editor::Editor;
 use crate::library::Graphics;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
@@ -66,6 +67,7 @@ pub enum Kept {
     Map,
     Costmaps,
     Points,
+    Clouds,
 }
 
 /// What the kept overlays show now.
@@ -77,6 +79,8 @@ pub struct Drawn {
     costmaps: [Option<Arc<Costmap>>; 2],
     /// When the points were measured.
     points: Option<Instant>,
+    /// The point clouds' version.
+    clouds: u64,
 }
 
 #[derive(Component)]
@@ -129,7 +133,14 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
         Transform::from_rotation(to_bevy()),
         Visibility::default(),
     ));
-    for layer in [Kept::Grid, Kept::Map, Kept::Costmaps, Kept::Points] {
+    let layers = [
+        Kept::Grid,
+        Kept::Map,
+        Kept::Costmaps,
+        Kept::Points,
+        Kept::Clouds,
+    ];
+    for layer in layers {
         let gizmo = Gizmo {
             handle: drawings.add(GizmoAsset::new()),
             ..default()
@@ -583,6 +594,7 @@ pub fn draw_kept(
     session: Res<Session>,
     show: Res<Show>,
     seen: Res<Seen>,
+    displays: Res<Displays>,
     mut drawn: Local<Drawn>,
     mut kept: Query<(&Kept, &mut Gizmo)>,
     mut drawings: ResMut<Assets<GizmoAsset>>,
@@ -611,6 +623,10 @@ pub fn draw_kept(
         drawn.points = points;
         changed.push(Kept::Points);
     }
+    if drawn.clouds != displays.version {
+        drawn.clouds = displays.version;
+        changed.push(Kept::Clouds);
+    }
     for (layer, mut gizmo) in &mut kept {
         if !changed.contains(layer) {
             continue;
@@ -636,6 +652,15 @@ pub fn draw_kept(
             }
             Kept::Points if points.is_some() => draw_points(&mut drawing, &seen.points),
             Kept::Points => {}
+            Kept::Clouds => {
+                let clouds = [
+                    (&displays.lidar, LIDAR_COLOUR),
+                    (&displays.depth, DEPTH_COLOUR),
+                ];
+                for (cloud, one) in clouds.into_iter().filter(|c| c.0.show) {
+                    draw_cloud(&mut drawing, cloud.points(one), cloud.size);
+                }
+            }
         }
         gizmo.handle = drawings.add(drawing);
     }
@@ -679,6 +704,22 @@ fn draw_points(drawing: &mut GizmoAsset, points: &[[f32; 3]]) {
         let [r, g, b] = tint(p[2]);
         let at = to_bevy() * Vec3::from(*p);
         drawing.line(at, at + Vec3::Y * 0.025, Color::srgb(r, g, b));
+    }
+}
+
+/// Points of a cloud as small crosses, so that they show from every side.
+fn draw_cloud(
+    drawing: &mut GizmoAsset,
+    points: impl Iterator<Item = ([f32; 3], [f32; 3])>,
+    size: f32,
+) {
+    let half = size / 2.0;
+    for (p, [r, g, b]) in points {
+        let at = to_bevy() * Vec3::from(p);
+        let color = Color::srgb(r, g, b);
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            drawing.line(at - axis * half, at + axis * half, color);
+        }
     }
 }
 

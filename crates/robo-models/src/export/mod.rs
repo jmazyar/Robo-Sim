@@ -155,7 +155,11 @@ impl<'a> Export<'a> {
                 geometry: Geometry::Mesh {
                     file: m.file.clone(),
                     scale: [m.scale.into(); 3],
-                    pose: Pose::identity(),
+                    // A model whose up is y is stood up.
+                    pose: match m.y_up {
+                        true => Pose::rotation(Vector3::x() * FRAC_PI_2),
+                        false => Pose::identity(),
+                    },
                 },
                 color: color(m.color),
                 mass: None,

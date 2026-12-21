@@ -2,6 +2,7 @@
 
 mod changes;
 mod fields;
+mod models;
 
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
@@ -12,9 +13,13 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui, input::EguiWantsInput};
 use changes::{Item, add, bounds, duplicate, pick, place, remove, rounded, turn};
 pub(crate) use changes::{file_name, save};
+pub(crate) use models::is_model;
 use egui::RichText;
 use fields::{fields, number};
+use models::models;
 use robo_sim::Scene;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -37,6 +42,12 @@ pub struct Editor {
     message: String,
     /// The scene that the 3D view shows.
     shown: Option<Scene>,
+    /// The file of a 3D model to add, as typed, and one that was dropped on
+    /// the window.
+    model_file: String,
+    dropped: Option<PathBuf>,
+    /// The boxes around 3D models, by their file and whether y is up.
+    sizes: HashMap<(PathBuf, bool), ([f32; 3], [f32; 3])>,
 }
 
 impl Default for Editor {
@@ -50,6 +61,9 @@ impl Default for Editor {
             name: String::new(),
             message: String::new(),
             shown: None,
+            model_file: String::new(),
+            dropped: None,
+            sizes: HashMap::new(),
         }
     }
 }
@@ -74,6 +88,11 @@ impl Editor {
             }
             Err(e) => session.error = Some(format!("{e:#}")),
         }
+    }
+
+    /// Adds the 3D model in this file to the scene.
+    pub fn drop_model(&mut self, file: PathBuf) {
+        self.dropped = Some(file);
     }
 
     fn close(&mut self, session: &mut Session) {
@@ -323,9 +342,11 @@ pub fn window(
                     busy |= number(ui, v, 1.0..=200.0, " m");
                 }
             });
-            if !scene.meshes.is_empty() {
-                ui.weak("3D models can only be changed in the scene file.");
-            }
+            ui.separator();
+            let models_folder = files.0.folder().join("scenes").join("models");
+            let at = rounded(middle.truncate(), editor.snap.max(0.1));
+            busy |= models(ui, &mut scene, &mut editor, &models_folder, at);
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut editor.name).desired_width(190.0));

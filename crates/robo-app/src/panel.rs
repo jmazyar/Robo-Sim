@@ -532,6 +532,9 @@ impl Menus<'_> {
             });
         });
         ui.menu_button("View", |ui| {
+            if entry(ui, true, "Displays…", "") {
+                self.show.displays = true;
+            }
             ui.checkbox(&mut self.show.laser, "Laser");
             ui.checkbox(&mut self.show.map, "Map");
             ui.checkbox(&mut self.show.path, "Path");

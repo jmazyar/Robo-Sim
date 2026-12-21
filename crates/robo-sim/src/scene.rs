@@ -9,7 +9,7 @@ use rapier3d_meshloader::load_from_path;
 use robo_msgs::{Obstacle, ObstacleShape, RobotConfig, RobotKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -81,7 +81,8 @@ pub struct CylinderItem {
     pub walked: f32,
 }
 
-/// A 3D model of a building or machine: STL, OBJ or DAE, with z up.
+/// A 3D model of a building, machine or object: STL, OBJ or DAE, with z up,
+/// or with y up if it says so.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeshItem {
@@ -97,6 +98,9 @@ pub struct MeshItem {
     #[serde(default, skip_serializing_if = "Surface::is_plain")]
     pub surface: Surface,
     pub color: Option<[f32; 3]>,
+    /// Its up is y, as in many OBJ and DAE files, not z.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub y_up: bool,
 }
 
 /// How lasers and depth cameras see a surface.
@@ -153,11 +157,35 @@ impl MeshItem {
             Vector::splat(self.scale),
         )
         .map_err(|e| anyhow::anyhow!("cannot load {name}: {e}"))?;
+        // Turned so that its up is the scene's.
+        let up = match self.y_up {
+            true => Pose::from_parts(Vector::ZERO, Rotation::from_rotation_x(FRAC_PI_2)),
+            false => Pose::IDENTITY,
+        };
         parts
             .into_iter()
-            .map(|p| p.map(|p| (p.pose, p.shape)))
+            .map(|p| p.map(|p| (up * p.pose, p.shape)))
             .collect::<Result<_, _>>()
             .map_err(|e| anyhow::anyhow!("in {name}: {e}"))
+    }
+
+    /// The lowest and the highest corner of a box around it, in metres, as
+    /// it is before it is placed.
+    pub fn bounds(&self) -> anyhow::Result<([f32; 3], [f32; 3])> {
+        let mut low = Vector::splat(f32::INFINITY);
+        let mut high = Vector::splat(f32::NEG_INFINITY);
+        for (pose, shape) in self.load()? {
+            let TypedShape::TriMesh(mesh) = shape.as_typed_shape() else {
+                continue;
+            };
+            for v in mesh.vertices() {
+                let p = pose * *v;
+                low = low.min(p);
+                high = high.max(p);
+            }
+        }
+        ensure!(low.x <= high.x, "{} has no triangles", self.file.display());
+        Ok((low.to_array(), high.to_array()))
     }
 }
 
