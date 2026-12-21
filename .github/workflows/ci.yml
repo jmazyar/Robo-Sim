@@ -235,10 +235,6 @@ jobs:
           # To put the screenshots on top of commits pushed during the run.
           fetch-depth: 0
       - name: Build the programs in the development image
-        # The runner has 16 GB; the release build of the app needs more than
-        # the 8 GB kept for local builds.
-        env:
-          MEMORY: 12g
         run: |
           if ! env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build 2>&1 | tee "$RUNNER_TEMP/build.log"; then
             # Killed for want of memory: no "error" line, so say it.

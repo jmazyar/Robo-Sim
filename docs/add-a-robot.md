@@ -2,6 +2,8 @@
 
 A library robot is one text file in [catalog/](../catalog/). The 3D model stays in its own public repository, and the app downloads it from there.
 
+The commands below need [Rust](https://rustup.rs). Without it, open a pull request with the file: its checks install and test the robot, as in step 4.
+
 ## 1. Find a model
 
 You need a URDF, xacro, SDF, or MJCF file in a public GitHub repository, with a license that allows sharing. Good places to look:
@@ -14,8 +16,7 @@ Look at what is in it:
 
 ```sh
 git clone https://github.com/maker/models ../models
-docker compose -f dev/compose.yaml run --rm -v "$PWD/../models:/models" shell \
-  cargo run -p robo-models --bin robo-check -- inspect /models/my_arm/my_arm.urdf
+cargo run -p robo-models --bin robo-check -- inspect ../models/my_arm/my_arm.urdf
 ```
 
 This lists the mass, the size, every joint with its limits, and the links at the tips.
@@ -104,8 +105,7 @@ For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the
 ## 3. List the files it needs
 
 ```sh
-docker compose -f dev/compose.yaml run --rm -v "$PWD/../models:/models" shell \
-  cargo run -p robo-models --bin robo-check -- pin catalog/maker_model.toml /models
+cargo run -p robo-models --bin robo-check -- pin catalog/maker_model.toml ../models
 ```
 
 This writes `files = [...]` into your file: the model, its meshes, and the license. Only these are downloaded.
@@ -113,8 +113,7 @@ This writes `files = [...]` into your file: the model, its meshes, and the licen
 ## 4. Test it
 
 ```sh
-docker compose -f dev/compose.yaml run --rm shell \
-  cargo run --release -p robo-models --bin robo-check -- install --to .cache/robots maker_model
+cargo run --release -p robo-models --bin robo-check -- install --to .cache/robots maker_model
 ```
 
 This does what the app does, and then lets the robot work in the simulator. Arms must reach poses around their home position to within 5 mm without touching anything. All others must get around a wall. A pull request runs the same test.

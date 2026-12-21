@@ -1,5 +1,5 @@
-# Build and test environment for Robo-Sim. Nothing is installed on the host:
-# the compilers, libraries and cargo cache all live in Docker.
+# Build environment for Robo-Sim, used by the Check workflow for the Linux
+# programs, the connection tests, and the screenshots.
 # Ubuntu 22.04 keeps the glibc requirement low, so the Linux programs run on
 # most current distributions (and on Jetson / Raspberry Pi images).
 FROM ubuntu:22.04
