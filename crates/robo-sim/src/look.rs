@@ -162,8 +162,6 @@ impl Simulation {
         in_parallel(channels, some_channels).concat()
     }
 
-    /// Where something at `position` on the robot is in the world, and how
-    /// the robot is turned.
     /// What a thermal camera sees now. Glass stops warmth, as it does for
     /// real thermal cameras, though light goes through.
     pub fn feel(&self, camera: &Camera) -> Heat {
@@ -196,6 +194,8 @@ impl Simulation {
         }
     }
 
+    /// Where something at `position` on the robot is in the world, and how
+    /// the robot is turned.
     fn mount(&self, position: [f64; 3]) -> (Vector, Rotation) {
         let (body, height) = self.robot.base();
         let pose = *self.world.bodies[body].position();

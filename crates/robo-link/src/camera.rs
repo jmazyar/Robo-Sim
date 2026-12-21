@@ -1,7 +1,7 @@
 //! A robot camera's pictures, turned into what a window can show.
 
 use anyhow::{Context, anyhow, bail, ensure};
-use robo_msgs::{CompressedImage, Image, PointCloud2};
+use robo_msgs::{CompressedImage, Image, LaserScan, PointCloud2};
 use zune_core::bytestream::ZCursor;
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
@@ -153,6 +153,61 @@ impl Picture {
             metres: Vec::new(),
         })
     }
+
+    /// A laser scan of the row of a depth picture that looks level, as
+    /// depthimage_to_laserscan makes one, for a depth camera that serves as
+    /// the robot's scanner. `lidar` has the rays, as the robot file makes
+    /// them of the camera. Pixels in the picture are measured along the
+    /// camera's axis, so each is turned into the distance along its ray.
+    pub fn scan(
+        &self,
+        camera: &robo_msgs::Camera,
+        lidar: &robo_msgs::Lidar,
+        header: robo_msgs::Header,
+    ) -> LaserScan {
+        let w = self.width;
+        let tilt = camera.tilt.to_radians();
+        let focal = w as f64 / 2.0 / (camera.fov.to_radians() / 2.0).tan();
+        // Above the middle when the camera looks down.
+        let level = self.height as f64 / 2.0 - focal * tilt.tan();
+        let row = level.clamp(0.0, self.height.saturating_sub(1) as f64) as usize;
+        let wide = lidar.fov.to_radians();
+        let rays = lidar.rays.max(2);
+        let step = wide / (rays - 1) as f64;
+        let start = -wide / 2.0;
+        let measure = |i: usize| {
+            // To the left is to smaller columns.
+            let side = (start + i as f64 * step).tan() / tilt.cos();
+            let column = w as f64 / 2.0 - focal * side;
+            if !(0.0..=w as f64).contains(&column) {
+                return f32::INFINITY;
+            }
+            let column = (column as usize).min(w - 1);
+            let depth = self.metres.get(row * w + column).copied();
+            let depth = f64::from(depth.unwrap_or(0.0));
+            if !depth.is_finite() || depth <= 0.0 {
+                return f32::INFINITY;
+            }
+            let range = (depth / tilt.cos()).hypot(depth * side);
+            if range > lidar.range {
+                f32::INFINITY
+            } else {
+                range as f32
+            }
+        };
+        LaserScan {
+            header,
+            angle_min: start as f32,
+            angle_max: (start + step * (rays - 1) as f64) as f32,
+            angle_increment: step as f32,
+            time_increment: 0.0,
+            scan_time: 0.0,
+            range_min: lidar.min_range as f32,
+            range_max: lidar.range as f32,
+            ranges: (0..rays).map(measure).collect(),
+            intensities: Vec::new(),
+        }
+    }
 }
 
 /// A depth picture's pixel that is `metres` away.
@@ -234,6 +289,39 @@ mod tests {
         let grey = image("mono8", 2, 2, vec![7, 9]);
         let picture = Picture::from_image(&grey).unwrap();
         assert_eq!(picture.rgba, [7, 7, 7, 255, 9, 9, 9, 255]);
+    }
+
+    #[test]
+    fn depth_pictures_make_laser_scans() {
+        // A wall 2 m ahead, straight across, and nothing measured on the left.
+        let (w, h) = (64, 48);
+        let mut metres = vec![2.0; w * h];
+        for row in metres.chunks_mut(w) {
+            row[..4].fill(0.0);
+        }
+        let picture = Picture {
+            width: w,
+            height: h,
+            rgba: Vec::new(),
+            metres,
+        };
+        let camera = robo_msgs::Camera::at([0.3, 0.0, 0.2], 0.0);
+        let lidar = robo_msgs::Lidar::from_camera(&camera);
+        let scan = picture.scan(&camera, &lidar, Default::default());
+        let n = scan.ranges.len();
+        assert_eq!(n, lidar.rays);
+        assert!((scan.ranges[n / 2] - 2.0).abs() < 0.01);
+        // Further along the rays at the side, as far as the wall is ahead.
+        let angle = scan.angle_min + scan.angle_increment;
+        let side = (2.0 / angle.cos() - scan.ranges[1]).abs();
+        assert!(side < 0.05, "{:?}", scan.ranges[1]);
+        assert!(scan.ranges[n - 1].is_infinite());
+        // Looking down, the level row is higher up.
+        let mut camera = camera;
+        camera.tilt = 20.0;
+        let scan = picture.scan(&camera, &lidar, Default::default());
+        let ahead = scan.ranges[n / 2];
+        assert!((ahead - 2.0 / 20f32.to_radians().cos()).abs() < 0.01);
     }
 
     #[test]

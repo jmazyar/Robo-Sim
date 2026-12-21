@@ -404,6 +404,13 @@ pub struct ToRobot {
     map: Option<Latest<OccupancyGrid>>,
     camera: Option<Camera>,
     depth: Option<Latest<Image>>,
+    /// For a depth camera that serves as the robot's scanner: the camera,
+    /// and its scanner. The app makes the scans of the depth pictures until
+    /// the robot sends scans itself.
+    depth_scan: Option<(robo_msgs::Camera, robo_msgs::Lidar)>,
+    scan_heard: bool,
+    /// The depth picture that the last scan was made of, to be shown too.
+    depth_taken: Option<anyhow::Result<Picture>>,
     thermal: Option<Camera>,
     cloud: Option<Latest<PointCloud2>>,
     /// The range sensors' topics, and their newest readings.
@@ -427,6 +434,13 @@ impl ToRobot {
         let link = Link::open(address)?;
         let topics = cfg.topics.clone();
         let frames = Arc::new(Mutex::new(Frames::default()));
+        let depth_scan = match cfg.camera() {
+            (camera, true) if camera.scan && !topics.depth.trim().is_empty() => {
+                let lidar = robo_msgs::Lidar::from_camera(&camera);
+                Some((camera, lidar))
+            }
+            _ => None,
+        };
         for topic in ["tf", "tf_static"] {
             let write = frames.clone();
             link.each(topic, move |msg: TfMessage| crate::lock(&write).add(&msg))?;
@@ -461,6 +475,9 @@ impl ToRobot {
                 "" => None,
                 topic => Some(link.latest(topic)?),
             },
+            depth_scan,
+            scan_heard: false,
+            depth_taken: None,
             thermal: match topics.thermal.trim() {
                 "" => None,
                 topic if topic.ends_with("compressed") => {
@@ -580,6 +597,20 @@ impl ToRobot {
     }
 }
 
+impl ToRobot {
+    /// A laser scan of the newest depth picture, for a robot whose depth
+    /// camera serves as its scanner, as depthimage_to_laserscan makes one.
+    fn scan_from_depth(&mut self) -> Option<robo_msgs::LaserScan> {
+        let (camera, lidar) = self.depth_scan.as_ref()?;
+        let image = self.depth.as_ref()?.take()?;
+        let picture = Picture::from_image(&image);
+        let at = image.header;
+        let scan = picture.as_ref().ok().map(|p| p.scan(camera, lidar, at));
+        self.depth_taken = Some(picture);
+        scan
+    }
+}
+
 impl RobotLink for ToRobot {
     fn sensors(&mut self) -> Sensors {
         let mut heard = false;
@@ -594,10 +625,15 @@ impl RobotLink for ToRobot {
         } else {
             Vec::new()
         };
-        let (odom, scan, joints) = &self.sensors;
+        let mut scan = self.sensors.1.take();
+        self.scan_heard |= scan.is_some();
+        if scan.is_none() && !self.scan_heard {
+            scan = self.scan_from_depth();
+        }
+        let (odom, _, joints) = &self.sensors;
         Sensors {
             odom: odom.take(),
-            scan: scan.take(),
+            scan,
             joints: joints.take(),
             located: (self.located.as_ref())
                 .and_then(Latest::take)
@@ -624,6 +660,9 @@ impl RobotLink for ToRobot {
     }
 
     fn depth(&mut self) -> Option<anyhow::Result<Picture>> {
+        if self.depth_scan.is_some() && !self.scan_heard {
+            return self.depth_taken.take();
+        }
         let picture = self.depth.as_ref()?.take()?;
         Some(Picture::from_image(&picture))
     }

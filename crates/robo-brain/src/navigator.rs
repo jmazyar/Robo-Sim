@@ -327,6 +327,44 @@ impl Navigator {
         }
     }
 
+    /// Draws what the range sensors measure on the map, for a robot without a
+    /// laser scanner. Nothing is nearer than the reading anywhere in a
+    /// sensor's cone, so the whole cone is free up to there. Where in the cone
+    /// the thing is, is not known: it is drawn in the middle. Such maps are
+    /// coarse, and the robot cannot find itself on them.
+    fn add_ranges_to_map(&mut self, ranges: &[robo_msgs::Range]) {
+        if self.lidar.is_some() || self.motion == Motion::Flying {
+            return;
+        }
+        let Some(odom) = self.odoms.back() else {
+            return;
+        };
+        let pose = self.corrected(&odom.pose);
+        let robot = flat(&pose);
+        let map = self
+            .map
+            .get_or_insert_with(|| GridMap::around([pose.position[0], pose.position[1]]));
+        map.begin_scan(0.2);
+        for (r, s) in ranges.iter().zip(&self.range_sensors) {
+            // Sensors that look down see the floor, and readings too near
+            // say nothing.
+            let unknown = r.range.is_nan() || r.range < r.min_range;
+            if r.max_range <= 0.0 || unknown || s.tilt.abs() > 5.0 {
+                continue;
+            }
+            let hit = r.range <= r.max_range;
+            let reach = f64::from(r.range.min(r.max_range));
+            let half = f64::from(r.field_of_view) / 2.0;
+            let at = Point2::new(s.position[0], s.position[1]);
+            for k in -2..=2 {
+                let a = s.yaw.to_radians() + f64::from(k) * half / 2.0;
+                let end = at + Vector2::new(a.cos(), a.sin()) * reach;
+                let (from, to) = (robot * at, robot * end);
+                map.add_ray([from.x, from.y], [to.x, to.y], hit && k == 0);
+            }
+        }
+    }
+
     /// Takes the way from the wheels and the turns from the gyro, as
     /// robot_localization does. Without a gyro, or while it is silent, all
     /// comes from the wheels.
@@ -789,6 +827,7 @@ impl Brain for Navigator {
                     at + Vector2::new(a.cos(), a.sin()) * f64::from(r.range)
                 })
                 .collect();
+            self.add_ranges_to_map(&sensors.ranges);
         }
         if let Some(pressed) = sensors.bumper {
             if pressed && !self.pressed {
@@ -1023,10 +1062,8 @@ mod tests {
     }
 
     #[test]
-    fn range_sensors_stop_it_without_a_scanner() {
-        let mut b = brain();
-        b.lidar = None;
-        b.range_sensors = vec![RangeSensor {
+    fn sonar() -> RangeSensor {
+        RangeSensor {
             kind: robo_msgs::RangeKind::Ultrasonic,
             position: [0.3, 0.0, 0.2],
             yaw: 0.0,
@@ -1034,7 +1071,37 @@ mod tests {
             fov: None,
             min_range: None,
             range: None,
-        }];
+        }
+    }
+
+    #[test]
+    fn range_sensors_draw_a_map_without_a_scanner() {
+        let mut b = brain();
+        b.lidar = None;
+        b.range_sensors = vec![sonar()];
+        let seen = Sensors {
+            scan: None,
+            ranges: vec![robo_msgs::Range {
+                header: Header::new(0.0, "range_0"),
+                field_of_view: 0.5,
+                max_range: 4.0,
+                range: 2.0,
+                ..Default::default()
+            }],
+            ..sensors(0.0, f32::INFINITY)
+        };
+        b.sense(&seen, 0.0);
+        let map = b.map.as_ref().expect("a map from the sonar");
+        // Something 2 m ahead of the sonar, and nothing before it.
+        assert!(map.occupied().any(|[x, y]| (x - 2.3).abs() < 0.2 && y.abs() < 0.2));
+        assert!(map.occupied().all(|[x, _]| x > 2.0));
+    }
+
+    #[test]
+    fn range_sensors_stop_it_without_a_scanner() {
+        let mut b = brain();
+        b.lidar = None;
+        b.range_sensors = vec![sonar()];
         let reading = |t: f64, range: f32| Sensors {
             scan: None,
             ranges: vec![robo_msgs::Range {

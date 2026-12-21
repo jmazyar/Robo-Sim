@@ -45,6 +45,7 @@ __all__ = [
     "Robot",
     "Scan",
     "Picture",
+    "Heat",
     "Thing",
     "Names",
     "Colors",
@@ -169,6 +170,31 @@ class Picture:
         import numpy
 
         return numpy.frombuffer(self.rgb, numpy.uint8).reshape(self.height, self.width, 3)
+
+
+class Heat(Picture):
+    """What the thermal camera felt. In a simulation, people are warm and
+    everything else is as warm as the room; the picture is white where it is
+    warm."""
+
+    def __init__(self, data, pose, real):
+        super().__init__(data, pose, real)
+        #: How warm every pixel is, in °C, row by row. None for real thermal
+        #: cameras, whose pictures do not say.
+        self.celsius = data.get("celsius")
+
+    def warmth(self, u, v):
+        """How warm a pixel is, in °C, or None if that is not known."""
+        if self.celsius is None:
+            return None
+        return self.celsius[v * self.width + u]
+
+    def warmest(self):
+        """The warmest pixel: u, v, and °C. None if that is not known."""
+        if not self.celsius:
+            return None
+        i = max(range(len(self.celsius)), key=self.celsius.__getitem__)
+        return i % self.width, i // self.width, self.celsius[i]
 
 
 class Thing:
@@ -418,6 +444,15 @@ class Robot:
         s = self._sim._state["scan"]
         return Scan(s) if s else None
 
+    @property
+    def ranges(self):
+        """What its range sensors measure, in the order of its file's ranges,
+        in metres. inf: nothing within reach. nan: not measured."""
+        return [
+            math.nan if r["range"] is None else math.inf if r["range"] < 0 else r["range"]
+            for r in self._sim._state.get("ranges", [])
+        ]
+
     def camera(self):
         """What the camera sees now. A simulated robot without a camera in its
         file gets one at its front. A real robot's pictures come from the
@@ -426,6 +461,14 @@ class Robot:
         self._sim._ask("look")
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
         return Picture(self._sim._state["picture"], pose, self.real)
+
+    def thermal(self):
+        """What the thermal camera feels now. A simulated robot without one in
+        its file gets one in the place of its camera. A real robot's pictures
+        come from the topic `thermal` in [topics] of its file."""
+        self._sim._ask("feel")
+        pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
+        return Heat(self._sim._state["thermal"], pose, self.real)
 
     def see(self, detector=None, name=None):
         """The things that the camera sees now, the nearest first.

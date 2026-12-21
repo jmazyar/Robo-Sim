@@ -73,7 +73,7 @@ lidar_3d = { position = [0.0, 0.0, 0.4], channels = 16, rays = 720, spread = [15
 
 Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down and `fov` how wide it sees, both in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
 
-A robot with a depth or stereo camera and no laser scanner, such as one with a RealSense, ZED, or OAK-D camera, can use the camera's depth as its scanner: add `scan = true` to its `camera`. The camera's middle row then serves as a laser scan as wide as the camera sees, as `depthimage_to_laserscan` makes one in ROS, and the robot avoids obstacles and draws maps with it. On a real robot, run `depthimage_to_laserscan` there, and choose its topic as the robot's scan. Any `lidar` can also see less than all the way around: `fov = 270.0` for a scanner that sees 270 degrees, centred ahead.
+A robot with a depth or stereo camera and no laser scanner, such as one with a RealSense, ZED, or OAK-D camera, can use the camera's depth as its scanner: add `scan = true` to its `camera`. The camera's middle row then serves as a laser scan as wide as the camera sees, as `depthimage_to_laserscan` makes one in ROS, and the robot avoids obstacles and draws maps with it. On a real robot, the app makes the scans itself, of the pictures on the `depth` topic, until the robot sends scans of its own on `scan`, such as from `depthimage_to_laserscan`. The row it uses is the one that looks level, so a camera that looks down still sees walls, not the floor. Any `lidar` can also see less than all the way around: `fov = 270.0` for a scanner that sees 270 degrees, centred ahead.
 
 Range sensors measure one distance each, to the nearest thing in a narrow cone, as `sensor_msgs/Range` tells it:
 
@@ -91,7 +91,7 @@ ranges = [
 | `ultrasonic` | HC-SR04, sonar | 30° | 0.02 to 4 m | yes | yes |
 | `time_of_flight` | VL53L1X | 27° | 0.04 to 4 m | no | no |
 
-`yaw` is where it looks, in degrees: 0 ahead, 90 left. `fov`, `min_range`, and `range` change the cone and the reach from those of the usual sensor. A sensor that looks straight ahead ignores the floor, as real ones are mounted to; one with a `tilt` down sees it. The brain slows down and stops for what range sensors measure, so a robot without a laser scanner still stops before it bumps into things.
+`yaw` is where it looks, in degrees: 0 ahead, 90 left. `fov`, `min_range`, and `range` change the cone and the reach from those of the usual sensor. A sensor that looks straight ahead ignores the floor, as real ones are mounted to; one with a `tilt` down sees it. The brain slows down and stops for what range sensors measure, so a robot without a laser scanner still stops before it bumps into things. Such a robot also draws a map with them, though a coarse one: a sonar knows how far the nearest thing in its cone is, but not where in the cone it is.
 
 A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [160, 120] }`, has the same settings as a camera. People are warm in it, and everything else is as warm as the room. Glass stops warmth, as for real thermal cameras, though light goes through it.
 
