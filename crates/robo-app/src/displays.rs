@@ -1,0 +1,377 @@
+//! What the 3D view shows, and how, as RViz's Displays panel lists it. Also
+//! the measured points of the 3D lidar and of the depth camera, as point
+//! clouds that stay for a while.
+
+use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
+use crate::sensors::{place, tint};
+use crate::session::Session;
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use egui::RichText;
+use robo_link::Picture;
+use robo_msgs::{Camera, Pose};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How often the clouds are measured.
+const EVERY: Duration = Duration::from_millis(250);
+/// More points than this in one cloud make the view slow, so only some are
+/// drawn.
+pub const MOST_POINTS: usize = 15_000;
+
+/// How the points of a cloud are coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Colour {
+    /// Blue low down, through green, to red at 2 m and higher.
+    Height,
+    /// Blue near the sensor, red far from it.
+    Distance,
+    /// The colour that the camera saw there.
+    Camera,
+    /// All the same.
+    One,
+}
+
+/// How a point cloud is shown.
+pub struct Cloud {
+    pub show: bool,
+    pub colour: Colour,
+    /// How large each point is drawn, in metres.
+    pub size: f32,
+    /// How long points stay, in seconds, as RViz's decay time. 0 keeps only
+    /// the newest.
+    pub decay: f32,
+    /// Measured points, the newest last: when, and each point with its
+    /// camera colour and its distance from the sensor.
+    frames: VecDeque<(Instant, Vec<Point>)>,
+    /// What the newest came from, so that a real robot's is taken once.
+    source: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Point {
+    pub at: [f32; 3],
+    rgb: [u8; 3],
+    far: f32,
+}
+
+impl Cloud {
+    fn new(colour: Colour) -> Self {
+        Self {
+            show: false,
+            colour,
+            size: 0.03,
+            decay: 0.0,
+            frames: VecDeque::new(),
+            source: None,
+        }
+    }
+
+    fn add(&mut self, points: Vec<Point>) {
+        let now = Instant::now();
+        self.frames.push_back((now, points));
+        let keep = Duration::from_secs_f32(self.decay);
+        while self.frames.len() > 1 && self.frames[0].0 + keep < now {
+            self.frames.pop_front();
+        }
+    }
+
+    /// The points to draw, with their colours.
+    pub fn points(&self, one: [f32; 3]) -> impl Iterator<Item = ([f32; 3], [f32; 3])> + '_ {
+        let all = self.frames.iter().map(|f| f.1.len()).sum::<usize>();
+        let every = all.div_ceil(MOST_POINTS).max(1);
+        let colour = self.colour;
+        (self.frames.iter().flat_map(|f| &f.1))
+            .step_by(every)
+            .map(move |p| (p.at, paint(p, colour, one)))
+    }
+}
+
+fn paint(p: &Point, colour: Colour, one: [f32; 3]) -> [f32; 3] {
+    match colour {
+        Colour::Height => tint(p.at[2]),
+        Colour::Distance => tint(p.far / 5.0),
+        Colour::Camera => p.rgb.map(|c| f32::from(c) / 255.0),
+        Colour::One => one,
+    }
+}
+
+#[derive(Resource)]
+pub struct Displays {
+    /// From the 3D lidar.
+    pub lidar: Cloud,
+    /// From the depth or stereo camera.
+    pub depth: Cloud,
+    /// Grows with every change, so that the view draws the clouds again.
+    pub version: u64,
+    measured: Option<Instant>,
+}
+
+impl Default for Displays {
+    fn default() -> Self {
+        Self {
+            lidar: Cloud::new(Colour::Height),
+            depth: Cloud::new(Colour::Camera),
+            version: 0,
+            measured: None,
+        }
+    }
+}
+
+/// The colour of all points, for `Colour::One`.
+pub const LIDAR_COLOUR: [f32; 3] = [1.0, 1.0, 1.0];
+pub const DEPTH_COLOUR: [f32; 3] = [0.3, 0.9, 1.0];
+
+/// Measures the clouds that are shown, a few times a second.
+pub fn measure(session: Res<Session>, mut displays: ResMut<Displays>) {
+    let displays = &mut *displays;
+    if !displays.lidar.show && !displays.depth.show {
+        return;
+    }
+    if displays.measured.is_some_and(|at| at.elapsed() < EVERY) {
+        return;
+    }
+    displays.measured = Some(Instant::now());
+    let real = session.real_robot().filter(|_| !session.is_practice());
+    let mut changed = false;
+    if displays.lidar.show {
+        let points = match real {
+            Some(robot) => match &robot.cloud {
+                Some(Ok(cloud)) if displays.lidar.source != Some(id(cloud)) => {
+                    displays.lidar.source = Some(id(cloud));
+                    Some(measured(&session, place(&session, cloud)))
+                }
+                _ => None,
+            },
+            None => session.cfg.lidar_3d().map(|(lidar, _)| {
+                let points = session.sim().sweep(&lidar);
+                measured(&session, points)
+            }),
+        };
+        if let Some(points) = points {
+            displays.lidar.add(points);
+            changed = true;
+        }
+    }
+    if displays.depth.show {
+        let (camera, _) = session.cfg.camera();
+        let points = match real {
+            Some(robot) => match (&robot.depth, session.pose()) {
+                (Some(Ok(depth)), Some(pose)) if displays.depth.source != Some(id(depth)) => {
+                    displays.depth.source = Some(id(depth));
+                    let colours = match &robot.picture {
+                        Some(Ok(p)) if [p.width, p.height] == [depth.width, depth.height] => {
+                            Some(p.rgba.as_slice())
+                        }
+                        _ => None,
+                    };
+                    Some(depth_cloud(depth, colours, &camera, &pose))
+                }
+                _ => None,
+            },
+            None => {
+                let look = session.sim().look(&camera);
+                let picture = Picture {
+                    width: look.width,
+                    height: look.height,
+                    rgba: Vec::new(),
+                    metres: look.depth,
+                };
+                let pose = session.sim().truth().pose;
+                Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose))
+            }
+        };
+        if let Some(points) = points {
+            displays.depth.add(points);
+            changed = true;
+        }
+    }
+    if changed {
+        displays.version += 1;
+    }
+}
+
+/// Which data this is, to tell new data from what was seen before.
+fn id<T>(data: &Arc<T>) -> usize {
+    Arc::as_ptr(data) as usize
+}
+
+/// Points in the world, with how far each is from the robot.
+fn measured(session: &Session, points: Vec<[f32; 3]>) -> Vec<Point> {
+    let from = (session.pose()).map_or([0.0; 3], |p| p.position.map(|v| v as f32));
+    (points.into_iter())
+        .map(|at| Point {
+            at,
+            rgb: [255; 3],
+            far: Vec3::from(at).distance(Vec3::from(from)),
+        })
+        .collect()
+}
+
+/// The points that a depth picture shows, in the world: the camera sits
+/// where the robot file puts it, on the robot at `pose`. Pixels are measured
+/// along the camera's axis. Only some pixels of large pictures are used.
+fn depth_cloud(
+    depth: &Picture,
+    colours: Option<&[u8]>,
+    camera: &Camera,
+    pose: &Pose,
+) -> Vec<Point> {
+    let (w, h) = (depth.width, depth.height);
+    if w == 0 || depth.metres.len() != w * h {
+        return Vec::new();
+    }
+    let step = ((w * h) as f32 / MOST_POINTS as f32).sqrt().ceil().max(1.0) as usize;
+    let focal = w as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
+    let robot = Quat::from_array(pose.orientation.map(|v| v as f32));
+    let robot = if robot.length_squared() > 0.5 {
+        robot.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let turn = robot * Quat::from_rotation_y(camera.tilt.to_radians() as f32);
+    let mount = Vec3::from(camera.position.map(|v| v as f32));
+    let origin = Vec3::from(pose.position.map(|v| v as f32)) + robot * mount;
+    let mut out = Vec::new();
+    for v in (0..h).step_by(step) {
+        for u in (0..w).step_by(step) {
+            let i = v * w + u;
+            let d = depth.metres[i];
+            if !d.is_finite() || d <= 0.0 {
+                continue;
+            }
+            // x ahead, y left, z up.
+            let left = (w as f32 / 2.0 - u as f32 - 0.5) / focal;
+            let up = (h as f32 / 2.0 - v as f32 - 0.5) / focal;
+            let at = origin + turn * (Vec3::new(1.0, left, up) * d);
+            let rgb = match colours {
+                Some(c) if c.len() >= 4 * (i + 1) => [c[4 * i], c[4 * i + 1], c[4 * i + 2]],
+                _ => [255; 3],
+            };
+            let far = at.distance(origin);
+            out.push(Point {
+                at: at.to_array(),
+                rgb,
+                far,
+            });
+        }
+    }
+    out
+}
+
+/// Where the clouds come from: the 3D lidar's, and the depth camera's.
+fn sources(session: &Session) -> (String, String) {
+    let topics = &session.cfg.topics;
+    if session.real_robot().is_some() && !session.is_practice() {
+        let lidar = match topics.cloud.as_str() {
+            "" => "Choose its topic on the Check page, under Topics: 3D points.".to_owned(),
+            topic => format!("From '{topic}', sensor_msgs/PointCloud2."),
+        };
+        let depth = match topics.depth.as_str() {
+            "" => "Choose its topic on the Check page, under Topics: Depth camera.".to_owned(),
+            topic => format!("From '{topic}', placed where the robot file puts its camera."),
+        };
+        return (lidar, depth);
+    }
+    let lidar = match session.cfg.lidar_3d() {
+        Some((_, true)) => "From the robot's 3D lidar.",
+        Some((_, false)) => "The robot's file has none, so these come from one on top of it.",
+        None => "Arms have no 3D lidar.",
+    };
+    let depth = "From the robot's camera, which also measures depth.";
+    (lidar.to_owned(), depth.to_owned())
+}
+
+const ABOUT: &str = "What the 3D view shows, as RViz's Displays panel lists it.";
+const DECAY: &str = "How long measured points stay, as RViz's decay time: the view then \
+                     fills up as the robot moves. 0 keeps only the newest.";
+
+pub fn window(
+    mut contexts: EguiContexts,
+    session: Res<Session>,
+    mut show: ResMut<crate::Show>,
+    mut displays: ResMut<Displays>,
+) -> Result {
+    if !show.displays {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let mut open = true;
+    let mut changed = false;
+    let (cloud_text, depth_text) = sources(&session);
+    let show = &mut *show;
+    egui::Window::new("Displays")
+        .open(&mut open)
+        .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
+        .default_width(330.0)
+        .show(ctx, |ui| {
+            ui.weak(ABOUT);
+            ui.add_space(4.0);
+            let toggles = [
+                (&mut show.grid, "Floor grid", "Lines every metre"),
+                (&mut show.laser, "Laser scan", "sensor_msgs/LaserScan"),
+                (&mut show.map, "Map", "nav_msgs/OccupancyGrid"),
+                (&mut show.path, "Path and goals", "nav_msgs/Path"),
+                (&mut show.frames, "Frames (tf)", "tf2_msgs/TFMessage"),
+                (&mut show.costmaps, "Costmaps and plan", "Nav2's"),
+            ];
+            for (on, name, kind) in toggles {
+                ui.checkbox(on, name).on_hover_text(kind);
+            }
+            ui.separator();
+            let lidar = &mut displays.lidar;
+            changed |= cloud_settings(ui, lidar, "3D lidar points", "lidar", &cloud_text);
+            let depth = &mut displays.depth;
+            changed |= cloud_settings(ui, depth, "Depth camera points", "depth", &depth_text);
+        });
+    if changed {
+        displays.version += 1;
+    }
+    show.displays = open;
+    Ok(())
+}
+
+/// A cloud's line in the window, and its settings. Returns whether they
+/// changed.
+fn cloud_settings(
+    ui: &mut egui::Ui,
+    cloud: &mut Cloud,
+    name: &str,
+    key: &str,
+    source: &str,
+) -> bool {
+    let mut changed = false;
+    let was = cloud.show;
+    ui.checkbox(&mut cloud.show, RichText::new(name).strong());
+    if was != cloud.show {
+        cloud.frames.clear();
+        cloud.source = None;
+        changed = true;
+    }
+    ui.indent(key, |ui| {
+        ui.weak(source);
+        if !cloud.show {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Colour by");
+            let mut choices = vec![
+                (Colour::Height, "height"),
+                (Colour::Distance, "distance"),
+                (Colour::One, "one colour"),
+            ];
+            if key == "depth" {
+                choices.insert(0, (Colour::Camera, "camera"));
+            }
+            for (colour, text) in choices {
+                changed |= ui.selectable_value(&mut cloud.colour, colour, text).changed();
+            }
+        });
+        let size = egui::Slider::new(&mut cloud.size, 0.005..=0.1).text("point size  m");
+        changed |= ui.add(size).changed();
+        let decay = egui::Slider::new(&mut cloud.decay, 0.0..=30.0).text("keep for  s");
+        changed |= ui.add(decay).on_hover_text(DECAY).changed();
+    });
+    changed
+}

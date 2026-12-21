@@ -293,6 +293,7 @@ impl Adder<'_> {
             scale: 1.0,
             surface: Surface::Plain,
             color,
+            y_up: false,
         });
         Ok(())
     }

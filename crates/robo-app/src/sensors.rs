@@ -183,7 +183,7 @@ fn from_robot(session: &Session, robot: &RealRobot, seen: &mut Seen, due: bool) 
 
 /// A real robot's points in the world. They are measured from the sensor,
 /// which sits where the robot's tf says, or else where the robot file says.
-fn place(session: &Session, cloud: &Cloud) -> Vec<[f32; 3]> {
+pub(crate) fn place(session: &Session, cloud: &Cloud) -> Vec<[f32; 3]> {
     let Some(pose) = session.pose() else {
         return Vec::new();
     };

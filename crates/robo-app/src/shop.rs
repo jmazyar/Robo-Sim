@@ -1,6 +1,7 @@
 //! The window with the robot library, and the exchange of files with other
 //! simulators.
 
+use crate::editor::{Editor, is_model};
 use crate::importer::Importer;
 use crate::library::id;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, blue, green, orange, red, use_robot};
@@ -170,9 +171,15 @@ pub fn drop_file(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     importer: Res<Importer>,
+    mut editor: ResMut<Editor>,
 ) {
     for event in dropped.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
+            // A 3D model goes into the scene that is being edited.
+            if editor.open && is_model(path_buf) {
+                editor.drop_model(path_buf.clone());
+                continue;
+            }
             if importer.open {
                 shop.file = path_buf.display().to_string();
                 continue;
