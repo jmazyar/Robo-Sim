@@ -676,9 +676,10 @@ impl Navigator {
             }
         } else {
             // Turn to the final heading on the way. A robot that walks
-            // sideways slowly faces where it goes until it is near.
-            let slow_aside = self.max_sideways < self.max_speed && remaining > 1.0;
-            let facing = if slow_aside {
+            // sideways slowly faces where it goes until it is near, and so
+            // does a drone, whose camera and obstacle sensors look ahead.
+            let ahead = self.max_sideways < self.max_speed || self.motion == Motion::Flying;
+            let facing = if ahead && remaining > 1.0 {
                 dir.y.atan2(dir.x)
             } else {
                 yaw_error

@@ -9,7 +9,8 @@ use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
 use crate::view::{Pace, Shapes};
-use crate::{Options, Show, ViewMode, restart};
+use crate::view::{ADD_STOP, SEND};
+use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
@@ -20,6 +21,7 @@ use robo_sim::Scene;
 use robo_sim::suite::{Goal, Hand};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub const PANEL_WIDTH: f32 = 310.0;
 /// Of the menu bar above everything, and the status bar below.
@@ -100,7 +102,6 @@ pub fn panel(
     mut editor: ResMut<Editor>,
     mut graphs: ResMut<Graphs>,
     mut real: ResMut<RealWindow>,
-    mut mode: ResMut<ViewMode>,
     mut importer: ResMut<Importer>,
     mut exit: MessageWriter<AppExit>,
     pace: Res<Pace>,
@@ -134,7 +135,6 @@ pub fn panel(
                     editor: &mut editor,
                     graphs: &mut graphs,
                     real: &mut real,
-                    mode: &mut mode,
                     importer: &mut importer,
                 };
                 quit = menus.ui(ui);
@@ -147,7 +147,7 @@ pub fn panel(
     egui::Panel::bottom("status bar")
         .exact_size(STATUS_HEIGHT)
         .show(&mut root, |ui| status_bar(ui, &session));
-    mode_bar(ctx, &mut mode, &mut session, &mut options, &mut editor);
+    edit_bar(ctx, &mut session, &mut options, &mut editor, &show);
     egui::Panel::left("panel")
         .exact_size(PANEL_WIDTH)
         .resizable(false)
@@ -159,7 +159,7 @@ pub fn panel(
                 ui.separator();
                 controls(ui, &mut session, &options, editor.open);
                 if !editor.open {
-                    goal(ui, &mut session, &mut options, *mode);
+                    goal(ui, &mut session, &mut options);
                 }
                 if !editor.open && !session.is_arm() && session.cfg.lidar().is_some() {
                     ui.separator();
@@ -167,7 +167,7 @@ pub fn panel(
                     egui::CollapsingHeader::new(RichText::new("Map").strong())
                         .open(open)
                         .show(ui, |ui| {
-                            map_tools(ui, &mut session, &mut options, &mut files, &mut mode);
+                            map_tools(ui, &mut session, &mut options, &mut files);
                         });
                 }
                 ui.separator();
@@ -237,13 +237,13 @@ fn welcome(ui: &mut egui::Ui) -> bool {
     let tips = [
         (
             "Send the robot somewhere",
-            "Choose Drive above the view, then click on the floor. Shift+click adds stops \
-             after it. Space stops the robot.",
+            "Ctrl+click on the floor (Cmd+click on a Mac). With Shift too, it adds stops after \
+             it. Space stops the robot.",
         ),
         (
             "Look around",
             "Drag to turn the view, with Shift to move it, and scroll to zoom. The right and \
-             middle mouse buttons turn and move it too. In Drive, a click sends the robot there.",
+             middle mouse buttons turn and move it too.",
         ),
         (
             "Pick a robot and a place",
@@ -367,7 +367,6 @@ struct Menus<'a> {
     editor: &'a mut Editor,
     graphs: &'a mut Graphs,
     real: &'a mut RealWindow,
-    mode: &'a mut ViewMode,
     importer: &'a mut Importer,
 }
 
@@ -493,12 +492,10 @@ impl Menus<'_> {
         ui.menu_button("Scene", |ui| {
             let sim = !real && !editing;
             if entry(ui, !real, "Edit scene", "") && !editing {
-                *self.mode = ViewMode::Edit;
                 self.editor.start(self.session, self.options);
             }
             let maps = !self.session.is_arm() && self.session.cfg.lidar().is_some();
             if entry(ui, maps && !editing, "Map and make a scene from it", "") {
-                *self.mode = ViewMode::Drive;
                 self.show.map = true;
                 self.show.laser = true;
                 self.show.open_map = true;
@@ -527,17 +524,6 @@ impl Menus<'_> {
             });
         });
         ui.menu_button("View", |ui| {
-            for (this, name) in [(ViewMode::Look, "Look"), (ViewMode::Drive, "Drive")] {
-                let chosen = *self.mode == this;
-                if ui
-                    .add_enabled(!editing, egui::Button::selectable(chosen, name))
-                    .clicked()
-                {
-                    *self.mode = this;
-                    ui.close();
-                }
-            }
-            ui.separator();
             ui.checkbox(&mut self.show.laser, "Laser");
             ui.checkbox(&mut self.show.map, "Map");
             ui.checkbox(&mut self.show.path, "Path");
@@ -605,8 +591,8 @@ fn shortcuts(ui: &mut egui::Ui) {
     let keys = [
         ("Space", "Stop the robot"),
         ("Arrow keys", "Drive it by hand"),
-        ("Click", "Send it there, in Drive"),
-        ("Shift+click", "Add another stop"),
+        (SEND, "Send it there"),
+        (ADD_STOP, "Add another stop"),
         ("P", "Pause or continue"),
         (".", "One small step while paused"),
         ("R", "Restart"),
@@ -614,8 +600,8 @@ fn shortcuts(ui: &mut egui::Ui) {
         ("Right drag", "Turn the view"),
         ("Middle drag", "Move the view"),
         ("Wheel", "Zoom"),
-        ("Left drag", "Turn the view, in Look and Drive"),
-        ("Shift+left drag", "Move the view, in Look and Drive"),
+        ("Left drag", "Turn the view"),
+        ("Shift+left drag", "Move the view"),
         ("", "In the scene editor"),
         ("R", "Turn the chosen thing"),
         ("Ctrl+D", "Copy it"),
@@ -833,13 +819,13 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
     }
 }
 
-fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: ViewMode) {
+fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     if !session.can_move() {
         return;
     }
     if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
-        ui.weak("Or click in the view: the tool goes there at the height set here.");
+        ui.weak(format!("Or {SEND} in the view: the tool goes there at the height set here."));
         let [x, y, z] = &mut options.tool;
         ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
         ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
@@ -879,15 +865,9 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: V
             .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
         program(ui, session);
-    } else if mode == ViewMode::Look {
-        ui.label(
-            "Clicks do not move the robot now. Choose Drive above the view to send it somewhere.",
-        )
-        .on_hover_text("The arrow keys still drive it by hand.");
-        mission(ui, session);
     } else {
-        ui.label("Click on the floor to send the robot there.")
-            .on_hover_text("Shift+click adds another stop. The arrow keys drive it by hand.");
+        ui.label(format!("{SEND} on the floor to send the robot there."))
+            .on_hover_text("With Shift too, it adds a stop. The arrow keys drive it by hand.");
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
         }
@@ -895,63 +875,45 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, mode: V
     }
 }
 
-/// What a click in the 3D view does, above the view.
-fn mode_bar(
+/// How long the hint on sending the robot stays, after a plain click.
+const HINT_TIME: Duration = Duration::from_secs(3);
+
+/// The button for the scene editor, above the view, and a hint after a click
+/// on the floor that sent nothing.
+fn edit_bar(
     ctx: &egui::Context,
-    mode: &mut ViewMode,
     session: &mut Session,
     options: &mut Options,
     editor: &mut Editor,
+    show: &Show,
 ) {
-    // The editor also opens and closes by itself.
-    if editor.open {
-        *mode = ViewMode::Edit;
-    } else if *mode == ViewMode::Edit {
-        *mode = ViewMode::Look;
-    }
-    let modes = [
-        (
-            ViewMode::Look,
-            "Look",
-            "Clicks do not move the robot. Drag to turn the view, with Shift to move it.",
-            true,
-        ),
-        (
-            ViewMode::Drive,
-            "Drive",
-            "Click on the floor to send the robot there, and Shift+click to add a stop. \
-             Drag to turn the view, with Shift to move it.",
-            true,
-        ),
-        (
-            ViewMode::Edit,
-            "Edit scene",
-            "Add, move and change the things in the scene.",
-            !session.is_real(),
-        ),
-    ];
+    let hint = show.click_hint.filter(|at| at.elapsed() < HINT_TIME);
     egui::Area::new("modes".into())
         .fixed_pos(egui::pos2(PANEL_WIDTH + 12.0, MENU_HEIGHT + 10.0))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (this, name, hint, allowed) in modes {
-                        let allowed = allowed && (!editor.open || this == ViewMode::Edit);
-                        let button = egui::Button::selectable(*mode == this, name);
-                        let response = ui.add_enabled(allowed, button).on_hover_text(hint);
-                        let response = if editor.open && this != ViewMode::Edit {
-                            response.on_disabled_hover_text("Close the scene editor first.")
-                        } else {
-                            response.on_disabled_hover_text("Disconnect the real robot first.")
-                        };
-                        if response.clicked() && *mode != this {
-                            *mode = this;
-                            if this == ViewMode::Edit {
-                                editor.start(session, options);
-                            }
-                        }
+            ui.horizontal(|ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let button = egui::Button::selectable(editor.open, "Edit scene");
+                    let response = ui
+                        .add_enabled(!editor.open && !session.is_real(), button)
+                        .on_hover_text("Add, move and change the things in the scene.");
+                    let response = if editor.open {
+                        response.on_disabled_hover_text("The scene editor is open.")
+                    } else {
+                        response.on_disabled_hover_text("Disconnect the real robot first.")
+                    };
+                    if response.clicked() {
+                        editor.start(session, options);
                     }
                 });
+                if let Some(at) = hint {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.label(format!(
+                            "{SEND} on the floor sends the robot there. A drag turns the view."
+                        ));
+                    });
+                    ctx.request_repaint_after(HINT_TIME.saturating_sub(at.elapsed()));
+                }
             });
         });
 }
@@ -960,14 +922,8 @@ fn mode_bar(
 const FROM_MAP: &str = " from its map";
 
 /// Saves the map, and makes a scene of it.
-fn map_tools(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    options: &mut Options,
-    files: &mut Files,
-    mode: &mut ViewMode,
-) {
-    ui.label("Drive the robot around with clicks or the arrow keys. The map grows from what its laser scanner sees.");
+fn map_tools(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
+    ui.label("Drive the robot around with Ctrl+clicks or the arrow keys. The map grows from what its laser scanner sees.");
     if let Some(real) = session.real_robot() {
         let topic = &session.cfg.topics.map;
         match real.robot_map {
@@ -1021,9 +977,8 @@ fn map_tools(
                 let name = format!("{place}{FROM_MAP}");
                 scene_from_map(&map, &name, scene.start, session, options, files)
             })();
-            match result {
-                Ok(()) => *mode = ViewMode::Drive,
-                Err(e) => session.error = Some(format!("No scene was made: {e:#}")),
+            if let Err(e) = result {
+                session.error = Some(format!("No scene was made: {e:#}"));
             }
         }
         if !session.is_real() && ui.button("Start again").on_hover_text("R").clicked() {

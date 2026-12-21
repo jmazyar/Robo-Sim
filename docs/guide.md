@@ -13,7 +13,7 @@ This guide goes from the first start to a mission on a real robot. The first hal
 
 Put the app in a folder of its own and open it. It makes a folder named **Robo-Sim Data** beside it for robots, scenes, and settings. To move everything to another computer, copy both.
 
-You see an empty floor and a small wheeled robot. Click somewhere on the floor, and it drives there. Build your own place with **Scene > Edit scene**, or pick a sample beside **Scene** in the panel: **warehouse** has shelves and a person walking up and down an aisle, and **workcell** has tables for arms.
+You see an empty floor and a small wheeled robot. **Ctrl**+click somewhere on the floor (**Cmd**+click on a Mac), and it drives there. Build your own place with **Scene > Edit scene**, or pick a sample beside **Scene** in the panel: **warehouse** has shelves and a person walking up and down an aisle, and **workcell** has tables for arms.
 
 The menus at the top hold everything. The panel on the left holds what you need while the robot runs: **STOP**, the robot and the scene, its goals, and how it is doing. The line at the bottom shows whether it is a simulation or the real robot, the time, and where the robot is and how fast it goes.
 
@@ -27,15 +27,17 @@ Turn the view with the right mouse button, move it with the middle button, and z
 
 The app draws only as often as something changes, and stops simulating while nothing moves. It starts with light graphics: no shadows, and very detailed robot models drawn with fewer triangles. That way it runs well on slow computers and saves battery. **View → Graphics → Full** adds shadows and smooth edges, and draws models in full detail. **View → Panels** switches the panels between dark and light, and **View → Floor grid** shows lines every metre. **Help → About Robo-Sim → Performance** shows how often the app draws, whether the simulation rests, and how many triangles it draws.
 
-Above the view, choose what a click does:
+In the view:
 
-| Mode | A click | Use it to |
-| --- | --- | --- |
-| **Look** | Nothing moves. | look around without sending the robot by mistake |
-| **Drive** | Sends the robot there. **Shift**-click adds a stop. | give it goals, and draw a map |
-| **Edit scene** | Selects a thing. | change the scene |
+| Do this | And |
+| --- | --- |
+| **Ctrl**+click on the floor (**Cmd**+click on a Mac) | the robot goes there |
+| **Ctrl+Shift**+click | it goes there after its other stops |
+| Drag with the left or right button | the view turns |
+| **Shift**+drag, or drag with the middle button | the view moves |
+| Scroll | the view zooms |
 
-In **Look** and **Drive**, drag with the left button to turn the view, and with **Shift** to move it, also on a touchpad. Only a click without a drag sends the robot. The right mouse button turns the view too, the middle one moves it, and the wheel zooms.
+A plain click never moves the robot, so you can look around freely, also on a touchpad. **Edit scene**, above the view, opens the scene editor.
 
 ## 2. Choose your robot
 
@@ -63,14 +65,14 @@ A robot with a laser scanner also avoids things that are not in the scene. A rob
 
 ### A scene from a map
 
-Instead of measuring, let a robot with a laser scanner draw the place. Choose **Drive**, open **Map** in the panel on the left, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), the app shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Making it again keeps the earlier scene, and the new one gets a number after its name. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
+Instead of measuring, let a robot with a laser scanner draw the place. Open **Map** in the panel on the left, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), the app shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Making it again keeps the earlier scene, and the new one gets a number after its name. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
 
 A map made with ROS, such as with slam_toolbox, works too: choose **File → Import…**, then **A map that a ROS robot drew**, or drop its `.yaml` file on the window. The image file must be next to it. A Gazebo world or a MuJoCo scene becomes a scene the same way, with **A place from another simulator**.
 
 ## 4. Give it a mission
 
-- **Wheels, legs, drones:** choose **Drive** above the view, and click on the floor. **Shift**-click adds more stops.
-- **Arms:** click where the tool should go: it goes there at the height set in the panel, and Shift+click adds it as the next step. Or set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step, and **Then straight** too, but the tool moves along a straight line, as MoveL does in ABB's RAPID: for welding, gluing, or going straight down into a box. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. The steps make up the arm's **Program** in the panel: **✖** removes a step, and **Run it** runs them all again. In a test suite, a straight move is written `{ line = [x, y, z] }`.
+- **Wheels, legs, drones:** **Ctrl**+click on the floor (**Cmd**+click on a Mac). **Ctrl+Shift**+click adds more stops.
+- **Arms:** **Ctrl**+click where the tool should go: it goes there at the height set in the panel, and **Ctrl+Shift**+click adds it as the next step. Or set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step, and **Then straight** too, but the tool moves along a straight line, as MoveL does in ABB's RAPID: for welding, gluing, or going straight down into a box. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. The steps make up the arm's **Program** in the panel: **✖** removes a step, and **Run it** runs them all again. In a test suite, a straight move is written `{ line = [x, y, z] }`.
 - **By hand:** the arrow keys drive the robot.
 
 A robot with a laser scanner draws a map while it drives. **Save map**, under **Map** in the panel, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.

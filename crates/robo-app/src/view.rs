@@ -6,7 +6,7 @@ use crate::library::Graphics;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
 use crate::sensors::{Seen, tint};
 use crate::session::Session;
-use crate::{Options, Show, ViewMode};
+use crate::{Options, Show};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{CameraOutputMode, Viewport, visibility::RenderLayers};
 use bevy::core_pipeline::tonemapping::Tonemapping;
@@ -382,16 +382,26 @@ pub fn follow(
 /// How far the mouse moves, in pixels, before a click becomes a drag.
 const DRAG: f32 = 5.0;
 
-/// Right button turns, middle button moves, wheel zooms. In Look and Drive
-/// a drag with the left button turns too, and moves with Shift: easier on a
-/// touchpad. A click without a drag is left to [`click_goal`].
+/// The click that sends the robot somewhere, and the one that adds a stop.
+#[cfg(target_os = "macos")]
+pub const SEND: &str = "Cmd+click";
+#[cfg(not(target_os = "macos"))]
+pub const SEND: &str = "Ctrl+click";
+#[cfg(target_os = "macos")]
+pub const ADD_STOP: &str = "Cmd+Shift+click";
+#[cfg(not(target_os = "macos"))]
+pub const ADD_STOP: &str = "Ctrl+Shift+click";
+
+/// Right button turns, middle button moves, wheel zooms. A drag with the left
+/// button turns too, and moves with Shift: easier on a touchpad. A click
+/// without a drag is left to [`click_goal`].
 #[allow(clippy::too_many_arguments)]
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &mut Camera), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
-    mode: Res<ViewMode>,
+    editor: Res<Editor>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
     egui: Res<EguiWantsInput>,
@@ -400,7 +410,7 @@ pub fn move_camera(
 ) {
     let (mut orbit, mut at, mut camera) = camera.into_inner();
     // Where the left button went down, and whether it was dragged since.
-    let free = matches!(*mode, ViewMode::Look | ViewMode::Drive) && !options.place_robot;
+    let free = !editor.open && !options.place_robot;
     if !free || !buttons.pressed(MouseButton::Left) {
         *pressed = None;
     } else if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
@@ -445,14 +455,16 @@ pub fn move_camera(
     });
 }
 
-/// A left click on the floor sends a wheeled robot or drone there, in Drive.
-/// A drag turns the view instead, in [`move_camera`].
+/// A left click on the floor with Ctrl (Cmd on a Mac) sends a wheeled robot or
+/// drone there, and an arm's tool. A plain click only tells so, so that a
+/// careless click never moves the robot. A drag turns the view instead, in
+/// [`move_camera`].
 #[allow(clippy::too_many_arguments)]
 pub fn click_goal(
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
     editor: Res<Editor>,
-    mode: Res<ViewMode>,
+    mut show: ResMut<Show>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
@@ -490,7 +502,7 @@ pub fn click_goal(
         }
         return;
     }
-    if editor.open || *mode != ViewMode::Drive {
+    if editor.open {
         *click = None;
         return;
     }
@@ -503,6 +515,16 @@ pub fn click_goal(
     };
     let now = window.cursor_position();
     if now.is_none_or(|now| now.distance(from) > DRAG) {
+        return;
+    }
+    let command = [
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::SuperLeft,
+        KeyCode::SuperRight,
+    ];
+    if !keys.any_pressed(command) {
+        show.click_hint = Some(Instant::now());
         return;
     }
     // An arm's tool goes to the point under the mouse at the height it has.

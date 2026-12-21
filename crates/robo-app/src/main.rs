@@ -173,17 +173,6 @@ fn restart(session: &mut Session, options: &Options) {
     }
 }
 
-/// What a click in the 3D view does.
-#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ViewMode {
-    /// Nothing moves the robot; the left button turns the view.
-    Look,
-    /// A click sends the robot there; a drag turns the view.
-    Drive,
-    /// The scene editor.
-    Edit,
-}
-
 /// What the 3D view shows on top of the scene.
 #[derive(Resource)]
 pub struct Show {
@@ -209,6 +198,9 @@ pub struct Show {
     about: bool,
     /// Opens the map's tools in the panel once.
     open_map: bool,
+    /// When a plain click on the floor did nothing, to tell how to send the
+    /// robot there.
+    click_hint: Option<std::time::Instant>,
     /// What the window should do, from its buttons in the menu bar.
     window: Option<chrome::Ask>,
     maximized: bool,
@@ -334,7 +326,6 @@ fn main() -> anyhow::Result<()> {
         .insert_resource(editor)
         .insert_resource(Graphs::new(args.graphs))
         .insert_resource(RealWindow::new(args.real))
-        .insert_resource(ViewMode::Look)
         .insert_resource(Show {
             laser: true,
             map: true,
@@ -349,6 +340,7 @@ fn main() -> anyhow::Result<()> {
             grid: true,
             about: false,
             open_map: false,
+            click_hint: None,
             window: None,
             maximized: false,
         })

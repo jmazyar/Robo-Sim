@@ -169,7 +169,6 @@ pub fn drop_file(
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
-    mut mode: ResMut<crate::ViewMode>,
     importer: Res<Importer>,
 ) {
     for event in dropped.read() {
@@ -179,9 +178,8 @@ pub fn drop_file(
                 continue;
             }
             if is_map(path_buf) {
-                match import_map(path_buf, &mut session, &mut options, &mut files) {
-                    Ok(()) => *mode = crate::ViewMode::Drive,
-                    Err(e) => session.error = Some(format!("No scene was made: {e:#}")),
+                if let Err(e) = import_map(path_buf, &mut session, &mut options, &mut files) {
+                    session.error = Some(format!("No scene was made: {e:#}"));
                 }
                 continue;
             }
