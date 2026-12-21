@@ -235,7 +235,21 @@ jobs:
           # To put the screenshots on top of commits pushed during the run.
           fetch-depth: 0
       - name: Build the programs in the development image
-        run: env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build
+        # The runner has 16 GB; the release build of the app needs more than
+        # the 8 GB kept for local builds.
+        env:
+          MEMORY: 12g
+        run: |
+          if ! env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            # Killed for want of memory: no "error" line, so say it.
+            if grep -q -E 'SIGKILL|signal: 9' "$RUNNER_TEMP/build.log"; then
+              echo "::error title=Build::The compiler was stopped, most likely for want of memory."
+            fi
+            exit 1
+          fi
+      - name: What failed in the build
+        if: failure()
+        run: bash .github/scripts/show-failures.sh cargo "$RUNNER_TEMP/build.log"
       - name: Connection tests
         if: needs.plan.outputs.connections != ''
         env:
