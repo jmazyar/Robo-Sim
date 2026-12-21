@@ -285,3 +285,6 @@ jobs:
           git commit -m "Update the screenshots"
           git pull --rebase origin "$BRANCH"
           git push origin "HEAD:$BRANCH"
+          hint="New screenshots were committed to $BRANCH. Run 'git pull --rebase' before you push again."
+          echo "::notice title=Pull before you push::$hint"
+          echo "$hint" >> "$GITHUB_STEP_SUMMARY"
