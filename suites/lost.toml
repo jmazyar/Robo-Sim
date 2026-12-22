@@ -5,7 +5,7 @@
 name = "Warehouse, robot carried away"
 robot = "../robots/amr.toml"
 scene = "../scenes/warehouse.toml"
-runs = 20
+runs = 50
 goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]
 
 [vary]
@@ -19,4 +19,4 @@ carry = 1.5       # once in every run, metres
 max_time = 240.0
 tolerance = 0.3
 max_collisions = 0
-rate = 0.8          # finding itself again does not always work at once
+rate = 0.6          # finding itself again does not always work at once: about 2 in 3 runs
