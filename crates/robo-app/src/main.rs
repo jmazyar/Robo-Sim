@@ -11,15 +11,19 @@ mod icon;
 mod importer;
 mod library;
 mod lighter;
+mod mapping;
 mod pad;
 mod panel;
 mod programs;
+mod properties;
 mod real;
 mod sensors;
 mod session;
+mod settings;
 mod shop;
 mod update;
 mod view;
+mod voice;
 mod why;
 
 use bevy::app::{TaskPoolOptions, TaskPoolPlugin};
@@ -205,6 +209,8 @@ pub struct Show {
     open_map: bool,
     /// The window to choose the robot's sensors.
     fit: bool,
+    /// The window that changes the robot's size, speeds and sensor places.
+    properties: bool,
     /// The window that lists what the 3D view shows.
     displays: bool,
     /// The window for Python programs, and for writing them with an AI.
@@ -213,6 +219,10 @@ pub struct Show {
     pad: bool,
     /// The picture of an arm, to move it with the mouse.
     arm: bool,
+    /// The window with all the settings.
+    settings: bool,
+    /// The steps to map a real place and make a scene of it.
+    mapping: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -356,10 +366,13 @@ fn main() -> anyhow::Result<()> {
             about: false,
             open_map: false,
             fit: false,
+            properties: false,
             displays: false,
             program: false,
             pad: true,
             arm: true,
+            settings: false,
+            mapping: false,
             click_hint: None,
             window: None,
             maximized: false,
@@ -370,6 +383,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<sensors::Seen>()
         .init_resource::<displays::Displays>()
         .init_resource::<programs::Programs>()
+        .init_resource::<voice::Voice>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -421,10 +435,14 @@ fn main() -> anyhow::Result<()> {
                 real::window,
                 sensors::window,
                 fit::window,
+                properties::window,
                 displays::window,
                 programs::window,
+                voice::window,
                 pad::pad,
                 arm::window,
+                settings::window,
+                mapping::window,
                 editor::window,
             )
                 .chain(),

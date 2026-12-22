@@ -10,6 +10,7 @@ use crate::shop::Shop;
 use crate::update::{self, Updater};
 use crate::view::{ADD_STOP, AIM, SEND};
 use crate::view::{Pace, Shapes};
+use crate::voice::{self, Voice};
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -111,6 +112,7 @@ pub fn panel(
     mut graphs: ResMut<Graphs>,
     mut real: ResMut<RealWindow>,
     mut importer: ResMut<Importer>,
+    mut voice: ResMut<Voice>,
     mut exit: MessageWriter<AppExit>,
     pace: Res<Pace>,
     shapes: Res<Shapes>,
@@ -144,6 +146,7 @@ pub fn panel(
                     graphs: &mut graphs,
                     real: &mut real,
                     importer: &mut importer,
+                    voice: &mut voice,
                 };
                 quit = menus.ui(ui);
                 quit |= crate::chrome::bar(ui, &mut show);
@@ -172,6 +175,9 @@ pub fn panel(
                 controls(ui, &mut session, &options, editor.open);
                 if !editor.open {
                     goal(ui, &mut session, &mut options);
+                    if session.can_move() {
+                        voice::panel_ui(ui, &mut voice, &session);
+                    }
                 }
                 if !editor.open && !session.is_arm() && session.cfg.lidar().is_some() {
                     ui.separator();
@@ -526,6 +532,7 @@ struct Menus<'a> {
     graphs: &'a mut Graphs,
     real: &'a mut RealWindow,
     importer: &'a mut Importer,
+    voice: &'a mut Voice,
 }
 
 /// A menu entry with its key.
@@ -536,6 +543,44 @@ fn entry(ui: &mut egui::Ui, enabled: bool, text: &str, key: &str) -> bool {
         ui.close();
     }
     clicked
+}
+
+/// A menu entry that says what it does when the pointer rests on it.
+fn tip(ui: &mut egui::Ui, enabled: bool, text: &str, hover: &str) -> bool {
+    let item = ui.add_enabled(enabled, egui::Button::new(text));
+    let clicked = item.on_hover_text(hover).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+const VOICE: &str = "Speak to the robot, and what to install for it";
+const GET_ROBOTS: &str = "Robots from many makers, ready to use";
+const IMPORT: &str = "Step by step: a robot or scene file, a ROS map, or a robot on the network";
+const EXPORTS: &str = "It goes into a new folder in exports, in the data folder, with a \
+                       README.txt that says how to open it.";
+const RELOAD: &str = "Read the data folder again, after you change files in it";
+const DATA: &str = "Where your robots, scenes, maps, programs and exports are kept";
+const WATCH: &str = "Only watch what a real robot senses. It does not drive.";
+const DRIVE: &str = "Test the mission in the simulation, then let the real robot drive";
+const READ: &str = "Make a robot file from what a ROS 2 robot tells about itself";
+const PAD: &str = "Drive it by hand, with buttons or keys";
+const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
+const FAULTS_TIP: &str = "Make the simulated robot as imperfect as a real one";
+const EDIT_SCENE: &str = "Add walls, things and places, and save the scene";
+const MAPS: &str = "Drive around so the robot maps the place, then keep the map as a scene";
+const PROGRAM: &str = "Give it a mission in plain words, or write or record a Python program";
+const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
+const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
+
+/// What each export is for.
+fn export_tip(format: Format) -> &'static str {
+    match format {
+        Format::Gazebo => "The robot and the scene as a world for the Gazebo simulator",
+        Format::Mujoco => "The robot and the scene as a file for the MuJoCo simulator",
+        Format::Urdf => "URDF files for Isaac Sim, PyBullet, RViz, Webots and others",
+    }
 }
 
 impl Menus<'_> {
@@ -587,16 +632,17 @@ impl Menus<'_> {
                 });
             });
             ui.separator();
-            if entry(ui, true, "Get robots…", "") {
+            if tip(ui, true, "Get robots…", GET_ROBOTS) {
                 self.shop.open = true;
             }
-            if entry(ui, true, "Import…", "") {
+            if tip(ui, true, "Import…", IMPORT) {
                 self.importer.open = true;
             }
             ui.add_enabled_ui(!self.shop.busy(), |ui| {
                 ui.menu_button("Export", |ui| {
                     for format in Format::ALL {
-                        if ui.button(format.name()).clicked() {
+                        let hover = format!("{}. {EXPORTS}", export_tip(format));
+                        if ui.button(format.name()).on_hover_text(hover).clicked() {
                             self.shop.export(self.options, self.files, format);
                             ui.close();
                         }
@@ -604,33 +650,36 @@ impl Menus<'_> {
                 });
             });
             ui.separator();
-            if entry(ui, true, "Open data folder", "") {
+            if tip(ui, true, "Open data folder", DATA) {
                 update::open_page(&self.files.0.folder().to_string_lossy());
             }
-            if entry(ui, true, "Reload files", "") {
+            if tip(ui, true, "Reload files", RELOAD) {
                 self.files.0.refresh();
             }
             ui.separator();
             quit = entry(ui, true, "Quit", "");
         });
         ui.menu_button("Robot", |ui| {
-            if entry(ui, !editing, "Connect to a real robot…", "") {
+            if tip(ui, !editing, "Connect to a real robot…", WATCH) {
                 self.real.show(Purpose::Watch);
             }
-            if entry(ui, !editing, "Run on the real robot…", "") {
+            if tip(ui, !editing, "Run on the real robot…", DRIVE) {
                 self.real.show(Purpose::Drive);
             }
-            if entry(ui, !real, "Read from a real robot…", "") {
+            if tip(ui, !real, "Read from a real robot…", READ) {
                 self.importer.read_robot();
             }
-            if real && entry(ui, true, "Disconnect", "") {
+            if tip(ui, !editing, "Map a real place…", MAP_PLACE) {
+                self.show.mapping = true;
+            }
+            if real && tip(ui, true, "Disconnect", "Back to the simulation") {
                 restart(self.session, self.options);
             }
             ui.separator();
             if entry(ui, true, "Stop", "Space") {
                 self.session.stop();
             }
-            if entry(ui, !real, "Faults…", "") {
+            if tip(ui, !real, "Faults…", FAULTS_TIP) {
                 self.show.faults = true;
             }
             let put = !real && !editing && !self.session.is_arm();
@@ -645,33 +694,37 @@ impl Menus<'_> {
                 ui.close();
             }
             let arm = self.session.is_arm();
-            if entry(ui, !arm, "Drive pad", "") {
+            if tip(ui, !arm, "Drive pad", PAD) {
                 self.show.pad = true;
             }
-            if entry(ui, arm, "Move the arm…", "") {
+            if tip(ui, arm, "Move the arm…", ARM) {
                 self.show.arm = true;
             }
-            if entry(ui, true, "Sensors…", "") {
+            if tip(ui, true, "Sensors…", "See what its sensors sense now") {
                 self.show.sensors = true;
             }
-            if entry(ui, !real, "Choose sensors…", "") {
+            if tip(ui, !real, "Choose sensors…", "Add or remove sensors") {
                 self.show.fit = true;
             }
-            if entry(ui, true, "Graphs…", "") {
+            let hover = "Size, speeds and where its sensors are, without editing its file";
+            if tip(ui, !real, "Robot properties…", hover) {
+                self.show.properties = true;
+            }
+            if tip(ui, true, "Graphs…", "Live graphs of what the robot does") {
                 self.graphs.open = true;
             }
             ui.separator();
-            if entry(ui, true, "Get robots…", "") {
+            if tip(ui, true, "Get robots…", GET_ROBOTS) {
                 self.shop.open = true;
             }
         });
         ui.menu_button("Scene", |ui| {
             let sim = !real && !editing;
-            if entry(ui, !real, "Edit scene", "") && !editing {
+            if tip(ui, !real, "Edit scene", EDIT_SCENE) && !editing {
                 self.editor.start(self.session, self.options);
             }
             let maps = !self.session.is_arm() && self.session.cfg.lidar().is_some();
-            if entry(ui, maps && !editing, "Map and make a scene from it", "") {
+            if tip(ui, maps && !editing, "Map and make a scene from it", MAPS) {
                 self.show.map = true;
                 self.show.laser = true;
                 self.show.open_map = true;
@@ -700,23 +753,29 @@ impl Menus<'_> {
             });
         });
         ui.menu_button("Program", |ui| {
-            if entry(ui, true, "Tell it what to do…", "") {
+            if tip(ui, true, "Tell it what to do…", PROGRAM) {
                 self.show.program = true;
             }
-            if entry(ui, true, "Python program…", "") {
-                self.show.program = true;
+            if tip(ui, true, "Voice…", VOICE) {
+                self.voice.open = true;
             }
         });
         ui.menu_button("View", |ui| {
             if entry(ui, true, "Displays…", "") {
                 self.show.displays = true;
             }
-            ui.checkbox(&mut self.show.laser, "Laser");
-            ui.checkbox(&mut self.show.map, "Map");
-            ui.checkbox(&mut self.show.path, "Path");
-            ui.checkbox(&mut self.show.frames, "Frames (tf)");
-            ui.checkbox(&mut self.show.costmaps, "Costmaps and plan");
-            ui.checkbox(&mut self.show.grid, "Floor grid");
+            ui.checkbox(&mut self.show.laser, "Laser")
+                .on_hover_text("What the laser scanner measures");
+            ui.checkbox(&mut self.show.map, "Map")
+                .on_hover_text("The map that the robot makes or uses");
+            ui.checkbox(&mut self.show.path, "Path")
+                .on_hover_text("The way the robot plans to go");
+            ui.checkbox(&mut self.show.frames, "Frames (tf)")
+                .on_hover_text("Arrows that show where each part of the robot is");
+            ui.checkbox(&mut self.show.costmaps, "Costmaps and plan")
+                .on_hover_text("Areas a real robot's own planner avoids, and the way it plans");
+            ui.checkbox(&mut self.show.grid, "Floor grid")
+                .on_hover_text("Lines every metre");
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;
@@ -752,6 +811,10 @@ impl Menus<'_> {
             }
             if entry(ui, true, "Graphs…", "") {
                 self.graphs.open = true;
+            }
+            ui.separator();
+            if tip(ui, true, "Settings…", SETTINGS) {
+                self.show.settings = true;
             }
         });
         ui.menu_button("Help", |ui| {
@@ -1062,7 +1125,8 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
             .on_hover_text(FACING);
         ui.weak(BY_HAND);
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
-            ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
+            ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"))
+                .on_hover_text("How high it flies for clicks on the floor");
         }
         places(ui, session);
         mission(ui, session);
@@ -1152,7 +1216,7 @@ fn edit_bar(
 }
 
 /// Ends the name of a scene that is made from a map.
-const FROM_MAP: &str = " from its map";
+pub const FROM_MAP: &str = " from its map";
 
 /// Saves the map, and makes a scene of it.
 fn map_tools(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
@@ -1193,26 +1257,7 @@ fn map_tools(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, fi
             .on_hover_text(hint)
             .clicked()
         {
-            // What the simulated robot drew now, and not an older file.
-            let now = session.drawn_map().filter(|_| drawn);
-            if now.is_some() {
-                session.save_map(file.clone());
-            }
-            let result = (|| {
-                let map = match now {
-                    Some(map) => map,
-                    None if file.exists() => GridMap::load(&file)?,
-                    None => anyhow::bail!("save the map first"),
-                };
-                let scene = options.scene()?;
-                // "Office from its map 2" is made again as "Office from its map".
-                let place = scene.name.split(FROM_MAP).next().unwrap_or_default();
-                let name = format!("{place}{FROM_MAP}");
-                scene_from_map(&map, &name, scene.start, session, options, files)
-            })();
-            if let Err(e) = result {
-                session.error = Some(format!("No scene was made: {e:#}"));
-            }
+            make_scene(session, options, files);
         }
         if !session.is_real() && ui.button("Start again").on_hover_text("R").clicked() {
             restart(session, options);
@@ -1222,6 +1267,37 @@ fn map_tools(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, fi
         ui.weak(format!("Saved map: {}", file.display()));
     }
     ui.weak("A map from ROS, such as one from slam_toolbox, can be dropped on the window as its .yaml file.");
+}
+
+/// Makes a scene from the map that the robot drew now, or else from the saved
+/// one, and simulates it. Says why when it cannot, and returns whether it did.
+pub fn make_scene(session: &mut Session, options: &mut Options, files: &mut Files) -> bool {
+    let file = options.map_file();
+    let drawn = !session.view.map.is_empty();
+    // What the simulated robot drew now, and not an older file.
+    let now = session.drawn_map().filter(|_| drawn);
+    if now.is_some() {
+        session.save_map(file.clone());
+    }
+    let result = (|| {
+        let map = match now {
+            Some(map) => map,
+            None if file.exists() => GridMap::load(&file)?,
+            None => anyhow::bail!("save the map first"),
+        };
+        let scene = options.scene()?;
+        // "Office from its map 2" is made again as "Office from its map".
+        let place = scene.name.split(FROM_MAP).next().unwrap_or_default();
+        let name = format!("{place}{FROM_MAP}");
+        scene_from_map(&map, &name, scene.start, session, options, files)
+    })();
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            session.error = Some(format!("No scene was made: {e:#}"));
+            false
+        }
+    }
 }
 
 /// Saves a scene with the walls of `map` in the library, with its own copy of
@@ -1409,16 +1485,23 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     {
         let before = options.faults;
         let f = &mut options.faults;
+        ui.weak(FAULTS);
+        ui.add_space(4.0);
         ui.strong("Sensors");
-        ui.add(egui::Slider::new(&mut f.laser_noise, 0.0..=0.1).text("laser noise  m"));
-        ui.add(percent(&mut f.lost_rays, 50.0).text("lost rays  %"));
-        ui.add(percent(&mut f.lost_messages, 50.0).text("lost data  %"));
-        ui.add(egui::Slider::new(&mut f.delay, 0.0..=0.4).text("delay  s"));
+        ui.add(egui::Slider::new(&mut f.laser_noise, 0.0..=0.1).text("laser noise  m"))
+            .on_hover_text(LASER_NOISE);
+        ui.add(percent(&mut f.lost_rays, 50.0).text("lost rays  %"))
+            .on_hover_text("Laser beams that come back with nothing");
+        ui.add(percent(&mut f.lost_messages, 50.0).text("lost data  %"))
+            .on_hover_text("Measurements that never arrive, from any sensor");
+        ui.add(egui::Slider::new(&mut f.delay, 0.0..=0.4).text("delay  s"))
+            .on_hover_text("How late each measurement arrives");
         ui.add(percent(&mut f.drift, 5.0).text("drift  %"))
             .on_hover_text("How wrong the wheels or feet measure the way");
         ui.add_space(6.0);
         ui.strong("Motors");
-        ui.add(egui::Slider::new(&mut f.command_delay, 0.0..=0.5).text("command delay  s"));
+        ui.add(egui::Slider::new(&mut f.command_delay, 0.0..=0.5).text("command delay  s"))
+            .on_hover_text("How late each command reaches the motors");
         ui.add(egui::Slider::new(&mut f.deadband, 0.0..=0.2).text("slowest speed"))
             .on_hover_text("Slower commands do not move the robot: m/s, and rad/s for turning");
         ui.add(percent(&mut f.slip, 90.0).text("slip  %"))
@@ -1427,9 +1510,14 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         ui.strong("Connection");
         ui.add(egui::Slider::new(&mut f.outage_every, 0.0..=120.0).text("breaks every  s"))
             .on_hover_text("Nothing is measured and no command arrives while it is broken");
-        ui.add(egui::Slider::new(&mut f.outage_for, 0.0..=10.0).text("for  s"));
+        ui.add(egui::Slider::new(&mut f.outage_for, 0.0..=10.0).text("for  s"))
+            .on_hover_text("How long the connection stays broken each time");
         f.outage_for = f.outage_for.min(f.outage_every);
-        if ui.button("None").clicked() {
+        if ui
+            .button("None")
+            .on_hover_text("A perfect robot again: no faults")
+            .clicked()
+        {
             *f = Default::default();
         }
         if *f != before {
@@ -1437,6 +1525,11 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         }
     }
 }
+
+const FAULTS: &str = "Make the simulation as imperfect as a real robot, to see whether the \
+                      mission still works.";
+const LASER_NOISE: &str = "How far off each laser distance may be. 0.02 is about 2 cm, like a \
+                           cheap laser.";
 
 fn real_robot(
     ui: &mut egui::Ui,
@@ -1538,12 +1631,14 @@ fn updates(ui: &mut egui::Ui, updater: &mut Updater, files: &mut Files) {
         ui.add_space(8.0);
         if ui
             .checkbox(&mut files.1.check_for_updates, "Check for updates")
+            .on_hover_text("Ask GitHub for a newer version each time the app starts")
             .changed()
         {
             files.0.save_settings(&files.1);
         }
         if ui
             .add_enabled(!updater.busy(), egui::Button::new("Check now"))
+            .on_hover_text("Ask GitHub now whether a newer version is out")
             .clicked()
         {
             updater.check(false);

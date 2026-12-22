@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// The Python module that programs use, and the one that writes programs.
 const ROBOSIM: &str = include_str!("../../../python/robosim.py");
 const ROBOSIM_AI: &str = include_str!("../../../python/robosim_ai.py");
+/// The one that listens and speaks.
+const ROBOSIM_VOICE: &str = include_str!("../../../python/robosim_voice.py");
 /// Programs to start from.
 const EXAMPLES: [(&str, &str); 2] = [
     ("fetch.py", include_str!("../../../examples/fetch.py")),
@@ -44,6 +46,39 @@ const AI: &str = "An AI writes the program from what you tell it: Claude, after 
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
 const REAL: &str = "Programs run in the simulation. Disconnect the real robot first.";
+const CHECK_SETUP: &str = "Says what this computer has for programs: Python, the AI, and \
+                           listening and speaking. Nothing is installed.";
+/// The Python that checks the setup. It prints what is missing, and how to
+/// get it.
+const CHECK: &str = r#"import importlib.util, os, platform, shutil, subprocess
+has = lambda m: importlib.util.find_spec(m) is not None
+print("Python " + platform.python_version() + ": works")
+ai = "installed" if has("anthropic") else "missing: pip install anthropic"
+print("Claude (anthropic): " + ai)
+signed = False
+if shutil.which("ant"):
+    try:
+        status = ["ant", "auth", "status"]
+        done = subprocess.run(status, capture_output=True, text=True, timeout=20)
+        signed = done.returncode == 0 and "(active)" in done.stdout
+    except Exception:
+        pass
+if os.environ.get("ANTHROPIC_API_KEY"):
+    print("Claude sign-in: ANTHROPIC_API_KEY is set")
+elif signed:
+    print("Claude sign-in: signed in with ant")
+else:
+    print("Claude sign-in: missing: ant auth login, or set ANTHROPIC_API_KEY")
+try:
+    import robosim_voice
+    voice = robosim_voice.check()
+    print("Listening: " + ("works" if voice["listen"] else "missing"))
+    print("Speaking: " + (voice["speaker"] or "missing"))
+    for line in voice["missing"]:
+        print("  " + line)
+except Exception as e:
+    print("Voice: " + str(e))
+"#;
 const RECORD: &str = "Choose Record, then send the robot as usual: clicks in the view, \
                       places, the drive pad, the arm picture and the gripper. Each goal \
                       becomes a line of the program. An arm's tool comes back pointing down.";
@@ -90,6 +125,7 @@ enum Todo {
     Record,
     Recorded,
     Forget,
+    Check,
 }
 
 impl Programs {
@@ -115,7 +151,13 @@ impl Programs {
         let mut todo = None;
         let busy = self.job.is_some();
         let (real, recorded) = (now.real, now.recorded);
-        ui.weak(ABOUT);
+        ui.horizontal(|ui| {
+            ui.weak(ABOUT);
+            let check = ui.small_button("Check setup").on_hover_text(CHECK_SETUP);
+            if check.clicked() {
+                todo = Some(Todo::Check);
+            }
+        });
         let (robot, scene) = (&now.robot, &now.scene);
         ui.label(format!(
             "It drives the {robot} in the {scene} scene, as the view shows."
@@ -259,10 +301,53 @@ impl Programs {
                 session.recording = None;
                 Ok(())
             }
+            Todo::Check => self.check(folder),
         };
         if let Err(e) = done {
             self.say(format!("{e:#}"));
         }
+    }
+
+    /// Runs a program that looks for `thing` and stops in front of it.
+    pub fn find(
+        &mut self,
+        thing: &str,
+        folder: &Path,
+        session: &mut Session,
+        options: &Options,
+    ) -> anyhow::Result<()> {
+        ensure!(!self.busy(), "A program runs already: stop it first.");
+        let thing: String = (thing.chars())
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .collect();
+        let thing = thing.trim();
+        ensure!(!thing.is_empty(), "Say what to find, such as crate.");
+        self.code = format!(
+            "\"\"\"Finds a {thing} and stops in front of it.\"\"\"\n\nimport robosim\n\n\n\
+             def task(sim):\n    return robosim.find(sim, {thing:?}) is not None\n\n\n\
+             if __name__ == \"__main__\":\n    \
+             raise SystemExit(0 if robosim.main(task) else 1)\n"
+        );
+        self.file = "programs/find.py".to_owned();
+        self.run(folder, session, options)
+    }
+
+    /// Has the AI write a program for `task`, in the Program window.
+    pub fn ask(&mut self, task: &str, folder: &Path, options: &Options) -> anyhow::Result<()> {
+        ensure!(!self.busy(), "A program runs already: stop it first.");
+        self.task = task.trim().to_owned();
+        self.write(folder, options)
+    }
+
+    /// Says what this computer has for programs, in the window.
+    fn check(&mut self, folder: &Path) -> anyhow::Result<()> {
+        install(folder)?;
+        let mut child = self.start(folder, &["-c", CHECK], None)?;
+        self.say("Checks the setup…");
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     /// Has the AI write a program for the task.
@@ -587,10 +672,15 @@ fn number(v: f64) -> String {
 }
 
 /// Puts the Python modules where programs find them, in the data folder.
-fn install(folder: &Path) -> std::io::Result<()> {
+pub(crate) fn install(folder: &Path) -> std::io::Result<()> {
     let modules = folder.join("programs").join("modules");
     std::fs::create_dir_all(&modules)?;
-    for (name, text) in [("robosim.py", ROBOSIM), ("robosim_ai.py", ROBOSIM_AI)] {
+    let files = [
+        ("robosim.py", ROBOSIM),
+        ("robosim_ai.py", ROBOSIM_AI),
+        ("robosim_voice.py", ROBOSIM_VOICE),
+    ];
+    for (name, text) in files {
         let file = modules.join(name);
         if std::fs::read_to_string(&file).ok().as_deref() != Some(text) {
             std::fs::write(file, text)?;
@@ -601,7 +691,7 @@ fn install(folder: &Path) -> std::io::Result<()> {
 
 /// Starts Python with `args`, in `folder`, where it finds `robosim`. With
 /// `app`, the program talks to the app on that port.
-fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io::Result<Child> {
+pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io::Result<Child> {
     let mut last = None;
     for name in PYTHONS {
         let mut command = Command::new(name);

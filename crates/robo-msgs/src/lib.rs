@@ -185,6 +185,56 @@ pub struct Text {
     pub data: String,
 }
 
+/// `audio_common_msgs/AudioData`: a piece of what a microphone hears, as
+/// audio_capture sends it on `audio`. With `format:=wave`, 16-bit samples,
+/// little endian, as `AudioInfo` tells.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioData {
+    pub data: Vec<u8>,
+}
+
+/// `audio_common_msgs/AudioInfo`: how audio_capture's sound is stored, on
+/// `audio_info`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioInfo {
+    pub channels: u8,
+    pub sample_rate: u32,
+    /// Such as "S16LE".
+    pub sample_format: String,
+    pub bitrate: u32,
+    /// "wave" or "mp3".
+    pub coding_format: String,
+}
+
+/// `sound_play_msgs/SoundRequest`: what sound_play should play or say, on
+/// `robotsound`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SoundRequest {
+    pub sound: i8,
+    pub command: i8,
+    pub volume: f32,
+    /// The text to say, or the file to play.
+    pub arg: String,
+    /// The voice, for text. Empty: the usual one.
+    pub arg2: String,
+}
+
+impl SoundRequest {
+    pub const SAY: i8 = -3;
+    pub const PLAY_ONCE: i8 = 1;
+
+    /// Says `text` once, at full volume, in the usual voice.
+    pub fn say(text: &str) -> Self {
+        Self {
+            sound: Self::SAY,
+            command: Self::PLAY_ONCE,
+            volume: 1.0,
+            arg: text.into(),
+            arg2: String::new(),
+        }
+    }
+}
+
 /// `nav_msgs/OccupancyGrid`: a robot's own map, such as `map` from
 /// slam_toolbox or Nav2's map_server. The cells go row by row from the
 /// origin; -1 is unknown, 0 free and 100 certainly occupied.
@@ -598,6 +648,19 @@ mod tests {
         let mut short = cloud;
         short.data.pop();
         assert!(short.points().is_err());
+    }
+
+    #[test]
+    fn a_sound_request_has_ros_layout() {
+        let bytes = encode(&SoundRequest::say("hi")).unwrap();
+        // sound, command, padding to 4, volume, then the text with its length
+        // and the ending zero.
+        assert_eq!(bytes[4..6], [-3i8 as u8, 1]);
+        assert_eq!(bytes[8..12], 1.0f32.to_le_bytes());
+        assert_eq!(bytes[12..16], 3u32.to_le_bytes());
+        assert_eq!(&bytes[16..19], b"hi\0");
+        let back = decode::<SoundRequest>(&bytes).unwrap();
+        assert_eq!(back, SoundRequest::say("hi"));
     }
 
     #[test]

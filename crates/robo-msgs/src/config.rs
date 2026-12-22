@@ -160,6 +160,14 @@ pub struct Topics {
     /// A thermal camera (sensor_msgs/Image, or CompressedImage if the name
     /// ends in "compressed"), to watch in the app. Empty: not used.
     pub thermal: String,
+    /// The robot's microphone (audio_common_msgs/AudioData), as audio_capture
+    /// sends it with `format:=wave`: 16-bit sound. Its settings come on
+    /// "audio_info" next to it. Empty: the robot has no microphone.
+    pub audio: String,
+    /// The robot's speaker (sound_play_msgs/SoundRequest), such as
+    /// "robotsound" of sound_play, which speaks the text sent to it. Empty:
+    /// the robot has no speaker.
+    pub speech: String,
     /// One for each of the robot's `ranges`, in their order
     /// (sensor_msgs/Range). Empty: not used.
     pub ranges: Vec<String>,
@@ -197,6 +205,8 @@ impl Default for Topics {
             slam_services: String::new(),
             imu: "imu".into(),
             thermal: String::new(),
+            audio: String::new(),
+            speech: String::new(),
             ranges: Vec::new(),
         }
     }
@@ -1171,6 +1181,15 @@ mod tests {
         );
         assert!(both.contains(text.lines().next().unwrap()));
         assert!(Topics::change(text, "nonsense", "1").is_err());
+        // No microphone or speaker unless the file names them.
+        assert!(topics.audio.is_empty() && topics.speech.is_empty());
+        let talks = Topics::change(text, "speech", "\"robotsound\"").unwrap();
+        let hears = Topics::change(&talks, "audio", "\"audio\"").unwrap();
+        let topics = RobotConfig::parse(&hears).unwrap().topics;
+        assert_eq!(
+            (topics.audio.as_str(), topics.speech.as_str()),
+            ("audio", "robotsound")
+        );
     }
 
     #[test]

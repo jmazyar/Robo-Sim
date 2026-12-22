@@ -15,8 +15,10 @@ The connection is the same as in the app, so it works with every robot that
 the app can drive: ROS 2, Unitree, Universal Robots, PX4, and the rest.
 
 `robot.see()` finds things in the camera's picture, and `robot.go_to(thing)`
-goes there. `robosim.main(task)` runs a program in a simulation, or with
---real on the real robot.
+goes there. `robosim.find(sim, "crate")` looks for a thing and goes to it.
+`robot.say(text)` speaks, and `robot.listen()` hears what is said.
+`robosim.main(task)` runs a program in a simulation, or with --real on the
+real robot.
 
 Needs only the standard library, and the Robo-Sim app or `robo-serve`.
 Distances are in metres, angles in radians, times in seconds. x points
@@ -52,6 +54,7 @@ __all__ = [
     "Colors",
     "Yolo",
     "main",
+    "find",
     "RoboSimError",
 ]
 
@@ -526,7 +529,8 @@ class Robot:
 
     def _go_to_place(self, name):
         places = self.places
-        key = name.strip().lower()
+        # Words that were heard come with a full stop, and often with "the".
+        key = _without_article(str(name).strip(" .!?,")).lower()
         place = next((p for n, p in places.items() if n.strip().lower() == key), None)
         if place is None:
             known = ", ".join(places) or "none"
@@ -566,6 +570,63 @@ class Robot:
 
     def stop(self):
         self._sim._ask("stop")
+
+    def say(self, text):
+        """Says `text` out loud: with the robot's own speaker if it has one,
+        or else with the computer's voice. If neither can speak, the text is
+        printed instead, so a program goes on all the same."""
+        text = str(text)
+        try:
+            answer = self._sim._ask("say", text=text)
+            spoken = _value(answer, "spoken")
+        except RoboSimError:
+            if self._sim._input is None:
+                raise  # the connection is gone
+            spoken = False  # such as an older Robo-Sim, which does not know it
+        if spoken:
+            return
+        try:
+            import robosim_voice
+
+            robosim_voice.speak(text)
+        except Exception:
+            print("Robot says: " + text, flush=True)
+
+    def listen(self, seconds=5.0):
+        """Listens for `seconds` and returns the words it heard, or "" if
+        none: with the robot's own microphone if it has one, or else with the
+        computer's. Needs robosim_voice.py beside this file, and
+        `pip install sounddevice faster-whisper`."""
+        try:
+            answer = self._sim._ask("hear", seconds=float(seconds))
+            audio, rate = _value(answer, "audio"), _value(answer, "rate")
+        except RoboSimError as e:
+            if not _unknown(e):
+                raise
+            audio, rate = None, None  # an older Robo-Sim
+        try:
+            import robosim_voice
+        except ImportError:
+            raise RoboSimError(
+                "listening needs robosim_voice.py beside robosim.py, and "
+                "pip install sounddevice faster-whisper"
+            ) from None
+        if not audio:
+            return robosim_voice.listen(seconds=seconds)
+        import tempfile
+        import wave
+
+        handle, path = tempfile.mkstemp(suffix=".wav")
+        os.close(handle)
+        try:
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(int(rate or 16000))
+                w.writeframes(base64.b64decode(audio))
+            return robosim_voice.listen(file=path)
+        finally:
+            os.remove(path)
 
 
 class _Program:
@@ -700,6 +761,7 @@ class _Program:
         self._state = answer["state"]
         if what == "start" and self._socket is not None:
             self._zero = self._state["time"]
+        return answer
 
 
 class Simulation(_Program):
@@ -858,6 +920,105 @@ def main(task, robot="amr", scene="warehouse", **options):
         )
     with sim:
         return task(sim)
+
+
+def find(sim, name, detector=None, places=True):
+    """Looks for a thing, such as "crate", goes to it, and stops in front of
+    it. Returns the thing, or None if it was not found.
+
+    The robot turns around and looks. If the thing is not in sight and
+    `places` is True, it goes to the scene's places one by one, those whose
+    name mentions the thing first, and looks around there.
+
+    detector  as for `see`. In a simulation, things are recognized by their
+              names when none is given. A real robot needs one.
+    """
+    robot = sim.robot
+    name = _without_article(name)
+    if detector is None and robot.real:
+        print(
+            f"To find a {name} on a real robot, the program needs a detector, such as "
+            f'robosim.Colors({{"{name}": (194, 148, 92)}}), robosim.Yolo(), or '
+            f'robosim_ai.Finder("{name}").',
+            flush=True,
+        )
+        return None
+    print(f"Looking around for {name}", flush=True)
+    thing = _look_around(sim, detector, name)
+    if thing is None and places and robot.tool is None:
+        for place in _places_to_try(robot, name):
+            print(f"Going to look from {place}", flush=True)
+            robot.go_to(place)
+            if not sim.run_until_done(90):
+                print(f"Could not get there: {robot.reason or robot.status}", flush=True)
+                continue
+            thing = _look_around(sim, detector, name)
+            if thing is not None:
+                break
+    if thing is None:
+        print(f"No {name} found.", flush=True)
+        return None
+    print(f"Found a {thing.name} {thing.distance:.1f} m away", flush=True)
+    robot.go_to(thing)
+    if not sim.run_until_done(60):
+        print(f"Could not get to it: {robot.reason or robot.status}", flush=True)
+        return None
+    print(f"In front of the {thing.name}.", flush=True)
+    return thing
+
+
+def _look_around(sim, detector, name):
+    """Turns once around, a little at a time, and returns the nearest thing
+    in sight whose place is known, or None. An arm only looks once."""
+    turns = 1 if sim.robot.tool is not None else 8
+    for turn in range(turns):
+        found = [t for t in sim.robot.see(detector, name=name) if t.position]
+        if found:
+            return found[0]
+        if turn == turns - 1:
+            break
+        sim.robot.drive(turn=0.8)
+        sim.step(1.0)
+        sim.robot.stop()
+        if not sim.step(0.3):
+            break
+    return None
+
+
+def _places_to_try(robot, name):
+    """The scene's places: those whose name mentions the thing first, then
+    the nearest."""
+    (x, y, _), _ = robot.estimate or ((0.0, 0.0, 0.0), 0.0)
+    word = name.lower().rstrip("s")
+
+    def order(item):
+        place, (px, py, _, _) = item
+        return (word not in place.lower(), math.hypot(px - x, py - y))
+
+    return [place for place, _ in sorted(robot.places.items(), key=order)]
+
+
+def _without_article(name):
+    name = str(name).strip(" .!?,")
+    for article in ("the ", "a ", "an "):
+        if name.lower().startswith(article):
+            return name[len(article) :].strip()
+    return name
+
+
+def _value(answer, key):
+    """A value of an answer: in its state, or beside it."""
+    state = answer.get("state") or {}
+    for where in (state.get("heard"), state, answer):
+        if isinstance(where, dict) and key in where:
+            return where[key]
+    return None
+
+
+def _unknown(error):
+    """Whether Robo-Sim did not know a request, as older ones do not."""
+    text = str(error).lower()
+    return "unknown variant" in text or "not a valid request" in text
 
 
 def _read_lines(stream, lines):

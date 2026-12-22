@@ -549,6 +549,9 @@ fn troubleshoot(ui: &mut egui::Ui, connection: Connection, real: &RealRobot) {
         });
 }
 
+const NAMESPACE_HELP: &str = "Leave empty unless the robot's topics start with a name, like \
+                              /robot1/odom: then robot1.";
+
 fn connect(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
@@ -586,9 +589,10 @@ fn connect(
         changed |= ui.add_sized([300.0, 20.0], field).lost_focus();
         ui.end_row();
         if zenoh {
-            ui.label("Namespace");
+            ui.label("Namespace").on_hover_text(NAMESPACE_HELP);
             let field = egui::TextEdit::singleline(&mut settings.namespace).hint_text("none");
-            changed |= ui.add_sized([300.0, 20.0], field).lost_focus();
+            let response = ui.add_sized([300.0, 20.0], field);
+            changed |= response.on_hover_text(NAMESPACE_HELP).lost_focus();
             ui.end_row();
         }
     });
@@ -839,7 +843,7 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
     if cfg.imu().is_some() {
         all.push("imu");
     }
-    all.extend(["camera", "depth", "cloud", "thermal"]);
+    all.extend(["camera", "depth", "cloud", "thermal", "audio", "speech"]);
     let ranges = cfg.ranges().len().min(RANGE_KEYS.len());
     all.extend(&RANGE_KEYS[..ranges]);
     if !matches!(cfg.kind, RobotKind::Arm(_)) {
@@ -849,13 +853,15 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
 }
 
 /// Settings under `[topics]` that may be left empty.
-const OPTIONAL: [&str; 9] = [
+const OPTIONAL: [&str; 11] = [
     "pose",
     "map",
     "camera",
     "depth",
     "cloud",
     "thermal",
+    "audio",
+    "speech",
     "costmap",
     "local_costmap",
     "plan",
@@ -910,11 +916,76 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "plan" => ("Planned path", &["/Path"], true),
         "imu" => ("IMU", &["/Imu"], true),
         "thermal" => ("Thermal camera", &["/Image", "/CompressedImage"], true),
+        "audio" => ("Microphone", &["/AudioData"], true),
+        "speech" => ("Speaker", &["/SoundRequest"], false),
         _ => match range_index(key) {
             Some(i) => (RANGE_NAMES[i], &["/Range"], true),
             None => ("", &[], false),
         },
     }
+}
+
+/// What a setting under `[topics]` is for, in plain words.
+fn explain(key: &str) -> &'static str {
+    match key {
+        "joint_states" => "Joint angles: where each joint of the arm is now.",
+        "joint_trajectory" => "Arm commands: the moves this app sends to the arm.",
+        "gripper" => "Gripper commands: this app opens and closes the gripper with these.",
+        "odom" => "Position: where the robot thinks it is, from counting its wheel turns.",
+        "scan" => "Laser scanner: the distances that the robot measures all around.",
+        "cmd_vel" => "Commands: the speeds this app sends.",
+        "goal" => "Goals: places that another program, such as RViz, asks the robot to go to.",
+        "pose" => "Where the robot's own software, such as AMCL, finds it on its map. Optional.",
+        "map" => "The robot's own map, such as from its SLAM. Optional.",
+        "camera" => "A camera, to watch in the app. Optional.",
+        "depth" => "A depth camera, which measures how far each pixel is. Optional.",
+        "cloud" => "Points in 3D, from a 3D lidar or a depth camera. Optional.",
+        "costmap" => "Nav2's map of where the robot must not go. Optional.",
+        "local_costmap" => "The same, near the robot. Optional.",
+        "plan" => "The path that the robot's own navigation plans. Optional.",
+        "imu" => "IMU: how the robot turns and speeds up.",
+        "thermal" => "A thermal camera, which sees warmth. Optional.",
+        "audio" | "speech" => VOICE_HELP,
+        _ => "A range sensor: one distance, to the nearest thing ahead of it. Optional.",
+    }
+}
+
+const VOICE_HELP: &str = "The robot's microphone and speaker, for talking to it. Optional.";
+/// What to run on the robot for its microphone and speaker: audio_common's
+/// audio_capture, as 16-bit sound, and sound_play, which speaks with festival.
+const VOICE_COMMANDS: [(&str, &str); 3] = [
+    (
+        "Install",
+        "sudo apt install ros-$ROS_DISTRO-audio-common festival",
+    ),
+    (
+        "Microphone, on 'audio'",
+        "ros2 run audio_capture audio_capture_node --ros-args -p format:=wave \
+         -p sample_rate:=16000 -p channels:=1",
+    ),
+    (
+        "Speaker, on 'robotsound'",
+        "ros2 run sound_play soundplay_node.py",
+    ),
+];
+
+/// The commands that give the robot a microphone and a speaker, to copy.
+fn voice(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new("Microphone and speaker").show(ui, |ui| {
+        ui.label(VOICE_HELP);
+        ui.weak("Run these on the robot, then choose 'audio' and 'robotsound' above.");
+        for (what, command) in VOICE_COMMANDS {
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(command.into());
+                }
+                ui.label(what);
+                let shown = RichText::new(command).small().monospace();
+                ui.add(egui::Label::new(shown).truncate())
+                    .on_hover_text(command);
+            });
+        }
+    });
 }
 
 /// The topic that a setting under `[topics]` names now.
@@ -937,6 +1008,8 @@ pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "plan" => &t.plan,
         "imu" => &t.imu,
         "thermal" => &t.thermal,
+        "audio" => &t.audio,
+        "speech" => &t.speech,
         _ => match range_index(key) {
             Some(i) => t.ranges.get(i).map_or("", String::as_str),
             None => "",
@@ -964,7 +1037,7 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
                 let optional = OPTIONAL.contains(&key) || range_index(key).is_some();
                 let now = topic_of(&cfg.topics, key);
                 let fit = fitting(real, kinds, sends);
-                ui.label(name);
+                ui.label(name).on_hover_text(explain(key));
                 let shown = if now.is_empty() { "not used" } else { now };
                 egui::ComboBox::from_id_salt(key)
                     .width(200.0)
@@ -995,6 +1068,7 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
                 ui.end_row();
             }
         });
+        voice(ui);
     });
     change
 }
@@ -1455,8 +1529,11 @@ fn drive(
         );
     }
     ui.horizontal(|ui| {
-        ui.label("Max. speed");
-        ui.add(egui::Slider::new(&mut options.real_speed, 5..=100).suffix(" %"));
+        let help = "Of the speeds in the robot file. Start low with a real robot.";
+        ui.label("Max. speed").on_hover_text(help);
+        let speed = &mut options.real_speed;
+        let slider = ui.add(egui::Slider::new(speed, 5..=100).suffix(" %"));
+        slider.on_hover_text(help);
     });
     ui.checkbox(
         &mut options.real_ok,
@@ -1537,6 +1614,32 @@ const NOT_ROS: &str = "Only for robots that are connected through ROS 2.";
 const NO_POSE: &str = "First choose the robot's topic for 'pose' among the topics.";
 const NO_MAP: &str = "First choose the robot's topic for 'map' among the topics.";
 const MAP_NEEDS_POSE: &str = "Only together with the robot's own position.";
+const DRIVING_HELP: &str = "Who plans the way to a goal and steers the robot there. Choose This \
+                            app if unsure.";
+const APP_DRIVES: &str = "This app plans the way and sends the speeds. Choose this if unsure.";
+const NAV2_DRIVES: &str = "Nav2: the robot's own ROS navigation. It must run on the robot.";
+const POSITION_HELP: &str = "How the robot knows where it is. Choose This app if unsure.";
+const APP_POSITION: &str = "Odometry counts the wheel turns, and drifts over time. This app \
+                            corrects it with what the laser scanner sees.";
+const AMCL_POSITION: &str = "AMCL: the robot finds itself on a saved map, and sends where it is on \
+                             a topic, such as amcl_pose.";
+const TF_POSITION: &str = "Where the robot's tf puts it on the map. SLAM builds a map while \
+                           finding itself on it, and AMCL finds itself on a saved map: both tell \
+                           it in tf.";
+const ODOMETRY_ONLY: &str = "Odometry counts the wheel turns, and drifts over time. Only for short \
+                             trips, or robots that see little.";
+const MAP_HELP: &str = "What the robot drives on, to find its way around things.";
+const DRAWN_MAP: &str = "This app draws the map from the laser scanner while the robot drives.";
+const SAVED_MAP: &str = "A map that this app drew and saved before.";
+const SLAM_HELP: &str = "SLAM: drawing a map while finding itself on it. Here, a SLAM package on \
+                         the robot does it, and sends its map.";
+const MOTION_HELP: &str = "Who plans the arm's moves. Choose This app if unsure.";
+const APP_MOVES: &str = "This app plans the moves around obstacles, and sends them to the arm. \
+                         Choose this if unsure.";
+const MOVEIT_ARM: &str = "MoveIt: the robot's own arm planner. It must run on the robot.";
+const GROUP_HELP: &str = "The arm's joints as MoveIt names them together, from the robot's MoveIt \
+                          setup.";
+const GROUP_HINT: &str = "such as manipulator, from its MoveIt setup";
 const NOT_SAVED: &str = "Draw one in the simulation, and save it.";
 
 /// Who drives, finds where the robot is, and draws the map: this app, or the
@@ -1569,36 +1672,47 @@ fn who_does_what(
     ui.label(RichText::new("Who does what").strong());
     egui::Grid::new("roles").num_columns(2).show(ui, |ui| {
         if walks {
-            ui.label("Driving");
+            ui.label("Driving").on_hover_text(DRIVING_HELP);
             let choices = [
-                (Driving::App, "This app", None),
-                (Driving::Nav2, "Nav2 on the robot", not_ros),
+                (Driving::App, "This app", None, APP_DRIVES),
+                (Driving::Nav2, "Nav2 on the robot", not_ros, NAV2_DRIVES),
             ];
             if let Some(new) = choose(ui, "driving", cfg.driving(), &choices) {
                 change.push(("driving", new.name()));
             }
             ui.end_row();
         }
-        ui.label("Position");
+        ui.label("Position").on_hover_text(POSITION_HELP);
         let choices = [
-            (Position::App, "This app: odometry and laser", None),
+            (
+                Position::App,
+                "This app: odometry and laser (recommended)",
+                None,
+                APP_POSITION,
+            ),
             (
                 Position::Robot,
                 "The robot's own, on a topic (AMCL)",
                 no_pose,
+                AMCL_POSITION,
             ),
-            (Position::Tf, "The robot's tf (any SLAM, AMCL)", not_ros),
-            (Position::Odometry, "Odometry alone", None),
+            (
+                Position::Tf,
+                "The robot's tf (any SLAM, AMCL)",
+                not_ros,
+                TF_POSITION,
+            ),
+            (Position::Odometry, "Odometry alone", None, ODOMETRY_ONLY),
         ];
         if let Some(new) = choose(ui, "position", cfg.position(), &choices) {
             change.push(("position", new.name()));
         }
         ui.end_row();
-        ui.label("Map");
+        ui.label("Map").on_hover_text(MAP_HELP);
         let choices = [
-            (Map::Drawn, "This app draws it", None),
-            (Map::Saved, saved.as_str(), not_saved),
-            (Map::Robot, "The robot's own (SLAM)", robot_map),
+            (Map::Drawn, "This app draws it", None, DRAWN_MAP),
+            (Map::Saved, saved.as_str(), not_saved, SAVED_MAP),
+            (Map::Robot, "The robot's own (SLAM)", robot_map, SLAM_HELP),
         ];
         if let Some(new) = choose(ui, "map", map, &choices) {
             options.use_map = new == Map::Saved;
@@ -1612,12 +1726,12 @@ fn who_does_what(
         }
         ui.end_row();
         if map == Map::Robot {
-            ui.label("SLAM");
+            ui.label("SLAM").on_hover_text(SLAM_HELP);
             let choices = [
-                (Slam::SlamToolbox, "slam_toolbox", None),
-                (Slam::Cartographer, "Cartographer", None),
-                (Slam::Rtabmap, "RTAB-Map", None),
-                (Slam::Other, "Another", None),
+                (Slam::SlamToolbox, "slam_toolbox", None, ""),
+                (Slam::Cartographer, "Cartographer", None, ""),
+                (Slam::Rtabmap, "RTAB-Map", None, ""),
+                (Slam::Other, "Another", None, ""),
             ];
             if let Some(new) = choose(ui, "slam", cfg.roles.slam, &choices) {
                 change.push(("slam", new.name()));
@@ -1703,19 +1817,20 @@ fn who_moves_the_arm(
     let mut change = None;
     ui.label(RichText::new("Who does what").strong());
     egui::Grid::new("arm roles").num_columns(2).show(ui, |ui| {
-        ui.label("Motion");
+        ui.label("Motion").on_hover_text(MOTION_HELP);
         let choices = [
-            (Motion::App, "This app", None),
-            (Motion::MoveIt, "MoveIt on the robot", not_ros),
+            (Motion::App, "This app", None, APP_MOVES),
+            (Motion::MoveIt, "MoveIt on the robot", not_ros, MOVEIT_ARM),
         ];
         if let Some(new) = choose(ui, "motion", now, &choices) {
             change = Some(("roles", "motion", new.name().to_owned()));
         }
         ui.end_row();
         if now == Motion::MoveIt {
-            ui.label("Planning group");
+            ui.label("Planning group").on_hover_text(GROUP_HELP);
             let group = this.group.get_or_insert_with(|| arm.moveit_group.clone());
-            let field = ui.text_edit_singleline(group);
+            let field = egui::TextEdit::singleline(group).hint_text(GROUP_HINT);
+            let field = ui.add(field);
             if field.lost_focus() && group.trim() != arm.moveit_group {
                 change = Some(("type.arm", "moveit_group", group.trim().to_owned()));
             }
@@ -1750,13 +1865,17 @@ fn change_robot_file(
     }
 }
 
-/// A list to choose from, with the reason why a choice cannot be made yet.
-/// Returns a new choice.
+/// A choice: its value, its name, why it cannot be made yet, and what it
+/// means, or nothing.
+type Choice<'a, T> = (T, &'a str, Option<&'a str>, &'a str);
+
+/// A list to choose from, with the reason why a choice cannot be made yet,
+/// and what each means. Returns a new choice.
 fn choose<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id: &str,
     now: T,
-    choices: &[(T, &str, Option<&str>)],
+    choices: &[Choice<'_, T>],
 ) -> Option<T> {
     let mut chosen = None;
     let text = choices.iter().find(|c| c.0 == now).map_or("", |c| c.1);
@@ -1764,9 +1883,12 @@ fn choose<T: Copy + PartialEq>(
         .selected_text(text)
         .width(260.0)
         .show_ui(ui, |ui| {
-            for &(value, name, missing) in choices {
+            for &(value, name, missing, help) in choices {
                 let pick = |ui: &mut egui::Ui| ui.selectable_label(value == now, name);
-                let item = ui.add_enabled_ui(missing.is_none(), pick).inner;
+                let mut item = ui.add_enabled_ui(missing.is_none(), pick).inner;
+                if !help.is_empty() {
+                    item = item.on_hover_text(help);
+                }
                 let item = item.on_disabled_hover_text(missing.unwrap_or_default());
                 if item.clicked() && value != now {
                     chosen = Some(value);
