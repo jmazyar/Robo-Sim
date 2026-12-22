@@ -9,7 +9,7 @@ use bevy_egui::egui;
 use egui::RichText;
 use robo_sim::Scene;
 use robo_sim::scene::{MeshItem, Surface};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The files that can be read.
 const READ: [&str; 3] = ["stl", "obj", "dae"];
@@ -18,7 +18,9 @@ const CAD: [&str; 7] = ["step", "stp", "iges", "igs", "sldprt", "f3d", "fcstd"];
 
 const FORMATS: &str = "STL, OBJ or DAE files. From a CAD program, such as SolidWorks, Fusion, \
                        Onshape, Inventor, or FreeCAD, save or export the part or assembly as \
-                       STL. The file is copied next to the scenes, so that the scene keeps it.";
+                       STL. The file is copied next to the scenes, so that the scene keeps it. \
+                       OBJ and DAE files keep their colours: an OBJ file's are in the .mtl file \
+                       next to it.";
 const XYZ: &str = "x, y and height, in metres";
 const UP: &str = "Tick this if it lies on its side: many OBJ and DAE files, and some CAD \
                   programs, such as SolidWorks, have y up, not z.";
@@ -30,7 +32,10 @@ const ON_ITS_SIDE: &str = "If it lies on its side, open it in the list below and
 /// How CAD programs save a part or an assembly as STL.
 const EXPORT: [(&str, &str); 5] = [
     ("SolidWorks", "File > Save As, and choose STL"),
-    ("Fusion", "right-click the body > Save As Mesh, and choose STL"),
+    (
+        "Fusion",
+        "right-click the body > Save As Mesh, and choose STL",
+    ),
     ("Onshape", "right-click the part > Export, and choose STL"),
     ("FreeCAD", "select the part > File > Export, and choose STL"),
     ("Inventor", "File > Export > CAD Format, and choose STL"),
@@ -114,6 +119,10 @@ fn import(
     {
         bail!("cannot copy {}: {e}", file.display());
     }
+    let missing = match ext.as_str() {
+        "obj" => copy_colors(file, folder)?,
+        _ => Vec::new(),
+    };
     let mut model = MeshItem {
         file: copy,
         pos: [0.0; 3],
@@ -134,9 +143,52 @@ fn import(
     stand(&mut model, found, at);
     scene.meshes.push(model);
     let name = name.to_string_lossy();
-    Ok(format!(
-        "Added {name}. Check its units and which way is up, below."
-    ))
+    let mut done = format!("Added {name}. Check its units and which way is up, below.");
+    if !missing.is_empty() {
+        let files = missing.join(", ");
+        done += &format!(" It stays grey: its colours, {files}, are not next to it.");
+    }
+    Ok(done)
+}
+
+/// Copies the .mtl files that an OBJ file takes its colours from into
+/// `folder`, next to its copy. Returns those that are missing.
+fn copy_colors(file: &Path, folder: &Path) -> anyhow::Result<Vec<String>> {
+    let bytes = std::fs::read(file)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let from = file.parent().unwrap_or(Path::new("."));
+    let mut missing = Vec::new();
+    for name in color_files(&text) {
+        let (source, copy) = (from.join(name), folder.join(name));
+        if !source.is_file() {
+            missing.push(name.to_owned());
+        } else if std::path::absolute(&source)? != std::path::absolute(&copy)? {
+            if let Some(inside) = copy.parent() {
+                std::fs::create_dir_all(inside)?;
+            }
+            if let Err(e) = std::fs::copy(&source, &copy) {
+                bail!("cannot copy {}: {e}", source.display());
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The .mtl files that an OBJ file names for its colours. Only those
+/// next to it or in a folder beside it count.
+fn color_files(obj: &str) -> Vec<&str> {
+    obj.lines()
+        .filter_map(|line| line.trim().strip_prefix("mtllib "))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .filter(|name| is_inside(name))
+        .collect()
+}
+
+/// Whether a file that another names is in its folder, or in one inside it.
+fn is_inside(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    parts.all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// The scene's 3D models, each with where it stands, and adding more.
@@ -283,4 +335,21 @@ fn model(
         ui.end_row();
     });
     (busy, again)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obj_files_name_the_files_of_their_colours() {
+        let obj = "# a part\nmtllib part.mtl\nv 0 0 0\n  mtllib colours/more.mtl \nmtllib\n";
+        assert_eq!(color_files(obj), ["part.mtl", "colours/more.mtl"]);
+    }
+
+    #[test]
+    fn colour_files_outside_the_model_folder_are_left_out() {
+        let obj = "mtllib ../other.mtl\nmtllib /etc/colours.mtl\nmtllib good.mtl\n";
+        assert_eq!(color_files(obj), ["good.mtl"]);
+    }
 }

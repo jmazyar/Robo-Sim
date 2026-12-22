@@ -327,6 +327,16 @@ class Test(unittest.TestCase):
             # And it goes on after a mistake.
             self.assertTrue(sim.step())
 
+    def test_example_wander(self):
+        import wander
+
+        with robosim.Simulation("amr", "warehouse", time_limit=60) as sim:
+            x, y, _ = sim.robot.position
+            self.assertTrue(wander.task(sim, seconds=15))
+            # It drove somewhere, without bumping into anything.
+            moved_x, moved_y, _ = sim.robot.position
+            self.assertGreater(math.hypot(moved_x - x, moved_y - y), 1.0)
+
     def test_example_patrol(self):
         import patrol
 

@@ -23,7 +23,7 @@ The app runs programs too, with the robot that it shows: open **Program → Tell
 
 ## Examples to start from
 
-In the app, **Start from an example…** in the Program window fills in one of these, ready to run and change. Each also runs on its own, beside `robosim.py`: `python patrol.py` in a simulation, or `python patrol.py --real ADDRESS` on the real robot. wander.py runs only in a simulation.
+In the app, **Start from an example…** in the Program window fills in one of these, ready to run and change. Each also runs on its own, beside `robosim.py`: `python patrol.py` in a simulation, or `python patrol.py --real ADDRESS` on the real robot.
 
 | Example | What it does | For | Robot and scene on its own |
 | --- | --- | --- | --- |

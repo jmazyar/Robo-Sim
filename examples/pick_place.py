@@ -52,7 +52,9 @@ def task(sim):
     print("Lifting it, and carrying it over")
     if not move(sim, cube_x, cube_y, cube_z + LIFT, straight=True):
         return False
-    if not move(sim, put_x, put_y, put_z + LIFT):
+    # Along a straight line too, so the arm keeps the pose that reached the
+    # cube: a new pose for the new spot might fold the arm into itself.
+    if not move(sim, put_x, put_y, put_z + LIFT, straight=True):
         return False
     print("Putting it down")
     if not move(sim, put_x, put_y, put_z, straight=True) or not grip(sim, close=False):
