@@ -19,19 +19,15 @@ PUT = (0.42, -0.05, 0.135)
 LIFT = 0.17
 
 
-def move(sim, x, y, z, straight=False):
-    """Moves the tool there, pointing down, and waits until it is there.
-    `straight`: along a straight line, as when it goes down to the cube."""
-    sim.robot.move_tool(x, y, z, straight=straight)
+def move(sim, x, y, z):
+    """Moves the tool there, around obstacles, and waits until it is there.
+    The arm chooses which way the tool points: close over a table, pointing
+    straight down can fold an arm into itself."""
+    sim.robot.move_tool(x, y, z, down=False)
     if wait(sim, 20):
         return True
     print(f"Could not get there: {sim.robot.reason or sim.robot.status}")
-    if not straight:
-        return False
-    # Some lines bend the arm into itself on the way. A normal move takes
-    # another way, which is fine over short distances like these.
-    print("Trying a normal move instead")
-    return move(sim, x, y, z)
+    return False
 
 
 def wait(sim, seconds):
@@ -64,17 +60,17 @@ def task(sim):
     if not grip(sim, close=False) or not move(sim, cube_x, cube_y, cube_z + LIFT):
         return False
     print("Going down, and taking it")
-    if not move(sim, cube_x, cube_y, cube_z, straight=True) or not grip(sim, close=True):
+    if not move(sim, cube_x, cube_y, cube_z) or not grip(sim, close=True):
         return False
     print("Lifting it, and carrying it over")
-    if not move(sim, cube_x, cube_y, cube_z + LIFT, straight=True):
+    if not move(sim, cube_x, cube_y, cube_z + LIFT):
         return False
     if not move(sim, put_x, put_y, put_z + LIFT):
         return False
     print("Putting it down")
-    if not move(sim, put_x, put_y, put_z, straight=True) or not grip(sim, close=False):
+    if not move(sim, put_x, put_y, put_z) or not grip(sim, close=False):
         return False
-    move(sim, put_x, put_y, put_z + LIFT, straight=True)
+    move(sim, put_x, put_y, put_z + LIFT)
     robot.say("The cube is in its new spot.")
     return True
 
