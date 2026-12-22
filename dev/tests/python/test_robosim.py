@@ -1,9 +1,13 @@
 """Run by dev/tests/python/run.sh, in a container with nothing but Python."""
 
+import json
 import math
+import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -39,6 +43,39 @@ class Test(unittest.TestCase):
             with self.assertRaisesRegex(robosim.RoboSimError, "did not answer"):
                 robosim.Simulation(program=str(silent), answer_timeout=0.5)
             self.assertLess(time.monotonic() - start, 10)
+
+    def test_runs_in_the_app(self):
+        # A stand-in for the app, whose simulation ran before the program.
+        server = socket.create_server(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        asked = []
+
+        def app():
+            connection, _ = server.accept()
+            with connection, connection.makefile("rw", encoding="utf-8") as stream:
+                now = 100.0
+                for line in stream:
+                    request = json.loads(line)
+                    asked.append(request["do"])
+                    now += request.get("seconds", 0)
+                    state = {"time": now, "status": "idle", "position": [0, 0, 0]}
+                    stream.write(json.dumps({"ok": True, "state": state}) + "\n")
+                    stream.flush()
+
+        thread = threading.Thread(target=app, daemon=True)
+        thread.start()
+        os.environ["ROBO_SIM_APP"] = f"127.0.0.1:{port}"
+        try:
+            with robosim.Simulation("amr", "warehouse", time_limit=1) as sim:
+                # Its time counts from the program's start.
+                self.assertEqual(sim.time, 0)
+                self.assertTrue(sim.step(0.5))
+                self.assertFalse(sim.step(0.6))
+        finally:
+            del os.environ["ROBO_SIM_APP"]
+        thread.join(timeout=5)
+        server.close()
+        self.assertEqual(asked, ["start", "step", "step"])
 
     def test_same_seed_same_run(self):
         def drive(sim):

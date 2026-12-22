@@ -46,7 +46,7 @@ pub struct RealRobot {
     pub traffic: Vec<Traffic>,
     pub status: Option<String>,
     pub can_land: bool,
-    pub later: Vec<[f64; 3]>,
+    pub later: Vec<Pose>,
     /// None if the robot sent no map of its own, true if the brain uses it,
     /// false while it waits to hear where the robot is on it.
     pub robot_map: Option<bool>,
@@ -90,7 +90,8 @@ pub struct Session {
     /// For robots with an IMU in their file.
     pub imu: Option<Imu>,
     pub joints: Vec<(String, f64)>,
-    pub goal: Option<[f64; 3]>,
+    /// Where it is going now, and the way it is to face there if it has one.
+    pub goal: Option<Pose>,
     /// What it was told last, one after the other.
     pub mission: Vec<Goal>,
     pub view: View,
@@ -98,6 +99,8 @@ pub struct Session {
     /// Good news, such as where a map was saved.
     pub notice: Option<String>,
     pub history: History,
+    /// Everything that the sensors measured last, for a program.
+    pub seen: Sensors,
 }
 
 impl Session {
@@ -240,6 +243,7 @@ impl Session {
             error: None,
             notice: None,
             history: History::default(),
+            seen: Sensors::default(),
         })
     }
 
@@ -328,6 +332,15 @@ impl Session {
         }
     }
 
+    /// The simulation, to be run by a program, with what its sensors
+    /// measured last. None for a real robot.
+    pub fn for_program(&mut self) -> Option<(&mut Runner, &mut Sensors)> {
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => Some((run, &mut self.seen)),
+            Mode::Real { .. } => None,
+        }
+    }
+
     pub fn is_arm(&self) -> bool {
         self.arm.is_some()
     }
@@ -372,7 +385,7 @@ impl Session {
             return;
         }
         // An arm that only grips stays where it is.
-        self.goal = self.mission.iter().find_map(Goal::point).or(self.goal);
+        self.goal = goals.iter().find_map(|g| g.pose().copied()).or(self.goal);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.manual = None;
@@ -400,7 +413,7 @@ impl Session {
         }
         self.mission.push(next);
         let goal = self.step_for(&next);
-        let now = self.goal.map(|g| Step::Go(self.pose_for(g)));
+        let now = self.goal.map(Step::Go);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.goal = run.goal.or(now);
@@ -411,10 +424,10 @@ impl Session {
     }
 
     /// The goals after the current one.
-    pub fn later(&self) -> Vec<[f64; 3]> {
+    pub fn later(&self) -> Vec<Pose> {
         match &self.mode {
             Mode::Simulated { run, .. } => (run.goals.iter())
-                .filter_map(|g| Some(g.pose()?.position))
+                .filter_map(|g| g.pose().copied())
                 .collect(),
             Mode::Real { about, .. } => about.later.clone(),
         }
@@ -614,7 +627,7 @@ impl Session {
                 twin.animate(dt as f32);
                 self.view = report.view;
                 self.goal = match report.goal {
-                    Some(Step::Go(p) | Step::Line(p)) => Some(p.position),
+                    Some(Step::Go(p) | Step::Line(p)) => Some(p),
                     Some(Step::Grip(_)) => self.goal,
                     None => None,
                 };
@@ -638,7 +651,7 @@ impl Session {
                     costmaps: report.costmaps,
                     plan: report.plan,
                     later: (report.later.iter())
-                        .filter_map(|g| Some(g.pose()?.position))
+                        .filter_map(|g| g.pose().copied())
                         .collect(),
                 };
                 if report.error.is_some() {
@@ -652,6 +665,7 @@ impl Session {
         };
         match result {
             Ok(seen) => {
+                self.seen.update(seen.clone());
                 if let Mode::Simulated { run, .. } = &self.mode {
                     let map = seen.scan.is_some().then(|| View::map_of(&*run.brain));
                     self.view.update(&*run.brain, map);
@@ -673,7 +687,7 @@ impl Session {
             let reached = run.brain.state() == State::Reached;
             let more = !run.goals.is_empty();
             if let Some(p) = run.goal.as_ref().and_then(Step::pose) {
-                self.goal = Some(p.position);
+                self.goal = Some(*p);
             }
             if !more {
                 // The last one is like a goal that was clicked.

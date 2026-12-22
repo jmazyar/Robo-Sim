@@ -19,7 +19,7 @@ use bevy::render::render_resource::BlendState;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{PrimaryEguiContext, input::EguiWantsInput};
 use robo_link::Costmap;
-use robo_msgs::RobotKind;
+use robo_msgs::{Pose, RobotKind};
 use robo_sim::suite::Goal;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -493,6 +493,7 @@ pub fn click_goal(
     egui: Res<EguiWantsInput>,
     mut pressed: Local<Option<Vec3>>,
     mut click: Local<Option<Vec2>>,
+    mut gizmos: Gizmos,
 ) {
     let (camera, at) = *camera;
     // Where the mouse points on the plane at `level`, in robot coordinates.
@@ -528,6 +529,11 @@ pub fn click_goal(
             }
             options.place_robot = false;
         }
+        if let Some(from) = *pressed
+            && let Some(to) = under_mouse(0.0)
+        {
+            draw_drag(&mut gizmos, from, to);
+        }
         return;
     }
     if editor.open {
@@ -544,6 +550,15 @@ pub fn click_goal(
     if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
         *click = window.cursor_position();
         *pressed = under_mouse(level);
+    }
+    // While it is dragged: the way it is to face.
+    if keys.any_pressed(COMMAND)
+        && !session.is_arm()
+        && click.is_some()
+        && let Some(from) = *pressed
+        && let Some(to) = under_mouse(level)
+    {
+        draw_drag(&mut gizmos, from, to);
     }
     // Where the button is let go again.
     let Some(from) = click.take_if(|_| buttons.just_released(MouseButton::Left)) else {
@@ -758,17 +773,26 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
         let path = (session.view.path.iter()).map(|p| point(*p) + Vec3::Y * 0.02);
         gizmos.linestrip(path, Color::srgb(0.2, 0.95, 0.5));
     }
+    let arm = session.is_arm();
     for goal in session.later() {
+        let color = Color::srgb(0.5, 0.8, 0.6);
         let at = Isometry3d::new(
-            point(goal) + Vec3::Y * 0.02,
+            point(goal.position) + Vec3::Y * 0.02,
             Quat::from_rotation_x(FRAC_PI_2),
         );
-        gizmos.circle(at, 0.2, Color::srgb(0.5, 0.8, 0.6));
+        gizmos.circle(at, 0.2, color);
+        if goal.has_orientation() && !arm {
+            draw_heading(&mut gizmos, &goal, color);
+        }
     }
     if let Some(goal) = session.goal {
         let color = Color::srgb(0.2, 0.95, 0.5);
+        if goal.has_orientation() && !arm {
+            draw_heading(&mut gizmos, &goal, color);
+        }
+        let goal = goal.position;
         let at = point(goal) + Vec3::Y * 0.02;
-        if session.is_arm() {
+        if arm {
             gizmos.sphere(at, 0.025, color);
         } else {
             for r in [0.12, 0.3] {
@@ -793,6 +817,32 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
         let size = if session.is_arm() { 0.2 } else { 0.5 };
         gizmos.line(point(p), point(p) + to_bevy() * (q * axis) * size, color);
     }
+}
+
+/// An arrow on the floor from where `pose` is, the way it faces, as RViz
+/// shows a goal pose.
+fn draw_heading(gizmos: &mut Gizmos, pose: &Pose, color: Color) {
+    let [x, y, z] = pose.position;
+    let (sin, cos) = pose.yaw().sin_cos();
+    let to = [x + cos * 0.6, y + sin * 0.6, z];
+    draw_arrow(gizmos, pose.position, to, color);
+}
+
+/// The way the robot is to face, while the mouse is dragged from `from` to
+/// `to`.
+fn draw_drag(gizmos: &mut Gizmos, from: Vec3, to: Vec3) {
+    if to.distance(from) > 0.1 {
+        let [from, to] = [from, to].map(|p| p.to_array().map(f64::from));
+        draw_arrow(gizmos, from, to, Color::srgb(0.2, 0.95, 0.5));
+    }
+}
+
+/// An arrow just above the floor, from `from` to `to`.
+fn draw_arrow(gizmos: &mut Gizmos, from: [f64; 3], to: [f64; 3], color: Color) {
+    let lift = Vec3::Y * 0.03;
+    let (from, to) = (point(from) + lift, point(to) + lift);
+    let tip = (to.distance(from) * 0.3).min(0.2);
+    gizmos.arrow(from, to, color).with_tip_length(tip);
 }
 
 /// The cells of a costmap that cost something, as flat strokes at `high`.

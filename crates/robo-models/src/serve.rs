@@ -110,10 +110,7 @@ enum Run {
 
 struct Running {
     runner: Runner,
-    robot: RobotConfig,
-    /// Where there is room to put a carried robot down.
-    scene: Scene,
-    chain: Option<Chain>,
+    guest: Guest,
     seen: Sensors,
     touched: bool,
 }
@@ -178,13 +175,13 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
     };
     if look {
         state["picture"] = match run {
-            Run::Sim(run) => run.picture(),
+            Run::Sim(run) => run.guest.picture(&run.runner),
             Run::Real(run) => run.picture()?,
         };
     }
     if feel {
         state["thermal"] = match run {
-            Run::Sim(run) => run.thermal(),
+            Run::Sim(run) => run.guest.thermal(&run.runner),
             Run::Real(run) => run.thermal()?,
         };
     }
@@ -361,18 +358,12 @@ impl Running {
                     format!("there is no scene '{scene}' in {}", data.display())
                 })?)?
             };
-        let chain = match &robot.kind {
-            RobotKind::Arm(a) => Some(Chain::of(a)?),
-            _ => None,
-        };
         let mut runner = Runner::new(&robot, &scene)?;
         runner.sim.set_seed(seed);
         runner.sim.set_faults(faults);
         let mut run = Self {
             runner,
-            robot,
-            scene,
-            chain,
+            guest: Guest::new(robot, scene)?,
             seen: Sensors::default(),
             touched: false,
         };
@@ -382,26 +373,129 @@ impl Running {
     }
 
     fn step(&mut self, seconds: f64) -> anyhow::Result<()> {
-        self.touched = false;
-        let steps = (seconds * f64::from(STEPS_PER_SECOND)).round().max(1.0) as u64;
-        for _ in 0..steps {
-            if let Some(new) = self.runner.step()? {
-                self.seen.update(new);
-            }
-            self.touched |= self.runner.sim.robot_touches_obstacle();
-        }
+        self.touched = simulate(&mut self.runner, &mut self.seen, seconds)?;
         Ok(())
     }
 
     fn answer(&mut self, request: Request) -> anyhow::Result<()> {
+        if let Some(seconds) = self.guest.act(&mut self.runner, &mut self.seen, request)? {
+            self.step(seconds)?;
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> Value {
+        self.guest.state(&self.runner, &self.seen, self.touched)
+    }
+}
+
+/// Simulates `seconds`, and keeps what the sensors measure in `seen`. Returns
+/// whether the robot touched an obstacle meanwhile.
+fn simulate(runner: &mut Runner, seen: &mut Sensors, seconds: f64) -> anyhow::Result<bool> {
+    let steps = (seconds * f64::from(STEPS_PER_SECOND)).round().max(1.0) as u64;
+    let mut touched = false;
+    for _ in 0..steps {
+        if let Some(new) = runner.step()? {
+            seen.update(new);
+        }
+        touched |= runner.sim.robot_touches_obstacle();
+    }
+    Ok(touched)
+}
+
+/// What to do with a line from a program.
+pub enum Answer {
+    /// Send this line back.
+    Now(String),
+    /// Let the simulation run this many seconds, then send what
+    /// [`Guest::reply`] gives.
+    After(f64),
+}
+
+fn done(state: Value) -> String {
+    json!({"ok": true, "state": state}).to_string()
+}
+
+fn failed(error: &anyhow::Error) -> String {
+    json!({"ok": false, "error": format!("{error:#}")}).to_string()
+}
+
+/// Answers a program, such as one with `python/robosim.py`, with a
+/// simulation that the caller owns and runs, as the app does with the one
+/// that it shows.
+pub struct Guest {
+    robot: RobotConfig,
+    /// Where there is room to put a carried robot down.
+    scene: Scene,
+    chain: Option<Chain>,
+}
+
+impl Guest {
+    pub fn new(robot: RobotConfig, scene: Scene) -> anyhow::Result<Self> {
+        let chain = match &robot.kind {
+            RobotKind::Arm(a) => Some(Chain::of(a)?),
+            _ => None,
+        };
+        Ok(Self {
+            robot,
+            scene,
+            chain,
+        })
+    }
+
+    /// Answers one line of the program. `seen` is what the sensors measured
+    /// last.
+    pub fn answer(&self, runner: &mut Runner, seen: &mut Sensors, line: &str) -> Answer {
+        (self.respond(runner, seen, line)).unwrap_or_else(|e| Answer::Now(failed(&e)))
+    }
+
+    /// The answer once the simulation ran as long as [`Answer::After`] said.
+    pub fn reply(&self, runner: &Runner, seen: &Sensors) -> String {
+        done(self.state(runner, seen, runner.sim.robot_touches_obstacle()))
+    }
+
+    fn respond(
+        &self,
+        runner: &mut Runner,
+        seen: &mut Sensors,
+        line: &str,
+    ) -> anyhow::Result<Answer> {
+        let request = serde_json::from_str(line).context("not a valid request")?;
+        let look = matches!(request, Request::Look);
+        let feel = matches!(request, Request::Feel);
+        if let Some(seconds) = self.act(runner, seen, request)? {
+            return Ok(Answer::After(seconds));
+        }
+        let mut state = self.state(runner, seen, runner.sim.robot_touches_obstacle());
+        if look {
+            state["picture"] = self.picture(runner);
+        }
+        if feel {
+            state["thermal"] = self.thermal(runner);
+        }
+        Ok(Answer::Now(done(state)))
+    }
+
+    /// Does what the program asks. Returns how long to simulate before the
+    /// answer, if it asked for that.
+    fn act(
+        &self,
+        runner: &mut Runner,
+        seen: &mut Sensors,
+        request: Request,
+    ) -> anyhow::Result<Option<f64>> {
         match request {
-            Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
+            // The simulation runs already.
+            Request::Start { .. } => {}
+            Request::Connect { .. } => {
+                bail!("this runs in the app's simulation; run the program itself with --real")
+            }
             Request::Step { seconds } => {
                 ensure!(
                     (0.0..=3600.0).contains(&seconds),
                     "seconds must be between 0 and 3600"
                 );
-                self.step(seconds)?;
+                return Ok(Some(seconds));
             }
             Request::Go {
                 to,
@@ -410,11 +504,11 @@ impl Running {
                 straight,
             } => {
                 let goal = goal(to, heading, down)?;
-                self.runner.manual = None;
+                runner.manual = None;
                 if straight {
-                    self.runner.brain.set_line(goal);
+                    runner.brain.set_line(goal);
                 } else {
-                    self.runner.brain.set_goal(goal);
+                    runner.brain.set_goal(goal);
                 }
             }
             Request::Drive { linear, turn } => {
@@ -423,24 +517,26 @@ impl Running {
                     linear.iter().chain([&turn]).all(|v| v.is_finite()),
                     "the speed is not a number"
                 );
-                self.runner.brain.cancel();
-                self.runner.manual = Some(Twist {
+                runner.brain.cancel();
+                runner.manual = Some(Twist {
                     linear,
                     angular: [0.0, 0.0, turn],
                 });
             }
-            Request::Joints { positions, seconds } => self.move_joints(positions, seconds)?,
+            Request::Joints { positions, seconds } => {
+                self.move_joints(runner, seen, positions, seconds)?
+            }
             Request::Grip { close } => {
                 ensure!(self.chain.is_some(), "only arms have a gripper");
-                self.runner.brain.grip(close);
+                runner.brain.grip(close);
             }
             Request::Stop => {
-                self.runner.manual = None;
-                self.runner.brain.cancel();
+                runner.manual = None;
+                runner.brain.cancel();
             }
             Request::Faults { faults } => {
                 faults.check()?;
-                self.runner.sim.set_faults(faults);
+                runner.sim.set_faults(faults);
             }
             Request::Carry { far } => {
                 ensure!(self.chain.is_none(), "arms stand where they are fixed");
@@ -448,17 +544,17 @@ impl Running {
                     (0.0..=20.0).contains(&far),
                     "far must be between 0 and 20 m"
                 );
-                self.runner.carry_now(&self.scene, far);
+                runner.carry_now(&self.scene, far);
             }
             Request::Look | Request::Feel => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     /// What the camera sees, with the scene's named things in it.
-    fn picture(&self) -> Value {
+    fn picture(&self, runner: &Runner) -> Value {
         let (camera, _) = self.robot.camera();
-        let look = self.runner.sim.look(&camera);
+        let look = runner.sim.look(&camera);
         let size = [look.width, look.height];
         let mut out = picture(size, &look.rgba, Some(look.depth.as_slice()), &camera);
         let things: Vec<Value> = (look.things.iter())
@@ -470,9 +566,9 @@ impl Running {
 
     /// What the thermal camera feels: how warm each pixel is, in °C, and a
     /// picture that is white where it is warm.
-    fn thermal(&self) -> Value {
+    fn thermal(&self, runner: &Runner) -> Value {
         let camera = thermal_camera(&self.robot);
-        let heat = self.runner.sim.feel(&camera);
+        let heat = runner.sim.feel(&camera);
         let grey = |c: f32| ((c - 15.0) / 22.0 * 255.0).clamp(0.0, 255.0) as u8;
         let rgba: Vec<u8> = (heat.celsius.iter())
             .flat_map(|c| [grey(*c), grey(*c), grey(*c), 255])
@@ -485,7 +581,13 @@ impl Running {
         out
     }
 
-    fn move_joints(&mut self, to: BTreeMap<String, f64>, seconds: f64) -> anyhow::Result<()> {
+    fn move_joints(
+        &self,
+        runner: &mut Runner,
+        seen: &mut Sensors,
+        to: BTreeMap<String, f64>,
+        seconds: f64,
+    ) -> anyhow::Result<()> {
         let chain = self.chain.as_ref().context("this robot is not an arm")?;
         ensure!(!to.is_empty(), "no joints given");
         ensure!(
@@ -504,36 +606,35 @@ impl Running {
                 limit.max
             );
         }
-        if self.runner.brain.state() == State::Moving {
+        if runner.brain.state() == State::Moving {
             // Its own command to stop would come after this one.
-            self.runner.brain.cancel();
-            self.step(0.05)?;
+            runner.brain.cancel();
+            simulate(runner, seen, 0.05)?;
         }
         let (joint_names, positions) = to.into_iter().unzip();
-        self.runner
-            .sim
-            .command(&Command::Trajectory(JointTrajectory {
-                joint_names,
-                points: vec![JointTrajectoryPoint {
-                    positions,
-                    time_from_start: Time::from_secs(seconds),
-                    ..Default::default()
-                }],
+        let trajectory = JointTrajectory {
+            joint_names,
+            points: vec![JointTrajectoryPoint {
+                positions,
+                time_from_start: Time::from_secs(seconds),
                 ..Default::default()
-            }))
+            }],
+            ..Default::default()
+        };
+        runner.sim.command(&Command::Trajectory(trajectory))
     }
 
-    fn state(&self) -> Value {
-        let truth = self.runner.sim.truth();
-        let [odom, scan, joints, tool, imu, ranges] = readings(&self.seen, self.chain.as_ref());
-        let estimate = (self.runner.brain.pose())
+    fn state(&self, runner: &Runner, seen: &Sensors, touched: bool) -> Value {
+        let truth = runner.sim.truth();
+        let [odom, scan, joints, tool, imu, ranges] = readings(seen, self.chain.as_ref());
+        let estimate = (runner.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         json!({
             "robot": self.robot.name,
             "real": false,
-            "time": self.runner.sim.time(),
-            "status": status(self.runner.brain.state(), self.runner.manual.is_some()),
-            "reason": self.runner.brain.reason(),
+            "time": runner.sim.time(),
+            "status": status(runner.brain.state(), runner.manual.is_some()),
+            "reason": runner.brain.reason(),
             "position": truth.pose.position.map(round),
             "heading": round(truth.pose.yaw()),
             "estimate": estimate,
@@ -543,7 +644,7 @@ impl Running {
             "tool": tool,
             "imu": imu,
             "ranges": ranges,
-            "touching": self.touched,
+            "touching": touched,
         })
     }
 }
@@ -929,5 +1030,40 @@ name = "crate"
         );
         assert_eq!(replies.len(), 3);
         assert!(replies.iter().all(|r| r["ok"] == false));
+    }
+
+    /// A program in the app, which owns the simulation and runs it.
+    #[test]
+    fn answers_with_a_simulation_of_another() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        let guest = Guest::new(robot, scene).unwrap();
+        let mut seen = Sensors::default();
+        // Its robot and scene are the app's.
+        let start = r#"{"do":"start","robot":"other","scene":"other"}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, start) else {
+            panic!("start waited");
+        };
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
+        let drive = r#"{"do":"drive","linear":[0.5,0,0],"turn":0}"#;
+        let driven = guest.answer(&mut runner, &mut seen, drive);
+        assert!(matches!(driven, Answer::Now(_)));
+        let step = r#"{"do":"step","seconds":2}"#;
+        let Answer::After(seconds) = guest.answer(&mut runner, &mut seen, step) else {
+            panic!("step did not wait");
+        };
+        assert_eq!(seconds, 2.0);
+        simulate(&mut runner, &mut seen, seconds).unwrap();
+        let reply = guest.reply(&runner, &seen);
+        let state: Value = serde_json::from_str(&reply).unwrap();
+        let x = state["state"]["position"][0].as_f64().unwrap();
+        assert!(x > 0.4, "{x}");
+        let connect = r#"{"do":"connect","robot":"amr"}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, connect) else {
+            panic!("connect waited");
+        };
+        assert!(reply.contains(r#""ok":false"#), "{reply}");
     }
 }

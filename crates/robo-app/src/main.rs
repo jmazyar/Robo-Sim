@@ -11,6 +11,7 @@ mod importer;
 mod library;
 mod lighter;
 mod panel;
+mod programs;
 mod real;
 mod sensors;
 mod session;
@@ -204,6 +205,8 @@ pub struct Show {
     fit: bool,
     /// The window that lists what the 3D view shows.
     displays: bool,
+    /// The window for Python programs, and for writing them with an AI.
+    program: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -348,6 +351,7 @@ fn main() -> anyhow::Result<()> {
             open_map: false,
             fit: false,
             displays: false,
+            program: false,
             click_hint: None,
             window: None,
             maximized: false,
@@ -357,6 +361,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<importer::Importer>()
         .init_resource::<sensors::Seen>()
         .init_resource::<displays::Displays>()
+        .init_resource::<programs::Programs>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -381,6 +386,7 @@ fn main() -> anyhow::Result<()> {
                 editor::mouse,
                 view::click_goal,
                 advance,
+                programs::serve,
                 view::rebuild,
                 ApplyDeferred,
                 view::move_shapes,
@@ -407,6 +413,7 @@ fn main() -> anyhow::Result<()> {
                 sensors::window,
                 fit::window,
                 displays::window,
+                programs::window,
                 editor::window,
             )
                 .chain(),
@@ -422,8 +429,19 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn advance(mut session: ResMut<Session>, time: Res<Time<Real>>, picture: Option<Res<Picture>>) {
-    if picture.is_none() {
+fn advance(
+    mut session: ResMut<Session>,
+    programs: Res<programs::Programs>,
+    time: Res<Time<Real>>,
+    picture: Option<Res<Picture>>,
+) {
+    if picture.is_some() {
+        return;
+    }
+    // A program waits for the time it asked for, even when nothing moves.
+    if programs.runs() {
+        session.advance_anyway(time.delta_secs_f64());
+    } else {
         session.advance(time.delta_secs_f64());
     }
 }
@@ -511,16 +529,17 @@ fn save_power(
     shop: Res<Shop>,
     real: Res<RealWindow>,
     updater: Res<Updater>,
+    programs: Res<programs::Programs>,
     mut settings: ResMut<WinitSettings>,
 ) {
     let second = |part: f64| Duration::from_secs_f64(1.0 / part);
-    let (focused, unfocused) = if session.is_moving() {
+    let (focused, unfocused) = if session.is_moving() || programs.runs() {
         (UpdateMode::reactive_low_power(second(60.0)), second(30.0))
     } else if session.is_lively() {
         (UpdateMode::reactive_low_power(second(30.0)), second(15.0))
     } else if !session.paused && !session.rests() {
         (UpdateMode::reactive_low_power(second(15.0)), second(15.0))
-    } else if shop.busy() || real.busy() || updater.busy() {
+    } else if shop.busy() || real.busy() || updater.busy() || programs.busy() {
         (UpdateMode::reactive_low_power(second(10.0)), second(5.0))
     } else {
         (UpdateMode::reactive_low_power(second(1.0)), second(1.0))
