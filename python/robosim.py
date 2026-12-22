@@ -32,6 +32,7 @@ import os
 import queue
 import random
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -553,26 +554,41 @@ class _Program:
         # What `see` recognizes things with, when not told.
         self._names = None
         self._process = None
-        command = _command(program, data)
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            creationflags=flags,
-        )
+        self._socket = None
+        self._input = None
+        # The app's simulation ran before the program: its time counts from
+        # the program's start.
+        self._zero = 0.0
+        app = os.environ.get("ROBO_SIM_APP")
+        if app and program is None:
+            # Started from the app: it runs the robot that it shows.
+            host, _, port = app.rpartition(":")
+            self._socket = socket.create_connection((host, int(port)))
+            self._input = self._socket.makefile("w", encoding="utf-8")
+            self._output = self._socket.makefile("r", encoding="utf-8")
+        else:
+            command = _command(program, data)
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                creationflags=flags,
+            )
+            self._input = self._process.stdin
+            self._output = self._process.stdout
         # Read on a thread of its own, so that waiting can end.
         self._lines = queue.Queue()
         self._reader = threading.Thread(
-            target=_read_lines, args=(self._process.stdout, self._lines), daemon=True
+            target=_read_lines, args=(self._output, self._lines), daemon=True
         )
         self._reader.start()
 
     @property
     def time(self):
-        return self._state["time"]
+        return self._state["time"] - self._zero
 
     def step(self, seconds=0.05):
         """Lets this much time pass. Returns False once the time limit is over."""
@@ -592,17 +608,27 @@ class _Program:
         return False
 
     def close(self):
+        if self._input is None:
+            return
+        self._input.close()
+        self._input = None
         if self._process is not None:
-            self._process.stdin.close()
             try:
                 self._process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
-            # The reader has seen the end by now.
-            self._reader.join(timeout=1)
-            self._process.stdout.close()
             self._process = None
+        if self._socket is not None:
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._socket.close()
+            self._socket = None
+        # The reader has seen the end by now.
+        self._reader.join(timeout=1)
+        self._output.close()
 
     def __enter__(self):
         return self
@@ -611,7 +637,7 @@ class _Program:
         self.close()
 
     def __del__(self):
-        if getattr(self, "_process", None) is not None:
+        if getattr(self, "_input", None) is not None:
             self.close()
 
     def _begin(self, what, **values):
@@ -622,11 +648,11 @@ class _Program:
             raise
 
     def _ask(self, what, **values):
-        if self._process is None:
+        if self._input is None:
             raise RoboSimError("the connection is closed")
         try:
-            self._process.stdin.write(json.dumps({"do": what, **values}) + "\n")
-            self._process.stdin.flush()
+            self._input.write(json.dumps({"do": what, **values}) + "\n")
+            self._input.flush()
         except OSError as e:
             raise RoboSimError("robo-serve has quit") from e
         wait = None
@@ -636,7 +662,8 @@ class _Program:
         try:
             line = self._lines.get(timeout=wait)
         except queue.Empty:
-            self._process.kill()
+            if self._process is not None:
+                self._process.kill()
             self.close()
             raise RoboSimError(
                 f"robo-serve did not answer within {wait:g} seconds, so it was ended"
@@ -647,6 +674,8 @@ class _Program:
         if not answer["ok"]:
             raise RoboSimError(answer["error"])
         self._state = answer["state"]
+        if what == "start" and self._socket is not None:
+            self._zero = self._state["time"]
 
 
 class Simulation(_Program):

@@ -531,6 +531,14 @@ impl Menus<'_> {
                 }
             });
         });
+        ui.menu_button("Program", |ui| {
+            if entry(ui, true, "Tell it what to do…", "") {
+                self.show.program = true;
+            }
+            if entry(ui, true, "Python program…", "") {
+                self.show.program = true;
+            }
+        });
         ui.menu_button("View", |ui| {
             if entry(ui, true, "Displays…", "") {
                 self.show.displays = true;

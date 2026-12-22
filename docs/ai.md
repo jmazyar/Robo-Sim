@@ -9,6 +9,8 @@ python fetch.py --real tcp/192.168.1.20:7447   # on the real robot
 
 [examples/fetch.py](../examples/fetch.py) looks around for a crate, drives to it, and stops in front of it. The [Python page](python.md) explains the rest of `robosim`.
 
+In the app, **Program → Tell it what to do…** does all of this in one window: write the task, have the program written, read it, and run it with the robot in the view.
+
 ## Seeing things
 
 ```python
