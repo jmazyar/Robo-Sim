@@ -40,7 +40,7 @@ impl Export<'_> {
             let shape = Shape {
                 pose: Pose::identity(),
                 geometry: t.geometry.clone(),
-                color: Some(t.color),
+                color: Some(t.color.unwrap_or(GREY)),
             };
             let mass = t.mass.map_or(String::new(), |m| format!(" mass=\"{m}\""));
             for g in geoms(&shape, meshes, &mut p.files)? {

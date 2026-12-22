@@ -1,6 +1,7 @@
 //! Writes a robot and a scene for other simulators.
 
 mod gazebo;
+mod isaac;
 mod mujoco;
 
 use crate::model::{Geometry, Inertial, Joint, JointKind, Link, MeshWriter, Model, Pose, Shape};
@@ -20,17 +21,20 @@ pub enum Format {
     Gazebo,
     /// An MJCF file for MuJoCo
     Mujoco,
-    /// URDF files for Isaac Sim, PyBullet, RViz, Webots and others
+    /// A USD scene and a script for NVIDIA Isaac Sim, driven over ROS 2
+    Isaac,
+    /// URDF files for PyBullet, RViz, Webots, Isaac Sim and others
     Urdf,
 }
 
 impl Format {
-    pub const ALL: [Format; 3] = [Format::Gazebo, Format::Mujoco, Format::Urdf];
+    pub const ALL: [Format; 4] = [Self::Gazebo, Self::Mujoco, Self::Isaac, Self::Urdf];
 
     pub fn name(self) -> &'static str {
         match self {
             Format::Gazebo => "Gazebo",
             Format::Mujoco => "MuJoCo",
+            Format::Isaac => "Isaac Sim",
             Format::Urdf => "URDF",
         }
     }
@@ -57,7 +61,8 @@ struct Object {
     name: String,
     pose: Pose,
     geometry: Geometry,
-    color: [f64; 4],
+    /// None: the colours of its model file, in formats that read them.
+    color: Option<[f64; 4]>,
     mass: Option<f64>,
 }
 
@@ -85,6 +90,10 @@ pub fn export(
                     warnings.push("MuJoCo fills hollows in 3D models when it looks for contacts. Rooms inside of one are closed there.".into());
                 }
                 about_mujoco()
+            }
+            Format::Isaac => {
+                export.isaac(to, &mut meshes)?;
+                export.about_isaac()
             }
             Format::Urdf => {
                 fs::write(to.join("robot.urdf"), export.robot.urdf(&mut meshes)?)?;
@@ -131,7 +140,7 @@ impl<'a> Export<'a> {
                 name: format!("box_{}", i + 1),
                 pose,
                 geometry: Geometry::Box(b.size.map(f64::from)),
-                color: color(b.color),
+                color: Some(color(b.color)),
                 mass: b.mass.map(f64::from).filter(|_| b.walk_to.is_none()),
             });
         }
@@ -144,7 +153,7 @@ impl<'a> Export<'a> {
                     radius: c.radius.into(),
                     length: c.height.into(),
                 },
-                color: color(c.color),
+                color: Some(color(c.color)),
                 mass: c.mass.map(f64::from).filter(|_| c.walk_to.is_none()),
             });
         }
@@ -161,7 +170,7 @@ impl<'a> Export<'a> {
                         false => Pose::identity(),
                     },
                 },
-                color: color(m.color),
+                color: m.color.map(|c| color(Some(c))),
                 mass: None,
             });
         }
@@ -199,7 +208,7 @@ impl<'a> Export<'a> {
         link.visuals.extend(self.things.iter().map(|t| Shape {
             pose: t.pose,
             geometry: t.geometry.clone(),
-            color: Some(t.color),
+            color: Some(t.color.unwrap_or(GREY)),
         }));
         link.collisions = link.visuals.clone();
         Model {

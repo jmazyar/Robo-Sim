@@ -94,7 +94,7 @@ impl Shop {
             "{}_{}_{}",
             id(&robot),
             id(&options.scene),
-            format.name().to_lowercase()
+            format.name().to_lowercase().replace(' ', "_")
         );
         let folder = files.0.folder().join("exports");
         let to = (1..)

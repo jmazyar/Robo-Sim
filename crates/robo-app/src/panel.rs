@@ -583,7 +583,8 @@ fn export_tip(format: Format) -> &'static str {
     match format {
         Format::Gazebo => "The robot and the scene as a world for the Gazebo simulator",
         Format::Mujoco => "The robot and the scene as a file for the MuJoCo simulator",
-        Format::Urdf => "URDF files for Isaac Sim, PyBullet, RViz, Webots and others",
+        Format::Isaac => "The robot and the scene for NVIDIA Isaac Sim, driven over ROS 2",
+        Format::Urdf => "URDF files for PyBullet, RViz, Webots, Isaac Sim and others",
     }
 }
 

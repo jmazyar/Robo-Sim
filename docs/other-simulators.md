@@ -10,7 +10,8 @@ Choose a robot and a scene in the app, then **File → Export** and the format. 
 | --- | --- | --- |
 | Gazebo | Gazebo Harmonic and newer | Wheeled robots, walking robots, and drones follow `cmd_vel` and send `odom` and `scan`. Arms take a position for every joint. |
 | MuJoCo | MuJoCo | Arms and legs hold joint positions, wheels take a speed, and rotors a thrust. |
-| URDF | Isaac Sim, PyBullet, RViz, Webots, CoppeliaSim, and most others | The robot and the scene, without motors |
+| Isaac Sim | Isaac Sim 5.0 and newer | Wheeled, walking and flying robots follow `cmd_vel` and send `odom` and `scan`; arms follow `joint_trajectory`. Over ROS 2. |
+| URDF | PyBullet, RViz, Webots, CoppeliaSim, Isaac Sim, and most others | The robot and the scene, without motors |
 
 Or without the app:
 
@@ -21,7 +22,7 @@ robo-check export robots/amr.toml scenes/warehouse.toml --for gazebo --to amr-in
 Good to know:
 
 - People and other moving objects stand still in the exported scene.
-- In Gazebo, robots that aren't arms move as one solid body, as they do here. Wheels don't turn and legs don't step.
+- In Gazebo and Isaac Sim, robots that aren't arms move as one solid body, as they do here. Wheels don't turn and legs don't step.
 - In MuJoCo, walking robots stand on their own legs. They need a controller to walk, and humanoids fall over without one.
 - MuJoCo fills the hollows of 3D models when it looks for contacts, so a hall that is one single model has no inside there. Halls made of boxes are fine.
 - Colours are kept. Textures are not.
@@ -33,6 +34,16 @@ The exported robot has the same connections as a real ROS 2 robot, so Robo-Sim c
 1. Start Gazebo in the exported folder: `gz sim -r world.sdf`
 2. Start Gazebo's ROS 2 bridge. The command is in the folder's `README.txt`.
 3. Start the [Zenoh bridge](real-robots.md#ros-2-robots), then connect in the app under **Real robot**.
+
+## Drive a robot in Isaac Sim with Robo-Sim
+
+Isaac Sim needs a computer with an NVIDIA RTX graphics card. The export folder has the robot (`robot.urdf`), the scene (`scene.usda`), and a script, `isaac_sim.py`, that loads both and connects the robot to ROS 2. `setup.json` tells the script where the robot starts, its topics and its speed limits.
+
+1. Install Isaac Sim 5.0 or newer.
+2. In the exported folder, run the script with Isaac Sim's own Python: `<Isaac Sim folder>/python.sh isaac_sim.py` on Linux, or `python.bat isaac_sim.py` on Windows. Add `--headless` to run it without a window.
+3. Start the [Zenoh bridge](real-robots.md#ros-2-robots), then connect in the app under **Real robot**.
+
+Wheeled, walking and flying robots follow `cmd_vel` and send `odom`, and `scan` if they have a laser scanner. Arms follow `joint_trajectory` and their gripper, and send `joint_states`. The folder's `README.txt` names the exact topics.
 
 ## Import
 
@@ -60,4 +71,4 @@ Good to know:
 
 ## What has been tested
 
-`dev/tests/simulators/run.sh` exports robots of every kind, loads them in the real MuJoCo, checks them with Gazebo's and ROS's own tools, and lets the brain drive a robot through the warehouse inside Gazebo. All robots of the library were also loaded and run in MuJoCo and checked with Gazebo's tool once. Opening the URDF files in Isaac Sim, PyBullet, Webots, and CoppeliaSim has not been tried.
+`dev/tests/simulators/run.sh` exports robots of every kind, loads them in the real MuJoCo, checks them with Gazebo's and ROS's own tools, checks the Isaac Sim files with USD's own library, and lets the brain drive a robot through the warehouse inside Gazebo. All robots of the library were also loaded and run in MuJoCo and checked with Gazebo's tool once. The Isaac Sim export has not been opened in Isaac Sim itself, because it needs an NVIDIA RTX card. Opening the URDF files in PyBullet, Webots, and CoppeliaSim has not been tried.
