@@ -74,7 +74,15 @@ const RAPIER: Color32 = rgb(0x2F, 0x85, 0x5A);
 const ZENOH: Color32 = rgb(0x0A, 0x5B, 0xAA);
 
 /// The scenes that come with the app as examples, apart from the empty floor.
-const SAMPLES: [&str; 2] = ["warehouse", "workcell"];
+pub const SAMPLES: [&str; 7] = [
+    "warehouse",
+    "workcell",
+    "office",
+    "home",
+    "hospital",
+    "factory",
+    "drone_course",
+];
 
 #[derive(Resource)]
 pub struct Files(pub Library, pub Settings);
@@ -200,13 +208,16 @@ pub fn panel(
             .show(ctx, shortcuts);
         show.keys = open;
     }
+    // Where dialogs first open: in the middle of the view, beside the panel.
+    let middle = ctx.content_rect().center() + egui::vec2(PANEL_WIDTH / 2.0, 0.0);
     if show.about {
         let mut open = true;
         egui::Window::new("About Robo-Sim")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [PANEL_WIDTH / 2.0, 0.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(middle)
             .show(ctx, |ui| {
                 credits(ui);
                 updates(ui, &mut updater, &mut files);
@@ -221,7 +232,8 @@ pub fn panel(
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [PANEL_WIDTH / 2.0, 0.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(middle)
             .show(ctx, |ui| start = welcome(ui, &files.1.recent));
         let chosen = start.is_some();
         match start {
@@ -287,6 +299,12 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
             "An arm at a table. Drag its joints or its tool in the arm's picture, or move a box \
              with its gripper.",
             Start::Try("arm6", "workcell"),
+        ),
+        (
+            "Fly a drone",
+            "A quadcopter on a course with gates. Click the Places on the left to fly it from \
+             gate to gate.",
+            Start::Try("quadcopter", "drone_course"),
         ),
         (
             "Build a place",
@@ -907,10 +925,11 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
     options.robot = robot;
     options.replay = None;
     session.mission.clear();
+    let sample = |s: &str| SAMPLES.contains(&s);
     let scene = match (new.arm, id(&options.scene).as_str()) {
         // Large arms have no room between the tables.
-        (Some(arm), "warehouse" | "workcell" | "empty") if arm.reach > 1.7 => Some("empty"),
-        (Some(_), "warehouse") => Some("workcell"),
+        (Some(arm), s) if arm.reach > 1.7 && (s == "empty" || sample(s)) => Some("empty"),
+        (Some(_), s) if s != "workcell" && sample(s) => Some("workcell"),
         (None, "workcell") => Some("empty"),
         _ => None,
     }

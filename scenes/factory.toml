@@ -1,0 +1,174 @@
+# A factory floor: two assembly lines with workers, machines, pallets, a glass office, and a forklift lane to keep out of.
+name = "Factory"
+floor = [30.0, 20.0]
+start = [-13.5, 0.0, 0.0]   # x, y, heading in rad
+
+# Outer walls
+[[box]]
+pos = [0.0, 10.0, 1.0]
+size = [30.0, 0.15, 2.0]
+[[box]]
+pos = [0.0, -10.0, 1.0]
+size = [30.0, 0.15, 2.0]
+[[box]]
+pos = [15.0, 0.0, 1.0]
+size = [0.15, 19.85, 2.0]
+[[box]]
+pos = [-15.0, 0.0, 1.0]
+size = [0.15, 19.85, 2.0]
+
+# Assembly lines: conveyors with a machine at each end
+[[box]]
+pos = [0.0, 4.0, 0.45]
+size = [16.0, 1.0, 0.9]
+color = [0.3, 0.32, 0.36]
+name = "conveyor"
+[[box]]
+pos = [-9.2, 4.0, 1.0]
+size = [2.0, 2.0, 2.0]
+color = [0.85, 0.55, 0.15]
+name = "machine"
+[[box]]
+pos = [9.2, 4.0, 1.0]
+size = [2.0, 2.0, 2.0]
+color = [0.85, 0.55, 0.15]
+name = "machine"
+[[box]]
+pos = [0.0, -4.0, 0.45]
+size = [16.0, 1.0, 0.9]
+color = [0.3, 0.32, 0.36]
+name = "conveyor"
+[[box]]
+pos = [-9.2, -4.0, 1.0]
+size = [2.0, 2.0, 2.0]
+color = [0.85, 0.55, 0.15]
+name = "machine"
+[[box]]
+pos = [9.2, -4.0, 1.0]
+size = [2.0, 2.0, 2.0]
+color = [0.85, 0.55, 0.15]
+name = "machine"
+
+# Workers at the lines
+[[cylinder]]
+pos = [-4.0, 5.0, 0.88]
+radius = 0.25
+height = 1.75
+color = [0.95, 0.8, 0.1]
+name = "person"
+person = true
+[[cylinder]]
+pos = [3.0, 5.0, 0.84]
+radius = 0.25
+height = 1.68
+color = [0.95, 0.8, 0.1]
+name = "person"
+person = true
+[[cylinder]]
+pos = [0.0, -5.0, 0.9]
+radius = 0.25
+height = 1.8
+color = [0.95, 0.8, 0.1]
+name = "person"
+person = true
+
+# A worker on the main aisle
+[[cylinder]]
+pos = [-11.0, 0.6, 0.88]
+radius = 0.25
+height = 1.75
+color = [0.95, 0.5, 0.15]
+name = "person"
+person = true
+walk_to = [11.0, 0.6]
+speed = 1.0
+
+# Storage: pallets
+[[box]]
+pos = [11.8, -7.0, 0.6]
+size = [1.2, 1.0, 1.2]
+color = [0.62, 0.45, 0.3]
+name = "pallet"
+[[box]]
+pos = [11.8, -8.6, 0.6]
+size = [1.2, 1.0, 1.2]
+color = [0.62, 0.45, 0.3]
+name = "pallet"
+[[box]]
+pos = [13.4, -7.0, 0.6]
+size = [1.2, 1.0, 1.2]
+color = [0.62, 0.45, 0.3]
+name = "pallet"
+[[box]]
+pos = [13.4, -8.6, 0.6]
+size = [1.2, 1.0, 1.2]
+color = [0.62, 0.45, 0.3]
+name = "pallet"
+
+# A loose box to fetch
+[[box]]
+pos = [6.0, -1.5, 0.25]
+size = [0.5, 0.5, 0.5]
+mass = 8.0
+color = [0.76, 0.58, 0.36]
+name = "crate"
+
+# A glass office in the north west
+[[box]]
+pos = [-11.0, 6.2, 1.0]
+size = [0.05, 0.4, 2.0]
+surface = "glass"
+[[box]]
+pos = [-11.0, 8.76, 1.0]
+size = [0.05, 2.33, 2.0]
+surface = "glass"
+[[box]]
+pos = [-12.96, 6.0, 1.0]
+size = [3.85, 0.05, 2.0]
+surface = "glass"
+[[box]]
+pos = [-13.0, 8.8, 0.38]
+size = [1.4, 0.7, 0.75]
+color = [0.78, 0.74, 0.68]
+name = "desk"
+
+# Pillars
+[[cylinder]]
+pos = [-6.0, -8.0, 2.0]
+radius = 0.3
+height = 4.0
+[[cylinder]]
+pos = [6.0, -8.0, 2.0]
+radius = 0.3
+height = 4.0
+
+# Places to send the robot to, and areas for checks
+[[place]]
+name = "Charger"
+at = [-13.5, 0.0, 0.0]
+heading = 0.0
+[[place]]
+name = "Station 1"
+at = [-4.0, 2.7, 0.0]
+heading = 90.0
+[[place]]
+name = "Station 2"
+at = [3.0, 2.7, 0.0]
+heading = 90.0
+[[place]]
+name = "Station 3"
+at = [0.0, -2.7, 0.0]
+heading = -90.0
+[[place]]
+name = "Storage"
+at = [10.0, -7.8, 0.0]
+heading = 0.0
+[[zone]]
+name = "Forklift lane"
+at = [0.0, 8.0]
+size = [20.0, 2.4]
+keep_out = true
+[[zone]]
+name = "Storage"
+at = [12.6, -7.8]
+size = [3.6, 3.6]

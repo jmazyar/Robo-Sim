@@ -1,0 +1,268 @@
+# A hospital ward: a long corridor with patient rooms, people both ways, and an operating room to keep out of.
+name = "Hospital ward"
+floor = [30.0, 12.0]
+start = [-13.5, 0.0, 0.0]   # x, y, heading in rad
+
+# Outer walls
+[[box]]
+pos = [0.0, 6.0, 1.0]
+size = [30.0, 0.15, 2.0]
+[[box]]
+pos = [0.0, -6.0, 1.0]
+size = [30.0, 0.15, 2.0]
+[[box]]
+pos = [15.0, 0.0, 1.0]
+size = [0.15, 11.85, 2.0]
+[[box]]
+pos = [-15.0, 0.0, 1.0]
+size = [0.15, 11.85, 2.0]
+
+# Rooms along the corridor, with a door each
+[[box]]
+pos = [-14.1, 1.5, 1.0]
+size = [1.8, 0.15, 2.0]
+[[box]]
+pos = [-10.0, 1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [-5.0, 1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [0.0, 1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [5.0, 1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [10.0, 1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [14.1, 1.5, 1.0]
+size = [1.8, 0.15, 2.0]
+[[box]]
+pos = [-9.1, -1.5, 1.0]
+size = [1.8, 0.15, 2.0]
+[[box]]
+pos = [-5.0, -1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [0.0, -1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [5.0, -1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [10.0, -1.5, 1.0]
+size = [3.6, 0.15, 2.0]
+[[box]]
+pos = [14.1, -1.5, 1.0]
+size = [1.8, 0.15, 2.0]
+[[box]]
+pos = [-10.0, 3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [-10.0, -3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [-5.0, 3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [-5.0, -3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [0.0, 3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [0.0, -3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [5.0, 3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [5.0, -3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [10.0, 3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+[[box]]
+pos = [10.0, -3.75, 1.0]
+size = [0.15, 4.35, 2.0]
+
+# Patient rooms: a bed and a chair each
+[[box]]
+pos = [-11.9, 4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[cylinder]]
+pos = [-14.1, 4.9, 0.45]
+radius = 0.25
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[box]]
+pos = [-6.9, 4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[cylinder]]
+pos = [-9.1, 4.9, 0.45]
+radius = 0.25
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[box]]
+pos = [-1.9, 4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[cylinder]]
+pos = [-4.1, 4.9, 0.45]
+radius = 0.25
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[box]]
+pos = [3.1, 4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[cylinder]]
+pos = [0.9, 4.9, 0.45]
+radius = 0.25
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[box]]
+pos = [8.1, 4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[cylinder]]
+pos = [5.9, 4.9, 0.45]
+radius = 0.25
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+
+# Pharmacy
+[[box]]
+pos = [12.5, 5.5, 1.0]
+size = [4.0, 0.6, 2.0]
+color = [0.55, 0.57, 0.6]
+name = "shelf"
+[[box]]
+pos = [14.5, 3.5, 1.0]
+size = [0.6, 3.0, 2.0]
+color = [0.55, 0.57, 0.6]
+name = "shelf"
+
+# Nurse station, open to the corridor
+[[box]]
+pos = [-12.5, -3.0, 0.55]
+size = [3.0, 0.8, 1.1]
+color = [0.62, 0.45, 0.3]
+name = "counter"
+[[cylinder]]
+pos = [-12.5, -4.0, 0.84]
+radius = 0.25
+height = 1.68
+color = [0.2, 0.6, 0.62]
+name = "person"
+person = true
+
+# Operating room
+[[box]]
+pos = [2.5, -4.0, 0.45]
+size = [2.0, 0.8, 0.9]
+color = [0.55, 0.57, 0.6]
+name = "operating table"
+
+# Rooms in the south
+[[box]]
+pos = [-6.9, -4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[box]]
+pos = [8.1, -4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[box]]
+pos = [13.1, -4.6, 0.3]
+size = [2.0, 1.0, 0.6]
+color = [0.9, 0.9, 0.88]
+name = "bed"
+[[box]]
+pos = [-2.5, -5.4, 1.0]
+size = [3.0, 0.6, 2.0]
+color = [0.55, 0.57, 0.6]
+name = "shelf"
+
+# A trolley by the wall, which can be pushed
+[[box]]
+pos = [5.0, -1.05, 0.5]
+size = [1.0, 0.6, 1.0]
+mass = 30.0
+color = [0.55, 0.57, 0.6]
+name = "trolley"
+
+# People in the corridor, both ways
+[[cylinder]]
+pos = [-8.0, 0.6, 0.88]
+radius = 0.25
+height = 1.75
+color = [0.92, 0.92, 0.92]
+name = "person"
+person = true
+walk_to = [12.0, 0.6]
+speed = 0.8
+[[cylinder]]
+pos = [11.0, -0.5, 0.85]
+radius = 0.25
+height = 1.7
+color = [0.2, 0.6, 0.62]
+name = "person"
+person = true
+walk_to = [-6.0, -0.5]
+speed = 1.0
+
+# Places to send the robot to, and areas for checks
+[[place]]
+name = "Lift"
+at = [-13.5, 0.0, 0.0]
+heading = 0.0
+[[place]]
+name = "Nurse station"
+at = [-12.5, -2.0, 0.0]
+heading = -90.0
+[[place]]
+name = "Room 1"
+at = [-7.5, 2.6, 0.0]
+heading = 90.0
+[[place]]
+name = "Room 2"
+at = [-2.5, 2.6, 0.0]
+heading = 90.0
+[[place]]
+name = "Room 3"
+at = [2.5, 2.6, 0.0]
+heading = 90.0
+[[place]]
+name = "Room 4"
+at = [7.5, 2.6, 0.0]
+heading = 90.0
+[[place]]
+name = "Pharmacy"
+at = [12.5, 2.6, 0.0]
+heading = 90.0
+[[zone]]
+name = "Operating room"
+at = [2.5, -3.75]
+size = [4.6, 4.1]
+keep_out = true
+[[zone]]
+name = "Corridor"
+at = [0.0, 0.0]
+size = [29.0, 2.8]

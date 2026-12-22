@@ -354,8 +354,8 @@ impl Walker {
 struct Limb {
     /// Where it hangs from, from the middle of the person, which faces x.
     pivot: Vector,
-    /// How far below that its middle is.
-    hang: f32,
+    /// Where its middle is from there, while it hangs straight.
+    below: Vector,
     /// How far it swings forward, in rad, at the height of a step.
     swing: f32,
 }
@@ -364,42 +364,102 @@ impl Limb {
     /// `phase` is from -1 to 1 along the step.
     fn pose(&self, phase: f32) -> Pose {
         let turn = Rotation::from_rotation_y(-self.swing * phase);
-        let down = Pose::from_translation(Vector::new(0.0, 0.0, -self.hang));
-        Pose::from_parts(self.pivot, turn) * down
+        Pose::from_parts(self.pivot, turn) * Pose::from_translation(self.below)
     }
 }
 
-const TROUSERS: [f32; 3] = [0.18, 0.22, 0.32];
-const SKIN: [f32; 3] = [0.80, 0.60, 0.47];
+/// A part of a person, and whether it is bare skin, which is warmer.
+struct Piece {
+    shape: SharedShape,
+    color: [f32; 3],
+    limb: Limb,
+    skin: bool,
+}
 
-/// The parts of a person `height` tall: legs, body, arms, neck and head. The
-/// sizes are an adult's, scaled.
-fn person(height: f32, shirt: [f32; 3]) -> Vec<(SharedShape, [f32; 3], Limb)> {
+const SKINS: [[f32; 3]; 4] = [
+    [0.95, 0.80, 0.69],
+    [0.82, 0.62, 0.48],
+    [0.62, 0.43, 0.30],
+    [0.40, 0.27, 0.19],
+];
+const HAIR: [[f32; 3]; 4] = [
+    [0.09, 0.07, 0.06],
+    [0.33, 0.21, 0.12],
+    [0.78, 0.63, 0.38],
+    [0.62, 0.62, 0.62],
+];
+const TROUSERS: [[f32; 3]; 3] = [[0.18, 0.22, 0.32], [0.20, 0.20, 0.22], [0.42, 0.37, 0.29]];
+const SHOES: [f32; 3] = [0.12, 0.11, 0.11];
+
+/// The parts of a person `height` tall: shoes, legs, hips, body, arms, hands,
+/// neck, head and hair. The sizes are an adult's, scaled. The colours of skin,
+/// hair and trousers differ from person to person, by the shirt and height.
+fn person(height: f32, shirt: [f32; 3]) -> Vec<Piece> {
     let k = height / 1.8;
+    let pick = (shirt.iter().sum::<f32>() * 997.0 + height * 101.0) as usize;
+    let skin = SKINS[pick % SKINS.len()];
+    let hair = HAIR[pick / 4 % HAIR.len()];
+    let trousers = TROUSERS[pick / 16 % TROUSERS.len()];
     // Heights are from the floor here, for an adult of 1.8 m.
     let at = |x: f32, y: f32, z: f32| Vector::new(x, y, z - 0.9) * k;
-    let limb = |pivot, hang: f32, swing| Limb {
+    let swings = |pivot: Vector, [x, z]: [f32; 2], swing: f32| Limb {
         pivot,
-        hang: hang * k,
+        below: Vector::new(x, 0.0, -z) * k,
         swing,
     };
-    let still = |pivot| limb(pivot, 0.0, 0.0);
+    let still = |pivot| swings(pivot, [0.0; 2], 0.0);
+    let piece = |shape: SharedShape, color: [f32; 3], limb: Limb| Piece {
+        shape,
+        color,
+        limb,
+        skin: false,
+    };
+    let bare = |shape: SharedShape, limb: Limb| Piece {
+        skin: true,
+        ..piece(shape, skin, limb)
+    };
     let mut parts = Vec::new();
     for side in [1.0, -1.0] {
-        let leg = SharedShape::capsule_z(0.42 * k, 0.075 * k);
+        // Legs, with their shoes.
         let hip = at(0.0, 0.1 * side, 0.92);
-        parts.push((leg, TROUSERS, limb(hip, 0.42, 0.35 * side)));
-        // Arms swing against the legs.
-        let arm = SharedShape::capsule_z(0.29 * k, 0.045 * k);
-        let shoulder = at(0.0, 0.235 * side, 1.43);
-        parts.push((arm, shirt, limb(shoulder, 0.29, -0.3 * side)));
+        let leg = 0.35 * side;
+        let thigh = SharedShape::capsule_z(0.38 * k, 0.075 * k);
+        parts.push(piece(thigh, trousers, swings(hip, [0.0, 0.45], leg)));
+        let shoe = SharedShape::cuboid(0.13 * k, 0.05 * k, 0.04 * k);
+        parts.push(piece(shoe, SHOES, swings(hip, [0.04, 0.88], leg)));
+        // Arms swing against the legs: a sleeve, the forearm and the hand.
+        let shoulder = at(0.0, 0.22 * side, 1.45);
+        let arm = -0.3 * side;
+        let sleeve = SharedShape::capsule_z(0.1 * k, 0.055 * k);
+        parts.push(piece(sleeve, shirt, swings(shoulder, [0.0, 0.12], arm)));
+        let forearm = SharedShape::capsule_z(0.15 * k, 0.042 * k);
+        parts.push(bare(forearm, swings(shoulder, [0.02, 0.38], arm)));
+        let hand = SharedShape::ball(0.05 * k);
+        parts.push(bare(hand, swings(shoulder, [0.04, 0.6], arm)));
     }
-    let body = SharedShape::cuboid(0.11 * k, 0.18 * k, 0.29 * k);
-    parts.push((body, shirt, still(at(0.0, 0.0, 1.2))));
+    let hips = SharedShape::cuboid(0.1 * k, 0.17 * k, 0.07 * k);
+    parts.push(piece(hips, trousers, still(at(0.0, 0.0, 0.97))));
+    // Narrower at the waist than at the shoulders.
+    let level = |z: f32, depth: f32, width: f32| {
+        (0..8).map(move |i| {
+            let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            Vector::new(depth * cos, width * sin, z) * k
+        })
+    };
+    let outline: Vec<Vector> = (level(-0.22, 0.1, 0.15).chain(level(0.08, 0.12, 0.18)))
+        .chain(level(0.24, 0.1, 0.21))
+        .chain(level(0.3, 0.06, 0.12))
+        .collect();
+    if let Some(body) = SharedShape::convex_hull(&outline) {
+        parts.push(piece(body, shirt, still(at(0.0, 0.0, 1.24))));
+    }
     let neck = SharedShape::capsule_z(0.03 * k, 0.05 * k);
-    parts.push((neck, SKIN, still(at(0.0, 0.0, 1.53))));
-    let head = SharedShape::ball(0.11 * k);
-    parts.push((head, SKIN, still(at(0.01, 0.0, 1.67))));
+    parts.push(bare(neck, still(at(0.0, 0.0, 1.57))));
+    let head = SharedShape::ball(0.105 * k);
+    parts.push(bare(head, still(at(0.01, 0.0, 1.69))));
+    // Hair over the top and the back of the head.
+    let top = SharedShape::ball(0.1 * k);
+    parts.push(piece(top, hair, still(at(-0.03, 0.0, 1.72))));
     parts
 }
 
@@ -797,8 +857,9 @@ impl Scene {
             let parts = person(c.height, c.color.unwrap_or(c.surface.color()));
             let mass = c.mass.unwrap_or(1.0) / parts.len() as f32;
             let mut limbs = Vec::new();
-            for (shape, color, limb) in parts {
-                let part = ColliderBuilder::new(shape)
+            for piece in parts {
+                let (color, limb) = (piece.color, piece.limb);
+                let part = ColliderBuilder::new(piece.shape)
                     .position(limb.pose(0.0))
                     .mass(mass)
                     .friction(0.6);
@@ -807,7 +868,7 @@ impl Scene {
                     .insert_with_parent(part, body, &mut world.bodies);
                 colors.push((collider, color));
                 // Skin is warmer than clothes.
-                warmth.insert(collider, if color == SKIN { 34.0 } else { 30.0 });
+                warmth.insert(collider, if piece.skin { 34.0 } else { 30.0 });
                 if c.surface != Surface::Plain {
                     surfaces.insert(collider, c.surface);
                 }

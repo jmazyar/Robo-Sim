@@ -78,3 +78,31 @@ name = "person"
 person = true
 walk_to = [4.0, -2.0]
 speed = 0.7
+
+# Spots to send the robot to, by name
+[[place]]
+name = "Charger"
+at = [-10.0, -6.0, 0.0]
+heading = 0.0
+[[place]]
+name = "Aisle 1"
+at = [-5.0, 2.0, 0.0]
+heading = 0.0
+[[place]]
+name = "Aisle 2"
+at = [5.0, 2.0, 0.0]
+heading = 180.0
+[[place]]
+name = "Crates"
+at = [7.9, -2.0, 0.0]
+heading = 0.0
+[[place]]
+name = "Loading dock"
+at = [10.0, 6.0, 0.0]
+heading = 90.0
+
+# An area with a name, for test suites to check
+[[zone]]
+name = "Packing area"
+at = [8.5, -6.0]
+size = [5.0, 3.0]

@@ -20,7 +20,12 @@ const BUILT_IN: &[(&str, &str)] = built_in![
     "robots/arm6.toml",
     "robots/arm6.urdf",
     "robots/quadcopter.toml",
+    "scenes/drone_course.toml",
     "scenes/empty.toml",
+    "scenes/factory.toml",
+    "scenes/home.toml",
+    "scenes/hospital.toml",
+    "scenes/office.toml",
     "scenes/warehouse.toml",
     "scenes/workcell.toml",
 ];

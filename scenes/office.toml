@@ -1,0 +1,243 @@
+# An office: a corridor, rooms with doors, desks, people, and a server room to keep out of.
+name = "Office"
+floor = [20.0, 14.0]
+start = [-9.0, -0.4, 0.0]   # x, y, heading in rad
+
+# Outer walls
+[[box]]
+pos = [0.0, 7.0, 1.0]
+size = [20.0, 0.15, 2.0]
+[[box]]
+pos = [0.0, -7.0, 1.0]
+size = [20.0, 0.15, 2.0]
+[[box]]
+pos = [10.0, 0.0, 1.0]
+size = [0.15, 13.85, 2.0]
+[[box]]
+pos = [-10.0, 0.0, 1.0]
+size = [0.15, 13.85, 2.0]
+
+# Rooms to the north of the corridor, with a door each
+[[box]]
+pos = [-8.55, 1.0, 1.0]
+size = [2.9, 0.15, 2.0]
+[[box]]
+pos = [-3.0, 1.0, 1.0]
+size = [5.8, 0.15, 2.0]
+[[box]]
+pos = [3.75, 1.0, 1.0]
+size = [5.3, 0.15, 2.0]
+[[box]]
+pos = [8.8, 1.0, 1.0]
+size = [2.4, 0.15, 2.0]
+[[box]]
+pos = [-3.0, 4.0, 1.0]
+size = [0.15, 5.85, 2.0]
+[[box]]
+pos = [4.0, 4.0, 1.0]
+size = [0.15, 5.85, 2.0]
+
+# The server room, in the south east
+[[box]]
+pos = [6.0, -1.0, 1.0]
+size = [2.0, 0.15, 2.0]
+[[box]]
+pos = [9.1, -1.0, 1.0]
+size = [1.8, 0.15, 2.0]
+[[box]]
+pos = [5.0, -4.0, 1.0]
+size = [0.15, 5.85, 2.0]
+
+# Meeting room
+[[box]]
+pos = [-6.5, 4.5, 0.38]
+size = [3.0, 1.2, 0.75]
+color = [0.62, 0.45, 0.3]
+name = "table"
+[[cylinder]]
+pos = [-7.5, 3.55, 0.45]
+radius = 0.22
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[cylinder]]
+pos = [-7.5, 5.45, 0.45]
+radius = 0.22
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[cylinder]]
+pos = [-6.5, 3.55, 0.45]
+radius = 0.22
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[cylinder]]
+pos = [-6.5, 5.45, 0.45]
+radius = 0.22
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[cylinder]]
+pos = [-5.5, 3.55, 0.45]
+radius = 0.22
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+[[cylinder]]
+pos = [-5.5, 5.45, 0.45]
+radius = 0.22
+height = 0.9
+color = [0.35, 0.4, 0.55]
+name = "chair"
+
+# Open office
+[[box]]
+pos = [-1.5, 3.0, 0.38]
+size = [1.4, 0.7, 0.75]
+color = [0.78, 0.74, 0.68]
+name = "desk"
+[[box]]
+pos = [-1.5, 5.5, 0.38]
+size = [1.4, 0.7, 0.75]
+color = [0.78, 0.74, 0.68]
+name = "desk"
+[[box]]
+pos = [2.0, 3.0, 0.38]
+size = [1.4, 0.7, 0.75]
+color = [0.78, 0.74, 0.68]
+name = "desk"
+[[box]]
+pos = [2.0, 5.5, 0.38]
+size = [1.4, 0.7, 0.75]
+color = [0.78, 0.74, 0.68]
+name = "desk"
+[[cylinder]]
+pos = [0.25, 4.25, 0.88]
+radius = 0.25
+height = 1.75
+color = [0.25, 0.45, 0.8]
+name = "person"
+person = true
+
+# Kitchen
+[[box]]
+pos = [9.4, 4.0, 0.45]
+size = [1.0, 5.6, 0.9]
+color = [0.9, 0.9, 0.88]
+name = "counter"
+[[box]]
+pos = [6.5, 4.5, 0.38]
+size = [1.2, 0.8, 0.75]
+color = [0.62, 0.45, 0.3]
+name = "table"
+[[cylinder]]
+pos = [5.6, 2.4, 0.84]
+radius = 0.25
+height = 1.68
+color = [0.3, 0.6, 0.35]
+name = "person"
+person = true
+walk_to = [8.3, 2.4]
+speed = 0.6
+
+# Reception
+[[box]]
+pos = [-7.0, -4.0, 0.55]
+size = [2.0, 0.8, 1.1]
+color = [0.62, 0.45, 0.3]
+name = "reception desk"
+[[cylinder]]
+pos = [-7.0, -4.8, 0.82]
+radius = 0.25
+height = 1.65
+color = [0.5, 0.3, 0.6]
+name = "person"
+person = true
+[[box]]
+pos = [-3.5, -6.3, 0.4]
+size = [2.2, 0.8, 0.8]
+color = [0.35, 0.4, 0.55]
+name = "sofa"
+[[cylinder]]
+pos = [-9.4, -1.8, 0.6]
+radius = 0.25
+height = 1.2
+color = [0.3, 0.55, 0.3]
+name = "plant"
+[[cylinder]]
+pos = [-9.4, -6.4, 0.6]
+radius = 0.25
+height = 1.2
+color = [0.3, 0.55, 0.3]
+name = "plant"
+
+# Printer corner
+[[box]]
+pos = [2.0, -6.5, 0.5]
+size = [0.8, 0.6, 1.0]
+color = [0.55, 0.57, 0.6]
+name = "printer"
+[[box]]
+pos = [0.5, -3.5, 0.38]
+size = [1.4, 0.7, 0.75]
+color = [0.78, 0.74, 0.68]
+name = "desk"
+
+# Server racks
+[[box]]
+pos = [6.5, -5.5, 1.0]
+size = [1.2, 0.8, 2.0]
+color = [0.15, 0.15, 0.17]
+name = "server rack"
+[[box]]
+pos = [8.5, -5.5, 1.0]
+size = [1.2, 0.8, 2.0]
+color = [0.15, 0.15, 0.17]
+name = "server rack"
+
+# Someone walking along the corridor
+[[cylinder]]
+pos = [-6.0, 0.4, 0.88]
+radius = 0.25
+height = 1.75
+color = [0.8, 0.25, 0.25]
+name = "person"
+person = true
+walk_to = [8.0, 0.4]
+speed = 0.9
+
+# Places to send the robot to, and areas for checks
+[[place]]
+name = "Charger"
+at = [-9.0, -0.4, 0.0]
+heading = 0.0
+[[place]]
+name = "Reception"
+at = [-5.5, -3.0, 0.0]
+heading = 180.0
+[[place]]
+name = "Meeting room"
+at = [-6.5, 2.4, 0.0]
+heading = 90.0
+[[place]]
+name = "Open office"
+at = [0.5, 2.0, 0.0]
+heading = 90.0
+[[place]]
+name = "Kitchen"
+at = [6.0, 1.7, 0.0]
+heading = 90.0
+[[place]]
+name = "Printer"
+at = [2.0, -5.5, 0.0]
+heading = -90.0
+[[zone]]
+name = "Server room"
+at = [7.5, -4.0]
+size = [4.6, 5.6]
+keep_out = true
+[[zone]]
+name = "Kitchen"
+at = [7.0, 4.0]
+size = [5.8, 5.8]

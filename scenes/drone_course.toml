@@ -1,0 +1,171 @@
+# An outdoor course for drones: gates, trees, a building to land on, and a no-fly zone.
+name = "Drone course"
+floor = [24.0, 24.0]
+start = [-9.0, -9.0, 0.79]   # x, y, heading in rad
+
+# Gates: two posts and a bar, to fly through
+[[cylinder]]
+pos = [-4.85, -3.15, 1.5]
+radius = 0.1
+height = 3.0
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[cylinder]]
+pos = [-3.15, -4.85, 1.5]
+radius = 0.1
+height = 3.0
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[box]]
+pos = [-4.0, -4.0, 3.0]
+size = [0.2, 2.6, 0.2]
+yaw = 0.79
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[cylinder]]
+pos = [1.8, 0.0, 1.5]
+radius = 0.1
+height = 3.0
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[cylinder]]
+pos = [4.2, 0.0, 1.5]
+radius = 0.1
+height = 3.0
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[box]]
+pos = [3.0, 0.0, 3.0]
+size = [0.2, 2.6, 0.2]
+yaw = 1.57
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[cylinder]]
+pos = [-2.0, 7.2, 1.5]
+radius = 0.1
+height = 3.0
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[cylinder]]
+pos = [-2.0, 4.8, 1.5]
+radius = 0.1
+height = 3.0
+color = [0.9, 0.3, 0.2]
+name = "gate"
+[[box]]
+pos = [-2.0, 6.0, 3.0]
+size = [0.2, 2.6, 0.2]
+color = [0.9, 0.3, 0.2]
+name = "gate"
+
+# Trees: a trunk and a crown
+[[cylinder]]
+pos = [6.0, 7.0, 1.0]
+radius = 0.15
+height = 2.0
+color = [0.45, 0.3, 0.18]
+name = "tree"
+[[cylinder]]
+pos = [6.0, 7.0, 2.8]
+radius = 1.0
+height = 1.6
+color = [0.25, 0.5, 0.25]
+name = "tree"
+[[cylinder]]
+pos = [8.0, 4.0, 1.0]
+radius = 0.15
+height = 2.0
+color = [0.45, 0.3, 0.18]
+name = "tree"
+[[cylinder]]
+pos = [8.0, 4.0, 2.8]
+radius = 1.0
+height = 1.6
+color = [0.25, 0.5, 0.25]
+name = "tree"
+[[cylinder]]
+pos = [-8.0, 3.0, 1.0]
+radius = 0.15
+height = 2.0
+color = [0.45, 0.3, 0.18]
+name = "tree"
+[[cylinder]]
+pos = [-8.0, 3.0, 2.8]
+radius = 1.0
+height = 1.6
+color = [0.25, 0.5, 0.25]
+name = "tree"
+[[cylinder]]
+pos = [-6.0, 8.0, 1.0]
+radius = 0.15
+height = 2.0
+color = [0.45, 0.3, 0.18]
+name = "tree"
+[[cylinder]]
+pos = [-6.0, 8.0, 2.8]
+radius = 1.0
+height = 1.6
+color = [0.25, 0.5, 0.25]
+name = "tree"
+[[cylinder]]
+pos = [1.0, -8.0, 1.0]
+radius = 0.15
+height = 2.0
+color = [0.45, 0.3, 0.18]
+name = "tree"
+[[cylinder]]
+pos = [1.0, -8.0, 2.8]
+radius = 1.0
+height = 1.6
+color = [0.25, 0.5, 0.25]
+name = "tree"
+
+# A building with a flat roof
+[[box]]
+pos = [6.0, -6.0, 1.5]
+size = [4.0, 4.0, 3.0]
+color = [0.7, 0.68, 0.64]
+name = "building"
+
+# Someone walking across the field
+[[cylinder]]
+pos = [-6.0, 1.0, 0.88]
+radius = 0.25
+height = 1.75
+color = [0.25, 0.45, 0.8]
+name = "person"
+person = true
+walk_to = [4.0, -3.0]
+speed = 0.8
+
+# Places at the height to fly at, and areas for checks
+[[place]]
+name = "Start"
+at = [-9.0, -9.0, 1.5]
+[[place]]
+name = "Gate 1"
+at = [-4.0, -4.0, 1.5]
+heading = 45.0
+[[place]]
+name = "Gate 2"
+at = [3.0, 0.0, 1.5]
+heading = 90.0
+[[place]]
+name = "Gate 3"
+at = [-2.0, 6.0, 1.5]
+heading = 0.0
+[[place]]
+name = "Roof"
+at = [6.0, -6.0, 4.0]
+[[place]]
+name = "Landing pad"
+at = [9.0, 9.0, 1.0]
+[[zone]]
+name = "No-fly zone"
+at = [7.5, 1.5]
+size = [3.0, 3.0]
+keep_out = true
+[[zone]]
+name = "Landing pad"
+at = [9.0, 9.0]
+size = [2.0, 2.0]

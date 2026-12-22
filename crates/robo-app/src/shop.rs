@@ -296,7 +296,12 @@ fn list(
     let words: Vec<String> = shop
         .search
         .split_whitespace()
-        .map(str::to_lowercase)
+        .map(|w| {
+            let w = w.to_lowercase();
+            // "arms" finds the arms as well.
+            let many = w.len() > 3 && w.ends_with('s');
+            w[..w.len() - usize::from(many)].to_owned()
+        })
         .collect();
     let (mut get, mut choose) = (None, None);
     egui::ScrollArea::vertical()
