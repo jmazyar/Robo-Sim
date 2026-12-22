@@ -1,0 +1,41 @@
+name = "IRB 6640-185/2.80"
+maker = "ABB"
+notes = "The masses are placeholders. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb6640_support/LICENSE",
+  "abb_irb6640_support/config/joint_names_irb6640_185_280.yaml",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/base_link.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/cylinder_link.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/link_1.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/link_2.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/link_3.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/link_4.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/link_5.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/link_6.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/collision/piston_link.stl",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/base_link.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/cylinder_link.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/link_1.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/link_2.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/link_3.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/link_4.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/link_5.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/link_6.dae",
+  "abb_irb6640_support/meshes/irb6640_185_280/visual/piston_link.dae",
+  "abb_irb6640_support/package.xml",
+  "abb_irb6640_support/tests/roslaunch_test.xml",
+  "abb_irb6640_support/urdf/irb6640_185_280.xacro",
+  "abb_irb6640_support/urdf/irb6640_185_280_macro.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb6640_support/urdf/irb6640_185_280.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

@@ -26,7 +26,7 @@ log=$plain
 case $kind in
   cargo)
     # Compile errors: each "error..." line with the lines that follow it.
-    errors=$(grep -E -A12 '^error(\[|:)' "$log" | grep -v -E '^error: (test failed|[0-9]+ targets? failed)' | head -n 80)
+    errors=$(grep -v -E '^error: (test failed|[0-9]+ targets? failed)' "$log" | grep -E -A12 '^error(\[|:)' | head -n 80)
     [[ -n "$errors" ]] && note "Build error" "$errors"
     # Failed tests: the "---- name stdout ----" blocks.
     awk '

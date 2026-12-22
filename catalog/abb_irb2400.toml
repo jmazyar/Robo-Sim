@@ -1,0 +1,44 @@
+name = "IRB 2400"
+maker = "ABB"
+notes = "The masses are placeholders. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb2400_support/LICENSE",
+  "abb_irb2400_support/config/joint_names_irb2400.yaml",
+  "abb_irb2400_support/meshes/irb2400/collision/base_link.stl",
+  "abb_irb2400_support/meshes/irb2400/collision/link_1.stl",
+  "abb_irb2400_support/meshes/irb2400/collision/link_2_whole.stl",
+  "abb_irb2400_support/meshes/irb2400/collision/link_3.stl",
+  "abb_irb2400_support/meshes/irb2400/collision/link_4.stl",
+  "abb_irb2400_support/meshes/irb2400/collision/link_5.stl",
+  "abb_irb2400_support/meshes/irb2400/collision/link_6.stl",
+  "abb_irb2400_support/meshes/irb2400/visual/base_link.dae",
+  "abb_irb2400_support/meshes/irb2400/visual/link_1.dae",
+  "abb_irb2400_support/meshes/irb2400/visual/link_2.dae",
+  "abb_irb2400_support/meshes/irb2400/visual/link_3.dae",
+  "abb_irb2400_support/meshes/irb2400/visual/link_4.dae",
+  "abb_irb2400_support/meshes/irb2400/visual/link_5.dae",
+  "abb_irb2400_support/meshes/irb2400/visual/link_6.dae",
+  "abb_irb2400_support/package.xml",
+  "abb_irb2400_support/tests/roslaunch_test_2400.xml",
+  "abb_irb2400_support/tests/roslaunch_test_2400_12_155.xml",
+  "abb_irb2400_support/urdf/irb2400.xacro",
+  "abb_irb2400_support/urdf/irb2400_12_155.xacro",
+  "abb_irb2400_support/urdf/irb2400_12_155_macro.xacro",
+  "abb_irb2400_support/urdf/irb2400_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb2400_support/urdf/irb2400.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

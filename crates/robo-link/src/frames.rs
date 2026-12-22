@@ -93,6 +93,7 @@ impl Frames {
 mod tests {
     use super::*;
     use robo_msgs::{Header, Transform, TransformStamped};
+    use std::f64::consts::FRAC_PI_2;
 
     fn link(parent: &str, child: &str, at: [f64; 3], yaw: f64) -> TransformStamped {
         TransformStamped {
@@ -113,7 +114,7 @@ mod tests {
                 link("odom", "base_footprint", [5.0, 0.0, 0.0], 0.0),
                 link("base_footprint", "base_link", [0.0, 0.0, 0.1], 0.0),
                 // Turned left by a quarter, then 0.2 m ahead of that.
-                link("/base_link", "laser_mount", [0.3, 0.0, 0.2], 1.5708),
+                link("/base_link", "laser_mount", [0.3, 0.0, 0.2], FRAC_PI_2),
                 link("laser_mount", "laser", [0.2, 0.0, 0.0], 0.0),
             ],
         });

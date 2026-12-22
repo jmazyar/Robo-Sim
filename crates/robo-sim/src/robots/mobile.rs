@@ -12,6 +12,8 @@ pub(crate) struct MobileSim {
     pub(super) height: f32,
     /// Left and right; none for omni robots.
     pub(super) wheels: Vec<ImpulseJointHandle>,
+    /// Front and back; none for omni robots.
+    pub(super) castors: Vec<ImpulseJointHandle>,
     pub(super) cmd: (Twist, f64),
 }
 
@@ -75,13 +77,32 @@ impl MobileSim {
         } else {
             &[[0.38, 0.4], [0.38, -0.4], [-0.38, 0.4], [-0.38, -0.4]]
         };
+        let mut castors = Vec::new();
         for [fx, fy] in feet {
+            let mount = Vector::new(fx * l, fy * w, c - height);
             let foot = ColliderBuilder::ball(c)
                 .mass(0.02 * mass)
                 .friction(0.0)
-                .friction_combine_rule(CoefficientCombineRule::Min)
-                .translation(Vector::new(fx * l, fy * w, c - height));
-            add(world, body, foot, DARK);
+                .friction_combine_rule(CoefficientCombineRule::Min);
+            if !driven {
+                add(world, body, foot.translation(mount), DARK);
+                continue;
+            }
+            // Castors on springs, as on real robots: rigid ones would hold the
+            // wheels off the floor where a ramp begins, and the robot would stall.
+            let castor = world.insert_body(
+                RigidBodyBuilder::dynamic()
+                    .pose(Pose::from_parts(at + turn * mount, turn))
+                    .can_sleep(false),
+            );
+            add(world, castor, foot, DARK);
+            let spring = PrismaticJointBuilder::new(Vector::Z)
+                .local_anchor1(mount)
+                .contacts_enabled(false)
+                .limits([-0.04, 0.04])
+                .motor_model(MotorModel::ForceBased)
+                .motor_position(0.0, mass * 9.81 / 0.15, 7.0 * mass);
+            castors.push(world.insert_impulse_joint(body, castor, spring));
         }
 
         let mut wheels = Vec::new();
@@ -111,6 +132,7 @@ impl MobileSim {
             body,
             height,
             wheels,
+            castors,
             cmd: (Twist::default(), f64::NEG_INFINITY),
         }
     }

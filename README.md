@@ -29,6 +29,10 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
   <img src="docs/screenshots/walking.png" width="49%" alt="A Unitree Go2 from the library walks through the warehouse">
 </p>
 <p align="center">
+  <img src="docs/screenshots/hospital.png" width="49%" alt="A robot drives down a hospital corridor, past people walking and rooms with beds">
+  <img src="docs/screenshots/drone-course.png" width="49%" alt="A quadcopter flies through the gates of the drone course, past trees and a building">
+</p>
+<p align="center">
   <img src="docs/screenshots/humanoid.png" width="49%" alt="A Unitree G1 humanoid from the library walks through the warehouse">
   <img src="docs/screenshots/market-arm.png" width="49%" alt="An ABB IRB 120 arm from the library on an empty floor">
 </p>
@@ -195,7 +199,7 @@ A Python program can ask what the camera sees and go there: `robot.see()` return
 
 | Kind | Robots |
 | --- | --- |
-| Arms | ABB IRB 120, IRB 1200, IRB 6700, GoFa; AgileX PiPER; FANUC CRX-5iA; Franka FR3; KUKA KR 10, KR 210, LBR iiwa 14; TheRobotStudio SO-101; UFACTORY Lite 6, xArm 7; Unitree Z1; Universal Robots UR5e, UR10e |
+| Arms | ABB IRB 52, IRB 120, IRB 1200, IRB 1600, IRB 2400, IRB 2600, IRB 4600, IRB 6640, IRB 6700, IRB 7600, GoFa 5 and 12; AgileX PiPER; FANUC CRX-5iA; Franka FR3; KUKA KR 10, KR 210, LBR iiwa 14; TheRobotStudio SO-101; UFACTORY Lite 6, xArm 7; Unitree Z1; Universal Robots UR5e, UR10e |
 | Walking | ANYbotics ANYmal C; Booster T1; Boston Dynamics Spot; Unitree Go2, G1, H1 |
 | Wheels | MiR100; TurtleBot3 Burger, Waffle Pi; TurtleBot 4 Lite |
 | Cleaning and learning | iRobot Create 3; iRobot Roomba 500 to 800 and Create 2; your own two-wheel robot with an Arduino |

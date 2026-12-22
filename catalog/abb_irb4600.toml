@@ -1,0 +1,49 @@
+name = "IRB 4600-60/2.05"
+maker = "ABB"
+notes = "The masses are placeholders. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb4600_support/LICENSE",
+  "abb_irb4600_support/config/joint_names_irb4600_20_250.yaml",
+  "abb_irb4600_support/config/joint_names_irb4600_40_255.yaml",
+  "abb_irb4600_support/config/joint_names_irb4600_60_205.yaml",
+  "abb_irb4600_support/meshes/irb4600/collision/base_link.stl",
+  "abb_irb4600_support/meshes/irb4600/collision/link_1.stl",
+  "abb_irb4600_support/meshes/irb4600/visual/base_link.dae",
+  "abb_irb4600_support/meshes/irb4600/visual/link_1.dae",
+  "abb_irb4600_support/meshes/irb4600_60_205/collision/link_2.stl",
+  "abb_irb4600_support/meshes/irb4600_60_205/collision/link_3.stl",
+  "abb_irb4600_support/meshes/irb4600_60_205/collision/link_4.stl",
+  "abb_irb4600_support/meshes/irb4600_60_205/collision/link_5.stl",
+  "abb_irb4600_support/meshes/irb4600_60_205/collision/link_6.stl",
+  "abb_irb4600_support/meshes/irb4600_60_205/visual/link_2.dae",
+  "abb_irb4600_support/meshes/irb4600_60_205/visual/link_3.dae",
+  "abb_irb4600_support/meshes/irb4600_60_205/visual/link_4.dae",
+  "abb_irb4600_support/meshes/irb4600_60_205/visual/link_5.dae",
+  "abb_irb4600_support/meshes/irb4600_60_205/visual/link_6.dae",
+  "abb_irb4600_support/package.xml",
+  "abb_irb4600_support/tests/roslaunch_test_irb4600_20_250.xml",
+  "abb_irb4600_support/tests/roslaunch_test_irb4600_40_255.xml",
+  "abb_irb4600_support/tests/roslaunch_test_irb4600_60_205.xml",
+  "abb_irb4600_support/urdf/irb4600_20_250.xacro",
+  "abb_irb4600_support/urdf/irb4600_20_250_macro.xacro",
+  "abb_irb4600_support/urdf/irb4600_40_255.xacro",
+  "abb_irb4600_support/urdf/irb4600_40_255_macro.xacro",
+  "abb_irb4600_support/urdf/irb4600_60_205.xacro",
+  "abb_irb4600_support/urdf/irb4600_60_205_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb4600_support/urdf/irb4600_60_205.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

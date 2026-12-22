@@ -1,0 +1,45 @@
+name = "IRB 52-7/1.2"
+maker = "ABB"
+notes = "The masses are placeholders. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb52_support/LICENSE",
+  "abb_irb52_support/config/joint_names_irb52_7_120.yaml",
+  "abb_irb52_support/config/joint_names_irb52_7_145.yaml",
+  "abb_irb52_support/meshes/irb52/collision/base_link.stl",
+  "abb_irb52_support/meshes/irb52/collision/link_1.stl",
+  "abb_irb52_support/meshes/irb52/collision/link_3.stl",
+  "abb_irb52_support/meshes/irb52/collision/link_4.stl",
+  "abb_irb52_support/meshes/irb52/collision/link_5.stl",
+  "abb_irb52_support/meshes/irb52/collision/link_6.stl",
+  "abb_irb52_support/meshes/irb52/visual/base_link.stl",
+  "abb_irb52_support/meshes/irb52/visual/link_1.stl",
+  "abb_irb52_support/meshes/irb52/visual/link_3.stl",
+  "abb_irb52_support/meshes/irb52/visual/link_4.stl",
+  "abb_irb52_support/meshes/irb52/visual/link_5.stl",
+  "abb_irb52_support/meshes/irb52/visual/link_6.stl",
+  "abb_irb52_support/meshes/irb52_7_120/collision/link_2.stl",
+  "abb_irb52_support/meshes/irb52_7_120/visual/link_2.stl",
+  "abb_irb52_support/package.xml",
+  "abb_irb52_support/test/roslaunch_test_irb52_7_120.xml",
+  "abb_irb52_support/test/roslaunch_test_irb52_7_145.xml",
+  "abb_irb52_support/urdf/irb52_7_120.xacro",
+  "abb_irb52_support/urdf/irb52_7_120_macro.xacro",
+  "abb_irb52_support/urdf/irb52_7_145.xacro",
+  "abb_irb52_support/urdf/irb52_7_145_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb52_support/urdf/irb52_7_120.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

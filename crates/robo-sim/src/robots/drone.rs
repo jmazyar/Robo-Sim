@@ -100,9 +100,14 @@ impl DroneSim {
 
         let rot = *body.rotation();
         let up = rot * Vector::Z;
-        self.heading += cmd.angular[2] as f32 * dt;
-        let want =
-            Rotation::from_rotation_z(self.heading) * Vector::from(cmd.linear.map(|v| v as f32));
+        // Commands are in the frame of where it points now. The heading it
+        // holds stays near that, so it does not wind up while the rotors,
+        // busy keeping it level, turn it more slowly than it is told to.
+        let ahead = rot * Vector::X;
+        let pointing = ahead.y.atan2(ahead.x);
+        let lag = self.heading + cmd.angular[2] as f32 * dt - pointing;
+        self.heading = pointing + lag.sin().atan2(lag.cos()).clamp(-0.5, 0.5);
+        let want = Rotation::from_rotation_z(pointing) * Vector::from(cmd.linear.map(|v| v as f32));
         let error = want - body.linvel();
         let reach = 2.0 * self.cfg.max_accel as f32;
         let side = (Vector::new(error.x, error.y, 0.0) * 3.0).clamp_length_max(reach);

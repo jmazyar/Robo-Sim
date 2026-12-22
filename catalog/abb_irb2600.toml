@@ -1,0 +1,45 @@
+name = "IRB 2600-12/1.65"
+maker = "ABB"
+notes = "The masses are placeholders. For the real robot, use the ROS 2 driver abb_ros2 and ABB's EGM option."
+
+[source]
+files = [
+  "abb_irb2600_support/LICENSE",
+  "abb_irb2600_support/config/joint_names_irb2600_12_165.yaml",
+  "abb_irb2600_support/config/joint_names_irb2600_12_185.yaml",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/base_link.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/link_1.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/link_2.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/link_3.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/link_4.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/link_5.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/collision/link_6.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/base_link.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/link_1.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/link_2.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/link_3.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/link_4.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/link_5.stl",
+  "abb_irb2600_support/meshes/irb2600_12_165/visual/link_6.stl",
+  "abb_irb2600_support/package.xml",
+  "abb_irb2600_support/tests/roslaunch_test_irb2600_12_165.xml",
+  "abb_irb2600_support/tests/roslaunch_test_irb2600_12_185.xml",
+  "abb_irb2600_support/urdf/irb2600_12_165.xacro",
+  "abb_irb2600_support/urdf/irb2600_12_165_macro.xacro",
+  "abb_irb2600_support/urdf/irb2600_12_185.xacro",
+  "abb_irb2600_support/urdf/irb2600_12_185_macro.xacro",
+  "abb_resources/LICENSE",
+  "abb_resources/package.xml",
+  "abb_resources/urdf/common_colours.xacro",
+  "abb_resources/urdf/common_materials.xacro",
+]
+repository = "ros-industrial/abb"
+commit = "45f4769d826cf3ac62a65495f2db67b78b0c81df"
+file = "abb_irb2600_support/urdf/irb2600_12_165.xacro"
+license = "Apache-2.0"
+
+[type.arm]
+urdf = "model.urdf"
+tool_link = "tool0"
+home = [0.0, 0.0, 0.0, 0.0, 0.785, 0.0]
+speed = 0.5

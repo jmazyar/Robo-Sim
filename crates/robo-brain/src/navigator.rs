@@ -1157,8 +1157,9 @@ mod tests {
         b.think(0.0);
         b.sense(&reading(0.1, f32::INFINITY), 0.1);
         assert!(speed(b.think(0.1)) > 0.0);
-        // It stops, or backs off.
-        b.sense(&reading(0.2, 0.2), 0.2);
+        // Something right in front of it: it stops, or backs off. A little
+        // farther, it would still have room to brake.
+        b.sense(&reading(0.2, 0.05), 0.2);
         assert!(speed(b.think(0.2)) <= 0.0);
     }
 
