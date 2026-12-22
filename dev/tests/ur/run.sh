@@ -8,7 +8,8 @@ clean() { docker rm -f robo-ursim >/dev/null 2>&1 || true; }
 trap clean EXIT
 clean
 work=$PWD/.cache/robots
-docker compose -f dev/compose.yaml run --rm build target/release/robo-check install --to .cache/robots universal_robots_ur5e universal_robots_ur10e
+# As this user, who owns the project folder and its .cache.
+env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build target/release/robo-check install --to .cache/robots universal_robots_ur5e universal_robots_ur10e
 for test in "UR5 universal_robots_ur5e" "UR10 universal_robots_ur10e"; do
   read -r model robot <<< "$test"
   echo "== $model"

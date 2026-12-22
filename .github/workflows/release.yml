@@ -305,11 +305,14 @@ jobs:
           if gh release view "$tag" "${repo[@]}" >/dev/null 2>&1; then
             gh release delete "$tag" "${repo[@]}" --yes
           fi
-          # Tag the built commit, unless the tag already points at it.
-          if ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          # A tag that exists already stays as it is. Otherwise the release makes
+          # it, on the built commit. (The workflow's token may not make tags
+          # itself, through the API for refs: GitHub answers 403.)
+          target=(--target "$GITHUB_SHA")
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            target=(--verify-tag)
           fi
-          gh release create "$tag" dist/* "${repo[@]}" --verify-tag \
+          gh release create "$tag" dist/* "${repo[@]}" "${target[@]}" \
             --title "Robo-Sim $tag" --notes-file "$notes" "${kind[@]}"
 
           # gh holds the release back while it uploads the files; make sure it went public.
