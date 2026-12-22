@@ -53,6 +53,9 @@ pub struct Shop {
     pub(crate) made: Option<PathBuf>,
     /// What a ROS 2 robot told about itself, for the import wizard.
     pub(crate) told: Option<Box<Description>>,
+    /// The robots got from the library whose robot file is not the library's
+    /// any more. None until it is looked at.
+    changed: Option<Vec<&'static str>>,
 }
 
 impl Shop {
@@ -70,6 +73,7 @@ impl Shop {
             kind: Some(Kind::Arm),
             made: None,
             told: None,
+            changed: None,
         })
     }
 
@@ -132,6 +136,10 @@ impl Shop {
     }
 }
 
+const UPDATE: &str = "The library knows more about this robot now, such as its speeds or its \
+                      sensors, or its robot.toml was changed here. Update writes the library's \
+                      robot.toml over it: changes made to it here are lost. Its 3D model stays.";
+
 fn kind_of(kind: &RobotKind) -> &'static str {
     match kind {
         RobotKind::Arm(_) => "Arm",
@@ -161,9 +169,12 @@ pub(crate) fn import_map(
     crate::panel::scene_from_map(&map, &name, [0.0; 3], session, options, files)
 }
 
-/// A model file that is dropped on the window can be imported. A map from ROS
-/// (its .yaml file) becomes a scene. The import wizard takes any file while it
-/// is open.
+const MODEL_REAL: &str = "Disconnect the real robot first, to add a 3D model to the scene.";
+
+/// A 3D model that is dropped on the window goes into the scene, in the scene
+/// editor. A robot or scene file that is dropped can be imported. A map from ROS
+/// (its .yaml file) becomes a scene. The import wizard takes any other file
+/// while it is open.
 pub fn drop_file(
     mut shop: ResMut<Shop>,
     mut dropped: MessageReader<FileDragAndDrop>,
@@ -175,9 +186,16 @@ pub fn drop_file(
 ) {
     for event in dropped.read() {
         if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
-            // A 3D model goes into the scene that is being edited.
-            if editor.open && is_model(path_buf) {
-                editor.drop_model(path_buf.clone());
+            // A 3D model goes into the scene, in the scene editor.
+            if is_model(path_buf) {
+                if !editor.open && !session.is_real() {
+                    editor.add_model(&mut session, &mut options);
+                }
+                if editor.open {
+                    editor.drop_model(path_buf.clone());
+                } else if session.is_real() {
+                    session.error = Some(MODEL_REAL.into());
+                }
                 continue;
             }
             if importer.open {
@@ -220,6 +238,7 @@ pub fn window(
     };
     if let Some(result) = finished {
         shop.work = None;
+        shop.changed = None;
         shop.failed = result.is_err();
         match result {
             Ok((made, warnings)) => {
@@ -304,7 +323,15 @@ fn list(
             w[..w.len() - usize::from(many)].to_owned()
         })
         .collect();
-    let (mut get, mut choose) = (None, None);
+    let installed = |name: &str| files.0.robots.iter().find(|f| id(f) == name).cloned();
+    if shop.changed.is_none() {
+        let changed = (shop.catalog.iter())
+            .filter(|e| installed(e.id).is_some_and(|file| e.changed(&file)))
+            .map(|e| e.id)
+            .collect();
+        shop.changed = Some(changed);
+    }
+    let (mut get, mut choose, mut update) = (None, None, None);
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -324,6 +351,13 @@ fn list(
                         match have {
                             Some(file) => choose = Some(file.clone()),
                             None => get = Some(entry.id),
+                        }
+                    }
+                    let changed = shop.changed.as_ref().is_some_and(|c| c.contains(&entry.id));
+                    if let Some(file) = have.filter(|_| changed) {
+                        let button = ui.add_enabled(free, egui::Button::new("Update"));
+                        if button.on_hover_text(UPDATE).clicked() {
+                            update = Some((entry.id, file.clone()));
                         }
                     }
                     ui.vertical(|ui| {
@@ -351,6 +385,24 @@ fn list(
         use_robot(file, session, options, &files.0);
         options.look = session.arm.is_none();
     }
+    if let Some((id, file)) = update {
+        let entry = shop.catalog.iter().find(|e| e.id == id);
+        match entry.map(|e| e.update(&file)) {
+            Some(Ok(())) => {
+                shop.message = format!("{id} has the library's settings now.");
+                shop.failed = false;
+                if options.robot == file {
+                    restart(session, options);
+                }
+            }
+            Some(Err(e)) => {
+                shop.message = format!("{e:#}");
+                shop.failed = true;
+            }
+            None => {}
+        }
+        shop.changed = None;
+    }
     if let Some(id) = get {
         shop.start("Starting", move |progress| {
             let catalog = library::catalog()?;
@@ -373,6 +425,7 @@ fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files, importer: &mut Impo
                 }
             });
             ui.label("Drop a file on this window, or enter its path. Robots: URDF, xacro, SDF or MJCF. Scenes: Gazebo worlds (SDF) or MJCF.");
+            ui.weak("A 3D model for the scene, such as a CAD part or a machine (STL, OBJ or DAE): use Scene > Add a 3D model…, or drop it on the window.");
             ui.add(egui::TextEdit::singleline(&mut shop.file).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
                 ui.label("It is a");

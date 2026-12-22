@@ -557,7 +557,11 @@ fn tip(ui: &mut egui::Ui, enabled: bool, text: &str, hover: &str) -> bool {
 
 const VOICE: &str = "Speak to the robot, and what to install for it";
 const GET_ROBOTS: &str = "Robots from many makers, ready to use";
-const IMPORT: &str = "Step by step: a robot or scene file, a ROS map, or a robot on the network";
+const IMPORT: &str = "Step by step: a robot or scene file, a ROS map, or a robot on the network. \
+                      A 3D model for the scene: Add a 3D model…";
+const ADD_MODEL: &str = "Put a part or a machine into the scene: an STL, OBJ or DAE file, or a \
+                         part from a CAD program saved as STL. You can also drop the file on \
+                         the window.";
 const EXPORTS: &str = "It goes into a new folder in exports, in the data folder, with a \
                        README.txt that says how to open it.";
 const RELOAD: &str = "Read the data folder again, after you change files in it";
@@ -584,6 +588,19 @@ fn export_tip(format: Format) -> &'static str {
 }
 
 impl Menus<'_> {
+    /// The entry that opens the scene editor at its 3D models.
+    fn add_model(&mut self, ui: &mut egui::Ui) {
+        let real = self.session.is_real();
+        let item = ui.add_enabled(!real, egui::Button::new("Add a 3D model…"));
+        let item = item
+            .on_hover_text(ADD_MODEL)
+            .on_disabled_hover_text("Disconnect the real robot first.");
+        if item.clicked() {
+            self.editor.add_model(self.session, self.options);
+            ui.close();
+        }
+    }
+
     /// Returns whether to quit.
     fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut quit = false;
@@ -638,6 +655,7 @@ impl Menus<'_> {
             if tip(ui, true, "Import…", IMPORT) {
                 self.importer.open = true;
             }
+            self.add_model(ui);
             ui.add_enabled_ui(!self.shop.busy(), |ui| {
                 ui.menu_button("Export", |ui| {
                     for format in Format::ALL {
@@ -723,6 +741,7 @@ impl Menus<'_> {
             if tip(ui, !real, "Edit scene", EDIT_SCENE) && !editing {
                 self.editor.start(self.session, self.options);
             }
+            self.add_model(ui);
             let maps = !self.session.is_arm() && self.session.cfg.lidar().is_some();
             if tip(ui, maps && !editing, "Map and make a scene from it", MAPS) {
                 self.show.map = true;

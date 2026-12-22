@@ -104,6 +104,11 @@ enum Request {
     Hear {
         seconds: f64,
     },
+    /// Numbers to draw over time, by name, in the app's Graphs window. Without
+    /// a window they are only checked.
+    Plot {
+        values: BTreeMap<String, f64>,
+    },
 }
 
 fn one() -> u64 {
@@ -245,11 +250,28 @@ fn sound(audio: Option<&Audio>) -> [Value; 2] {
 /// The longest that `hear` listens, in seconds.
 const MOST_HEARD: f64 = 60.0;
 
+/// How many values a program can plot, and how long their names can be.
+const MOST_PLOTTED: usize = 12;
+const LONGEST_PLOTTED: usize = 40;
+
 fn check_hearing(seconds: f64) -> anyhow::Result<()> {
     ensure!(
         (0.0..=MOST_HEARD).contains(&seconds),
         "seconds must be between 0 and {MOST_HEARD}"
     );
+    Ok(())
+}
+
+/// Checks the values that a program plots.
+fn check_plot(values: &BTreeMap<String, f64>) -> anyhow::Result<()> {
+    ensure!(!values.is_empty(), "no values given");
+    for (name, value) in values {
+        ensure!(
+            !name.trim().is_empty() && name.chars().count() <= LONGEST_PLOTTED,
+            "a name must have 1 to {LONGEST_PLOTTED} letters"
+        );
+        ensure!(value.is_finite(), "{name} is not a number");
+    }
     Ok(())
 }
 
@@ -506,6 +528,10 @@ pub struct Guest {
     /// Where there is room to put a carried robot down.
     scene: Scene,
     chain: Option<Chain>,
+    /// The newest value of everything that the program plotted.
+    plotted: BTreeMap<String, f64>,
+    /// Whether it plotted something since [`Guest::take_plots`].
+    fresh: bool,
 }
 
 impl Guest {
@@ -518,12 +544,14 @@ impl Guest {
             robot,
             scene,
             chain,
+            plotted: BTreeMap::new(),
+            fresh: false,
         })
     }
 
     /// Answers one line of the program. `seen` is what the sensors measured
     /// last.
-    pub fn answer(&self, runner: &mut Runner, seen: &mut Sensors, line: &str) -> Answer {
+    pub fn answer(&mut self, runner: &mut Runner, seen: &mut Sensors, line: &str) -> Answer {
         (self.respond(runner, seen, line)).unwrap_or_else(|e| Answer::Now(failed(&e)))
     }
 
@@ -533,7 +561,7 @@ impl Guest {
     }
 
     fn respond(
-        &self,
+        &mut self,
         runner: &mut Runner,
         seen: &mut Sensors,
         line: &str,
@@ -567,7 +595,7 @@ impl Guest {
     /// Does what the program asks. Returns how long to simulate before the
     /// answer, if it asked for that.
     fn act(
-        &self,
+        &mut self,
         runner: &mut Runner,
         seen: &mut Sensors,
         request: Request,
@@ -635,9 +663,36 @@ impl Guest {
                 runner.carry_now(&self.scene, far);
             }
             Request::Hear { seconds } => check_hearing(seconds)?,
+            Request::Plot { values } => self.plot(values)?,
             Request::Look | Request::Feel | Request::Say { .. } => {}
         }
         Ok(None)
+    }
+
+    /// Keeps the values that the program plots, for [`Guest::take_plots`].
+    fn plot(&mut self, values: BTreeMap<String, f64>) -> anyhow::Result<()> {
+        check_plot(&values)?;
+        let mut all = self.plotted.clone();
+        all.extend(values);
+        ensure!(
+            all.len() <= MOST_PLOTTED,
+            "a program can plot up to {MOST_PLOTTED} values"
+        );
+        self.plotted = all;
+        self.fresh = true;
+        Ok(())
+    }
+
+    /// The newest value of everything that the program plotted, by name, if
+    /// it plotted something since the last call. The app draws them.
+    pub fn take_plots(&mut self) -> Option<Vec<(String, f64)>> {
+        if !std::mem::take(&mut self.fresh) {
+            return None;
+        }
+        let values = (self.plotted.iter())
+            .map(|(name, value)| (name.clone(), *value))
+            .collect();
+        Some(values)
     }
 
     /// What the camera sees, with the scene's named things in it.
@@ -912,6 +967,8 @@ impl Real {
                     self.wait(seconds);
                 }
             }
+            // Only the app draws them.
+            Request::Plot { values } => check_plot(&values)?,
         }
         // Commands go out at once.
         self.wait(0.0);
@@ -1173,6 +1230,25 @@ name = "crate"
     }
 
     #[test]
+    fn plots_without_a_window() {
+        let many: Vec<_> = (0..=MOST_PLOTTED)
+            .map(|i| format!("\"v{i}\":{i}"))
+            .collect();
+        let replies = talk(&format!(
+            r#"{{"do":"start","robot":"amr","scene":"empty"}}
+            {{"do":"plot","values":{{"speed":0.5,"turns":2}}}}
+            {{"do":"plot","values":{{}}}}
+            {{"do":"plot","values":{{" ":1}}}}
+            {{"do":"plot","values":{{"speed":"fast"}}}}
+            {{"do":"plot","values":{{{}}}}}"#,
+            many.join(",")
+        ));
+        assert_eq!(replies.len(), 6);
+        assert_eq!(replies[1]["ok"], true, "{replies:?}");
+        assert!(replies[2..].iter().all(|r| r["ok"] == false), "{replies:?}");
+    }
+
+    #[test]
     fn mistakes_are_answered() {
         let replies = talk(
             "nonsense\n{\"do\":\"step\",\"seconds\":1}\n{\"do\":\"start\",\"robot\":\"nobody\",\"scene\":\"empty\"}\n",
@@ -1188,7 +1264,7 @@ name = "crate"
         let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
         let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
         let mut runner = Runner::new(&robot, &scene).unwrap();
-        let guest = Guest::new(robot, scene).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
         let mut seen = Sensors::default();
         // Its robot and scene are the app's.
         let start = r#"{"do":"start","robot":"other","scene":"other"}"#;
@@ -1206,6 +1282,17 @@ name = "crate"
             panic!("hear waited");
         };
         assert!(reply.contains(r#""audio":null"#), "{reply}");
+        // The app draws what is plotted.
+        let plot = r#"{"do":"plot","values":{"speed":0.5,"turns":2}}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, plot) else {
+            panic!("plot waited");
+        };
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
+        assert_eq!(
+            guest.take_plots().unwrap(),
+            [("speed".to_owned(), 0.5), ("turns".to_owned(), 2.0)]
+        );
+        assert!(guest.take_plots().is_none());
         let drive = r#"{"do":"drive","linear":[0.5,0,0],"turn":0}"#;
         let driven = guest.answer(&mut runner, &mut seen, drive);
         assert!(matches!(driven, Answer::Now(_)));

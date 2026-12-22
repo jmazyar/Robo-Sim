@@ -63,7 +63,7 @@ A scene is a floor with boxes, cylinders, people, and 3D models of buildings or 
 - **Ramps and sills.** A box with a **Tilt** (`pitch` in the file) is a slope that robots drive up. **Ramp** and **Sill** in the scene editor add ready-made ones. Robots with two driven wheels and castors may still stall where a steep ramp begins or at a high sill, as their castors have no springs yet.
 - **Glass and dark surfaces.** A box, cylinder, or 3D model can be made of glass: lasers and depth cameras see through it, though the robot still bumps into it. A dark surface, such as black plastic or polished metal, sends no laser light back, so the scanner sees nothing there. Choose the **Surface** in the editor's window, or write `surface = "glass"` or `surface = "dark"` in the file.
 - **Names.** A box or cylinder can have a `name`, such as `crate` or `person`. A simulated camera recognizes it by that name, as a trained detector would on the real robot. See [AI](ai.md).
-- **3D models** of halls, machines, and parts are STL, OBJ, or DAE files, such as from a CAD program. The scene editor adds them. Their shape is used as it is, so a model with many triangles makes the simulation slower. In the scene file, `y_up = true` stands up a model whose up is y.
+- **3D models** of halls, machines, and parts are STL, OBJ, or DAE files, such as from a CAD program. **Scene → Add a 3D model…** adds them, or drop the file on the window. Their shape is used as it is, so a model with many triangles makes the simulation slower. In the scene file, `y_up = true` stands up a model whose up is y.
 
 ## Making it as imperfect as a real robot
 

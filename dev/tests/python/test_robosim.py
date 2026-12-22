@@ -1,5 +1,6 @@
 """Run by dev/tests/python/run.sh, in a container with nothing but Python."""
 
+import contextlib
 import json
 import math
 import os
@@ -14,7 +15,38 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, "python")
+sys.path.insert(0, "examples")
 import robosim
+
+
+@contextlib.contextmanager
+def stand_in_app(state_at):
+    """A stand-in for the app, which answers with `state_at(time)`. Gives
+    what was asked."""
+    server = socket.create_server(("127.0.0.1", 0))
+    asked = []
+
+    def app():
+        connection, _ = server.accept()
+        with connection, connection.makefile("rw", encoding="utf-8") as stream:
+            now = 0.0
+            for line in stream:
+                request = json.loads(line)
+                asked.append(request)
+                now += request.get("seconds", 0)
+                answer = {"ok": True, "state": state_at(now)}
+                stream.write(json.dumps(answer) + "\n")
+                stream.flush()
+
+    thread = threading.Thread(target=app, daemon=True)
+    thread.start()
+    os.environ["ROBO_SIM_APP"] = f"127.0.0.1:{server.getsockname()[1]}"
+    try:
+        yield asked
+    finally:
+        del os.environ["ROBO_SIM_APP"]
+        thread.join(timeout=5)
+        server.close()
 
 
 class Test(unittest.TestCase):
@@ -77,6 +109,74 @@ class Test(unittest.TestCase):
         thread.join(timeout=5)
         server.close()
         self.assertEqual(asked, ["start", "step", "step"])
+
+    def test_plots_and_events(self):
+        def state_at(now):
+            # It touches something from 1 s to 2 s, comes closer than 0.4 m to
+            # a wall at 2 s, and has reached its goal at 3 s.
+            near = max(0.1, 2.0 - now)
+            return {
+                "time": now,
+                "status": "reached" if now >= 3 else "moving",
+                "touching": 1 <= now < 2,
+                "scan": {"time": now, "ranges": [near], "start": 0.0, "step": 0.1},
+                "ranges": [],
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation() as sim:
+                robot = sim.robot
+                robot.plot("speed", 0.5)
+                robot.plot(left=True, far=math.inf)
+                with self.assertRaises(ValueError):
+                    robot.plot("speed", "fast")
+                happened = []
+
+                def note(event):
+                    happened.append((event, sim.time))
+
+                robot.on("bumped", lambda r: note("bumped"))
+                # A handler without parameters is called without the robot.
+                robot.on("every", lambda: note("every"), seconds=1)
+                robot.on("obstacle", lambda r: note("obstacle"), distance=0.4)
+
+                @robot.on("reached")
+                def reached(r):
+                    self.assertIs(r, robot)
+                    note("reached")
+                    sim.step(0.5)  # no events meanwhile
+
+                with self.assertRaisesRegex(ValueError, "bumped"):
+                    robot.on("sneezed", print)
+                for _ in range(8):
+                    sim.step(0.5)
+                robot.off("every")
+                sim.step(1)
+                robot.off()
+                sim.step(1)
+        self.assertEqual(
+            happened,
+            [
+                ("bumped", 1.0),
+                ("every", 1.0),
+                ("every", 2.0),
+                ("obstacle", 2.0),
+                ("every", 3.0),
+                ("reached", 3.0),
+                ("every", 4.0),
+            ],
+        )
+        plotted = [a["values"] for a in asked if a["do"] == "plot"]
+        self.assertEqual(plotted, [{"speed": 0.5}, {"left": 1.0}])
+
+    def test_plots_in_robo_serve(self):
+        # Without the app's window, plotting is only checked.
+        with robosim.Simulation("amr", "empty") as sim:
+            sim.robot.plot("speed", 0.5)
+            sim.robot.plot(nearest=sim.robot.lidar().nearest())
+            with self.assertRaisesRegex(robosim.RoboSimError, "40"):
+                sim.robot.plot("x" * 41, 1)
+            self.assertTrue(sim.step())
 
     def test_same_seed_same_run(self):
         def drive(sim):
@@ -226,6 +326,64 @@ class Test(unittest.TestCase):
                 sim.robot.drive(1)
             # And it goes on after a mistake.
             self.assertTrue(sim.step())
+
+    def test_example_patrol(self):
+        import patrol
+
+        scene = (
+            'name = "Two places"\nfloor = [12.0, 12.0]\n\n[[place]]\nname = "Door"\n'
+            'at = [2.0, 0.0, 0.0]\n\n[[place]]\nname = "Window"\nat = [2.0, 2.0, 0.0]\n'
+        )
+        with robosim.Simulation("amr", scene, time_limit=60) as sim:
+            self.assertTrue(patrol.task(sim, rounds=1))
+            x, y, _ = sim.robot.position
+            self.assertLess(math.hypot(x - 2, y - 2), 0.3)
+        # Without places there is nothing to patrol.
+        with robosim.Simulation("amr", "empty") as sim:
+            self.assertFalse(patrol.task(sim))
+
+    def test_example_follow(self):
+        import follow
+
+        with robosim.Simulation("amr", "office", time_limit=60) as sim:
+            start_x = sim.robot.position[0]
+            self.assertTrue(follow.task(sim, seconds=15))
+            # Someone walks along the corridor ahead, and it went after them.
+            self.assertGreater(sim.robot.position[0], start_x + 1.0)
+
+    def test_example_map_room(self):
+        import map_room
+
+        with robosim.Simulation("amr", "home", time_limit=60) as sim:
+            x, y, _ = sim.robot.position
+            self.assertTrue(map_room.task(sim, seconds=15))
+            back_x, back_y, _ = sim.robot.position
+            self.assertLess(math.hypot(back_x - x, back_y - y), 0.3)
+
+    def test_example_pick_place(self):
+        import pick_place
+
+        with robosim.Simulation("arm6", "workcell", time_limit=60) as sim:
+            self.assertTrue(pick_place.task(sim))
+            x, y, z = pick_place.PUT
+            for got, want in zip(sim.robot.tool, (x, y, z + pick_place.LIFT)):
+                self.assertAlmostEqual(got, want, delta=0.01)
+        # Not an arm.
+        with robosim.Simulation("amr", "empty") as sim:
+            self.assertFalse(pick_place.task(sim))
+
+    def test_example_voice_understands(self):
+        # Only what it makes of the words: listening needs a microphone.
+        import voice
+
+        places = ["Kitchen", "Dining table"]
+        self.assertEqual(voice.understand("Stop.", places), ("stop", None))
+        self.assertEqual(voice.understand("", places), ("nothing", None))
+        heard = voice.understand("Please go to the kitchen.", places)
+        self.assertEqual(heard, ("place", "Kitchen"))
+        heard = voice.understand("dining table", places)
+        self.assertEqual(heard, ("place", "Dining table"))
+        self.assertEqual(voice.understand("Find the plant!", places), ("find", "plant"))
 
     def test_real_robot(self):
         """robo-sim-node plays the real robot, behind a network connection."""

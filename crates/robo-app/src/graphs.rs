@@ -16,6 +16,8 @@ const KEEP: f64 = 600.0;
 const SHOWN: f64 = 30.0;
 const CSV: &str = "Save what was measured as a table, for a spreadsheet, in recordings in the \
                    data folder";
+const PLOTTED: &str = "What the running program plots with robot.plot(name, value). A new \
+                       program starts them again.";
 
 const COLORS: [Color32; 8] = [
     Color32::from_rgb(120, 180, 255),
@@ -51,28 +53,86 @@ impl History {
             self.names = names;
         }
         self.samples.push_back((time, values));
+        self.forget_old(time);
+    }
+
+    /// Like [`History::add`], but a new name adds a curve and keeps the
+    /// others, and values that come too soon after the last replace those.
+    /// For what a program plots, a few values at a time.
+    pub fn add_more(&mut self, time: f64, values: Vec<(String, f64)>) {
+        if self.samples.back().is_some_and(|(last, _)| time < *last) {
+            // The simulation started again.
+            self.samples.clear();
+        }
+        let mut row = vec![f64::NAN; self.names.len()];
+        for (name, value) in values {
+            let known = self.names.iter().position(|n| *n == name);
+            let i = match known {
+                Some(i) => i,
+                None => {
+                    self.names.push(name);
+                    row.push(f64::NAN);
+                    for (_, old) in &mut self.samples {
+                        old.push(f64::NAN);
+                    }
+                    self.names.len() - 1
+                }
+            };
+            row[i] = value;
+        }
+        match self.samples.back_mut() {
+            Some((last, old)) if time - *last < EVERY - 1e-6 => {
+                for (old, new) in old.iter_mut().zip(row) {
+                    if new.is_finite() {
+                        *old = new;
+                    }
+                }
+            }
+            _ => self.samples.push_back((time, row)),
+        }
+        self.forget_old(time);
+    }
+
+    fn forget_old(&mut self, time: f64) {
         while self.samples.front().is_some_and(|(t, _)| time - t > KEEP) {
             self.samples.pop_front();
         }
     }
+}
 
-    fn csv(&self) -> String {
-        let quote = |n: &String| format!("\"{}\"", n.replace('"', "\"\""));
-        let names: Vec<_> = self.names.iter().map(quote).collect();
-        let mut out = format!("\"time s\",{}\n", names.join(","));
-        for (t, values) in &self.samples {
-            let _ = write!(out, "{t:.2}");
-            for v in values {
-                let _ = if v.is_finite() {
-                    write!(out, ",{v:.4}")
-                } else {
-                    write!(out, ",")
-                };
-            }
-            out.push('\n');
-        }
-        out
+/// All values of some histories as one table, in the order of time, with a
+/// column for each of their names.
+fn csv(histories: &[&History]) -> String {
+    let width: usize = histories.iter().map(|h| h.names.len()).sum();
+    let mut out = String::from("\"time s\"");
+    for name in histories.iter().flat_map(|h| &h.names) {
+        let _ = write!(out, ",\"{}\"", name.replace('"', "\"\""));
     }
+    out.push('\n');
+    let mut rows = Vec::new();
+    let mut before = 0;
+    for history in histories {
+        for (t, values) in &history.samples {
+            let mut row = vec![f64::NAN; before];
+            row.extend(values);
+            row.resize(width, f64::NAN);
+            rows.push((*t, row));
+        }
+        before += history.names.len();
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (t, values) in rows {
+        let _ = write!(out, "{t:.2}");
+        for v in values {
+            let _ = if v.is_finite() {
+                write!(out, ",{v:.4}")
+            } else {
+                write!(out, ",")
+            };
+        }
+        out.push('\n');
+    }
+    out
 }
 
 #[derive(Resource)]
@@ -104,13 +164,14 @@ pub fn window(
         .default_size([420.0, 360.0])
         .show(ctx, |ui| {
             let history = &session.history;
-            if history.samples.is_empty() {
+            let program = &session.from_program;
+            if history.samples.is_empty() && program.samples.is_empty() {
                 ui.label("Nothing measured yet.");
                 return;
             }
             ui.horizontal(|ui| {
                 if ui.button("Save as CSV").on_hover_text(CSV).clicked() {
-                    graphs.message = match save(history, &files) {
+                    graphs.message = match save(&[history, program], &files) {
                         Ok(file) => format!("Saved {}", file.display()),
                         Err(e) => format!("{e:#}"),
                     };
@@ -118,11 +179,21 @@ pub fn window(
                 ui.label(&graphs.message);
             });
             egui::ScrollArea::vertical().show(ui, |ui| {
-                if session.is_arm() {
-                    plot(ui, history, &(0..history.names.len()).collect::<Vec<_>>());
-                } else {
-                    for i in 0..history.names.len() {
-                        plot(ui, history, &[i]);
+                if !history.samples.is_empty() {
+                    if session.is_arm() {
+                        plot(ui, history, &(0..history.names.len()).collect::<Vec<_>>());
+                    } else {
+                        for i in 0..history.names.len() {
+                            plot(ui, history, &[i]);
+                        }
+                    }
+                }
+                if !program.samples.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new("From the program").strong())
+                        .on_hover_text(PLOTTED);
+                    for i in 0..program.names.len() {
+                        plot(ui, program, &[i]);
                     }
                 }
             });
@@ -131,14 +202,14 @@ pub fn window(
     Ok(())
 }
 
-fn save(history: &History, files: &Files) -> anyhow::Result<PathBuf> {
+fn save(histories: &[&History], files: &Files) -> anyhow::Result<PathBuf> {
     let folder = files.0.folder().join("recordings");
     std::fs::create_dir_all(&folder)?;
     let file = (1..)
         .map(|i| folder.join(format!("recording-{i}.csv")))
         .find(|f| !f.exists())
         .expect("numbers do not run out");
-    std::fs::write(&file, history.csv())?;
+    std::fs::write(&file, csv(histories))?;
     Ok(file)
 }
 
@@ -217,6 +288,33 @@ mod tests {
         }
         assert_eq!(h.samples.len(), 20);
         h.add(5.0, vec![("a, \"b\"".into(), f64::NAN), ("c".into(), 1.0)]);
-        assert_eq!(h.csv(), "\"time s\",\"a, \"\"b\"\"\",\"c\"\n5.00,,1.0000\n");
+        assert_eq!(
+            csv(&[&h]),
+            "\"time s\",\"a, \"\"b\"\"\",\"c\"\n5.00,,1.0000\n"
+        );
+    }
+
+    #[test]
+    fn a_program_adds_curves_and_keeps_the_others() {
+        let mut p = History::default();
+        p.add_more(1.0, vec![("speed".into(), 1.0)]);
+        p.add_more(1.02, vec![("speed".into(), 2.0)]);
+        p.add_more(1.5, vec![("left".into(), 3.0)]);
+        assert_eq!(p.names, ["speed", "left"]);
+        assert_eq!(p.samples.len(), 2);
+        assert_eq!(p.samples[0].1[0], 2.0);
+        assert!(p.samples[0].1[1].is_nan());
+        let mut h = History::default();
+        h.add(1.2, vec![("Speed m/s".into(), 0.5)]);
+        assert_eq!(
+            csv(&[&h, &p]),
+            "\"time s\",\"Speed m/s\",\"speed\",\"left\"\n\
+             1.00,,2.0000,\n\
+             1.20,0.5000,,\n\
+             1.50,,,3.0000\n"
+        );
+        // Started again.
+        p.add_more(0.5, vec![("speed".into(), 4.0)]);
+        assert_eq!(p.samples.len(), 1);
     }
 }

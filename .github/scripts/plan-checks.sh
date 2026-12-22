@@ -90,7 +90,8 @@ while IFS= read -r file; do
     dev/compose.yaml | dev/Dockerfile) add_test ros2 ;;
     examples/adapter.py) add_test json ;;
     examples/serial_robot.py | examples/arduino_robot.ino) add_test serial ;;
-    examples/wander.py | examples/fetch.py | python/*) add_test python ;;
+    examples/wander.py | examples/fetch.py | examples/patrol.py | examples/follow.py) add_test python ;;
+    examples/map_room.py | examples/pick_place.py | examples/voice.py | python/*) add_test python ;;
   esac
 done <<< "$changed"
 

@@ -108,6 +108,8 @@ pub struct Session {
     /// Good news, such as where a map was saved.
     pub notice: Option<String>,
     pub history: History,
+    /// What the running program plots, or the one that ran last.
+    pub from_program: History,
     /// Everything that the sensors measured last, for a program.
     pub seen: Sensors,
     /// The goals it was given since recording started, to make a program of.
@@ -263,6 +265,7 @@ impl Session {
             error: None,
             notice: None,
             history: History::default(),
+            from_program: History::default(),
             seen: Sensors::default(),
             recording: None,
             by_hand: false,

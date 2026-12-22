@@ -51,6 +51,9 @@ pub fn limits(kind: &RobotKind) -> Option<Limits> {
 
 const ABOUT: &str = "Hold an arrow to drive. The same keys: arrows or W A S D, Q and E \
                      sideways. Space stops.";
+const NO_SIDEWAYS: &str = "This robot's file says that it does not walk sideways: its \
+                           sideways speed is 0. Many legged robots can. Set Sideways speed in \
+                           Robot properties, and the arrows for it appear here.";
 
 /// What the pad remembers between frames.
 pub struct Pad {
@@ -106,6 +109,10 @@ pub fn pad(
     };
     let ctx = contexts.ctx_mut()?;
     let mut held = Held::default();
+    // A legged robot whose file has no sideways speed, maybe from before it
+    // had one.
+    let could_aside = matches!(session.cfg.kind, RobotKind::Legged(_)) && limits.aside <= 0.0;
+    let mut properties = false;
     let corner = ctx.content_rect().right_bottom() - Vec2::new(12.0, STATUS_HEIGHT + 12.0);
     let mut open = true;
     egui::Window::new("Drive")
@@ -117,7 +124,14 @@ pub fn pad(
             held = buttons(ui, &limits);
             let speed = egui::Slider::new(&mut pad.speed, 0.1..=1.0).text("speed");
             ui.add(speed.show_value(false)).on_hover_text(ABOUT);
+            if could_aside {
+                let sideways = ui.small_button("Walk sideways…");
+                properties = sideways.on_hover_text(NO_SIDEWAYS).clicked();
+            }
         });
+    if properties {
+        show.properties = true;
+    }
     show.pad = open;
     if held.stop {
         session.stop();

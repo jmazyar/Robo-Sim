@@ -46,6 +46,8 @@ pub struct Editor {
     /// the window.
     model_file: String,
     dropped: Option<PathBuf>,
+    /// Shows the 3D models next time, with the file field ready to type in.
+    find_models: bool,
     /// The boxes around 3D models, by their file and whether y is up.
     sizes: HashMap<(PathBuf, bool), ([f32; 3], [f32; 3])>,
 }
@@ -63,6 +65,7 @@ impl Default for Editor {
             shown: None,
             model_file: String::new(),
             dropped: None,
+            find_models: false,
             sizes: HashMap::new(),
         }
     }
@@ -88,6 +91,14 @@ impl Editor {
             }
             Err(e) => session.error = Some(format!("{e:#}")),
         }
+    }
+
+    /// Opens the editor at its 3D models, to add one to the scene.
+    pub fn add_model(&mut self, session: &mut Session, options: &mut Options) {
+        if !self.open {
+            self.start(session, options);
+        }
+        self.find_models = self.open;
     }
 
     /// Adds the 3D model in this file to the scene.
