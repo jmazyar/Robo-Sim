@@ -955,7 +955,7 @@ impl RobotConfig {
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let line = format!("{key} = {value}");
         let head = format!("[{table}]");
-        match lines.iter().position(|l| l.trim() == head) {
+        match lines.iter().position(|l| header(l) == head) {
             Some(head) => {
                 let rest = &lines[head + 1..];
                 let end = rest.iter().position(|l| l.trim_start().starts_with('['));
@@ -987,9 +987,9 @@ impl RobotConfig {
                 continue;
             }
             if trimmed.starts_with('[') {
-                inside = trimmed == head;
+                inside = header(line) == head;
                 // `[table.key]` and `[table.key.more]`, but not `[table.keys]`.
-                let rest = trimmed.strip_prefix(&own);
+                let rest = header(line).strip_prefix(&own);
                 skipping = rest.is_some_and(|r| r.starts_with(']') || r.starts_with('.'));
             }
             if skipping {
@@ -1147,6 +1147,16 @@ pub enum ObstacleShape {
     },
 }
 
+/// A line as a table's header, such as `[type.mobile]`: without the note
+/// after it.
+fn header(line: &str) -> &str {
+    let line = line.trim();
+    match line.split_once('#') {
+        Some((head, _)) if line.starts_with('[') => head.trim_end(),
+        _ => line,
+    }
+}
+
 /// How many more brackets a line opens than it closes, outside of strings.
 fn depth(line: &str) -> i32 {
     let mut quoted = false;
@@ -1213,6 +1223,17 @@ mod tests {
                      min_range = 0.1\nrange = 8.0\n";
         let blind = RobotConfig::remove(table, "type.legged", "lidar")?;
         assert!(!blind.contains("rays") && RobotConfig::parse(&blind)?.lidar().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn table_headers_may_have_notes() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let noted = amr.replace("[type.mobile]", "[type.mobile]   # the base");
+        let faster = RobotConfig::change(&noted, "type.mobile", "max_speed", "1.5")?;
+        assert_eq!(faster.matches("[type.mobile]").count(), 1);
+        let blind = RobotConfig::remove(&noted, "type.mobile", "lidar")?;
+        assert!(RobotConfig::parse(&blind)?.lidar().is_none());
         Ok(())
     }
 
