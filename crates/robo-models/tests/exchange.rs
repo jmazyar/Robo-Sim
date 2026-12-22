@@ -105,10 +105,7 @@ fn reads_what_gazebo_accepts() {
 #[test]
 fn isaac_sim_gets_a_scene_and_what_its_script_needs() {
     let dir = folder("isaac");
-    for (robot, scene, kind) in [
-        ("amr", "warehouse", "mobile"),
-        ("arm6", "workcell", "arm"),
-    ] {
+    for (robot, scene, kind) in [("amr", "warehouse", "mobile"), ("arm6", "workcell", "arm")] {
         let cfg = RobotConfig::load(root().join(format!("robots/{robot}.toml"))).unwrap();
         let scene = Scene::load(root().join(format!("scenes/{scene}.toml"))).unwrap();
         let to = dir.join(robot);

@@ -248,7 +248,10 @@ impl Usd {
             self.line(&format!("float3 xformOp:scale = {scale}"));
             order.push("xformOp:scale");
         }
-        self.line(&format!("uniform token[] xformOpOrder = [{}]", quoted(&order)));
+        self.line(&format!(
+            "uniform token[] xformOpOrder = [{}]",
+            quoted(&order)
+        ));
     }
 
     fn paint(&mut self, [r, g, b, a]: [f64; 4]) {
@@ -316,7 +319,9 @@ impl Usd {
                 for (i, part) in parts.iter().enumerate() {
                     let schemas = [COLLISION, "PhysicsMeshCollisionAPI"];
                     self.open("Mesh", &format!("part_{}", i + 1), &schemas);
-                    self.line(&format!("uniform token physics:approximation = \"{shape}\""));
+                    self.line(&format!(
+                        "uniform token physics:approximation = \"{shape}\""
+                    ));
                     self.triangles(&part.triangles);
                     self.paint(t.color.or(part.color).unwrap_or(GREY));
                     self.close();

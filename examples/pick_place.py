@@ -14,9 +14,9 @@ import robosim
 #: Where the cube is: x, y, and the height of its middle.
 CUBE = (0.55, 0.2, 0.13)
 #: Where to put it down.
-PUT = (0.55, -0.05, 0.13)
+PUT = (0.42, -0.05, 0.135)
 #: How high above the table it carries the cube.
-LIFT = 0.12
+LIFT = 0.17
 
 
 def move(sim, x, y, z, straight=False):

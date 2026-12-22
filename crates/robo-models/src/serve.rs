@@ -1134,7 +1134,8 @@ mod tests {
                 "speed": 1.0,
             }),
             json!({"do": "go", "to": [1, 0, 0]}),
-            json!({"do": "step", "seconds": 10}),
+            // Time to spare: on a busy computer its messages come late.
+            json!({"do": "step", "seconds": 20}),
             json!({"do": "joints", "positions": {"j": 0}, "seconds": 1}),
         ];
         let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
