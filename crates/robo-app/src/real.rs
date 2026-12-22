@@ -13,7 +13,7 @@ use robo_msgs::{
     Connection, Driving, LaserScan, Mapping, Motion, Position, RobotConfig, RobotKind, Slam, Topics,
     Twist,
 };
-use robo_sim::suite::{Pass, Report, Suite, Vary};
+use robo_sim::suite::{Expect, Pass, Report, Suite, Vary};
 use robo_sim::{Faults, Scene};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -143,6 +143,15 @@ impl RealWindow {
                 max_time: 120.0 + 180.0 * session.mission.len() as f64,
                 ..Pass::default()
             },
+            // It keeps out of where it must not go.
+            expect: (session.zones.iter())
+                .filter(|z| z.keep_out && !arm)
+                .map(|z| Expect {
+                    thing: "robot".into(),
+                    ends_in: None,
+                    never_in: Some(z.name.clone()),
+                })
+                .collect(),
         };
         let finished = Arc::new(AtomicU64::new(0));
         let (send, done) = channel();

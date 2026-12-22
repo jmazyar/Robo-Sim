@@ -19,7 +19,7 @@ with robosim.Simulation("turtlebot3_burger", "warehouse", program="robo-sim.exe"
 
 Robots of the library are downloaded when they are first used.
 
-The app runs programs too, with the robot that it shows: open **Program → Python program…**, open or write the program, and choose **Run**. The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
+The app runs programs too, with the robot that it shows: open **Program → Python program…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
 
 ## Two ways to control a robot
 
@@ -50,6 +50,8 @@ if __name__ == "__main__":
 
 `robot.see()` finds things in the camera's picture, with their distance and position, and `robot.go_to(thing)` goes there. `robot.camera()` gives the picture itself. `robosim.main(task)` runs `task` in a simulation, or on the real robot with `--real ADDRESS`, so one file serves both. `--robot`, `--scene`, `--speed`, `--seed`, and `--time-limit` change the rest. [AI](ai.md) explains detectors, names in scenes, and programs written from a task in plain language.
 
+`robot.go_to("Loading station")` goes to a place of the scene, by its name, and faces the way the place says. `robot.places` lists them: for each name, x, y, z, and the way to face in degrees, or None. [The guide](guide.md#3-make-the-scene) shows how to add places.
+
 ## Time
 
 Time passes only in `sim.step(seconds)`. So a program may think as long as it likes, and a run can be many times faster than real time. The same `seed` gives exactly the same run. `sim.reset(seed=2)` starts again.
@@ -76,6 +78,8 @@ with robosim.Connection("turtlebot3_burger", "tcp/192.168.1.20:7447", speed=0.3)
     while sim.step() and not sim.robot.reached:
         print(sim.robot.position, sim.robot.lidar().nearest())
 ```
+
+With `scene="warehouse"`, the program also knows that scene's places, for `go_to`, and its zones to keep out of, at their positions on the robot's map. `--scene` with `--real` does the same.
 
 It connects the way the app does, so it works with every robot that the app can drive: ROS 2 robots through the Zenoh bridge, Unitree, Universal Robots, PX4 drones, and robots with an adapter. The robot file says which. The address is the one that you enter in the app, and [Run on a real robot](real-robots.md) says what to start on the robot's side.
 

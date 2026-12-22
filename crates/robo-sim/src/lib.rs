@@ -532,6 +532,18 @@ impl Simulation {
         &self.colors[..shown]
     }
 
+    /// Where the things with this name are, such as "crate": x and y.
+    pub fn found(&self, name: &str) -> Vec<[f64; 2]> {
+        (self.names.iter())
+            .filter(|(_, n)| n.eq_ignore_ascii_case(name))
+            .filter_map(|(id, _)| self.world.colliders.get(*id))
+            .map(|c| {
+                let [x, y, _] = c.position().translation.to_array();
+                [x, y].map(f64::from)
+            })
+            .collect()
+    }
+
     /// The shapes of everything in the world. They never change; see `poses`.
     pub fn visuals(&self) -> Vec<Visual> {
         let mut out = Vec::new();
@@ -686,6 +698,7 @@ impl Runner {
     pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
         let mut brain = make_brain(cfg)?;
         brain.set_obstacles(&scene.obstacles(cfg)?);
+        brain.set_keep_out(&scene.keep_out());
         Ok(Self {
             sim: Simulation::new(cfg, scene)?,
             brain,

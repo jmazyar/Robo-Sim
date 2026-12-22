@@ -1,6 +1,7 @@
 // No console window beside the app on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arm;
 mod chrome;
 mod displays;
 mod editor;
@@ -10,6 +11,7 @@ mod icon;
 mod importer;
 mod library;
 mod lighter;
+mod pad;
 mod panel;
 mod programs;
 mod real;
@@ -35,7 +37,7 @@ use library::Library;
 use panel::Files;
 use real::RealWindow;
 use robo_link::Address;
-use robo_msgs::{Drive, RobotKind, Twist};
+use robo_msgs::Twist;
 use robo_sim::suite::Suite;
 use robo_sim::{Faults, Scene};
 use session::Session;
@@ -207,6 +209,10 @@ pub struct Show {
     displays: bool,
     /// The window for Python programs, and for writing them with an AI.
     program: bool,
+    /// The arrows on the screen that drive the robot.
+    pad: bool,
+    /// The picture of an arm, to move it with the mouse.
+    arm: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -352,6 +358,8 @@ fn main() -> anyhow::Result<()> {
             fit: false,
             displays: false,
             program: false,
+            pad: true,
+            arm: true,
             click_hint: None,
             window: None,
             maximized: false,
@@ -406,6 +414,7 @@ fn main() -> anyhow::Result<()> {
             (
                 panel::style.run_if(run_once),
                 panel::panel,
+                view::name_marks,
                 shop::window,
                 importer::window,
                 graphs::window,
@@ -414,6 +423,8 @@ fn main() -> anyhow::Result<()> {
                 fit::window,
                 displays::window,
                 programs::window,
+                pad::pad,
+                arm::window,
                 editor::window,
             )
                 .chain(),
@@ -487,11 +498,8 @@ fn drive_by_hand(
     egui: Res<EguiWantsInput>,
     mut driving: Local<bool>,
 ) {
-    let (speed, turn, sideways) = match &session.cfg.kind {
-        RobotKind::Mobile(m) if m.drive == Drive::Omni => (m.max_speed, m.max_turn, m.max_speed),
-        RobotKind::Mobile(m) => (m.max_speed, m.max_turn, 0.0),
-        RobotKind::Legged(l) => (l.max_speed, l.max_turn, l.max_sideways),
-        _ => return,
+    let Some(limits) = pad::limits(&session.cfg.kind) else {
+        return;
     };
     let held = |codes: [KeyCode; 2]| keys.any_pressed(codes);
     let axis = |plus, minus| f64::from(held(plus)) - f64::from(held(minus));
@@ -504,17 +512,15 @@ fn drive_by_hand(
         [KeyCode::ArrowRight, KeyCode::KeyD],
     );
     let aside = axis([KeyCode::KeyQ; 2], [KeyCode::KeyE; 2]);
-    let aside = if sideways > 0.0 { aside } else { 0.0 };
     let wanted = (ahead != 0.0 || left != 0.0 || aside != 0.0)
         && session.can_move()
         && !editor.open
         && !egui.wants_any_keyboard_input();
     if wanted {
-        let mut twist = Twist::default();
-        twist.linear[0] = 0.6 * speed * ahead;
-        twist.linear[1] = 0.6 * sideways * aside;
-        twist.angular[2] = 0.5 * turn * left;
-        session.manual(Some(twist));
+        session.manual(Some(Twist {
+            linear: [0.6 * limits.ahead * ahead, 0.6 * limits.aside * aside, 0.0],
+            angular: [0.0, 0.0, 0.5 * limits.turn * left],
+        }));
     } else if *driving {
         session.manual(None);
     }

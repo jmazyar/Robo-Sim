@@ -162,6 +162,8 @@ pub struct Terms {
     /// With the speed limits to keep.
     pub cfg: RobotConfig,
     pub obstacles: Vec<Obstacle>,
+    /// Areas to keep out of, as `Brain::set_keep_out` takes them.
+    pub keep_out: Vec<[f64; 4]>,
     /// Where in the scene the robot stands now: x, y and heading. None if the
     /// positions that it reports are right already.
     pub stands_at: Option<[f64; 3]>,
@@ -543,6 +545,7 @@ impl Work {
                     let Terms {
                         cfg,
                         obstacles,
+                        keep_out,
                         stands_at,
                         map,
                         find,
@@ -550,6 +553,7 @@ impl Work {
                     match make_brain(&cfg) {
                         Ok(mut brain) => {
                             brain.set_obstacles(&obstacles);
+                            brain.set_keep_out(&keep_out);
                             let has_map = map.is_some();
                             if let Some(map) = map {
                                 brain.set_map(map);

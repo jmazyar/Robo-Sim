@@ -2,7 +2,7 @@
 
 use bevy::math::{Quat, Vec2, Vec3};
 use robo_sim::Scene;
-use robo_sim::scene::{BoxItem, CylinderItem, Surface};
+use robo_sim::scene::{BoxItem, CylinderItem, Place, Surface, Zone};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,6 +11,10 @@ pub enum Item {
     Cylinder(usize),
     /// Where the robot starts.
     Start,
+    /// A spot with a name, to send the robot to.
+    Place(usize),
+    /// An area with a name.
+    Zone(usize),
 }
 
 const CRATE: [f32; 3] = [0.76, 0.58, 0.36];
@@ -53,6 +57,9 @@ pub fn new_cylinder(at: Vec2, radius: f32, height: f32) -> CylinderItem {
 
 /// Adds one of the ready-made things.
 pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
+    if let Some(mark) = add_mark(scene, what, at) {
+        return mark;
+    }
     let colored = |size, color| BoxItem {
         color: Some(color),
         ..new_box(at, size)
@@ -98,12 +105,49 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
     match item {
         Item::Box(i) => scene.boxes[i].name = name,
         Item::Cylinder(i) => scene.cylinders[i].name = name,
-        Item::Start => {}
+        Item::Start | Item::Place(_) | Item::Zone(_) => {}
     }
     if let Some(free) = free_place(scene, item, at) {
         place(scene, item, free);
     }
     item
+}
+
+/// Adds a place, a zone or a zone to keep out of. They are only marks on the
+/// floor: the robot can go through them.
+fn add_mark(scene: &mut Scene, what: &str, at: Vec2) -> Option<Item> {
+    match what {
+        "Place" => {
+            let places: Vec<_> = scene.places.iter().map(|p| p.name.as_str()).collect();
+            let place = Place {
+                name: new_name(&places, "Place"),
+                at: [at.x, at.y, 0.0],
+                heading: None,
+            };
+            scene.places.push(place);
+            Some(Item::Place(scene.places.len() - 1))
+        }
+        "Zone" | "Keep out" => {
+            let zones: Vec<_> = scene.zones.iter().map(|z| z.name.as_str()).collect();
+            let zone = Zone {
+                name: new_name(&zones, what),
+                at: at.to_array(),
+                size: [2.0, 2.0],
+                keep_out: what == "Keep out",
+            };
+            scene.zones.push(zone);
+            Some(Item::Zone(scene.zones.len() - 1))
+        }
+        _ => None,
+    }
+}
+
+/// "Place 3": the first number that no other one has.
+pub fn new_name(taken: &[&str], kind: &str) -> String {
+    (1..)
+        .map(|n| format!("{kind} {n}"))
+        .find(|name| !taken.contains(&name.as_str()))
+        .unwrap_or_default()
 }
 
 /// The closest place to `near` where an item does not stand in another one.
@@ -138,6 +182,15 @@ pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
             let [x, y, yaw] = scene.start;
             ([x, y, 0.2], [0.8, 0.8, 0.4], yaw)
         }
+        Item::Place(i) => {
+            let p = scene.places.get(i)?;
+            let yaw = p.heading.unwrap_or(0.0).to_radians();
+            ([p.at[0], p.at[1], 0.05], [0.5, 0.5, 0.1], yaw)
+        }
+        Item::Zone(i) => {
+            let z = scene.zones.get(i)?;
+            ([z.at[0], z.at[1], 0.01], [z.size[0], z.size[1], 0.02], 0.0)
+        }
     })
 }
 
@@ -145,9 +198,13 @@ pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
 pub fn pick(scene: &Scene, from: Vec3, dir: Vec3) -> Option<(Item, f32)> {
     let boxes = (0..scene.boxes.len()).map(Item::Box);
     let cylinders = (0..scene.cylinders.len()).map(Item::Cylinder);
+    let places = (0..scene.places.len()).map(Item::Place);
+    let zones = (0..scene.zones.len()).map(Item::Zone);
     boxes
         .chain(cylinders)
         .chain([Item::Start])
+        .chain(places)
+        .chain(zones)
         .filter_map(|item| {
             let (pos, size, yaw) = bounds(scene, item)?;
             let turn = Quat::from_rotation_z(-yaw);
@@ -182,6 +239,16 @@ pub fn place(scene: &mut Scene, item: Item, to: Vec2) {
             }
         }
         Item::Start => (scene.start[0], scene.start[1]) = (to.x, to.y),
+        Item::Place(i) => {
+            if let Some(p) = scene.places.get_mut(i) {
+                (p.at[0], p.at[1]) = (to.x, to.y);
+            }
+        }
+        Item::Zone(i) => {
+            if let Some(z) = scene.zones.get_mut(i) {
+                z.at = to.to_array();
+            }
+        }
     }
 }
 
@@ -192,8 +259,14 @@ pub fn turn(scene: &mut Scene, item: Item, by: f32) {
                 b.yaw += by;
             }
         }
-        Item::Cylinder(_) => {}
+        Item::Cylinder(_) | Item::Zone(_) => {}
         Item::Start => scene.start[2] += by,
+        Item::Place(i) => {
+            if let Some(p) = scene.places.get_mut(i) {
+                let heading = p.heading.unwrap_or(0.0) + by.to_degrees();
+                p.heading = Some((heading + 180.0).rem_euclid(360.0) - 180.0);
+            }
+        }
     }
 }
 
@@ -204,6 +277,12 @@ pub fn remove(scene: &mut Scene, item: Item) {
         }
         Item::Cylinder(i) if i < scene.cylinders.len() => {
             scene.cylinders.remove(i);
+        }
+        Item::Place(i) if i < scene.places.len() => {
+            scene.places.remove(i);
+        }
+        Item::Zone(i) if i < scene.zones.len() => {
+            scene.zones.remove(i);
         }
         _ => {}
     }
@@ -220,6 +299,24 @@ pub fn duplicate(scene: &mut Scene, item: Item) -> Option<Item> {
         Item::Cylinder(i) => {
             scene.cylinders.push(scene.cylinders[i].clone());
             Item::Cylinder(scene.cylinders.len() - 1)
+        }
+        Item::Place(i) => {
+            let taken: Vec<_> = scene.places.iter().map(|p| p.name.as_str()).collect();
+            let name = new_name(&taken, "Place");
+            scene.places.push(Place {
+                name,
+                ..scene.places[i].clone()
+            });
+            Item::Place(scene.places.len() - 1)
+        }
+        Item::Zone(i) => {
+            let taken: Vec<_> = scene.zones.iter().map(|z| z.name.as_str()).collect();
+            let name = new_name(&taken, "Zone");
+            scene.zones.push(Zone {
+                name,
+                ..scene.zones[i].clone()
+            });
+            Item::Zone(scene.zones.len() - 1)
         }
         Item::Start => return None,
     };
@@ -302,6 +399,29 @@ mod tests {
         assert_eq!(Scene::load(&file).unwrap(), s, "{text}");
         std::fs::remove_file(file).unwrap();
         assert!(text.contains("2.3") && !text.contains("2.2999"), "{text}");
+    }
+
+    #[test]
+    fn places_and_zones_have_their_own_names() {
+        let mut s = scene();
+        let place = add(&mut s, "Place", Vec2::new(1.0, 2.0));
+        assert_eq!(place, Item::Place(0));
+        assert_eq!(duplicate(&mut s, place), Some(Item::Place(1)));
+        assert_eq!(s.places[1].name, "Place 2");
+        remove(&mut s, place);
+        assert_eq!(add(&mut s, "Place", Vec2::ZERO), Item::Place(1));
+        assert_eq!(s.places[1].name, "Place 1");
+        turn(&mut s, Item::Place(0), std::f32::consts::FRAC_PI_2);
+        assert_eq!(s.places[0].heading.map(f32::round), Some(90.0));
+        let zone = add(&mut s, "Keep out", Vec2::new(3.0, 0.0));
+        assert!(s.zones[0].keep_out && s.zones[0].contains([3.5, 0.5]));
+        assert_eq!(s.keep_out(), vec![[3.0, 0.0, 2.0, 2.0]]);
+        let above = Vec3::new(3.0, 0.0, 5.0);
+        assert_eq!(pick(&s, above, -Vec3::Z).unwrap().0, zone);
+        let file = std::env::temp_dir().join(format!("robo-marks-{}.toml", std::process::id()));
+        save(&s, &file).unwrap();
+        assert_eq!(Scene::load(&file).unwrap(), s);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

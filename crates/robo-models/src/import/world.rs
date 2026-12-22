@@ -76,6 +76,8 @@ fn build(world: &World, folder: &Path, warnings: &mut Warnings) -> anyhow::Resul
         boxes: Vec::new(),
         cylinders: Vec::new(),
         meshes: Vec::new(),
+        places: Vec::new(),
+        zones: Vec::new(),
     };
     let mut add = Adder {
         scene: &mut scene,

@@ -60,6 +60,8 @@ robot.
 - Prefer what the robot sees (robot.see, robot.go_to) and senses to fixed
   positions from the scene, so that the program also works on the real robot,
   where the scene is not known. Use positions only for places the task names.
+  For a place that the scene file names ([[place]]), use robot.go_to("its
+  name"): it also works on the real robot, given --scene.
 - To look around for something, turn in place a little at a time with
   robot.drive(turn=...) and look again.
 - Print short messages about what the robot does.

@@ -5,7 +5,7 @@ use anyhow::Context;
 use nalgebra::Isometry3;
 use parry3d::math::{Pose, Rotation, Vector};
 use parry3d::query;
-use parry3d::shape::SharedShape;
+use parry3d::shape::{Ball, SharedShape};
 use robo_msgs::{Obstacle, ObstacleShape};
 use std::path::Path;
 
@@ -13,6 +13,8 @@ use std::path::Path;
 const MARGIN: f32 = 0.02;
 /// Distance to keep from the plane the arm stands on.
 const FLOOR_MARGIN: f32 = 0.01;
+/// How near the tool point a loose thing must be for the gripper to take it.
+const GRASP: f32 = 0.05;
 
 struct Part {
     link: usize,
@@ -31,6 +33,17 @@ struct Wall {
     margin: f32,
 }
 
+/// What the gripper holds. It moves with the tool's link.
+struct Held {
+    /// Where it is in the link's frame.
+    at: Pose,
+    shape: SharedShape,
+    center: Vector,
+    radius: f32,
+    /// The walls that it stood or leaned on when it was taken.
+    supports: Vec<usize>,
+}
+
 pub struct ArmBody {
     skeleton: Skeleton,
     joints: Vec<String>,
@@ -44,10 +57,20 @@ pub struct ArmBody {
     /// Parts that can move at all.
     moving: Vec<bool>,
     walls: Vec<Wall>,
+    /// Things that the gripper can take, which are not in the way.
+    loose: Vec<Wall>,
+    /// The link that the tool is on.
+    tool_link: usize,
+    held: Option<Held>,
 }
 
 impl ArmBody {
-    pub fn load(urdf: &Path, chain: &Chain, home: &[f64]) -> anyhow::Result<Self> {
+    pub fn load(
+        urdf: &Path,
+        chain: &Chain,
+        home: &[f64],
+        tool_link: &str,
+    ) -> anyhow::Result<Self> {
         let robot = urdf_rs::read_file(urdf)?;
         let skeleton = Skeleton::new(&robot)?;
         let folder = urdf.parent().unwrap_or(Path::new("."));
@@ -111,10 +134,15 @@ impl ArmBody {
             pairs: Vec::new(),
             moving,
             walls: Vec::new(),
+            loose: Vec::new(),
+            tool_link: (robot.links.iter())
+                .position(|l| l.name == tool_link)
+                .unwrap_or_default(),
+            held: None,
         };
         // Neighbours overlap at their joint by design. Parts that touch in the
         // home position are modelled too thick to be judged.
-        let at = body.place(home);
+        let at = body.place(&body.links(home));
         for a in 0..body.parts.len() {
             for b in a + 1..body.parts.len() {
                 let (ga, gb) = (group[body.parts[a].link], group[body.parts[b].link]);
@@ -135,32 +163,10 @@ impl ArmBody {
     }
 
     pub fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
-        self.walls = obstacles
-            .iter()
-            .filter_map(|o| {
-                let p = o.position.map(|v| v as f32);
-                let mut at = Pose::from_parts(p.into(), Rotation::from_rotation_z(o.yaw as f32));
-                let shape = match &o.shape {
-                    ObstacleShape::Box(s) => {
-                        let [x, y, z] = s.map(|s| s as f32 / 2.0);
-                        SharedShape::cuboid(x, y, z)
-                    }
-                    ObstacleShape::Cylinder { radius, height } => {
-                        at *= upright();
-                        SharedShape::cylinder(*height as f32 / 2.0, *radius as f32)
-                    }
-                    ObstacleShape::Mesh {
-                        vertices,
-                        triangles,
-                    } => {
-                        at.rotation = Rotation::IDENTITY;
-                        let points = vertices.iter().map(|v| (*v).into()).collect();
-                        SharedShape::trimesh(points, triangles.clone()).ok()?
-                    }
-                };
-                Some(wall(at, shape, MARGIN))
-            })
-            .collect();
+        let (loose, fixed): (Vec<_>, Vec<_>) = obstacles.iter().partition(|o| o.loose);
+        self.walls = fixed.into_iter().filter_map(obstacle).collect();
+        self.loose = loose.into_iter().filter_map(obstacle).collect();
+        self.held = None;
         // The plane that the arm stands on.
         let floor = Pose::from_translation(Vector::new(0.0, 0.0, -0.5));
         self.walls.push(wall(
@@ -170,16 +176,64 @@ impl ArmBody {
         ));
     }
 
-    /// Where every part is, for the joints of the arm's chain.
-    fn place(&self, q: &[f64]) -> Vec<Pose> {
+    /// Where every link is, for the joints of the arm's chain.
+    fn links(&self, q: &[f64]) -> Vec<Pose> {
         let value = |name: &str| {
             self.joints
                 .iter()
                 .position(|j| j == name)
                 .map_or(0.0, |i| q[i])
         };
-        let links: Vec<Pose> = self.skeleton.poses(value).iter().map(pose).collect();
+        self.skeleton.poses(value).iter().map(pose).collect()
+    }
+
+    /// Where every part is.
+    fn place(&self, links: &[Pose]) -> Vec<Pose> {
         self.parts.iter().map(|p| links[p.link]).collect()
+    }
+
+    /// The gripper closed with the joints at `q` and the tool point at `tip`:
+    /// the loose thing there, if any, moves with the arm from now on.
+    pub fn hold(&mut self, q: &[f64], tip: [f64; 3]) {
+        let tip = Pose::from_translation(Vector::from(tip.map(|v| v as f32)));
+        let dot = Ball::new(0.001);
+        let gap = |w: &Wall| {
+            query::distance(&tip, &dot, &w.at, &*w.shape)
+                .map_or(f32::INFINITY, |d| d.distance)
+        };
+        let nearest = (self.loose.iter().enumerate())
+            .map(|(i, w)| (i, gap(w)))
+            .filter(|(_, gap)| *gap < GRASP)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, _)) = nearest else {
+            return;
+        };
+        let thing = self.loose.remove(i);
+        let on = |w: &Wall| {
+            query::distance(&thing.at, &*thing.shape, &w.at, &*w.shape)
+                .is_ok_and(|d| d.distance < 0.005)
+        };
+        let supports = (self.walls.iter().enumerate())
+            .filter(|(_, w)| on(w))
+            .map(|(n, _)| n)
+            .collect();
+        let sphere = thing.shape.compute_local_bounding_sphere();
+        self.held = Some(Held {
+            at: self.links(q)[self.tool_link].inverse() * thing.at,
+            center: sphere.center,
+            radius: sphere.radius,
+            shape: thing.shape,
+            supports,
+        });
+    }
+
+    /// The gripper opened with the joints at `q`: what it held is loose
+    /// again, where it is now.
+    pub fn release(&mut self, q: &[f64]) {
+        if let Some(held) = self.held.take() {
+            let at = self.links(q)[self.tool_link] * held.at;
+            self.loose.push(wall(at, held.shape, MARGIN));
+        }
     }
 
     fn touch(&self, at: &[Pose], a: usize, b: usize) -> bool {
@@ -193,7 +247,8 @@ impl ArmBody {
     /// What the arm would touch with its joints at `q`. `margin` is the part
     /// of the usual distance to keep, from 0 to 1.
     pub fn contact(&self, q: &[f64], margin: f32) -> Option<String> {
-        let at = self.place(q);
+        let links = self.links(q);
+        let at = self.place(&links);
         let name = |part: usize| &self.names[self.parts[part].link];
         for (i, p) in self
             .parts
@@ -217,6 +272,24 @@ impl ArmBody {
                 }
             }
         }
+        if let Some(held) = &self.held {
+            // It may touch what it stood on, and come near things: it only
+            // must not go into them.
+            let at = links[self.tool_link] * held.at;
+            for (n, w) in self.walls.iter().enumerate() {
+                let apart = (at * held.center - w.center).length();
+                if held.supports.contains(&n) || apart > held.radius + w.radius {
+                    continue;
+                }
+                if query::intersection_test(&at, &*held.shape, &w.at, &*w.shape)
+                    .is_ok_and(|hit| hit.intersecting)
+                {
+                    let is_floor = n + 1 == self.walls.len();
+                    let what = if is_floor { "the floor" } else { "an obstacle" };
+                    return Some(format!("what it holds and {what}"));
+                }
+            }
+        }
         let (a, b) = *self.pairs.iter().find(|(a, b)| self.touch(&at, *a, *b))?;
         Some(format!("{} and {}", name(a), name(b)))
     }
@@ -224,6 +297,31 @@ impl ArmBody {
     pub fn is_free(&self, q: &[f64]) -> bool {
         self.contact(q, 1.0).is_none()
     }
+}
+
+/// An obstacle as the arm keeps clear of it.
+fn obstacle(o: &Obstacle) -> Option<Wall> {
+    let p = o.position.map(|v| v as f32);
+    let mut at = Pose::from_parts(p.into(), Rotation::from_rotation_z(o.yaw as f32));
+    let shape = match &o.shape {
+        ObstacleShape::Box(s) => {
+            let [x, y, z] = s.map(|s| s as f32 / 2.0);
+            SharedShape::cuboid(x, y, z)
+        }
+        ObstacleShape::Cylinder { radius, height } => {
+            at *= upright();
+            SharedShape::cylinder(*height as f32 / 2.0, *radius as f32)
+        }
+        ObstacleShape::Mesh {
+            vertices,
+            triangles,
+        } => {
+            at.rotation = Rotation::IDENTITY;
+            let points = vertices.iter().map(|v| (*v).into()).collect();
+            SharedShape::trimesh(points, triangles.clone()).ok()?
+        }
+    };
+    Some(wall(at, shape, MARGIN))
 }
 
 fn wall(at: Pose, shape: SharedShape, margin: f32) -> Wall {

@@ -61,7 +61,7 @@ impl ArmBrain {
                 "the gripper needs one 'open' and one 'closed' position per joint"
             );
         }
-        let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home)?;
+        let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home, &cfg.tool_link)?;
         Ok(Self {
             chain,
             speed: cfg.speed,
@@ -321,6 +321,12 @@ impl Brain for ArmBrain {
                 self.state = State::Blocked;
                 self.reason = Some("This arm has no gripper in its robot file.".into());
                 return None;
+            }
+            // What it carries keeps clear of obstacles too.
+            if close {
+                self.body.hold(&q, self.chain.tool(&q).translation.vector.into());
+            } else {
+                self.body.release(&q);
             }
             self.gripping = Some(now + GRIP_TIME);
             self.state = State::Moving;

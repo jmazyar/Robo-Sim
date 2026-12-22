@@ -8,6 +8,7 @@ use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
     Pose, RangeSensor, Sensors, Twist,
 };
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
@@ -61,6 +62,8 @@ pub struct Navigator {
     height: f64,
     /// Only used without a laser scanner.
     obstacles: Vec<Obstacle>,
+    /// Areas that the path keeps out of, as `Brain::set_keep_out` gives them.
+    keep_out: Vec<[f64; 4]>,
     /// The range sensors, and where their newest readings found something,
     /// in the robot's frame.
     range_sensors: Vec<RangeSensor>,
@@ -192,6 +195,7 @@ impl Navigator {
             lidar: lidar.clone(),
             height: 0.3,
             obstacles: Vec::new(),
+            keep_out: Vec::new(),
             range_sensors: Vec::new(),
             near: Vec::new(),
             odoms: VecDeque::new(),
@@ -500,6 +504,20 @@ impl Navigator {
         self.path.clear();
     }
 
+    /// The map to plan on: the areas to keep out of are blocked in it, though
+    /// finding where the robot stands does not see them.
+    fn planning_map(&self) -> Option<Cow<'_, GridMap>> {
+        let map = self.map.as_ref()?;
+        if self.keep_out.is_empty() {
+            return Some(Cow::Borrowed(map));
+        }
+        let mut map = map.clone();
+        for &[x, y, l, w] in &self.keep_out {
+            block_area(&mut map, [x, y], [l, w], 0.0);
+        }
+        Some(Cow::Owned(map))
+    }
+
     /// Without a laser scanner, the map holds the obstacles that were given.
     fn draw_known_map(&mut self, at: [f64; 2], height: f64) {
         let mut map = self.known.clone().unwrap_or_else(|| GridMap::around(at));
@@ -521,15 +539,7 @@ impl Navigator {
             if z + h / 2.0 < low || z - h / 2.0 > high {
                 continue;
             }
-            let (sin, cos) = o.yaw.sin_cos();
-            let steps = |size: f64| (size / 0.05).ceil().max(1.0) as i32;
-            for i in 0..=steps(l) {
-                for j in 0..=steps(w) {
-                    let u = l * (i as f64 / steps(l) as f64 - 0.5);
-                    let v = w * (j as f64 / steps(w) as f64 - 0.5);
-                    map.block([x + u * cos - v * sin, y + u * sin + v * cos]);
-                }
-            }
+            block_area(&mut map, [x, y], [l, w], o.yaw);
         }
         self.map = Some(map);
     }
@@ -677,9 +687,7 @@ impl Navigator {
                 Motion::Flying => 3.0 * PLAN_MARGIN,
                 _ => PLAN_MARGIN,
             };
-            let plan = self
-                .map
-                .as_ref()
+            let plan = (self.planning_map())
                 .and_then(|m| m.plan(at.into(), target.into(), self.radius + margin, &self.path));
             self.state = if plan.is_some() {
                 State::Moving
@@ -874,6 +882,11 @@ impl Brain for Navigator {
         self.obstacles = obstacles.to_vec();
     }
 
+    fn set_keep_out(&mut self, areas: &[[f64; 4]]) {
+        self.keep_out = areas.to_vec();
+        self.path.clear();
+    }
+
     fn cancel(&mut self) {
         self.goal = None;
         self.path.clear();
@@ -957,6 +970,21 @@ fn flat(pose: &Pose) -> Isometry2<f64> {
 
 fn wrap(angle: f64) -> f64 {
     (angle + PI).rem_euclid(2.0 * PI) - PI
+}
+
+
+/// Blocks a rectangle on the map: its centre, length and width, and turn.
+fn block_area(map: &mut GridMap, [x, y]: [f64; 2], [l, w]: [f64; 2], yaw: f64) {
+    let (sin, cos) = yaw.sin_cos();
+    // Every half cell, so that none is missed.
+    let steps = |size: f64| (size / 0.05).ceil().max(1.0) as i32;
+    for i in 0..=steps(l) {
+        for j in 0..=steps(w) {
+            let u = l * (f64::from(i) / f64::from(steps(l)) - 0.5);
+            let v = w * (f64::from(j) / f64::from(steps(w)) - 0.5);
+            map.block([x + u * cos - v * sin, y + u * sin + v * cos]);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use robo_msgs::{
     Camera, Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors,
     Step, Time, Twist,
 };
+use robo_sim::scene::Place;
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -45,6 +46,10 @@ enum Request {
         /// The part of the robot's speed limits to use, up to 1.
         #[serde(default = "slow")]
         speed: f64,
+        /// A scene, as for `start`, for its places and the zones to keep out of.
+        /// Its positions are those on the robot's map. Empty: none.
+        #[serde(default)]
+        scene: String,
     },
     Step {
         seconds: f64,
@@ -152,6 +157,7 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             address,
             namespace,
             speed,
+            scene,
         } => {
             // A robot that was connected before stops first.
             *running = None;
@@ -160,7 +166,10 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
                 listen: None,
                 namespace,
             };
-            let run = Real::connect(data, &robot, &address, speed)?;
+            let scene = (!scene.trim().is_empty())
+                .then(|| load_scene(data, &scene))
+                .transpose()?;
+            let run = Real::connect(data, &robot, &address, speed, scene)?;
             *running = Some(Run::Real(Box::new(run)));
         }
         request => match running.as_mut().context("nothing was started")? {
@@ -350,14 +359,7 @@ impl Running {
     ) -> anyhow::Result<Self> {
         faults.check()?;
         let robot = RobotConfig::load(find_robot(data, robot)?)?;
-        let scene =
-            if scene.contains('\n') {
-                Scene::parse(scene).context("in the scene")?
-            } else {
-                Scene::load(find(&data.join("scenes"), scene).with_context(|| {
-                    format!("there is no scene '{scene}' in {}", data.display())
-                })?)?
-            };
+        let scene = load_scene(data, scene)?;
         let mut runner = Runner::new(&robot, &scene)?;
         runner.sim.set_seed(seed);
         runner.sim.set_faults(faults);
@@ -387,6 +389,16 @@ impl Running {
     fn state(&self) -> Value {
         self.guest.state(&self.runner, &self.seen, self.touched)
     }
+}
+
+/// A scene file, a name in the data folder, or the text of a scene.
+fn load_scene(data: &Path, scene: &str) -> anyhow::Result<Scene> {
+    if scene.contains('\n') {
+        return Scene::parse(scene).context("in the scene");
+    }
+    let file = find(&data.join("scenes"), scene)
+        .with_context(|| format!("there is no scene '{scene}' in {}", data.display()))?;
+    Scene::load(file)
 }
 
 /// Simulates `seconds`, and keeps what the sensors measure in `seen`. Returns
@@ -645,6 +657,7 @@ impl Guest {
             "imu": imu,
             "ranges": ranges,
             "touching": touched,
+            "places": self.scene.places,
         })
     }
 }
@@ -664,10 +677,20 @@ struct Real {
     /// The last thing that went wrong, until the next request.
     error: Option<String>,
     start: Instant,
+    /// The scene's, if one was given.
+    places: Vec<Place>,
+    keep_out: Vec<[f64; 4]>,
 }
 
 impl Real {
-    fn connect(data: &Path, robot: &str, address: &Address, speed: f64) -> anyhow::Result<Self> {
+    fn connect(
+        data: &Path,
+        robot: &str,
+        address: &Address,
+        speed: f64,
+        scene: Option<Scene>,
+    ) -> anyhow::Result<Self> {
+        let (keep_out, places) = scene.map(|s| (s.keep_out(), s.places)).unwrap_or_default();
         ensure!(
             speed > 0.0 && speed <= 1.0,
             "speed must be above 0 and at most 1"
@@ -690,6 +713,8 @@ impl Real {
             report: Report::default(),
             error: None,
             start: Instant::now(),
+            places,
+            keep_out,
         };
         // Until the robot has said something.
         for _ in 0..100 {
@@ -727,6 +752,7 @@ impl Real {
             self.driver.drive(Terms {
                 cfg: self.slow.clone(),
                 obstacles: Vec::new(),
+                keep_out: self.keep_out.clone(),
                 stands_at: None,
                 map: None,
                 find: false,
@@ -853,6 +879,7 @@ impl Real {
             "silence": self.report.silence,
             "error": self.error,
             "driving": self.driving,
+            "places": self.places,
         })
     }
 }

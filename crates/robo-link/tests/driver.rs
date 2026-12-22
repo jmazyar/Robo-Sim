@@ -48,6 +48,7 @@ fn listens_first_and_then_drives_to_the_same_places() {
 
     let terms = |cfg: &RobotConfig| Terms {
         obstacles: scene.obstacles(cfg).unwrap(),
+        keep_out: scene.keep_out(),
         stands_at: None,
         map: None,
         find: false,

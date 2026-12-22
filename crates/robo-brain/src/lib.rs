@@ -47,6 +47,9 @@ pub trait Brain: Send + Sync {
     /// Fixed objects around the robot. Arms keep clear of them, and so do
     /// robots without a laser scanner. For arms, relative to the arm's base.
     fn set_obstacles(&mut self, obstacles: &[Obstacle]);
+    /// Areas to keep out of, though nothing is there: x and y of the centre,
+    /// the length along x, and the width along y.
+    fn set_keep_out(&mut self, _areas: &[[f64; 4]]) {}
     fn cancel(&mut self);
     /// Starts from a map, such as one that was saved before. Positions are
     /// then on that map.

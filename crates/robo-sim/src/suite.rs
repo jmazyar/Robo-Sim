@@ -2,8 +2,8 @@
 //! little different. Every run follows from its seed, so a failed one can be
 //! repeated exactly.
 
-use crate::scene::{BoxItem, Scene, Surface};
-use crate::{Carry, Faults, Noise, Runner, Simulation};
+use crate::scene::{BoxItem, Scene, Surface, Zone};
+use crate::{Carry, Faults, Noise, Runner, STEPS_PER_SECOND, Simulation};
 use anyhow::{Context, ensure};
 use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{Pose, RobotConfig, RobotKind, Step};
@@ -30,6 +30,64 @@ pub struct Suite {
     pub faults: Faults,
     #[serde(default)]
     pub pass: Pass,
+    /// What must hold too, such as where a box ends up.
+    #[serde(default)]
+    pub expect: Vec<Expect>,
+}
+
+/// Something that a run must do besides reaching its goals, written as
+/// `[[expect]]` with `thing = "crate"` and `ends_in = "Zone B"`, or with
+/// `never_in = "Aisle"`. The thing is the robot unless it says another: the
+/// name of things in the scene, such as "crate". Zones are the scene's.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expect {
+    #[serde(default = "robot")]
+    pub thing: String,
+    pub ends_in: Option<String>,
+    pub never_in: Option<String>,
+}
+
+fn robot() -> String {
+    "robot".into()
+}
+
+impl Expect {
+    /// Its zone, and whether the thing must never be in it, rather than end
+    /// in it.
+    fn zone<'a>(&self, scene: &'a Scene) -> anyhow::Result<(&'a Zone, bool)> {
+        let (name, never) = match (&self.ends_in, &self.never_in) {
+            (Some(name), None) => (name, false),
+            (None, Some(name)) => (name, true),
+            _ => anyhow::bail!("each [[expect]] needs either ends_in or never_in"),
+        };
+        let zone = (scene.zone(name))
+            .with_context(|| format!("the scene has no zone '{name}'"))?;
+        Ok((zone, never))
+    }
+
+    /// Where the thing is on the floor, or all the things with its name.
+    fn spots(&self, sim: &Simulation) -> Vec<[f64; 2]> {
+        if self.thing.eq_ignore_ascii_case("robot") {
+            let [x, y, _] = sim.truth().pose.position;
+            return vec![[x, y]];
+        }
+        sim.found(&self.thing)
+    }
+}
+
+/// What went against what was expected, if anything. `end`: the mission is
+/// over.
+fn broken(expect: &[(&Expect, &Zone, bool)], sim: &Simulation, end: bool) -> Option<String> {
+    expect.iter().find_map(|&(e, zone, never)| {
+        let inside = e.spots(sim).into_iter().any(|p| zone.contains(p));
+        let (what, zone) = (&e.thing, &zone.name);
+        match (never, end) {
+            (true, _) if inside => Some(format!("the {what} went into {zone}")),
+            (false, true) if !inside => Some(format!("the {what} did not end in {zone}")),
+            _ => None,
+        }
+    })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -179,6 +237,12 @@ impl Suite {
             (0.0..=1.0).contains(&suite.pass.rate),
             "rate must be between 0 and 1"
         );
+        for e in &suite.expect {
+            ensure!(
+                e.ends_in.is_some() != e.never_in.is_some(),
+                "each [[expect]] needs either ends_in or never_in"
+            );
+        }
         suite.faults.check()?;
         Ok(suite)
     }
@@ -353,6 +417,13 @@ impl Suite {
             distance: 0.0,
             error: 0.0,
         };
+        let expect = (self.expect.iter())
+            .map(|e| e.zone(scene).map(|(zone, never)| (e, zone, never)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        for (e, ..) in &expect {
+            let thing = &e.thing;
+            ensure!(!e.spots(&run.sim).is_empty(), "nothing is called '{thing}'");
+        }
         let mut joints = None;
         let mut touching = false;
         let mut at = run.sim.truth().pose.position;
@@ -384,6 +455,10 @@ impl Suite {
                     out.problem = Some("touched something".into());
                     break 'goals;
                 }
+                if let Some(why) = broken(&expect, &run.sim, false) {
+                    out.problem = Some(why);
+                    break 'goals;
+                }
                 if run.brain.state() == State::Reached {
                     break;
                 }
@@ -413,6 +488,13 @@ impl Suite {
             }
         }
         out.time = run.sim.time();
+        if out.problem.is_none() && !expect.is_empty() {
+            // What was let go of comes to rest.
+            for _ in 0..STEPS_PER_SECOND {
+                run.step()?;
+            }
+            out.problem = broken(&expect, &run.sim, true);
+        }
         out.success = out.problem.is_none();
         Ok(out)
     }
