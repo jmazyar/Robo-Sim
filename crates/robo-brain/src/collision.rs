@@ -65,12 +65,7 @@ pub struct ArmBody {
 }
 
 impl ArmBody {
-    pub fn load(
-        urdf: &Path,
-        chain: &Chain,
-        home: &[f64],
-        tool_link: &str,
-    ) -> anyhow::Result<Self> {
+    pub fn load(urdf: &Path, chain: &Chain, home: &[f64], tool_link: &str) -> anyhow::Result<Self> {
         let robot = urdf_rs::read_file(urdf)?;
         let skeleton = Skeleton::new(&robot)?;
         let folder = urdf.parent().unwrap_or(Path::new("."));
@@ -198,8 +193,7 @@ impl ArmBody {
         let tip = Pose::from_translation(Vector::from(tip.map(|v| v as f32)));
         let dot = Ball::new(0.001);
         let gap = |w: &Wall| {
-            query::distance(&tip, &dot, &w.at, &*w.shape)
-                .map_or(f32::INFINITY, |d| d.distance)
+            query::distance(&tip, &dot, &w.at, &*w.shape).map_or(f32::INFINITY, |d| d.distance)
         };
         let nearest = (self.loose.iter().enumerate())
             .map(|(i, w)| (i, gap(w)))

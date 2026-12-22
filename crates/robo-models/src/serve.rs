@@ -346,7 +346,14 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
         })
         .collect();
     let ranges = json!(ranges);
-    [json!(odom), json!(scan), json!(joints), json!(tool), json!(imu), ranges]
+    [
+        json!(odom),
+        json!(scan),
+        json!(joints),
+        json!(tool),
+        json!(imu),
+        ranges,
+    ]
 }
 
 impl Running {
@@ -1047,7 +1054,11 @@ name = "crate"
         assert_eq!(celsius.len(), w * h);
         // Nothing in an empty scene is warmer than the room.
         let room = f64::from(robo_sim::ROOM);
-        assert!(celsius.iter().all(|c| (c.as_f64().unwrap() - room).abs() < 0.5));
+        assert!(
+            celsius
+                .iter()
+                .all(|c| (c.as_f64().unwrap() - room).abs() < 0.5)
+        );
     }
 
     #[test]

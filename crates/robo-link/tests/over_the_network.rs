@@ -433,7 +433,9 @@ fn nav2_takes_goals_and_tells_how_they_go() {
 #[test]
 fn moveit_takes_goals_and_tells_why_it_gave_up() {
     use robo_msgs::moveit::{LINE_PLANNER, MoveGroupGoal, MoveGroupResult};
-    use robo_msgs::{GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, JointState, decode, encode};
+    use robo_msgs::{
+        GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, JointState, decode, encode,
+    };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use zenoh::Wait;

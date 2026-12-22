@@ -268,8 +268,8 @@ impl Simulation {
     pub fn carry(&mut self, by: [f32; 2], turn: f32) {
         let from = self.world.bodies[self.robot.base().0].translation();
         let to = from + Vector::new(by[0], by[1], 0.0);
-        let moved = Pose::from_parts(to, Rotation::from_rotation_z(turn))
-            * Pose::from_translation(-from);
+        let moved =
+            Pose::from_parts(to, Rotation::from_rotation_z(turn)) * Pose::from_translation(-from);
         for body in self.robot.bodies(&self.world) {
             let body = &mut self.world.bodies[body];
             let mut pose = moved * *body.position();

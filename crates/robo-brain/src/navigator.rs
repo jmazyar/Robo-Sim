@@ -972,7 +972,6 @@ fn wrap(angle: f64) -> f64 {
     (angle + PI).rem_euclid(2.0 * PI) - PI
 }
 
-
 /// Blocks a rectangle on the map: its centre, length and width, and turn.
 fn block_area(map: &mut GridMap, [x, y]: [f64; 2], [l, w]: [f64; 2], yaw: f64) {
     let (sin, cos) = yaw.sin_cos();
@@ -1090,7 +1089,6 @@ mod tests {
         assert_eq!(speed(b.think(0.1)), 0.0);
     }
 
-    #[test]
     fn sonar() -> RangeSensor {
         RangeSensor {
             kind: robo_msgs::RangeKind::Ultrasonic,
@@ -1122,7 +1120,10 @@ mod tests {
         b.sense(&seen, 0.0);
         let map = b.map.as_ref().expect("a map from the sonar");
         // Something 2 m ahead of the sonar, and nothing before it.
-        assert!(map.occupied().any(|[x, y]| (x - 2.3).abs() < 0.2 && y.abs() < 0.2));
+        assert!(
+            map.occupied()
+                .any(|[x, y]| (x - 2.3).abs() < 0.2 && y.abs() < 0.2)
+        );
         assert!(map.occupied().all(|[x, _]| x > 2.0));
     }
 

@@ -79,7 +79,8 @@ impl GridMap {
 
     /// Whether the map has seen `p` free many times.
     pub(crate) fn is_free(&self, p: [f64; 2]) -> bool {
-        self.cell(p).is_some_and(|(x, y)| self.cells[y * N + x] <= FREE)
+        self.cell(p)
+            .is_some_and(|(x, y)| self.cells[y * N + x] <= FREE)
     }
 
     pub(crate) fn center(&self, (x, y): Cell) -> [f64; 2] {

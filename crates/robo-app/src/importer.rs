@@ -1,12 +1,12 @@
 //! The import wizard: robots and scenes from other simulators, maps that ROS
 //! robots drew, and a robot made from what a ROS 2 robot tells about itself.
 
+use crate::Options;
 use crate::library::{id, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, green, orange, red};
 use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::{Made, Shop, import_map, is_map};
-use crate::Options;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -451,7 +451,11 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
 
 /// A line with a mark that says whether it is good.
 fn mark(ui: &mut egui::Ui, good: bool, text: impl Into<String>) {
-    let (sign, color) = if good { ("✔", green()) } else { ("✖", red()) };
+    let (sign, color) = if good {
+        ("✔", green())
+    } else {
+        ("✖", red())
+    };
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(sign).color(color).strong());
         ui.label(text.into());

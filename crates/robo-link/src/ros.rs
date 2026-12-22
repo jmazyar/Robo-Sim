@@ -20,12 +20,14 @@ use zenoh::query::{ConsolidationMode, ReplyKeyExpr};
 use zenoh::sample::SampleKind;
 use zenoh::{Session, Wait};
 
+/// For each topic listened to: messages since `counted_at`, and when the last
+/// one came.
+type Heard = Arc<Mutex<BTreeMap<String, (u32, Option<Instant>)>>>;
+
 pub(crate) struct Link {
     session: Session,
     namespace: String,
-    /// For each topic listened to: messages since `counted_at`, and when the
-    /// last one came.
-    heard: Arc<Mutex<BTreeMap<String, (u32, Option<Instant>)>>>,
+    heard: Heard,
     counted_at: Mutex<Instant>,
 }
 
@@ -776,7 +778,9 @@ impl RobotLink for ToRobot {
             goal_id: goal.id,
             stamp: Time::default(),
         };
-        let key = self.link.action(self.action_name(goal.planner), "cancel_goal");
+        let key = self
+            .link
+            .action(self.action_name(goal.planner), "cancel_goal");
         if let Ok(payload) = encode(&info) {
             // Nobody waits for the answer: the status tells.
             let _ = (self.link.session.get(key))
@@ -799,12 +803,7 @@ impl RobotLink for ToRobot {
         self.link.traffic()
     }
 
-    fn call(
-        &mut self,
-        service: &str,
-        request: Vec<u8>,
-        wait: Duration,
-    ) -> anyhow::Result<Answer> {
+    fn call(&mut self, service: &str, request: Vec<u8>, wait: Duration) -> anyhow::Result<Answer> {
         let (answer, answered) = std::sync::mpsc::channel();
         self.link
             .session

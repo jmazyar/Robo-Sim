@@ -324,7 +324,8 @@ impl Brain for ArmBrain {
             }
             // What it carries keeps clear of obstacles too.
             if close {
-                self.body.hold(&q, self.chain.tool(&q).translation.vector.into());
+                self.body
+                    .hold(&q, self.chain.tool(&q).translation.vector.into());
             } else {
                 self.body.release(&q);
             }

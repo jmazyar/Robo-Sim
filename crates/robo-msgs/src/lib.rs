@@ -385,7 +385,8 @@ impl LaserScan {
 
     /// Angle, distance, and whether something was hit, for every valid ray.
     pub fn rays(&self) -> impl Iterator<Item = (f64, f64, bool)> + '_ {
-        self.timed_rays().map(|(_, angle, range, hit)| (angle, range, hit))
+        self.timed_rays()
+            .map(|(_, angle, range, hit)| (angle, range, hit))
     }
 
     /// As `rays`, with when each ray was measured, in seconds after the stamp.

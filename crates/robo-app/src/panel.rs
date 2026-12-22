@@ -8,8 +8,8 @@ use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::update::{self, Updater};
-use crate::view::{Pace, Shapes};
 use crate::view::{ADD_STOP, AIM, SEND};
+use crate::view::{Pace, Shapes};
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -238,9 +238,8 @@ pub fn panel(
         let chosen = start.is_some();
         match start {
             Some(Start::Try(robot, scene)) => {
-                let find = |all: &[PathBuf], name: &str| {
-                    all.iter().find(|f| id(f) == name).cloned()
-                };
+                let find =
+                    |all: &[PathBuf], name: &str| all.iter().find(|f| id(f) == name).cloned();
                 let found = (find(&files.0.robots, robot), find(&files.0.scenes, scene));
                 match found {
                     (Some(r), Some(s)) => use_pair(r, s, &mut session, &mut options, &mut files),
@@ -549,7 +548,10 @@ impl Menus<'_> {
             ui.add_space(crate::chrome::MAC_BUTTONS);
         }
         if let Some(icon) = crate::icon::texture(ui.ctx()) {
-            ui.add(egui::Image::from_texture((icon.id(), egui::vec2(18.0, 18.0))));
+            ui.add(egui::Image::from_texture((
+                icon.id(),
+                egui::vec2(18.0, 18.0),
+            )));
         }
         ui.menu_button("File", |ui| {
             let free = !real && !editing;
@@ -1012,7 +1014,9 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
     }
     if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
-        ui.weak(format!("Or {SEND} in the view: the tool goes there at the height set here."));
+        ui.weak(format!(
+            "Or {SEND} in the view: the tool goes there at the height set here."
+        ));
         let [x, y, z] = &mut options.tool;
         ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
         ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
@@ -1072,7 +1076,8 @@ fn places(ui: &mut egui::Ui, session: &mut Session) {
         return;
     }
     ui.add_space(4.0);
-    ui.label(RichText::new("Places").strong()).on_hover_text(PLACES);
+    ui.label(RichText::new("Places").strong())
+        .on_hover_text(PLACES);
     let mut chosen = None;
     ui.horizontal_wrapped(|ui| {
         for place in &session.places {
@@ -1316,7 +1321,11 @@ fn program(ui: &mut egui::Ui, session: &mut Session) {
         for (i, goal) in session.mission.iter().enumerate() {
             ui.label(format!("{}", i + 1));
             ui.label(step_text(goal, true));
-            if ui.small_button("✖").on_hover_text("Remove this step").clicked() {
+            if ui
+                .small_button("✖")
+                .on_hover_text("Remove this step")
+                .clicked()
+            {
                 remove = Some(i);
             }
             ui.end_row();

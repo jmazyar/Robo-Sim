@@ -79,7 +79,8 @@ fn button(ui: &mut egui::Ui, glyph: Glyph, tip: &str) -> bool {
         } else {
             ui.visuals().widgets.hovered.weak_bg_fill
         };
-        ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, fill);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::ZERO, fill);
     }
     let color = if close && hovered {
         Color32::WHITE

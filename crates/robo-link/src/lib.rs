@@ -20,8 +20,8 @@ pub use ros::{Description, ToBrain, ToRobot, describe};
 pub use slam::SlamOrder;
 
 use robo_msgs::{
-    Command, Connection, JointState, NavPath, OccupancyGrid, PoseStamped, PoseWithCovarianceStamped,
-    RobotConfig, Sensors,
+    Command, Connection, JointState, NavPath, OccupancyGrid, PoseStamped,
+    PoseWithCovarianceStamped, RobotConfig, Sensors,
 };
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, PoisonError};

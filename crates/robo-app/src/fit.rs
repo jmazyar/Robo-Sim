@@ -325,7 +325,11 @@ fn added(key: &str, [front, top, _]: [f64; 3]) -> String {
 fn place([front, top, half]: [f64; 3], yaw: f64) -> [f64; 3] {
     let a = yaw.to_radians();
     let round = |v: f64| (v * 100.0).round() / 100.0;
-    [round(front * a.cos()), round(half * a.sin()), round(0.6 * top)]
+    [
+        round(front * a.cos()),
+        round(half * a.sin()),
+        round(0.6 * top),
+    ]
 }
 
 /// The name of a range sensor's kind in the robot's file, and for people.

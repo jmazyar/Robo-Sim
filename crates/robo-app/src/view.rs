@@ -432,9 +432,7 @@ pub fn move_camera(
     let command = keys.any_pressed(COMMAND);
     if !free || !buttons.pressed(MouseButton::Left) {
         *pressed = None;
-    } else if buttons.just_pressed(MouseButton::Left)
-        && !egui.wants_any_pointer_input()
-        && !command
+    } else if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() && !command
     {
         *pressed = window.cursor_position().map(|p| (p, false));
     }
