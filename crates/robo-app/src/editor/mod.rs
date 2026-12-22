@@ -72,9 +72,9 @@ impl Editor {
     pub fn start(&mut self, session: &mut Session, options: &mut Options) {
         match options.scene() {
             Ok(scene) => {
-                let built_in = ["warehouse", "workcell", "empty"];
                 let id = crate::library::id(&options.scene);
-                self.name = if built_in.contains(&id.as_str()) {
+                let built_in = id == "empty" || crate::panel::SAMPLES.contains(&id.as_str());
+                self.name = if built_in {
                     format!("My {}", scene.name.to_lowercase())
                 } else {
                     scene.name.clone()

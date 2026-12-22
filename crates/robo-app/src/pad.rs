@@ -106,11 +106,13 @@ pub fn pad(
     };
     let ctx = contexts.ctx_mut()?;
     let mut held = Held::default();
+    let corner = ctx.content_rect().right_bottom() - Vec2::new(12.0, STATUS_HEIGHT + 12.0);
     let mut open = true;
     egui::Window::new("Drive")
         .open(&mut open)
         .resizable(false)
-        .anchor(Align2::RIGHT_BOTTOM, [-12.0, -(STATUS_HEIGHT + 12.0)])
+        .pivot(Align2::RIGHT_BOTTOM)
+        .default_pos(corner)
         .show(ctx, |ui| {
             held = buttons(ui, &limits);
             let speed = egui::Slider::new(&mut pad.speed, 0.1..=1.0).text("speed");

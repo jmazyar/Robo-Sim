@@ -16,7 +16,11 @@ pub fn read_xacro(file: &Path, root: &Path, warnings: &mut Warnings) -> anyhow::
         // Folders with names that no package can have are not packages.
         let _ = options.insert_package(&name, &folder);
     }
-    let expanded = xacro::process_file(&file, &options)
+    // Includes are read from below the file's folder, which keeps the drive of
+    // paths that start with `/` on Windows.
+    let folder = file.parent().context("the file is in no folder")?;
+    let text = std::fs::read_to_string(&file)?;
+    let expanded = xacro::process_str(&text, folder, &options)
         .map_err(|e| anyhow::anyhow!("cannot expand the xacro file: {e}"))?;
     parse(expanded.xml(), &file, &root, warnings)
 }

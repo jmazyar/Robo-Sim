@@ -869,10 +869,47 @@ fn legged_robots_step_sideways_only_if_they_may() {
     }
 }
 
-/// A person has legs, arms and a head, for the view and the sensors alike,
-/// and faces where it walks: its legs are side by side across its way.
+/// Every sample scene loads and builds, its places are on the floor, and a
+/// wheeled robot has room where it starts and at every place.
+#[test]
+fn sample_scenes_have_room() {
+    let samples = [
+        ("amr", "warehouse"),
+        ("arm6", "workcell"),
+        ("amr", "office"),
+        ("amr", "home"),
+        ("amr", "hospital"),
+        ("amr", "factory"),
+        ("quadcopter", "drone_course"),
+    ];
+    for (robot, name) in samples {
+        let (cfg, scene) = load(robot, name);
+        Simulation::new(&cfg, &scene).unwrap();
+        let half = scene.floor.map(|f| f / 2.0);
+        for place in &scene.places {
+            let [x, y, _] = place.at;
+            let on = x.abs() < half[0] && y.abs() < half[1];
+            assert!(on, "{name}: {} is off the floor", place.name);
+        }
+        if robot == "amr" {
+            let [x, y, _] = scene.start;
+            assert!(scene.clearance([x, y]) > 0.4, "{name}: no room at the start");
+            for place in &scene.places {
+                let room = scene.clearance([place.at[0], place.at[1]]);
+                assert!(room > 0.4, "{name}: no room at {}", place.name);
+            }
+        }
+    }
+}
+
+/// A person has shoes, legs, arms, hands, a head and hair, for the view and
+/// the sensors alike, and faces where it walks: its feet are side by side
+/// across its way.
 #[test]
 fn people_have_legs_and_face_where_they_walk() {
+    // Shoes, legs, sleeves, forearms and hands, then hips, body, neck, head
+    // and hair.
+    const PARTS: usize = 2 * 5 + 5;
     let (cfg, mut scene) = load("amr", "empty");
     let alone = Simulation::new(&cfg, &scene).unwrap().visuals().len();
     scene.cylinders.push(CylinderItem {
@@ -889,7 +926,7 @@ fn people_have_legs_and_face_where_they_walk() {
         walked: 0.0,
     });
     let mut sim = Simulation::new(&cfg, &scene).unwrap();
-    assert_eq!(sim.visuals().len(), alone + 7);
+    assert_eq!(sim.visuals().len(), alone + PARTS);
     let before = sim.poses();
     for _ in 0..STEPS_PER_SECOND {
         sim.step();
@@ -899,13 +936,13 @@ fn people_have_legs_and_face_where_they_walk() {
         .filter(|(now, then)| now.0[1] - then.0[1] > 0.5)
         .map(|(now, _)| now.0)
         .collect();
-    assert_eq!(moved.len(), 7, "{moved:?}");
-    let y = moved.iter().map(|p| p[1]).sum::<f32>() / 7.0;
+    assert_eq!(moved.len(), PARTS, "{moved:?}");
+    let y = moved.iter().map(|p| p[1]).sum::<f32>() / PARTS as f32;
     assert!((3.7..4.3).contains(&y), "walked to y = {y}");
-    // The lowest two are the legs.
+    // The lowest two are the shoes.
     moved.sort_by(|a, b| a[2].total_cmp(&b[2]));
     let apart = (moved[0][0] - moved[1][0]).abs();
-    assert!(apart > 0.15, "the legs are {apart} m apart across the way");
+    assert!(apart > 0.15, "the feet are {apart} m apart across the way");
 }
 
 /// Sound comes back from glass, light goes through it. A depth camera serves

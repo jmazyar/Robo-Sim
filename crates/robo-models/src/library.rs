@@ -53,6 +53,7 @@ pub fn install(
     let mut warnings = Warnings::new();
     if let Some(source) = &entry.robot.source {
         download(source, &package.download, &progress)?;
+        write_packages(&package.download, &source.files)?;
         progress("Converting");
         let file = package.download.join(&source.file);
         let (model, found) = read(&file, &package.download, source.joint_speed)?;
@@ -330,6 +331,47 @@ pub fn needed_files(source: &Source, clone: &Path) -> anyhow::Result<Vec<String>
             Ok(inside.to_string_lossy().replace('\\', "/"))
         })
         .collect()
+}
+
+/// Writes the folder of each package into the downloaded model files in place
+/// of `$(find name)`. The xacro reader takes only text that starts with `/` for
+/// a whole path, which a Windows path with its drive is not.
+fn write_packages(download: &Path, files: &[String]) -> anyhow::Result<()> {
+    let root = download.canonicalize()?;
+    for f in files.iter().filter(|f| is_model_text(Path::new(f))) {
+        let path = root.join(f);
+        let text = fs::read_to_string(&path)?;
+        let mut parts = text.split("$(find ");
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let found = part
+                .split_once(')')
+                .filter(|(name, _)| root.join(name.trim()).is_dir());
+            match found {
+                Some((name, rest)) => {
+                    out.push_str(&rooted(&root.join(name.trim())));
+                    out.push_str(rest);
+                }
+                None => {
+                    out.push_str("$(find ");
+                    out.push_str(part);
+                }
+            }
+        }
+        if out != text {
+            fs::write(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The folder from the root of its drive, with `/` between the names.
+fn rooted(dir: &Path) -> String {
+    let names = dir.components().filter_map(|c| match c {
+        Component::Normal(name) => Some(name.to_string_lossy()),
+        _ => None,
+    });
+    names.map(|n| format!("/{n}")).collect()
 }
 
 fn is_model_text(path: &Path) -> bool {

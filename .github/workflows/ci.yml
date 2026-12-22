@@ -69,6 +69,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    # Bash with pipefail, so that a step fails when the command before
+    # `| tee` fails.
+    shell: bash
+
 jobs:
   plan:
     name: What to check
