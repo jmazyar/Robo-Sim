@@ -846,7 +846,10 @@ impl Scene {
 
         for c in self.cylinders.iter().filter(|c| c.person) {
             ensure!(c.height > 0.0, "a person must be taller than 0");
-            ensure!(c.mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
+            ensure!(
+                c.mass.is_none_or(|m| m > 0.0),
+                "mass must be greater than 0"
+            );
             let pos = Vector::from(c.pos);
             let body = match (c.walk_to, c.mass) {
                 (Some(_), _) => RigidBodyBuilder::kinematic_position_based(),

@@ -394,7 +394,10 @@ fn model(ui: &mut egui::Ui, cfg: &RobotConfig, key: &str) -> Option<String> {
             let parts = [
                 format!("position = [{x:?}, {y:?}, {z:?}]"),
                 format!("rays = {rays}, min_range = {nearest:?}, range = {range:?}"),
-                format!("noise = {noise:?}, fov = {fov:?}, spinning = {}", l.spinning),
+                format!(
+                    "noise = {noise:?}, fov = {fov:?}, spinning = {}",
+                    l.spinning
+                ),
             ];
             format!("{{ {} }}", parts.join(", "))
         }

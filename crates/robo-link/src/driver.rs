@@ -967,7 +967,10 @@ mod tests {
         let costmap = Costmap::from_grid(&grid, frame);
         assert_eq!(costmap.cells.len(), 2);
         let ([x, y], cost) = costmap.cells[0];
-        assert!((x - 11.75).abs() < 1e-9 && (y - 0.25).abs() < 1e-9, "{x} {y}");
+        assert!(
+            (x - 11.75).abs() < 1e-9 && (y - 0.25).abs() < 1e-9,
+            "{x} {y}"
+        );
         assert_eq!(cost, 100);
         let back = frame.back([12.0, 1.0, 0.5]);
         assert!((back.position[0] - 2.0).abs() < 1e-9 && (back.yaw() - 0.5).abs() < 1e-9);

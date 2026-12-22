@@ -144,7 +144,7 @@ jobs:
       - run: cargo fmt --check 2>&1 | tee "$RUNNER_TEMP/fmt.log"
       - name: What is not formatted
         if: failure()
-        run: bash .github/scripts/show-failures.sh tail "$RUNNER_TEMP/fmt.log" "Formatting"
+        run: bash .github/scripts/show-failures.sh all "$RUNNER_TEMP/fmt.log" "Formatting"
       # Also when the formatting is off, to see both at once.
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$RUNNER_TEMP/clippy.log"
