@@ -1,0 +1,17 @@
+# How cargo-nextest runs the tests: every test of every crate at once, each in
+# a process of its own. `cargo test` runs as before.
+#
+#   cargo nextest run --workspace --release --profile ci
+
+[profile.ci]
+# Every failure, not only the first.
+fail-fast = false
+# What a failed test printed comes at the end, all together.
+failure-output = "final"
+# Tests that run longer are named, so that they can be made faster. They are
+# not stopped.
+slow-timeout = { period = "60s" }
+
+[profile.ci.junit]
+# In target/nextest/ci: what failed, for the run's summary page.
+path = "junit.xml"
