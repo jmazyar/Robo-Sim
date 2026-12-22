@@ -216,6 +216,18 @@ pub fn byte_at(text: &str, n: usize) -> usize {
     text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
 }
 
+/// The character that `line` (from 1) of `text` starts with, or the end.
+pub fn line_start(text: &str, line: usize) -> usize {
+    let mut n = 0;
+    for (i, this) in text.split('\n').enumerate() {
+        if i + 1 == line {
+            return n;
+        }
+        n += this.chars().count() + 1;
+    }
+    text.chars().count()
+}
+
 /// The line, from 1, that the `n`th character of `text` is in.
 pub fn line_at(text: &str, n: usize) -> usize {
     1 + text[..byte_at(text, n)].matches('\n').count()
@@ -233,7 +245,11 @@ mod tests {
         assert_eq!(job.text, code);
         let marked = |s: &&egui::text::LayoutSection| s.format.background != Color32::TRANSPARENT;
         let sections = job.sections.iter().filter(marked);
-        let text: String = sections.map(|s| &job.text[s.byte_range.clone()]).collect();
+        let piece = |s: &egui::text::LayoutSection| {
+            let range = &s.byte_range;
+            &job.text[range.start.0..range.end.0]
+        };
+        let text: String = sections.map(piece).collect();
         assert_eq!(text, "    sim.robot.say('hi # not a note')  # a note\n");
     }
 
@@ -256,5 +272,7 @@ mod tests {
         let text = "ä\nö\nü";
         assert_eq!((byte_at(text, 2), line_at(text, 2)), (3, 2));
         assert_eq!(line_at(text, 99), 3);
+        assert_eq!((line_start(text, 2), line_start(text, 3)), (2, 4));
+        assert_eq!(line_start(text, 9), 5);
     }
 }

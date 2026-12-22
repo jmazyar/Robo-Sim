@@ -152,6 +152,8 @@ pub struct MeshItem {
     pub scale: f32,
     #[serde(default, skip_serializing_if = "Surface::is_plain")]
     pub surface: Surface,
+    /// One colour for the whole model. Without it, each part has the colour
+    /// its file gives it, as OBJ files with a .mtl file and DAE files do.
     pub color: Option<[f32; 3]>,
     /// Its up is y, as in many OBJ and DAE files, not z.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -203,8 +205,14 @@ pub(crate) type Names = HashMap<ColliderHandle, String>;
 /// How warm the objects are that are warmer than the room, in °C.
 pub(crate) type Warmth = HashMap<ColliderHandle, f32>;
 
+/// One part of a 3D model: where it is, its shape, and its colour, if the
+/// file gives one.
+type ModelPart = (Pose, SharedShape, Option<[f32; 3]>);
+
 impl MeshItem {
-    fn load(&self) -> anyhow::Result<Vec<(Pose, SharedShape)>> {
+    /// Its parts, each with the colour its file gives it: an OBJ file's `Kd`
+    /// from its .mtl file, or a DAE file's diffuse colour.
+    fn load(&self) -> anyhow::Result<Vec<ModelPart>> {
         let name = self.file.display();
         let parts = load_from_path(
             &self.file,
@@ -217,11 +225,13 @@ impl MeshItem {
             true => Pose::from_parts(Vector::ZERO, Rotation::from_rotation_x(FRAC_PI_2)),
             false => Pose::IDENTITY,
         };
-        parts
-            .into_iter()
-            .map(|p| p.map(|p| (up * p.pose, p.shape)))
-            .collect::<Result<_, _>>()
-            .map_err(|e| anyhow::anyhow!("in {name}: {e}"))
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            let p = part.map_err(|e| anyhow::anyhow!("in {name}: {e}"))?;
+            let color = p.material.color.diffuse.map(|c| [c[0], c[1], c[2]]);
+            out.push((up * p.pose, p.shape, color));
+        }
+        Ok(out)
     }
 
     /// The lowest and the highest corner of a box around it, in metres, as
@@ -229,7 +239,7 @@ impl MeshItem {
     pub fn bounds(&self) -> anyhow::Result<([f32; 3], [f32; 3])> {
         let mut low = Vector::splat(f32::INFINITY);
         let mut high = Vector::splat(f32::NEG_INFINITY);
-        for (pose, shape) in self.load()? {
+        for (pose, shape, _) in self.load()? {
             let TypedShape::TriMesh(mesh) = shape.as_typed_shape() else {
                 continue;
             };
@@ -910,12 +920,16 @@ impl Scene {
                     .translation(m.pos.into())
                     .rotation(Vector::Z * m.yaw),
             );
-            for (pose, shape) in m.load()? {
+            for (pose, shape, own) in m.load()? {
                 let c = ColliderBuilder::new(shape).position(pose).friction(0.6);
                 let handle = world
                     .colliders
                     .insert_with_parent(c, body, &mut world.bodies);
-                colors.push((handle, m.color.unwrap_or(m.surface.color())));
+                // The scene's colour first, then the file's. Glass and dark
+                // models keep the colour of their surface, so they look it.
+                let own = own.filter(|_| m.surface == Surface::Plain);
+                let color = m.color.or(own).unwrap_or(m.surface.color());
+                colors.push((handle, color));
                 if m.surface != Surface::Plain {
                     surfaces.insert(handle, m.surface);
                 }
@@ -977,5 +991,133 @@ mod tests {
         assert!((area - 4.0 * 4.1 * 0.1).abs() < 0.1, "{area}");
         // It loads like any other scene.
         Scene::parse(&toml::to_string(&scene).unwrap()).unwrap();
+    }
+
+    /// Writes the files into a folder of their own, and loads the first as
+    /// a 3D model. Returns the colours of its parts.
+    fn colors_of(test: &str, files: &[(&str, &str)]) -> Vec<Option<[f32; 3]>> {
+        let dir = std::env::temp_dir().join(format!("robo-colors-{}-{test}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let model = MeshItem {
+            file: dir.join(files[0].0),
+            pos: [0.0; 3],
+            yaw: 0.0,
+            scale: 1.0,
+            surface: Surface::Plain,
+            color: None,
+            y_up: false,
+        };
+        let parts = model.load().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        parts.into_iter().map(|p| p.2).collect()
+    }
+
+    fn has(colors: &[Option<[f32; 3]>], want: [f32; 3]) -> bool {
+        let same = |c: [f32; 3]| (0..3).all(|i| (c[i] - want[i]).abs() < 1e-3);
+        colors.iter().flatten().any(|&c| same(c))
+    }
+
+    const OBJ: &str = "mtllib parts.mtl
+o red
+usemtl red
+v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+o blue
+usemtl blue
+v 0 0 1
+v 1 0 1
+v 0 1 1
+f 4 5 6
+";
+
+    const MTL: &str = "newmtl red
+Kd 1.0 0.0 0.0
+newmtl blue
+Kd 0.0 0.0 1.0
+";
+
+    #[test]
+    fn obj_models_keep_the_colours_of_their_mtl_file() {
+        let colors = colors_of("obj", &[("parts.obj", OBJ), ("parts.mtl", MTL)]);
+        assert!(has(&colors, [1.0, 0.0, 0.0]), "{colors:?}");
+        assert!(has(&colors, [0.0, 0.0, 1.0]), "{colors:?}");
+    }
+
+    const DAE: &str = r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00</created>
+    <modified>2026-01-01T00:00:00</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Z_UP</up_axis>
+  </asset>
+  <library_effects>
+    <effect id="green-fx">
+      <profile_COMMON>
+        <technique sid="common">
+          <lambert>
+            <diffuse><color sid="diffuse">0 1 0 1</color></diffuse>
+          </lambert>
+        </technique>
+      </profile_COMMON>
+    </effect>
+  </library_effects>
+  <library_materials>
+    <material id="green" name="green">
+      <instance_effect url="#green-fx"/>
+    </material>
+  </library_materials>
+  <library_geometries>
+    <geometry id="tri" name="tri">
+      <mesh>
+        <source id="tri-pos">
+          <float_array id="tri-pos-array" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common>
+            <accessor source="#tri-pos-array" count="3" stride="3">
+              <param name="X" type="float"/>
+              <param name="Y" type="float"/>
+              <param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="tri-vtx">
+          <input semantic="POSITION" source="#tri-pos"/>
+        </vertices>
+        <triangles material="paint" count="1">
+          <input semantic="VERTEX" source="#tri-vtx" offset="0"/>
+          <p>0 1 2</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="scene" name="scene">
+      <node id="part" name="part">
+        <instance_geometry url="#tri">
+          <bind_material>
+            <technique_common>
+              <instance_material symbol="paint" target="#green"/>
+            </technique_common>
+          </bind_material>
+        </instance_geometry>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene>
+    <instance_visual_scene url="#scene"/>
+  </scene>
+</COLLADA>
+"##;
+
+    #[test]
+    fn dae_models_keep_their_diffuse_colour() {
+        let colors = colors_of("dae", &[("part.dae", DAE)]);
+        assert_eq!(colors.len(), 1, "{colors:?}");
+        assert!(has(&colors, [0.0, 1.0, 0.0]), "{colors:?}");
     }
 }

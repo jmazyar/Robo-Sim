@@ -173,6 +173,7 @@ try:
 except Exception as e:
     print("Voice: " + str(e))
 "#;
+const GO_TO_ERROR: &str = "Puts the cursor at the start of that line.";
 const COMMANDS: &str = "The robot's commands, with what each does. A click puts one into \
                         the program, where the cursor is.";
 const FIX: &str = "Sends the program and its error to the AI, which writes it again with the \
@@ -195,8 +196,9 @@ pub struct Programs {
     output: Arc<Mutex<VecDeque<String>>>,
     /// Python, writing a program or running one.
     job: Option<Job>,
-    /// Where the cursor is in the program, in characters.
+    /// Where the cursor is in the program, in characters, and where it goes.
     cursor: Option<usize>,
+    jump: Option<usize>,
     /// The program that ran last stopped with an error, in this line if known.
     failed: bool,
     error_line: Option<usize>,
@@ -343,18 +345,36 @@ impl Programs {
             job.wrap.max_width = wrap;
             ui.fonts_mut(|f| f.layout_job(job))
         };
+        let id = egui::Id::new("program code");
+        let jump = self.jump.take();
+        if let Some(n) = jump {
+            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+            let at = egui::text::CCursor::new(n);
+            let cursor = Some(egui::text::CCursorRange::one(at));
+            state.cursor.set_char_range(cursor);
+            state.store(ui.ctx(), id);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         egui::ScrollArea::vertical()
             .id_salt("program")
             .max_height(320.0)
             .show(ui, |ui| {
                 let code = egui::TextEdit::multiline(&mut self.code)
+                    .id(id)
                     .code_editor()
                     .lock_focus(true)
                     .desired_rows(14)
                     .desired_width(f32::INFINITY)
                     .layouter(&mut layouter);
-                if let Some(range) = code.show(ui).cursor_range {
+                let output = code.show(ui);
+                if let Some(range) = output.cursor_range {
                     self.cursor = Some(range.primary.index.0);
+                }
+                if let Some(n) = jump {
+                    let at = egui::text::CCursor::new(n);
+                    let at = output.galley.pos_from_cursor(at);
+                    let rect = at.translate(output.galley_pos.to_vec2());
+                    ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
             });
         let mut insert = None;
@@ -374,7 +394,10 @@ impl Programs {
                 ui.weak(format!("Line {}", code::line_at(&self.code, n)));
             }
             if let Some(line) = self.error_line {
-                ui.colored_label(red(), format!("The error is in line {line}."));
+                let text = RichText::new(format!("The error is in line {line}.")).color(red());
+                if ui.link(text).on_hover_text(GO_TO_ERROR).clicked() {
+                    self.jump = Some(code::line_start(&self.code, line));
+                }
             }
         });
         if let Some(text) = insert {
