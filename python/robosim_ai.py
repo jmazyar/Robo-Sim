@@ -77,6 +77,8 @@ def write_program(
     model=None,
     base_url=None,
     effort="high",
+    program=None,
+    error=None,
 ):
     """A Python program that does `task`, as text.
 
@@ -88,6 +90,8 @@ def write_program(
     base_url      the address of that service, such as
                   http://localhost:11434/v1 for Ollama
     effort        how hard Claude thinks: low, medium, high, xhigh or max
+    program       a program to fix instead of writing a new one, as text
+    error         what Python printed when that program stopped
     """
     parts = [f"ROBOT = {robot!r}\nSCENE = {scene!r}"]
     for kind, name in (("robots", robot), ("scenes", scene)):
@@ -97,6 +101,11 @@ def write_program(
     source = Path(robosim.__file__).read_text(encoding="utf-8")
     parts.append(f"robosim.py:\n```python\n{source}\n```")
     parts.append(f"The task: {task}")
+    if program:
+        parts.append(f"The program so far:\n```python\n{program.rstrip()}\n```")
+        if error:
+            parts.append(f"When it ran, it stopped with this error:\n```\n{error}\n```")
+        parts.append("Fix the program. Keep what works; change only what is needed.")
     prompt = "\n\n".join(parts)
     for attempt in range(2):
         if provider == "claude":
@@ -299,8 +308,12 @@ def _main():
     parser.add_argument("--model", help=f"the model (Claude's: {MODEL})")
     parser.add_argument("--base-url", help="the address of a service that speaks OpenAI's API")
     parser.add_argument("--effort", default="high", help="how hard Claude thinks")
+    parser.add_argument("--fix", metavar="FILE", help="a program to fix instead of a new one")
+    parser.add_argument("--error", metavar="FILE", help="what Python printed when it stopped")
     args = parser.parse_args()
     try:
+        fix = Path(args.fix).read_text(encoding="utf-8") if args.fix else None
+        error = Path(args.error).read_text(encoding="utf-8") if args.error else None
         program = write_program(
             args.task,
             args.robot,
@@ -309,8 +322,10 @@ def _main():
             model=args.model,
             base_url=args.base_url,
             effort=args.effort,
+            program=fix,
+            error=error,
         )
-    except (RuntimeError, ValueError) as e:
+    except (OSError, RuntimeError, ValueError) as e:
         sys.exit(f"robosim_ai: {e}")
     if not args.output:
         print(program, end="")

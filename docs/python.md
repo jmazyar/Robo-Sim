@@ -21,6 +21,20 @@ Robots of the library are downloaded when they are first used.
 
 The app runs programs too, with the robot that it shows: open **Program → Tell it what to do…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
 
+## Examples to start from
+
+In the app, **Start from an example…** in the Program window fills in one of these, ready to run and change. Each also runs on its own, beside `robosim.py`: `python patrol.py` in a simulation, or `python patrol.py --real ADDRESS` on the real robot. wander.py runs only in a simulation.
+
+| Example | What it does | For | Robot and scene on its own |
+| --- | --- | --- | --- |
+| [wander.py](../examples/wander.py) | Drives, and turns away from obstacles with its laser | wheeled or legged | amr, warehouse |
+| [patrol.py](../examples/patrol.py) | Goes to the scene's places in turn, a few rounds, and says where it is | any robot | amr, office |
+| [fetch.py](../examples/fetch.py) | Looks for a crate and stops in front of it | wheeled or legged | amr, warehouse |
+| [follow.py](../examples/follow.py) | Follows the nearest person and keeps a distance | wheeled or legged | amr, office |
+| [map_room.py](../examples/map_room.py) | Drives around so that the map gets drawn, then goes back to the start | wheeled or legged | amr, home |
+| [voice.py](../examples/voice.py) | Goes to the place, or finds the thing, that it hears; "stop" ends it | any robot | amr, home |
+| [pick_place.py](../examples/pick_place.py) | An arm picks up a cube and puts it down in another spot | arm | arm6, workcell |
+
 ## Two ways to control a robot
 
 | Robo-Sim plans the way | Your program decides |
@@ -79,6 +93,37 @@ python robosim_voice.py say Hello there
 ```
 
 `pip install "robosim[voice] @ git+https://github.com/jmazyar/Robo-Sim#subdirectory=python"` installs it with the packages for listening. [Talking to the robot](ai.md#talking-to-the-robot) says what each computer needs to speak.
+
+## Graphs and events
+
+`robot.plot("speed", value)` draws a number over time in the app's **Graphs** window, under **From the program**, beside what the app measures itself. `robot.plot(speed=a, nearest=b)` draws several at once. Up to 12 names; True and False count as 1 and 0, and `inf` and `nan` are left out. A new run of a program starts its graphs again, and **Save as CSV** saves them with the rest. Without the app's window, in `robo-serve` or on the real robot, nothing is drawn and the program goes on, so the same program runs everywhere.
+
+`robot.on(event, handler)` calls a function of yours when something happens. Events are checked after every `sim.step()`, so also in `run_until_done()`:
+
+| Event | When |
+| --- | --- |
+| `"bumped"` | it touched something (only in a simulation) |
+| `"obstacle"` | the nearest thing that its laser or range sensors measure is closer than `distance=0.5` metres |
+| `"reached"` | it reached the goal of `navigate_to`, `go_to` or `move_tool` |
+| `"blocked"` | it cannot get to its goal |
+| `"every"` | every `seconds=1` seconds |
+
+```python
+def show(robot):
+    robot.plot(nearest=robot.lidar().nearest(), speed=robot.speed[0])
+
+sim.robot.on("every", show, seconds=0.5)
+sim.robot.on("reached", lambda robot: robot.say("There!"))
+
+@sim.robot.on("bumped")
+def sorry(robot):
+    robot.say("Sorry!")
+
+sim.robot.navigate_to(-6, -6)
+sim.run_until_done(60)
+```
+
+The handler gets the robot, or nothing if it takes no parameters. An event calls it once when it starts to happen, and again only after it has stopped, except `"every"`. The handler may command the robot and even step: no event is checked while it runs. One handler per event: a new one replaces the old. `robot.off("bumped")` stops one, and `robot.off()` all of them.
 
 ## Time
 

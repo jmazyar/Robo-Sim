@@ -24,6 +24,17 @@ const UP: &str = "Tick this if it lies on its side: many OBJ and DAE files, and 
                   programs, such as SolidWorks, have y up, not z.";
 const UNITS_HINT: &str = "STL files do not say their units. Choose the one it was drawn in, so \
                           that its size is right.";
+const ON_ITS_SIDE: &str = "If it lies on its side, open it in the list below and tick \
+                           \"Its up is y\".";
+
+/// How CAD programs save a part or an assembly as STL.
+const EXPORT: [(&str, &str); 5] = [
+    ("SolidWorks", "File > Save As, and choose STL"),
+    ("Fusion", "right-click the body > Save As Mesh, and choose STL"),
+    ("Onshape", "right-click the part > Export, and choose STL"),
+    ("FreeCAD", "select the part > File > Export, and choose STL"),
+    ("Inventor", "File > Export > CAD Format, and choose STL"),
+];
 
 /// Units that models are drawn in, and how long one is in metres.
 const UNITS: [(f32, &str); 4] = [
@@ -139,13 +150,19 @@ pub fn models(
 ) -> bool {
     let mut busy = false;
     let mut add = editor.dropped.take();
+    // Scene > Add a 3D model brought the user here.
+    let find = std::mem::take(&mut editor.find_models);
     let title = RichText::new("3D models").strong();
     ui.label(title).on_hover_text(FORMATS);
     ui.horizontal(|ui| {
         let field = egui::TextEdit::singleline(&mut editor.model_file)
             .hint_text("the model's file")
             .desired_width(180.0);
-        ui.add(field).on_hover_text(FORMATS);
+        let field = ui.add(field).on_hover_text(FORMATS);
+        if find {
+            field.request_focus();
+            field.scroll_to_me(Some(egui::Align::Center));
+        }
         let path = editor.model_file.trim().trim_matches('"').to_owned();
         let button = ui.add_enabled(!path.is_empty(), egui::Button::new("Add"));
         if button.clicked() {
@@ -153,6 +170,16 @@ pub fn models(
         }
     });
     ui.weak("Or drop the file on the window. CAD files: save them as STL first.");
+    egui::CollapsingHeader::new("From a CAD program")
+        .open(find.then_some(true))
+        .show(ui, |ui| {
+            ui.label("Save the part or assembly as STL, then add that file:");
+            for (program, how) in EXPORT {
+                ui.label(format!("• {program}: {how}."));
+            }
+            ui.weak(UNITS_HINT);
+            ui.weak(ON_ITS_SIDE);
+        });
     if let Some(file) = add {
         editor.message = match import(editor, scene, &file, folder, at) {
             Ok(done) => {

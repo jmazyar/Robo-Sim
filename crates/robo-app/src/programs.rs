@@ -2,7 +2,8 @@
 //! AI from a task in plain language. A program talks to the app as it would
 //! to `robo-serve`, through `python/robosim.py`, which the app carries.
 
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::code;
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, red};
 use crate::session::Session;
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
@@ -25,10 +26,101 @@ const ROBOSIM_AI: &str = include_str!("../../../python/robosim_ai.py");
 /// The one that listens and speaks.
 const ROBOSIM_VOICE: &str = include_str!("../../../python/robosim_voice.py");
 /// Programs to start from.
-const EXAMPLES: [(&str, &str); 2] = [
-    ("fetch.py", include_str!("../../../examples/fetch.py")),
-    ("wander.py", include_str!("../../../examples/wander.py")),
+const EXAMPLES: [Example; 7] = [
+    Example {
+        file: "wander.py",
+        title: "Wander around",
+        about: "Drives, and turns away from obstacles with its laser.",
+        suits: Suits::Moving,
+        text: include_str!("../../../examples/wander.py"),
+    },
+    Example {
+        file: "patrol.py",
+        title: "Patrol the places",
+        about: "Goes to the scene's places one after the other, a few rounds, and says where \
+                it is.",
+        suits: Suits::Any,
+        text: include_str!("../../../examples/patrol.py"),
+    },
+    Example {
+        file: "fetch.py",
+        title: "Find a crate",
+        about: "Looks around for a crate, and at the scene's places, and stops in front of it.",
+        suits: Suits::Moving,
+        text: include_str!("../../../examples/fetch.py"),
+    },
+    Example {
+        file: "follow.py",
+        title: "Follow a person",
+        about: "Follows the nearest person and keeps a distance. Stops when it has lost them.",
+        suits: Suits::Moving,
+        text: include_str!("../../../examples/follow.py"),
+    },
+    Example {
+        file: "map_room.py",
+        title: "Map a room",
+        about: "Drives around for a while, so that its laser draws the map, then goes back \
+                to the start.",
+        suits: Suits::Moving,
+        text: include_str!("../../../examples/map_room.py"),
+    },
+    Example {
+        file: "voice.py",
+        title: "Do what it hears",
+        about: "Listens, and goes to the place or finds the thing that it heard. \"Stop\" \
+                ends it.",
+        suits: Suits::Any,
+        text: include_str!("../../../examples/voice.py"),
+    },
+    Example {
+        file: "pick_place.py",
+        title: "Pick and place",
+        about: "An arm picks up the red cube and puts it down in another spot on the table.",
+        suits: Suits::Arm,
+        text: include_str!("../../../examples/pick_place.py"),
+    },
 ];
+
+/// A program to start from.
+struct Example {
+    file: &'static str,
+    title: &'static str,
+    /// What it does, in one line.
+    about: &'static str,
+    suits: Suits,
+    text: &'static str,
+}
+
+/// The robots that an example is made for.
+#[derive(Clone, Copy)]
+enum Suits {
+    /// Robots that drive, walk or fly.
+    Moving,
+    Arm,
+    Any,
+}
+
+impl Suits {
+    fn label(self) -> &'static str {
+        match self {
+            Suits::Moving => "wheeled or legged",
+            Suits::Arm => "arm",
+            Suits::Any => "any robot",
+        }
+    }
+
+    /// Whether it is made for this robot: an arm or not.
+    fn fits(self, arm: bool) -> bool {
+        match self {
+            Suits::Moving => !arm,
+            Suits::Arm => arm,
+            Suits::Any => true,
+        }
+    }
+}
+
+const OTHER_ROBOT: &str = "It is made for another kind of robot than this one, but you can \
+                           try it.";
 
 #[cfg(windows)]
 const PYTHONS: [&str; 2] = ["python", "py"];
@@ -37,6 +129,8 @@ const PYTHONS: [&str; 2] = ["python3", "python"];
 
 /// How many lines of what Python printed are kept.
 const MOST_LINES: usize = 500;
+/// How many of them go to the AI, to fix a program.
+const MOST_SENT: usize = 40;
 
 const ABOUT: &str = "A Python program drives the robot here, as it would drive the real \
                      one. Python has to be installed.";
@@ -79,6 +173,11 @@ try:
 except Exception as e:
     print("Voice: " + str(e))
 "#;
+const COMMANDS: &str = "The robot's commands, with what each does. A click puts one into \
+                        the program, where the cursor is.";
+const FIX: &str = "Sends the program and its error to the AI, which writes it again with the \
+                   mistake fixed: Claude, after `pip install anthropic` and `ant auth login`. \
+                   Read the changes before it drives a real robot.";
 const RECORD: &str = "Choose Record, then send the robot as usual: clicks in the view, \
                       places, the drive pad, the arm picture and the gripper. Each goal \
                       becomes a line of the program. An arm's tool comes back pointing down.";
@@ -96,6 +195,11 @@ pub struct Programs {
     output: Arc<Mutex<VecDeque<String>>>,
     /// Python, writing a program or running one.
     job: Option<Job>,
+    /// Where the cursor is in the program, in characters.
+    cursor: Option<usize>,
+    /// The program that ran last stopped with an error, in this line if known.
+    failed: bool,
+    error_line: Option<usize>,
 }
 
 struct Job {
@@ -108,6 +212,8 @@ struct Job {
 /// What the window shows of the session.
 struct Now {
     real: bool,
+    /// Whether the robot is an arm.
+    arm: bool,
     /// How many steps were recorded, while recording.
     recorded: Option<usize>,
     robot: String,
@@ -126,6 +232,7 @@ enum Todo {
     Recorded,
     Forget,
     Check,
+    Fix,
 }
 
 impl Programs {
@@ -216,24 +323,65 @@ impl Programs {
                 todo = Some(Todo::Save);
             }
         });
-        ui.horizontal(|ui| {
-            ui.weak("Examples:");
-            for (i, (name, _)) in EXAMPLES.iter().enumerate() {
-                if ui.small_button(*name).clicked() {
+        ui.menu_button("Start from an example…", |ui| {
+            for (i, example) in EXAMPLES.iter().enumerate() {
+                let label = format!("{}  ({})", example.title, example.suits.label());
+                let hover = if example.suits.fits(now.arm) {
+                    example.about.to_owned()
+                } else {
+                    format!("{}\n\n{OTHER_ROBOT}", example.about)
+                };
+                if ui.button(label).on_hover_text(hover).clicked() {
                     todo = Some(Todo::Example(i));
+                    ui.close();
                 }
             }
         });
+        let (dark, error_line) = (ui.visuals().dark_mode, self.error_line);
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+            let mut job = code::layout(text.as_str(), dark, error_line);
+            job.wrap.max_width = wrap;
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
         egui::ScrollArea::vertical()
             .id_salt("program")
             .max_height(320.0)
             .show(ui, |ui| {
                 let code = egui::TextEdit::multiline(&mut self.code)
                     .code_editor()
+                    .lock_focus(true)
                     .desired_rows(14)
-                    .desired_width(f32::INFINITY);
-                ui.add(code);
+                    .desired_width(f32::INFINITY)
+                    .layouter(&mut layouter);
+                if let Some(range) = code.show(ui).cursor_range {
+                    self.cursor = Some(range.primary.index.0);
+                }
             });
+        let mut insert = None;
+        ui.horizontal(|ui| {
+            ui.menu_button("Commands", |ui| {
+                ui.weak("Click one to put it where the cursor is.");
+                for (text, about) in code::COMMANDS {
+                    let command = ui.button(RichText::new(text).monospace());
+                    if command.on_hover_text(about).clicked() {
+                        insert = Some(text);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(COMMANDS);
+            if let Some(n) = self.cursor {
+                ui.weak(format!("Line {}", code::line_at(&self.code, n)));
+            }
+            if let Some(line) = self.error_line {
+                ui.colored_label(red(), format!("The error is in line {line}."));
+            }
+        });
+        if let Some(text) = insert {
+            let at = code::byte_at(&self.code, self.cursor.unwrap_or(usize::MAX));
+            self.code.insert_str(at, text);
+            self.cursor = self.cursor.map(|n| n + text.chars().count());
+        }
         ui.horizontal(|ui| {
             if busy {
                 if ui.button("Stop").clicked() {
@@ -248,6 +396,12 @@ impl Programs {
                 let run = ui.add_enabled(can, egui::Button::new("Run"));
                 if run.on_hover_text(RUN).clicked() {
                     todo = Some(Todo::Run);
+                }
+                if self.failed {
+                    let fix = ui.button("Ask the AI to fix it");
+                    if fix.on_hover_text(FIX).clicked() {
+                        todo = Some(Todo::Fix);
+                    }
                 }
                 if real {
                     ui.weak(REAL);
@@ -281,9 +435,9 @@ impl Programs {
             Todo::Open => self.open(folder),
             Todo::Save => self.save(folder).map(|_| ()),
             Todo::Example(i) => {
-                let (name, text) = EXAMPLES[i];
-                self.code = text.to_owned();
-                self.file = format!("programs/{name}");
+                let example = &EXAMPLES[i];
+                self.code = example.text.to_owned();
+                self.file = format!("programs/{}", example.file);
                 Ok(())
             }
             Todo::Record => {
@@ -302,6 +456,7 @@ impl Programs {
                 Ok(())
             }
             Todo::Check => self.check(folder),
+            Todo::Fix => self.fix(folder, options),
         };
         if let Err(e) = done {
             self.say(format!("{e:#}"));
@@ -350,6 +505,51 @@ impl Programs {
         Ok(())
     }
 
+    /// Has the AI fix the program, from what Python printed when it stopped.
+    fn fix(&mut self, folder: &Path, options: &Options) -> anyhow::Result<()> {
+        ensure!(!self.busy(), "Stop the program first.");
+        let file = self.save(folder)?;
+        install(folder)?;
+        let error = folder.join("programs").join("error.txt");
+        {
+            let output = locked(&self.output);
+            let skip = output.len().saturating_sub(MOST_SENT);
+            let printed: Vec<&str> = output.iter().skip(skip).map(String::as_str).collect();
+            std::fs::write(&error, printed.join("\n"))?;
+        }
+        let task = match self.task.trim() {
+            "" => "Fix this program.",
+            task => task,
+        };
+        let robot = options.robot.display().to_string();
+        let scene = options.scene.display().to_string();
+        let (program, error) = (file.display().to_string(), error.display().to_string());
+        let args = [
+            "-m",
+            "robosim_ai",
+            task,
+            "--robot",
+            robot.as_str(),
+            "--scene",
+            scene.as_str(),
+            "--fix",
+            program.as_str(),
+            "--error",
+            error.as_str(),
+            "-o",
+            program.as_str(),
+        ];
+        let child = self.start(folder, &args, None)?;
+        self.job = Some(Job {
+            child,
+            writes: Some(file),
+            link: None,
+        });
+        (self.failed, self.error_line) = (false, None);
+        self.say("The AI fixes the program. That takes a minute or so.");
+        Ok(())
+    }
+
     /// Has the AI write a program for the task.
     fn write(&mut self, folder: &Path, options: &Options) -> anyhow::Result<()> {
         install(folder)?;
@@ -377,6 +577,7 @@ impl Programs {
             writes: Some(file),
             link: None,
         });
+        (self.failed, self.error_line) = (false, None);
         self.say("The AI writes the program. That takes a minute or so.");
         Ok(())
     }
@@ -396,11 +597,13 @@ impl Programs {
         let path = file.display().to_string();
         let child = self.start(folder, &[path.as_str()], Some(link.port()?))?;
         session.paused = false;
+        session.from_program = Default::default();
         self.job = Some(Job {
             child,
             writes: None,
             link: Some(link),
         });
+        (self.failed, self.error_line) = (false, None);
         self.say(format!("Runs {}", self.file));
         Ok(())
     }
@@ -501,6 +704,17 @@ impl Link {
         }
     }
 
+    /// Draws what the program plotted in the Graphs window.
+    fn plot(&mut self, session: &mut Session) {
+        let Some((runner, _)) = session.for_program() else {
+            return;
+        };
+        let time = runner.sim.time();
+        if let Some(values) = self.guest.take_plots() {
+            session.from_program.add_more(time, values);
+        }
+    }
+
     /// Answers what the program asked, as far as the simulation has come.
     fn serve(&mut self, session: &mut Session) {
         if self.stream.is_none() {
@@ -544,6 +758,7 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     };
     if let Some(link) = &mut job.link {
         link.serve(&mut session);
+        link.plot(&mut session);
     }
     let Ok(Some(status)) = job.child.try_wait() else {
         return;
@@ -560,7 +775,13 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
         },
         Some(_) => "No program was written: see why above.",
         None if status.success() => "The program has ended.",
-        None => "The program ended with an error: see above.",
+        None => {
+            let file = Path::new(&programs.file).file_name().unwrap_or_default();
+            let name = file.to_string_lossy();
+            programs.error_line = code::error_line(locked(&programs.output).iter(), &name);
+            programs.failed = true;
+            "The program ended with an error: see above. The AI can fix it: see below the program."
+        }
     };
     say(&programs.output, said.to_owned());
 }
@@ -581,6 +802,7 @@ pub fn window(
     let mut todo = None;
     let now = Now {
         real: session.is_real(),
+        arm: session.is_arm(),
         recorded: session.recording.as_ref().map(Vec::len),
         robot: session.cfg.name.clone(),
         scene: session.scene_name.clone(),

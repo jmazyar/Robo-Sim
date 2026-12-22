@@ -2,6 +2,7 @@
 //! robots drew, and a robot made from what a ROS 2 robot tells about itself.
 
 use crate::Options;
+use crate::editor::Editor;
 use crate::library::{id, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, green, orange, red};
 use crate::real::RealWindow;
@@ -25,6 +26,8 @@ enum Source {
     Map,
     /// A ROS 2 robot, over the network.
     Network,
+    /// A 3D model for the scene, which the scene editor adds.
+    Model,
 }
 
 #[derive(Resource)]
@@ -77,6 +80,7 @@ pub fn window(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut real: ResMut<RealWindow>,
+    mut editor: ResMut<Editor>,
 ) -> Result {
     if !this.open {
         return Ok(());
@@ -109,7 +113,7 @@ pub fn window(
             ui.separator();
             let page = this.page;
             match page {
-                0 => source(ui, &mut this),
+                0 => source(ui, &mut this, &mut editor, &mut session, &mut options),
                 1 => find(ui, &mut this, &mut shop),
                 2 => check(
                     ui,
@@ -122,13 +126,20 @@ pub fn window(
                 _ => done(ui, &mut this, &shop, &mut files, &mut real),
             }
         });
-    this.open = open;
+    // The pages may have closed it too.
+    this.open &= open;
     Ok(())
 }
 
 // ------------------------------------------------------------ 1: where from
 
-fn source(ui: &mut egui::Ui, this: &mut Importer) {
+fn source(
+    ui: &mut egui::Ui,
+    this: &mut Importer,
+    editor: &mut Editor,
+    session: &mut Session,
+    options: &mut Options,
+) {
     let choices = [
         (
             Source::Robot,
@@ -150,6 +161,11 @@ fn source(ui: &mut egui::Ui, this: &mut Importer) {
             "A real ROS 2 robot",
             "Listens to the robot for a few seconds: its shape and joints (robot_description) and its topics become a robot file, ready to connect.",
         ),
+        (
+            Source::Model,
+            "A 3D model for the scene (CAD part, machine)",
+            "An STL, OBJ or DAE file, or a part from a CAD program saved as STL. The scene editor adds it: Scene > Add a 3D model…, or drop the file on the window.",
+        ),
     ];
     for (source, title, text) in choices {
         ui.radio_value(&mut this.source, source, RichText::new(title).strong());
@@ -157,6 +173,16 @@ fn source(ui: &mut egui::Ui, this: &mut Importer) {
         ui.add_space(4.0);
     }
     ui.separator();
+    if this.source == Source::Model {
+        let real = session.is_real();
+        let button = ui.add_enabled(!real, egui::Button::new("Open the scene editor"));
+        let button = button.on_disabled_hover_text("Disconnect the real robot first.");
+        if button.clicked() {
+            editor.add_model(session, options);
+            this.open = false;
+        }
+        return;
+    }
     if ui.button("Next: Find it").clicked() {
         this.found = None;
         this.page = 1;
@@ -236,7 +262,7 @@ fn tips(source: Source) -> &'static [&'static str] {
         Source::Robot => ROBOT_TIPS,
         Source::Scene => SCENE_TIPS,
         Source::Map => MAP_TIPS,
-        Source::Network => &[],
+        Source::Network | Source::Model => &[],
     }
 }
 
@@ -389,6 +415,10 @@ fn check(
             }
         }
         Source::Network => told(ui, this, shop, &folder),
+        // The scene editor adds it, from the first page.
+        Source::Model => {
+            ui.weak("Scene > Add a 3D model… adds it.");
+        }
     }
 }
 

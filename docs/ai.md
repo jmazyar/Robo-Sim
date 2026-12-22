@@ -174,6 +174,13 @@ python -m robosim_ai "find the crate and stop in front of it" -o fetch.py
 python fetch.py
 ```
 
+To fix a program that stopped with an error, give it the program and what Python printed:
+
+```sh
+python fetch.py 2> error.txt
+python -m robosim_ai "find the crate" --fix fetch.py --error error.txt -o fetch.py
+```
+
 The model gets the task, the robot's file and the scene's file if it finds them, and all of `robosim`, so it uses only what exists. It writes a complete program with `robosim.main`, which takes `--real` like any other. Read the program before it drives a real robot.
 
 | Option | |
@@ -181,6 +188,7 @@ The model gets the task, the robot's file and the scene's file if it finds them,
 | `--robot amr --scene warehouse` | what it runs on in the simulation, and tells the model about |
 | `-o fetch.py` | the file to write; without it, the program is shown |
 | `--run` | then run it in the simulation |
+| `--fix fetch.py --error error.txt` | fix that program, with what Python printed when it stopped, instead of writing a new one |
 | `--effort high` | how hard Claude thinks: `low`, `medium`, `high`, `xhigh`, or `max` |
 | `--model` | another Claude model |
 | `--provider openai --model NAME --base-url URL` | another service that speaks OpenAI's API, such as a model on your own computer in [Ollama](https://ollama.com) (`--base-url http://localhost:11434/v1`) or LM Studio: `pip install openai` |

@@ -3,6 +3,7 @@
 
 mod arm;
 mod chrome;
+mod code;
 mod displays;
 mod editor;
 mod fit;

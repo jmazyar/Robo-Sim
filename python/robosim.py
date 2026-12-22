@@ -17,6 +17,18 @@ the app can drive: ROS 2, Unitree, Universal Robots, PX4, and the rest.
 `robot.see()` finds things in the camera's picture, and `robot.go_to(thing)`
 goes there. `robosim.find(sim, "crate")` looks for a thing and goes to it.
 `robot.say(text)` speaks, and `robot.listen()` hears what is said.
+`robot.plot("speed", value)` draws a number in the app's Graphs window.
+
+`robot.on(event, handler)` calls a function of yours when something
+happens, checked after every step: "bumped", "obstacle", "reached",
+"blocked", or "every" so many seconds.
+
+    def back_off(robot):
+        robot.drive(forward=-0.2)
+
+    sim.robot.on("bumped", back_off)
+    sim.robot.on("obstacle", lambda robot: robot.stop(), distance=0.4)
+    sim.robot.on("every", lambda robot: robot.plot("x", robot.position[0]), seconds=1)
 `robosim.main(task)` runs a program in a simulation, or with --real on the
 real robot.
 
@@ -28,6 +40,7 @@ forward, y to the left, and z up.
 import argparse
 import base64
 import colorsys
+import inspect
 import json
 import math
 import os
@@ -571,6 +584,94 @@ class Robot:
     def stop(self):
         self._sim._ask("stop")
 
+    def plot(self, name=None, value=None, **values):
+        """Draws numbers over time in the app's Graphs window, under "From the
+        program", while the program runs:
+
+            robot.plot("speed", robot.speed[0])
+            robot.plot(speed=robot.speed[0], nearest=robot.lidar().nearest())
+
+        True and False count as 1 and 0. inf and nan are left out. Up to 12
+        names, of up to 40 letters. Without the app's window, such as in
+        robo-serve or on the real robot, nothing is drawn and the program goes
+        on, so it runs the same everywhere."""
+        if name is not None:
+            if value is None:
+                raise ValueError(f"plot needs a value for {name!r}")
+            values[str(name)] = value
+        if not values:
+            raise ValueError('plot needs a name and a value, such as plot("speed", 0.5)')
+        numbers = {}
+        for key, v in values.items():
+            try:
+                number = float(v)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} must be a number, not {v!r}") from None
+            if math.isfinite(number):
+                numbers[str(key)] = number
+        if not numbers:
+            return
+        try:
+            self._sim._ask("plot", values=numbers)
+        except RoboSimError as e:
+            if not _unknown(e):
+                raise
+            # An older Robo-Sim, which draws nothing.
+
+    def on(self, event, handler=None, *, distance=0.5, seconds=1.0):
+        """Calls `handler(robot)` when `event` happens. Events are checked
+        after every step, also in `run_until_done`:
+
+            bumped    it touched something (only in a simulation)
+            obstacle  the nearest thing that its laser or range sensors
+                      measure comes closer than `distance` metres
+            reached   it reached the goal of navigate_to, go_to or move_tool
+            blocked   it cannot get to its goal
+            every     every `seconds` seconds
+
+        Each calls once when it starts to happen, and again only after it
+        stopped, except "every". The handler may command the robot, and even
+        step: no event is checked meanwhile. A handler without parameters is
+        called without the robot. One handler per event: a new one replaces
+        the old. Also works as a decorator:
+
+            @sim.robot.on("bumped")
+            def back_off(robot):
+                robot.drive(forward=-0.2)
+        """
+        if event not in _EVENTS:
+            raise ValueError(f"there is no event {event!r}, only " + ", ".join(_EVENTS))
+        if handler is None:
+
+            def register(handler):
+                self.on(event, handler, distance=distance, seconds=seconds)
+                return handler
+
+            return register
+        if not callable(handler):
+            raise TypeError("the handler must be a function")
+        if event == "every" and not seconds > 0:
+            raise ValueError("seconds must be more than 0")
+        if event == "obstacle" and not distance > 0:
+            raise ValueError("distance must be more than 0")
+        self._sim._events[event] = _Event(self, event, handler, distance, seconds)
+        return handler
+
+    def off(self, event=None):
+        """Stops calling the handler of `event`, or of every event."""
+        if event is None:
+            self._sim._events.clear()
+        else:
+            self._sim._events.pop(event, None)
+
+    def _nearest(self):
+        """The shortest distance that its laser or range sensors measure, or
+        inf."""
+        scan = self.lidar()
+        near = [scan.nearest()] if scan else []
+        near += [r for r in self.ranges if not math.isnan(r)]
+        return min(near, default=math.inf)
+
     def say(self, text):
         """Says `text` out loud: with the robot's own speaker if it has one,
         or else with the computer's voice. If neither can speak, the text is
@@ -629,6 +730,68 @@ class Robot:
             os.remove(path)
 
 
+_EVENTS = ("bumped", "obstacle", "reached", "blocked", "every")
+
+
+class _Event:
+    """A handler of `Robot.on`, and what it waits for."""
+
+    def __init__(self, robot, kind, handler, distance, seconds):
+        self.kind = kind
+        self.handler = handler
+        self.distance = distance
+        self.seconds = seconds
+        self.with_robot = _takes_one(handler)
+        # What already happens when it is given does not count.
+        self.was = self._happens(robot)
+        self.due = robot._sim.time + seconds
+
+    def _happens(self, robot):
+        state = robot._sim._state
+        if self.kind == "bumped":
+            return bool(state.get("touching"))
+        if self.kind == "obstacle":
+            return robot._nearest() < self.distance
+        if self.kind == "reached":
+            return state.get("status") == "reached"
+        if self.kind == "blocked":
+            return state.get("status") == "blocked"
+        return False
+
+    def due_now(self, robot):
+        """Whether to call the handler now."""
+        if self.kind == "every":
+            now = robot._sim.time
+            if now < self.due - 1e-9:
+                return False
+            self.due += self.seconds
+            if self.due <= now:
+                # A long step: not once for every time missed.
+                self.due = now + self.seconds
+            return True
+        happens = self._happens(robot)
+        start = happens and not self.was
+        self.was = happens
+        return start
+
+    def call(self, robot):
+        if self.with_robot:
+            self.handler(robot)
+        else:
+            self.handler()
+
+
+def _takes_one(handler):
+    """Whether `handler` can be called with one argument, the robot."""
+    try:
+        inspect.signature(handler).bind(None)
+    except TypeError:
+        return False
+    except ValueError:
+        return True  # no signature to see, as of some built-in functions
+    return True
+
+
 class _Program:
     """Talks to robo-serve or the app, which runs the robot."""
 
@@ -636,6 +799,9 @@ class _Program:
         self.time_limit = time_limit
         self.answer_timeout = answer_timeout
         self.robot = Robot(self)
+        # The handlers of `robot.on`, by event, and whether one runs now.
+        self._events = {}
+        self._handling = False
         # What `see` recognizes things with, when not told.
         self._names = None
         self._process = None
@@ -678,7 +844,22 @@ class _Program:
     def step(self, seconds=0.05):
         """Lets this much time pass. Returns False once the time limit is over."""
         self._ask("step", seconds=seconds)
+        self._handle_events()
         return self.time_limit is None or self.time < self.time_limit
+
+    def _handle_events(self):
+        """Calls the handlers of what happened. Not again while one runs, even
+        when it steps."""
+        if self._handling or not self._events:
+            return
+        self._handling = True
+        try:
+            for event in list(self._events.values()):
+                # A handler before may have taken it away.
+                if self._events.get(event.kind) is event and event.due_now(self.robot):
+                    event.call(self.robot)
+        finally:
+            self._handling = False
 
     def run_until_done(self, timeout=120.0):
         """Steps until the robot reached its goal. Returns whether it did. Stops

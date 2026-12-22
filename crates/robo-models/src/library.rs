@@ -21,6 +21,23 @@ pub struct Entry {
     text: &'static str,
 }
 
+impl Entry {
+    /// Whether the robot file of the installed robot differs from the
+    /// library's, as when the library has learned more about the robot since,
+    /// or the file was changed.
+    pub fn changed(&self, robot_file: &Path) -> bool {
+        fs::read_to_string(robot_file).is_ok_and(|text| text != self.text)
+    }
+
+    /// Writes the library's robot file over the installed robot's. Its 3D
+    /// model stays.
+    pub fn update(&self, robot_file: &Path) -> anyhow::Result<()> {
+        RobotConfig::parse(self.text)?;
+        fs::write(robot_file, self.text)?;
+        Ok(())
+    }
+}
+
 pub fn catalog() -> anyhow::Result<Vec<Entry>> {
     CATALOG
         .iter()
