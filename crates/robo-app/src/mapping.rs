@@ -2,7 +2,7 @@
 //! a scene of it to practise in. Each step leads to the app's own tools.
 
 use crate::editor::Editor;
-use crate::panel::{FROM_MAP, Files, MENU_HEIGHT, PANEL_WIDTH, blue, green, make_scene, orange};
+use crate::panel::{FROM_MAP, Files, MENU_HEIGHT, PANEL_WIDTH, blue, green, orange};
 use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::{Options, Show};
@@ -241,7 +241,7 @@ fn make(
     if session.is_real() {
         ui.weak(WHILE_REAL);
     }
-    clicked && make_scene(session, options, files)
+    clicked && crate::panel::make_scene(session, options, files)
 }
 
 fn use_it(
