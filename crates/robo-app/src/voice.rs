@@ -34,7 +34,10 @@ const WORDS: &str = "What you can say:\n\
 const MODELS: [(&str, &str); 3] = [
     ("tiny", "The fastest, about 75 MB. It mishears more often."),
     ("base", "Fast, about 150 MB, and good for short orders."),
-    ("small", "Slower, about 500 MB. It understands better, also other languages."),
+    (
+        "small",
+        "Slower, about 500 MB. It understands better, also other languages.",
+    ),
 ];
 const NO_SOUND: &str = "The robot's microphone sent nothing: see Topics in the Real robot \
                         window.";
@@ -399,9 +402,10 @@ pub fn window(
             Err(e) => voice.said = format!("{e:#}"),
         }
     }
-    let finished = voice.job.as_ref().and_then(|job| {
-        locked(&job.done).take().map(|done| (job.kind, done))
-    });
+    let finished = voice
+        .job
+        .as_ref()
+        .and_then(|job| locked(&job.done).take().map(|done| (job.kind, done)));
     if let Some((kind, done)) = finished {
         voice.job = None;
         match kind {
@@ -453,7 +457,10 @@ fn voice_ui(ui: &mut egui::Ui, voice: &mut Voice) {
             ui.spinner();
         }
         let test = ui.button("Say something");
-        if test.on_hover_text("The computer speaks a sentence").clicked() {
+        if test
+            .on_hover_text("The computer speaks a sentence")
+            .clicked()
+        {
             voice.todo = Some(Todo::Say("Hello. I am ready.".to_owned()));
         }
     });
@@ -486,7 +493,8 @@ fn voice_ui(ui: &mut egui::Ui, voice: &mut Voice) {
     ui.label(RichText::new("Settings").strong());
     let grid = egui::Grid::new("voice settings").num_columns(2);
     grid.show(ui, |ui| {
-        ui.label("Listen for").on_hover_text("How long it records after Speak");
+        ui.label("Listen for")
+            .on_hover_text("How long it records after Speak");
         ui.add(egui::Slider::new(&mut voice.seconds, 2.0..=10.0).suffix(" s"));
         ui.end_row();
         ui.label("Speech model").on_hover_text(MODEL);

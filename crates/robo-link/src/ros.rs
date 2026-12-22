@@ -1,7 +1,9 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic};
+use crate::{
+    Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic,
+};
 use anyhow::{Context, anyhow};
 use robo_msgs::moveit::{MoveGroupGoal, MoveGroupResult, error_text};
 use robo_msgs::{
