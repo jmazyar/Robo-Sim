@@ -221,6 +221,7 @@ pub fn graphics(
 }
 
 /// Builds the 3D objects when another robot or scene was loaded.
+#[allow(clippy::too_many_arguments)] // a system, which gets what it needs
 pub fn rebuild(
     mut commands: Commands,
     session: Res<Session>,

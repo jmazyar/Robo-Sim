@@ -97,10 +97,10 @@ fn import(
         bail!("the file has no name");
     };
     let copy = folder.join(name);
-    if std::path::absolute(file)? != std::path::absolute(&copy)? {
-        if let Err(e) = std::fs::copy(file, &copy) {
-            bail!("cannot copy {}: {e}", file.display());
-        }
+    if std::path::absolute(file)? != std::path::absolute(&copy)?
+        && let Err(e) = std::fs::copy(file, &copy)
+    {
+        bail!("cannot copy {}: {e}", file.display());
     }
     let mut model = MeshItem {
         file: copy,
