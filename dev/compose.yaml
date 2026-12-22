@@ -1,5 +1,5 @@
 # The Docker image that the Check workflow builds the programs and renders the
-# screenshots in (.github/workflows/ci.yml):
+# screenshots in (.github/workflows/check.yml):
 #   docker compose -f dev/compose.yaml run --rm build         optimized Linux programs in target/release/
 #   docker compose -f dev/compose.yaml run --rm screenshots   README images in docs/screenshots/
 

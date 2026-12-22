@@ -8,9 +8,21 @@
 fail-fast = false
 # What a failed test printed comes at the end, all together.
 failure-output = "final"
-# Tests that run longer are named, so that they can be made faster. They are
-# not stopped.
-slow-timeout = { period = "60s" }
+# Tests that run longer are named, so that they can be made faster. One that
+# hangs is stopped after 5 minutes.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Tests that race the clock, with network connections and threads that
+# sleep: they run one at a time, with the computer to themselves, as all the
+# other tests at once would starve them. Once more if they fail anyway.
+[[profile.ci.overrides]]
+filter = 'package(robo-link) | test(/^serve::tests::/)'
+test-group = 'realtime'
+threads-required = 'num-cpus'
+retries = 1
+
+[test-groups]
+realtime = { max-threads = 1 }
 
 [profile.ci.junit]
 # In target/nextest/ci: what failed, for the run's summary page.

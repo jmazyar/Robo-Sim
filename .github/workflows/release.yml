@@ -36,30 +36,91 @@ on:
         description: macOS (universal)
         type: boolean
         default: true
+      unchecked:
+        description: Publish even if the last Check of this commit failed or is missing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# Releases wait for each other, one at a time. Build only runs don't wait.
 concurrency:
-  group: release
+  group: ${{ inputs.mode == 'Build only' && format('build-{0}', github.run_id) || 'release' }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
-  # Whole-program optimization: a smaller, faster app for a longer build. Only
-  # here, so that tests build quickly.
-  CARGO_PROFILE_RELEASE_LTO: fat
 
 jobs:
   # Reads the form: the tag, the version, and the platforms to build.
   plan:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # To find the last Check.
+      actions: read
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          # To find which checked commits came before this one.
+          fetch-depth: 0
+      # A release is published only from code that passed its Check: the
+      # newest Check that ran, on this commit or one before it, must have
+      # passed. Checks that checked nothing, or were cancelled for a newer
+      # one, don't count; one stopped because the code did not compile does.
+      - name: Did the code pass its Check?
+        if: inputs.mode == 'Publish release' && !inputs.unchecked
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Newest first, from every branch: whether a run counts is decided
+          # by its commit, below. ci.yml is the Check's older name.
+          runs=$(for workflow in check.yml ci.yml; do
+            gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --limit 100 \
+              --json createdAt,databaseId,headSha,status,conclusion,url \
+              --jq '.[] | [.createdAt, .headSha, .status, .conclusion, .url, .databaseId] | map(tostring) | join("|")' \
+              2>/dev/null || true
+          done | sort -r)
+          # "|" and not tabs: a running Check has an empty conclusion, and
+          # read would skip an empty field between tabs.
+          while IFS='|' read -r _ sha status conclusion url id; do
+            [[ -n "$sha" ]] && git merge-base --is-ancestor "$sha" "$GITHUB_SHA" 2>/dev/null || continue
+            if [[ "$status" != completed ]]; then
+              if [[ "$sha" == "$GITHUB_SHA" ]]; then
+                echo "::error title=Check still running::Wait until the Check of this commit is done: $url"
+                exit 1
+              fi
+              continue
+            fi
+            if [[ "$conclusion" == cancelled ]]; then
+              failed=$(gh run view "$id" --repo "$GITHUB_REPOSITORY" --json jobs \
+                --jq '[.jobs[] | select(.conclusion == "failure")] | length')
+              (( failed )) && conclusion=failure
+            fi
+            case "$conclusion" in
+              success)
+                since=$(git rev-list --count "$sha..$GITHUB_SHA")
+                if (( since )); then
+                  echo "::notice title=Checked::The last Check passed on ${sha::7}, $since commits before this one: those were not checked."
+                else
+                  echo "The Check of this commit passed: $url"
+                fi
+                exit 0
+                ;;
+              failure | timed_out | startup_failure)
+                echo "::error title=The Check failed::The last Check, on ${sha::7}, failed: $url. Fix it and check again, or tick 'Publish even if…' to release anyway."
+                exit 1
+                ;;
+            esac
+          done <<< "$runs"
+          echo "::error title=No Check::No Check has run on this code. Start one (Actions, Check, Run workflow), or tick 'Publish even if…' to release anyway."
+          exit 1
       - name: Plan the run
         id: plan
         shell: bash
@@ -77,15 +138,19 @@ jobs:
           tag="${TAG// /}"
           if [[ -z "$tag" && "$MODE" == 'Publish release' ]]; then
             # The next patch version after the newest published release that is not a
-            # pre-release, or v0.0.1 for the first.
-            newest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
-              --json tagName,isPrerelease --jq '.[] | select(.isPrerelease | not) | .tagName' \
-              | grep -E '^v[0-9]+(\.[0-9]+){0,2}$' | sort -V | tail -n 1 || true)
+            # pre-release, or v0.0.1 for the first. Tags count too: a release that
+            # was deleted leaves its tag behind, which can't be used again.
+            newest=$( {
+              gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+                --json tagName,isPrerelease --jq '.[] | select(.isPrerelease | not) | .tagName'
+              git tag -l 'v*'
+            } | grep -E '^v[0-9]+(\.[0-9]+){0,2}$' | sort -V | tail -n 1 || true)
             if [[ -z "$newest" ]]; then
               tag=v0.0.1
             else
               IFS=. read -r major minor patch <<< "${newest#v}"
-              tag="v$major.${minor:-0}.$(( ${patch:-0} + 1 ))"
+              # 10#: a number such as 08 is not read as octal.
+              tag="v$major.${minor:-0}.$(( 10#${patch:-0} + 1 ))"
             fi
             echo "No tag was entered: after ${newest:-no release}, this release is $tag."
           fi
@@ -93,6 +158,12 @@ jobs:
             [[ "$tag" == v* ]] || tag="v$tag"
             if [[ ! "$tag" =~ ^v([0-9]+)(\.([0-9]+))?(\.([0-9]+))?(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "::error::$tag is not a version tag. Use the form v0.1, v1.2.3 or v1.2.3-beta.1."
+              exit 1
+            fi
+            # Cargo refuses numbers with a leading 0, empty parts, and a suffix
+            # part that is a number with a leading 0: say so now, not after the build.
+            if [[ "$tag" =~ (^v|\.)0[0-9] || "$tag" =~ \.\.|\.-|-\.|-$|\.$ || "$tag" =~ [-.]0[0-9]+(\.|$) ]]; then
+              echo "::error::$tag is not a version Cargo accepts. Write numbers without a leading 0, such as v1.2.3 or v1.2.3-beta.1."
               exit 1
             fi
             # Cargo needs three numbers, so v0.1 builds as version 0.1.0. The tag and the
@@ -128,6 +199,12 @@ jobs:
             echo '::error::Select at least one platform.'
             exit 1
           fi
+          # The latest release must have every download: the README's links and
+          # the app's updater look for them there.
+          if [[ "$MODE" == 'Publish release' && "$tag" != *-* && "$(jq '.include | length' <<< "$matrix")" != 5 ]]; then
+            echo "::error::A release that becomes the latest needs every platform. Tick all of them, or use a pre-release tag such as $tag-beta.1."
+            exit 1
+          fi
           {
             echo "tag=$tag"
             echo "version=${version:-}"
@@ -146,6 +223,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macos-universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+      # Before the version is set: the cache's name comes from Cargo.lock and
+      # Cargo.toml as they are in the repository, so that it is found again.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       # The tag sets the version the app reports. Without a tag it stays 0.0.0, which the
       # app shows as a development build.
       - name: Set version from the tag
@@ -157,14 +244,10 @@ jobs:
           perl -0pi -e 's/^(name = "robo-app"\r?\n)/$1version = "$ENV{VERSION}"\n/m' crates/robo-app/Cargo.toml
           perl -0pi -e 's/(name = "robo-app"\r?\nversion = ")[^"]*/$1$ENV{VERSION}/' Cargo.lock
           grep -m1 '^version' crates/robo-app/Cargo.toml
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.name == 'macos-universal' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev
+        run: |
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libx11-dev
 
       - name: Package Windows executable
         if: runner.os == 'Windows'
@@ -196,8 +279,8 @@ jobs:
       - name: Package macOS app
         if: runner.os == 'macOS'
         run: |
-          cargo build --release --locked -p robo-app --target aarch64-apple-darwin
-          cargo build --release --locked -p robo-app --target x86_64-apple-darwin
+          # Both at once: their long final steps then run side by side.
+          cargo build --release --locked -p robo-app --target aarch64-apple-darwin --target x86_64-apple-darwin
           # macOS bundle versions are numbers only, so v1.2.0-beta.1 becomes 1.2.0.
           version="${{ needs.plan.outputs.version }}"
           version="${version:-0.0.0}"
@@ -247,10 +330,21 @@ jobs:
         env:
           CARGO_TERM_COLOR: never
         run: |
-          cargo build --release --locked -p robo-app --target ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1 || true
-          bash .github/scripts/show-failures.sh cargo "$RUNNER_TEMP/build.log"
-          if ! grep -q -E '^error' "$RUNNER_TEMP/build.log"; then
-            bash .github/scripts/show-failures.sh tail "$RUNNER_TEMP/build.log" "Build"
+          log="$RUNNER_TEMP/build.log"
+          : > "$log"
+          # What the build steps built, in order, until something fails.
+          targets="${{ matrix.target }}"
+          [[ "$RUNNER_OS" == macOS ]] && targets="aarch64-apple-darwin x86_64-apple-darwin"
+          failed=false
+          for target in $targets; do
+            cargo build --release --locked -p robo-app --target "$target" >> "$log" 2>&1 || { failed=true; break; }
+          done
+          if [[ "$failed" == false && "$RUNNER_OS" == Linux ]]; then
+            cargo build --release --locked -p robo-link -p robo-sim -p robo-models --target "$targets" >> "$log" 2>&1 || true
+          fi
+          bash .github/scripts/show-failures.sh cargo "$log"
+          if ! grep -q -E '^error' "$log"; then
+            bash .github/scripts/show-failures.sh tail "$log" "Build"
           fi
 
       - name: Report sizes
@@ -271,6 +365,8 @@ jobs:
           name: release-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
+          # A published release keeps the files; Build only runs have a week.
+          retention-days: 7
 
   release:
     needs: [plan, build]
@@ -301,9 +397,14 @@ jobs:
           kind=(--latest)
           [[ "$tag" == *-* ]] && kind=(--prerelease --latest=false)
 
-          # Remove an unpublished leftover for this tag, such as one from an older run.
-          if gh release view "$tag" "${repo[@]}" >/dev/null 2>&1; then
+          # Remove an unpublished leftover for this tag, such as one from an older
+          # run. Never a published one: that would take its downloads away.
+          draft=$(gh release view "$tag" "${repo[@]}" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "$draft" == true ]]; then
             gh release delete "$tag" "${repo[@]}" --yes
+          elif [[ "$draft" == false ]]; then
+            echo "::error::$tag was published while this run built it. Nothing was changed."
+            exit 1
           fi
           # A tag that exists already stays as it is. Otherwise the release makes
           # it, on the built commit. (The workflow's token may not make tags
