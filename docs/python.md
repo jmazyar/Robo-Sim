@@ -19,7 +19,7 @@ with robosim.Simulation("turtlebot3_burger", "warehouse", program="robo-sim.exe"
 
 Robots of the library are downloaded when they are first used.
 
-The app runs programs too, with the robot that it shows: open **Program → Python program…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
+The app runs programs too, with the robot that it shows: open **Program → Tell it what to do…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
 
 ## Two ways to control a robot
 
@@ -51,6 +51,34 @@ if __name__ == "__main__":
 `robot.see()` finds things in the camera's picture, with their distance and position, and `robot.go_to(thing)` goes there. `robot.camera()` gives the picture itself. `robosim.main(task)` runs `task` in a simulation, or on the real robot with `--real ADDRESS`, so one file serves both. `--robot`, `--scene`, `--speed`, `--seed`, and `--time-limit` change the rest. [AI](ai.md) explains detectors, names in scenes, and programs written from a task in plain language.
 
 `robot.go_to("Loading station")` goes to a place of the scene, by its name, and faces the way the place says. `robot.places` lists them: for each name, x, y, z, and the way to face in degrees, or None. [The guide](guide.md#3-make-the-scene) shows how to add places.
+
+## Finding, speaking, and listening
+
+`robosim.find(sim, "crate")` looks for a thing and goes to it: the robot turns around and looks, then looks from the scene's places, and stops in front of what it found. It returns the thing, or None. Give it a detector on a real robot, as for `see`: `robosim.find(sim, "crate", robosim.Colors({"crate": (194, 148, 92)}))`. `places=False` only looks where the robot stands. [AI](ai.md#finding-things) says more.
+
+`robot.say("Hello")` speaks: with the robot's own speaker if it has one, or else with the computer's voice. If neither can, it prints `Robot says: Hello`, and the program goes on.
+
+`robot.listen(seconds=5)` listens and returns the words it heard, or `""`: with the robot's own microphone if it has one, or else with the computer's. It needs [robosim_voice.py](../python/robosim_voice.py) beside `robosim.py`, and `pip install sounddevice faster-whisper`. The first time, it downloads a speech model. Without the packages, it raises `RoboSimError`, which says what to install.
+
+`robosim_voice` also works on its own, without a robot:
+
+```python
+import robosim_voice
+
+print(robosim_voice.check())            # what works here, and what to install
+robosim_voice.speak("Hello")
+text = robosim_voice.listen(seconds=5)  # or listen(file="words.wav")
+```
+
+`listen(model="small", language="en")` chooses a larger speech model, which understands better and is slower, and the language: without it, it finds out by itself. From the command line:
+
+```sh
+python robosim_voice.py check
+python robosim_voice.py listen --seconds 5
+python robosim_voice.py say Hello there
+```
+
+`pip install "robosim[voice] @ git+https://github.com/jmazyar/Robo-Sim#subdirectory=python"` installs it with the packages for listening. [Talking to the robot](ai.md#talking-to-the-robot) says what each computer needs to speak.
 
 ## Time
 

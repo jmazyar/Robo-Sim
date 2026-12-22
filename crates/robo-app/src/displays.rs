@@ -284,6 +284,12 @@ fn sources(session: &Session) -> (String, String) {
 }
 
 const ABOUT: &str = "What the 3D view shows, as RViz's Displays panel lists it.";
+const LASER: &str = "What the laser scanner measures, as red marks\nsensor_msgs/LaserScan";
+const MAP: &str = "The map that the robot makes or uses\nnav_msgs/OccupancyGrid";
+const PATH: &str = "The way the robot plans to go, and where it is sent\nnav_msgs/Path";
+const FRAMES: &str = "Arrows that show where each part of the robot is\ntf2_msgs/TFMessage";
+const COSTMAPS: &str = "Areas a real robot's own planner avoids, and the way it plans\nNav2's";
+const SIZE: &str = "How big each point is drawn";
 const DECAY: &str = "How long measured points stay, as RViz's decay time: the view then \
                      fills up as the robot moves. 0 keeps only the newest.";
 
@@ -310,11 +316,11 @@ pub fn window(
             ui.add_space(4.0);
             let toggles = [
                 (&mut show.grid, "Floor grid", "Lines every metre"),
-                (&mut show.laser, "Laser scan", "sensor_msgs/LaserScan"),
-                (&mut show.map, "Map", "nav_msgs/OccupancyGrid"),
-                (&mut show.path, "Path and goals", "nav_msgs/Path"),
-                (&mut show.frames, "Frames (tf)", "tf2_msgs/TFMessage"),
-                (&mut show.costmaps, "Costmaps and plan", "Nav2's"),
+                (&mut show.laser, "Laser scan", LASER),
+                (&mut show.map, "Map", MAP),
+                (&mut show.path, "Path and goals", PATH),
+                (&mut show.frames, "Frames (tf)", FRAMES),
+                (&mut show.costmaps, "Costmaps and plan", COSTMAPS),
             ];
             for (on, name, kind) in toggles {
                 ui.checkbox(on, name).on_hover_text(kind);
@@ -355,7 +361,8 @@ fn cloud_settings(
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("Colour by");
+            ui.label("Colour by")
+                .on_hover_text("What the colour of each point tells");
             let mut choices = vec![
                 (Colour::Height, "height"),
                 (Colour::Distance, "distance"),
@@ -371,7 +378,7 @@ fn cloud_settings(
             }
         });
         let size = egui::Slider::new(&mut cloud.size, 0.005..=0.1).text("point size  m");
-        changed |= ui.add(size).changed();
+        changed |= ui.add(size).on_hover_text(SIZE).changed();
         let decay = egui::Slider::new(&mut cloud.decay, 0.0..=30.0).text("keep for  s");
         changed |= ui.add(decay).on_hover_text(DECAY).changed();
     });

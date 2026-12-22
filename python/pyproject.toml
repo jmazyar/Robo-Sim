@@ -13,6 +13,8 @@ requires-python = ">=3.8"
 ai = ["anthropic"]
 # Everyday things in real camera pictures: robosim.Yolo
 yolo = ["ultralytics"]
+# Listening offline, for robot.listen and robosim_voice
+voice = ["sounddevice", "faster-whisper"]
 
 [tool.setuptools]
-py-modules = ["robosim", "robosim_ai"]
+py-modules = ["robosim", "robosim_ai", "robosim_voice"]

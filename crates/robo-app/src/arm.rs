@@ -165,7 +165,11 @@ impl ArmWindow {
             }
         }
         let fits = home.len() == chain.limits.len();
-        if ui.add_enabled(fits, egui::Button::new("Home")).clicked() {
+        if ui
+            .add_enabled(fits, egui::Button::new("Home"))
+            .on_hover_text("Back to the pose the arm starts in")
+            .clicked()
+        {
             order = Some(Order::Pose(pose(chain, home)));
         }
         order

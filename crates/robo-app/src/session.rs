@@ -65,6 +65,11 @@ pub struct RealRobot {
     pub costmaps: [Option<Arc<Costmap>>; 2],
     /// The path that the robot's own navigation plans, in the scene.
     pub plan: Vec<[f64; 3]>,
+    /// What its microphone heard, the last minute at most, until taken.
+    pub sound: Option<robo_link::Audio>,
+    /// Whether the robot file names topics for a microphone and a speaker.
+    pub microphone: bool,
+    pub speaker: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -320,6 +325,21 @@ impl Session {
         if let Mode::Real { driver, .. } = &self.mode {
             driver.set_pose(at);
             self.notice = Some("The robot was told where it stands.".into());
+        }
+    }
+
+    /// Says `text` on the real robot's speaker.
+    pub fn say(&self, text: String) {
+        if let Mode::Real { driver, .. } = &self.mode {
+            driver.say(text);
+        }
+    }
+
+    /// What the real robot's microphone heard since this was last asked.
+    pub fn take_sound(&mut self) -> Option<robo_link::Audio> {
+        match &mut self.mode {
+            Mode::Real { about, .. } => about.sound.take(),
+            Mode::Simulated { .. } => None,
         }
     }
 
@@ -679,6 +699,10 @@ impl Session {
                 ..
             } => {
                 let report = driver.poll();
+                let mut sound = about.sound.take();
+                if let Some(more) = report.sound {
+                    robo_link::Audio::gather(&mut sound, more);
+                }
                 twin.mirror(&report.sensors);
                 twin.animate(dt as f32);
                 self.view = report.view;
@@ -709,6 +733,9 @@ impl Session {
                     later: (report.later.iter())
                         .filter_map(|g| g.pose().copied())
                         .collect(),
+                    sound,
+                    microphone: report.microphone,
+                    speaker: report.speaker,
                 };
                 if report.error.is_some() {
                     self.error = report.error;

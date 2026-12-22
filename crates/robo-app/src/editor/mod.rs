@@ -148,6 +148,13 @@ const MARKS: &str = "Marks are not in the robot's way. A place has a name to sen
                      to. A zone is for test suites to check, such as whether a box ends in it. \
                      The robot plans its way around a zone to keep out of.";
 
+const SNAP: &str = "Things snap to this step as you drag them";
+const FLOOR: &str = "The size of the floor: its length along x and its width along y";
+const HOW_TO_START: &str = "How to start:\n\
+                            1. Add walls and things with the buttons above.\n\
+                            2. Add Places under Marks, to send the robot to.\n\
+                            3. Give the scene a name below, and save it.";
+
 /// Selects and drags things in the 3D view.
 #[allow(clippy::too_many_arguments)]
 pub fn mouse(
@@ -324,7 +331,7 @@ pub fn window(
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("Grid");
+                ui.label("Grid").on_hover_text(SNAP);
                 for (snap, name) in [
                     (0.0, "off"),
                     (0.1, "0.1 m"),
@@ -347,14 +354,20 @@ pub fn window(
                 None => {
                     ui.label("Click on something to change it, and drag it to move it.");
                     ui.weak("R turns, Ctrl+D copies, Delete removes, Ctrl+Z undoes.");
+                    if scene.places.is_empty() {
+                        ui.add_space(4.0);
+                        ui.weak(HOW_TO_START);
+                    }
                 }
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Floor");
-                for v in &mut scene.floor {
-                    busy |= number(ui, v, 1.0..=200.0, " m");
-                }
+                ui.label("Floor").on_hover_text(FLOOR);
+                let [length, width] = &mut scene.floor;
+                ui.label("length");
+                busy |= number(ui, length, 1.0..=200.0, " m");
+                ui.label("width");
+                busy |= number(ui, width, 1.0..=200.0, " m");
             });
             ui.separator();
             let models_folder = files.0.folder().join("scenes").join("models");

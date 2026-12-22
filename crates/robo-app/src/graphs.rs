@@ -14,6 +14,8 @@ const EVERY: f64 = 0.1;
 const KEEP: f64 = 600.0;
 /// Seconds on the screen.
 const SHOWN: f64 = 30.0;
+const CSV: &str = "Save what was measured as a table, for a spreadsheet, in recordings in the \
+                   data folder";
 
 const COLORS: [Color32; 8] = [
     Color32::from_rgb(120, 180, 255),
@@ -107,7 +109,7 @@ pub fn window(
                 return;
             }
             ui.horizontal(|ui| {
-                if ui.button("Save as CSV").clicked() {
+                if ui.button("Save as CSV").on_hover_text(CSV).clicked() {
                     graphs.message = match save(history, &files) {
                         Ok(file) => format!("Saved {}", file.display()),
                         Err(e) => format!("{e:#}"),

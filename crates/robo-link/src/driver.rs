@@ -3,13 +3,14 @@
 
 use crate::slam::{self, Call, SlamOrder};
 use crate::{
-    Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic, connect,
+    Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic, connect,
 };
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
-    Command, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose, PoseStamped,
-    PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step, Twist,
+    Command, Connection, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose,
+    PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step,
+    Twist,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ const UNHEARD: f64 = 2.0;
 const NO_ANSWER: &str = "no answer came. Check that the chosen SLAM package runs on the robot";
 /// How long the robot's SLAM has to answer, such as after saving its map.
 const SLAM_ANSWER: Duration = Duration::from_secs(30);
+const NO_SPEAKER: &str = "This robot has no speaker: its topic is speech in [topics].";
 /// A direct command counts for this long. Hold the button to keep moving.
 const MANUAL: f64 = 0.3;
 
@@ -155,6 +157,11 @@ pub struct Report {
     pub offers: Vec<Offer>,
     /// How each topic that the app listens to arrives.
     pub traffic: Vec<Traffic>,
+    /// What the robot's microphone heard since the last report.
+    pub sound: Option<Audio>,
+    /// Whether the robot file names topics for a microphone and a speaker.
+    pub microphone: bool,
+    pub speaker: bool,
 }
 
 /// How to drive.
@@ -183,6 +190,7 @@ enum Order {
     Land,
     SetPose([f64; 3]),
     Slam(SlamOrder),
+    Say(String),
 }
 
 struct Shared {
@@ -205,8 +213,13 @@ impl Driver {
         stands_at: Option<[f64; 3]>,
     ) -> anyhow::Result<Self> {
         let robot = connect(cfg, address)?;
+        let has = |topic: &str| cfg.connection == Connection::Ros2 && !topic.trim().is_empty();
         let shared = Arc::new(Mutex::new(Shared {
-            report: Report::default(),
+            report: Report {
+                microphone: has(&cfg.topics.audio),
+                speaker: has(&cfg.topics.speech),
+                ..Report::default()
+            },
             polled_at: Instant::now(),
         }));
         let (send, orders) = channel();
@@ -300,6 +313,12 @@ impl Driver {
         self.order(Order::Slam(order));
     }
 
+    /// Says `text` on the robot's speaker. `Report::error` tells why not, if
+    /// it cannot.
+    pub fn say(&self, text: String) {
+        self.order(Order::Say(text));
+    }
+
     fn order(&self, order: Order) {
         if let Some(orders) = &self.orders {
             // The thread only ends when it is told to.
@@ -315,11 +334,13 @@ impl Driver {
         let error = shared.report.error.take();
         let notice = shared.report.notice.take();
         let saved = shared.report.saved.take();
+        let sound = shared.report.sound.take();
         Report {
             sensors,
             error,
             notice,
             saved,
+            sound,
             ..shared.report.clone()
         }
     }
@@ -439,6 +460,9 @@ impl Work {
             }
             if let Some(cloud) = self.robot.cloud() {
                 self.cloud = Some(cloud.map(Arc::new).map_err(|e| format!("{e:#}")));
+            }
+            if let Some(sound) = self.robot.audio() {
+                Audio::gather(&mut crate::lock(&self.shared).report.sound, sound);
             }
             self.nav2();
             let new_map = self.use_robot_map(&mut error_from_map);
@@ -629,6 +653,16 @@ impl Work {
                     }
                 }
                 Ok(Order::Slam(order)) => self.order_slam(&order),
+                Ok(Order::Say(text)) => {
+                    let error = match self.robot.say(&text) {
+                        Ok(true) => None,
+                        Ok(false) => Some(NO_SPEAKER.to_owned()),
+                        Err(e) => Some(format!("{e:#}")),
+                    };
+                    if error.is_some() {
+                        crate::lock(&self.shared).report.error = error;
+                    }
+                }
                 Ok(Order::SetPose(at)) => {
                     let mut covariance = [[0.0; 6]; 6];
                     // As much doubt as RViz's 2D Pose Estimate leaves.

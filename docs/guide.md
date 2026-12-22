@@ -32,6 +32,8 @@ Turn the view with the right mouse button, move it with the middle button, and z
 
 The app draws only as often as something changes, and stops simulating while nothing moves. It starts with light graphics: no shadows, and very detailed robot models drawn with fewer triangles. That way it runs well on slow computers and saves battery. **View → Graphics → Full** adds shadows and smooth edges, and draws models in full detail. **View → Panels** switches the panels between dark and light, and **View → Floor grid** shows lines every metre. **Help → About Robo-Sim → Performance** shows how often the app draws, whether the simulation rests, and how many triangles it draws.
 
+**View → Settings…** gathers all settings in one window, each with a short explanation: the theme, the graphics, whether to check for updates, the data folder (with a button that opens it), the namespace and the saved address of each real robot (**Forget** removes one), the list of recent robots and scenes, and whether the welcome window shows at the next start. Every change is saved at once.
+
 In the view:
 
 | Do this | And |
@@ -57,7 +59,7 @@ Choose **File → Get robots**, search for yours, and choose **Get**. The app do
 | Two wheels, built by yourself | Get **Two-wheel robot with an Arduino** and change the sizes in its file. |
 | On wheels or legs, without any model | Copy `robots/amr.toml`, and change the sizes and speeds. The robot is then drawn as a simple shape. |
 
-**File → Open data folder** shows the files. After a change, choose **File → Reload files**. Length, width, speed, and the position of the laser matter most, because the robot's distance from obstacles depends on them.
+**File → Open data folder** shows the files. After a change, choose **File → Reload files**. Length, width, speed, and the position of the laser matter most, because the robot's distance from obstacles depends on them. **Robot → Robot properties…** changes them without a text editor.
 
 ## 3. Make the scene
 
@@ -90,6 +92,8 @@ A robot with a laser scanner also avoids things that are not in the scene. A rob
 
 Instead of measuring, let a robot with a laser scanner draw the place. Open **Map** in the panel on the left, connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), the app shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a scene from it**. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Making it again keeps the earlier scene, and the new one gets a number after its name. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with **Edit scene**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
 
+**Robot → Map a real place…** leads through the same in five steps, with a tick at each step that is done: connect to the robot, drive it around slowly, save the map, make a scene from it, and use it, with Places added in the scene editor and missions run on the real robot. Each step says what to do and why, and has a button for it.
+
 A map made with ROS, such as with slam_toolbox, works too: choose **File → Import…**, then **A map that a ROS robot drew**, or drop its `.yaml` file on the window. The image file must be next to it. A Gazebo world or a MuJoCo scene becomes a scene the same way, with **A place from another simulator**.
 
 ## 4. Give it a mission
@@ -111,6 +115,8 @@ Open **Robot → Faults** and make the robot as imperfect as real ones, to see w
 **View → Displays…** lists what the 3D view shows, as RViz's Displays panel does: the floor grid, the laser scan, the map, the path, the frames, and the costmaps, each to switch on and off. It also shows point clouds in the 3D view, live: the 3D lidar's points, and the depth camera's, in the colours the camera sees or by height or distance. **Point size** sets how large the points are drawn, and **keep for** how long they stay, as RViz's decay time: with a few seconds, the view fills up with what the robot has seen as it moves. On a real robot, the points come from the topics chosen on the Check page.
 
 **Robot → Choose sensors…** gives the robot other sensors, or takes them away: a laser scanner, a camera, a 3D lidar, an IMU, a bumper, a thermal camera, and infrared, ultrasonic, and time-of-flight range sensors, each with what it is good for and its usual ROS 2 topic. A depth or stereo camera can also serve as the robot's laser scanner. **Like** makes a sensor measure as a real model does, from its data sheet: an RPLIDAR, Hokuyo, or SICK scanner, a RealSense, ZED, OAK-D, or Kinect camera, a Velodyne, Ouster, Hesai, or Livox 3D lidar, or a FLIR or InfiRay thermal camera. The window writes the robot's file and loads the robot again.
+
+**Robot → Robot properties…** changes the robot's size, mass, wheels, top speeds, and where its sensors sit and how far they see, without opening its file. Point at a name to see what it means and its unit. A value the robot cannot have turns red and says why, and **Save** waits until it is fixed. **Save** writes the changes into the robot's file, keeps the notes in it, and starts the robot again. **Undo changes** puts back what the file has.
 
 ## 5. Move to the real robot
 
@@ -144,6 +150,8 @@ The window says what to start on your robot, and shows the command to copy. Ente
 The app shows how often each measurement arrives. With ROS 2, it also looks for the right names: if your robot calls its laser `scan_front`, choose **Use it** beside that name, and the robot's file is changed. If the robot's own navigation already knows where it is on a map, such as with `amcl_pose`, the app offers to use that too. After that, it also offers the robot's own map, such as `map` from slam_toolbox or Nav2. Under **Topics**, you can choose every topic yourself, from the robot's topics of the right kind: its position, laser scanner, commands, goals, place and map, or an arm's joint angles and commands, and its camera. Thermal cameras and range sensors are chosen there too. It also offers the robot's cameras, depth cameras, thermal cameras, and 3D points with **Use it**, and Nav2's costmaps and planned path, which **View → Costmaps and plan** shows. **View → Frames (tf)** shows where the robot's parts are, from its tf. If the robot's own navigation, such as AMCL, has lost it, choose **Tell it where it stands…** in the panel, then click where the robot stands and drag the way it faces. **Robot → Sensors…** then shows them while you check and drive the robot, and the points in the 3D view, where the robot is. JPEG pictures, on topics that end in `compressed`, need far less of the network than raw ones.
 
 Then compare the picture with reality. The red laser points must match the walls around the robot, and an arm on the screen must stand exactly like the real one.
+
+**Microphone and speaker.** A ROS 2 robot can also hear and speak, for programs that talk to it. This is optional. Plug a microphone and a speaker into the robot, install `ros-$ROS_DISTRO-audio-common` and `festival` there, and start `ros2 run audio_capture audio_capture_node --ros-args -p format:=wave -p sample_rate:=16000 -p channels:=1` for the microphone and `ros2 run sound_play soundplay_node.py` for the speaker. **Topics → Microphone and speaker** shows these commands to copy. Then choose `audio` as the **Microphone** and `robotsound` as the **Speaker** under **Topics**, or write them under `[topics]` in the robot file as `audio = "audio"` and `speech = "robotsound"`. Left empty, the robot has neither. A simulated robot does not speak or hear.
 
 ### Page 4: let it drive
 

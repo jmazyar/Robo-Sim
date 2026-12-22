@@ -136,7 +136,7 @@ In the app's test window, **Watch** beside a failed run does the same.
 | --- | --- |
 | [warehouse.toml](../suites/warehouse.toml) | A robot on wheels crosses the warehouse twice, with other starts, boxes in the way, and people |
 | [bad-sensors.toml](../suites/bad-sensors.toml) | The same with noisy, lossy, late, and drifting sensors |
-| [lost.toml](../suites/lost.toml) | Loose things move, and the robot is carried away once in every run |
+| [find-itself.toml](../suites/find-itself.toml) | Loose things move, and the robot is picked up and put down elsewhere once in every run: it must notice and find where it is again |
 | [drone.toml](../suites/drone.toml) | A drone flies through the warehouse past boxes and people |
 | [arm.toml](../suites/arm.toml) | An arm reaches three places over a table, with late and lost messages |
 

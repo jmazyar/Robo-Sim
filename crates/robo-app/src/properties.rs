@@ -1,0 +1,1134 @@
+//! The window that changes the robot's measures: its size, its speeds and
+//! where its sensors sit. It writes them into the robot's file and keeps the
+//! notes in it, so nobody has to edit it by hand.
+
+use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
+use crate::session::Session;
+use crate::{Options, Show, restart};
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use egui::RichText;
+use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+const ABOUT: &str = "Change a value, then press Save. The app writes it into the robot's file, \
+                     keeps the notes in it, and starts the robot again. Point at a name to see \
+                     what it means.";
+const BAD: &str = "Values in red cannot be so. Change them, or press Undo changes.";
+const SAVE: &str = "Writes the changes into the robot's file and starts the robot again.";
+const UNDO: &str = "Puts back the values that the robot's file has.";
+const SENSORS: &str = "To add or take away sensors, use Robot > Choose sensors… instead.";
+const IN_FILE: &str =
+    "This is only in the robot's file. Change it in any text editor, then load the robot again.";
+const NAME: &str = "What the app calls this robot.";
+const KIND: &str = "What sort of robot it is.";
+const MODEL: &str = "The file with the arm's links and joints.";
+const TOOL_LINK: &str = "The part of the arm that goals are for.";
+
+/// A number in the robot's file, and how to show it.
+struct Field {
+    key: &'static str,
+    name: &'static str,
+    unit: &'static str,
+    min: f64,
+    max: f64,
+    about: &'static str,
+}
+
+const DRIVE: Field = Field {
+    key: "drive",
+    name: "Wheels",
+    unit: "",
+    min: 0.0,
+    max: 0.0,
+    about: "Two driven wheels: it turns by driving them at different speeds. Mecanum or swerve \
+            wheels: it can also move sideways.",
+};
+
+const SIZE: Field = Field {
+    key: "size",
+    name: "Size",
+    unit: " m",
+    min: 0.01,
+    max: 50.0,
+    about: "Length, width and height of the body, in metres. The robot keeps this far from walls.",
+};
+
+const STANDING: Field = Field {
+    key: "size",
+    name: "Size",
+    unit: " m",
+    min: 0.01,
+    max: 50.0,
+    about: "Length, width and height of the space it takes up when standing, in metres.",
+};
+
+const MASS: Field = Field {
+    key: "mass",
+    name: "Mass",
+    unit: " kg",
+    min: 0.01,
+    max: 100000.0,
+    about: "How heavy it is, in kilograms.",
+};
+
+const WHEEL_RADIUS: Field = Field {
+    key: "wheel_radius",
+    name: "Wheel radius",
+    unit: " m",
+    min: 0.005,
+    max: 5.0,
+    about: "The radius of the driven wheels, in metres: half of how tall a wheel is.",
+};
+
+const TRACK: Field = Field {
+    key: "track",
+    name: "Track",
+    unit: " m",
+    min: 0.01,
+    max: 20.0,
+    about: "Track: the distance between the two driven wheels, in metres.",
+};
+
+const MAX_SPEED: Field = Field {
+    key: "max_speed",
+    name: "Top speed",
+    unit: " m/s",
+    min: 0.01,
+    max: 100.0,
+    about: "The fastest it goes, in metres per second.",
+};
+
+const MAX_ACCEL: Field = Field {
+    key: "max_accel",
+    name: "Acceleration",
+    unit: " m/s²",
+    min: 0.01,
+    max: 100.0,
+    about: "How fast it speeds up and brakes, in metres per second, each second.",
+};
+
+const MAX_TURN: Field = Field {
+    key: "max_turn",
+    name: "Top turn rate",
+    unit: " rad/s",
+    min: 0.01,
+    max: 50.0,
+    about: "The fastest it turns, in radians per second. 1 rad/s is about 57° each second.",
+};
+
+const MAX_SIDEWAYS: Field = Field {
+    key: "max_sideways",
+    name: "Sideways speed",
+    unit: " m/s",
+    min: 0.0,
+    max: 50.0,
+    about: "How fast it walks sideways when told to, such as with the keys or by a program, in \
+            metres per second. 0: not at all.",
+};
+
+const PLAN_SIDEWAYS: Field = Field {
+    key: "plan_sideways",
+    name: "Walks sideways on its way",
+    unit: "",
+    min: 0.0,
+    max: 0.0,
+    about: "Whether it may walk sideways on its way to a goal. Without, it walks ahead and back \
+            and turns, as most legged robots do best.",
+};
+
+const ARM_LENGTH: Field = Field {
+    key: "arm_length",
+    name: "Arm length",
+    unit: " m",
+    min: 0.01,
+    max: 10.0,
+    about: "The distance from the centre to each of the four rotors, in metres.",
+};
+
+const ROTOR_RADIUS: Field = Field {
+    key: "rotor_radius",
+    name: "Rotor radius",
+    unit: " m",
+    min: 0.005,
+    max: 5.0,
+    about: "The radius of each propeller, in metres.",
+};
+
+const MAX_THRUST: Field = Field {
+    key: "max_thrust",
+    name: "Thrust",
+    unit: " N",
+    min: 0.1,
+    max: 1000000.0,
+    about: "How hard all rotors together can push, in newtons. It must be at least 1.3 times the \
+            weight: mass × 9.81 × 1.3.",
+};
+
+const MOTOR_LAG: Field = Field {
+    key: "motor_lag",
+    name: "Motor delay",
+    unit: " s",
+    min: 0.001,
+    max: 5.0,
+    about: "How long the motors take to change speed, in seconds.",
+};
+
+const MAX_CLIMB: Field = Field {
+    key: "max_climb",
+    name: "Climb speed",
+    unit: " m/s",
+    min: 0.01,
+    max: 100.0,
+    about: "The fastest it climbs and sinks, in metres per second.",
+};
+
+const CRUISE: Field = Field {
+    key: "cruise_height",
+    name: "Flight height",
+    unit: " m",
+    min: 0.0,
+    max: 1000.0,
+    about: "How high it flies to goals that do not give a height, in metres.",
+};
+
+const ARM_SPEED: Field = Field {
+    key: "speed",
+    name: "Speed",
+    unit: "",
+    min: 0.01,
+    max: 1.0,
+    about: "How fast its joints move, as a part of the fastest the model allows: 1 is full speed, \
+            0.5 half.",
+};
+
+const HOME: Field = Field {
+    key: "home",
+    name: "Start angles",
+    unit: "",
+    min: -10.0,
+    max: 10.0,
+    about: "The joint positions at start-up, in the order of the model: radians for joints that \
+            turn, metres for joints that slide.",
+};
+
+const TOOL_OFFSET: Field = Field {
+    key: "tool_offset",
+    name: "Tool point",
+    unit: " m",
+    min: -5.0,
+    max: 5.0,
+    about: "From the tool link to the point that goals are for, such as between the fingers: x, y \
+            and z in metres.",
+};
+
+const REACH: Field = Field {
+    key: "reach",
+    name: "Grasp distance",
+    unit: " m",
+    min: 0.001,
+    max: 1.0,
+    about: "How close the tool point must be to an object to take it, in metres.",
+};
+
+const POSITION: Field = Field {
+    key: "position",
+    name: "Position",
+    unit: " m",
+    min: -50.0,
+    max: 50.0,
+    about: "Where it sits: x ahead, y to the left and z up, in metres. Robots on the ground: from \
+            the floor below the centre. Drones: from the centre. Arms: from the base.",
+};
+
+const RANGE: Field = Field {
+    key: "range",
+    name: "Range",
+    unit: " m",
+    min: 0.05,
+    max: 1000.0,
+    about: "The farthest it measures, in metres.",
+};
+
+const MIN_RANGE: Field = Field {
+    key: "min_range",
+    name: "Nearest",
+    unit: " m",
+    min: 0.0,
+    max: 100.0,
+    about: "The nearest it measures, in metres. It sees nothing closer. It must be less than the \
+            range.",
+};
+
+const RAYS: Field = Field {
+    key: "rays",
+    name: "Rays",
+    unit: "",
+    min: 8.0,
+    max: 100000.0,
+    about: "How many distances it measures in each turn. More find smaller things, but take more \
+            work.",
+};
+
+const SCAN_WIDTH: Field = Field {
+    key: "fov",
+    name: "Width",
+    unit: "°",
+    min: 1.0,
+    max: 360.0,
+    about: "How wide it looks, in degrees, around straight ahead. 360: all the way around.",
+};
+
+const NOISE: Field = Field {
+    key: "noise",
+    name: "Noise",
+    unit: " m",
+    min: 0.0,
+    max: 1.0,
+    about: "How far off each distance may be, in metres: the standard deviation. Real scanners \
+            are off by about 0.01 m.",
+};
+
+const TILT: Field = Field {
+    key: "tilt",
+    name: "Tilt",
+    unit: "°",
+    min: -90.0,
+    max: 90.0,
+    about: "How far it looks down, in degrees. 0 looks straight ahead.",
+};
+
+const VIEW_WIDTH: Field = Field {
+    key: "fov",
+    name: "Width",
+    unit: "°",
+    min: 1.0,
+    max: 179.0,
+    about: "How wide it sees, in degrees.",
+};
+
+const DEPTH_RANGE: Field = Field {
+    key: "range",
+    name: "Range",
+    unit: " m",
+    min: 0.1,
+    max: 1000.0,
+    about: "The farthest it measures depth, in metres.",
+};
+
+/// What is wrong with values, by where they are in the robot's file. The
+/// empty key is for the whole file.
+type Wrong = BTreeMap<String, String>;
+
+/// The robot's file as it was read last.
+type Seen = (PathBuf, Option<SystemTime>);
+
+/// The window's copy of the robot's values.
+#[derive(Default)]
+pub struct Working {
+    seen: Option<Seen>,
+    values: Option<Values>,
+    problem: Option<String>,
+}
+
+/// The values as the robot's file has them, and as they are being changed.
+struct Values {
+    before: RobotConfig,
+    now: RobotConfig,
+    wrong: Wrong,
+}
+
+impl Working {
+    /// Reads the robot's file again when it is another one, or when it has
+    /// changed and nothing is being changed here.
+    fn load(&mut self, path: &Path) {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let seen = Some((path.to_path_buf(), modified));
+        let edited = self.values.as_ref().is_some_and(Values::edited);
+        let same = self.seen.as_ref().is_some_and(|(p, _)| p == path);
+        if self.seen == seen || (edited && same) {
+            return;
+        }
+        self.seen = seen;
+        self.values = None;
+        self.problem = None;
+        match read(path) {
+            Ok(values) => self.values = Some(values),
+            Err(e) => self.problem = Some(format!("The robot's file cannot be read: {e:#}")),
+        }
+    }
+}
+
+impl Values {
+    fn edited(&self) -> bool {
+        entries(&self.before) != entries(&self.now)
+    }
+
+    /// Finds the values that the robot's file cannot have.
+    fn check(&mut self, path: &Path) {
+        let checked = std::fs::read_to_string(path)
+            .map_err(|e| Wrong::from([(String::new(), e.to_string())]))
+            .and_then(|text| apply(&text, &self.before, &self.now));
+        self.wrong = checked.err().unwrap_or_default();
+    }
+}
+
+fn read(path: &Path) -> anyhow::Result<Values> {
+    let text = std::fs::read_to_string(path)?;
+    let mut cfg = RobotConfig::parse(&text)?;
+    forget_made_lidar(&mut cfg);
+    Ok(Values {
+        before: cfg.clone(),
+        now: cfg,
+        wrong: Wrong::new(),
+    })
+}
+
+/// Takes away the laser scanner that a camera makes, which is not in the
+/// robot's file.
+fn forget_made_lidar(cfg: &mut RobotConfig) {
+    let (lidar, camera) = match &mut cfg.kind {
+        RobotKind::Mobile(m) => (&mut m.lidar, &m.camera),
+        RobotKind::Drone(d) => (&mut d.lidar, &d.camera),
+        RobotKind::Legged(l) => (&mut l.lidar, &l.camera),
+        RobotKind::Arm(_) => return,
+    };
+    let made = match (lidar.as_ref(), camera) {
+        (Some(l), Some(c)) => c.scan && l.position == c.position,
+        _ => false,
+    };
+    if made {
+        *lidar = None;
+    }
+}
+
+pub fn window(
+    mut contexts: EguiContexts,
+    mut session: ResMut<Session>,
+    options: Res<Options>,
+    mut show: ResMut<Show>,
+    mut state: Local<Working>,
+) -> Result {
+    if !show.properties {
+        // Read the file afresh when the window opens again.
+        state.seen = None;
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let mut open = true;
+    egui::Window::new("Robot properties")
+        .open(&mut open)
+        .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
+        .default_width(460.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(560.0)
+                .show(ui, |ui| contents(ui, &mut session, &options, &mut state));
+        });
+    show.properties = open;
+    Ok(())
+}
+
+fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, state: &mut Working) {
+    if session.is_real() {
+        ui.label("Disconnect the real robot first: this changes the robot's file.");
+        return;
+    }
+    state.load(&options.robot);
+    let red = ui.visuals().error_fg_color;
+    let Some(v) = &mut state.values else {
+        let problem = state.problem.as_deref().unwrap_or(IN_FILE);
+        ui.colored_label(red, problem);
+        return;
+    };
+    ui.label(ABOUT);
+    if fields(ui, &mut v.now, &v.wrong) {
+        v.check(&options.robot);
+    }
+    ui.add_space(4.0);
+    ui.weak(SENSORS);
+    ui.separator();
+    let edited = v.edited();
+    if let Some(wrong) = v.wrong.get("") {
+        ui.colored_label(red, wrong.as_str());
+    }
+    if edited && !v.wrong.is_empty() {
+        ui.colored_label(red, BAD);
+    }
+    let (mut save, mut undo) = (false, false);
+    ui.horizontal(|ui| {
+        let good = edited && v.wrong.is_empty();
+        let button = ui.add_enabled(good, egui::Button::new("Save"));
+        save = button.on_hover_text(SAVE).clicked();
+        let button = ui.add_enabled(edited, egui::Button::new("Undo changes"));
+        undo = button.on_hover_text(UNDO).clicked();
+    });
+    if undo {
+        v.now = v.before.clone();
+        v.wrong.clear();
+    }
+    if save {
+        match write_file(&options.robot, v) {
+            Ok(()) => {
+                restart(session, options);
+                state.seen = None;
+            }
+            Err(e) => {
+                let e = format!("The robot's file was not changed: {e:#}");
+                v.wrong.insert(String::new(), e);
+            }
+        }
+    }
+}
+
+/// Writes the changed values into the robot's file.
+fn write_file(path: &Path, v: &Values) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let text = match apply(&text, &v.before, &v.now) {
+        Ok(text) => text,
+        Err(wrong) => {
+            let first = wrong.into_values().next().unwrap_or_default();
+            return Err(anyhow::Error::msg(first));
+        }
+    };
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+/// The rows of one table of the robot's file.
+struct Form<'a> {
+    table: String,
+    wrong: &'a Wrong,
+    changed: bool,
+}
+
+impl Form<'_> {
+    /// The name of a value, red when it cannot be so. Returns why not.
+    fn name(&self, ui: &mut egui::Ui, field: &Field) -> Option<String> {
+        let wrong = self.wrong.get(&format!("{}.{}", self.table, field.key));
+        let mut text = RichText::new(field.name);
+        if wrong.is_some() {
+            text = text.color(ui.visuals().error_fg_color);
+        }
+        ui.label(text).on_hover_text(field.about);
+        wrong.cloned()
+    }
+
+    fn number(&mut self, ui: &mut egui::Ui, field: &Field, v: &mut f64) {
+        let wrong = self.name(ui, field);
+        let shown = ui.add(drag(v, field));
+        self.changed |= shown.on_hover_text(field.about).changed();
+        end(ui, wrong);
+    }
+
+    fn numbers(&mut self, ui: &mut egui::Ui, field: &Field, values: &mut [f64]) {
+        let wrong = self.name(ui, field);
+        ui.horizontal_wrapped(|ui| {
+            for v in values.iter_mut() {
+                let shown = ui.add(drag(v, field));
+                self.changed |= shown.on_hover_text(field.about).changed();
+            }
+        });
+        end(ui, wrong);
+    }
+
+    fn whole(&mut self, ui: &mut egui::Ui, field: &Field, v: &mut usize) {
+        let wrong = self.name(ui, field);
+        let drag = egui::DragValue::new(v)
+            .range(field.min..=field.max)
+            .suffix(field.unit);
+        self.changed |= ui.add(drag).on_hover_text(field.about).changed();
+        end(ui, wrong);
+    }
+
+    fn flag(&mut self, ui: &mut egui::Ui, field: &Field, v: &mut bool) {
+        let wrong = self.name(ui, field);
+        self.changed |= ui.checkbox(v, "").on_hover_text(field.about).changed();
+        end(ui, wrong);
+    }
+
+    fn camera(&mut self, ui: &mut egui::Ui, c: &mut Camera) {
+        self.numbers(ui, &POSITION, &mut c.position);
+        self.number(ui, &TILT, &mut c.tilt);
+        self.number(ui, &VIEW_WIDTH, &mut c.fov);
+        self.number(ui, &DEPTH_RANGE, &mut c.range);
+    }
+
+    fn drive(&mut self, ui: &mut egui::Ui, drive: &mut Drive) {
+        let wrong = self.name(ui, &DRIVE);
+        let before = *drive;
+        egui::ComboBox::from_id_salt("drive")
+            .selected_text(drive_name(before))
+            .show_ui(ui, |ui| {
+                for d in [Drive::Differential, Drive::Omni] {
+                    ui.selectable_value(drive, d, drive_name(d));
+                }
+            })
+            .response
+            .on_hover_text(DRIVE.about);
+        self.changed |= *drive != before;
+        end(ui, wrong);
+    }
+}
+
+/// Ends a row, and shows below it why its value cannot be so.
+fn end(ui: &mut egui::Ui, wrong: Option<String>) {
+    ui.end_row();
+    if let Some(wrong) = wrong {
+        let red = ui.visuals().error_fg_color;
+        ui.label("");
+        ui.colored_label(red, wrong);
+        ui.end_row();
+    }
+}
+
+fn drag<'a>(v: &'a mut f64, field: &Field) -> egui::DragValue<'a> {
+    let speed = (v.abs() * 0.005).max(0.001);
+    egui::DragValue::new(v)
+        .speed(speed)
+        .range(field.min..=field.max)
+        .max_decimals(4)
+        .suffix(field.unit)
+}
+
+fn drive_name(drive: Drive) -> &'static str {
+    match drive {
+        Drive::Differential => "Two driven wheels",
+        Drive::Omni => "Mecanum or swerve",
+    }
+}
+
+/// A few rows under a title that folds them away.
+fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    egui::CollapsingHeader::new(RichText::new(title).strong())
+        .default_open(true)
+        .show(ui, |ui| {
+            egui::Grid::new((title, "values"))
+                .num_columns(2)
+                .striped(true)
+                .show(ui, add);
+        });
+}
+
+/// A row with a value that this window does not change.
+fn read_only(ui: &mut egui::Ui, name: &str, value: &str, about: &str) {
+    ui.label(name).on_hover_text(about);
+    ui.weak(value).on_hover_text(IN_FILE);
+    ui.end_row();
+}
+
+/// The robot's values, to change. Returns whether one changed.
+fn fields(ui: &mut egui::Ui, cfg: &mut RobotConfig, wrong: &Wrong) -> bool {
+    let mut form = Form {
+        table: String::new(),
+        wrong,
+        changed: false,
+    };
+    let kind = match cfg.kind {
+        RobotKind::Mobile(_) => "Wheeled robot",
+        RobotKind::Drone(_) => "Drone",
+        RobotKind::Legged(_) => "Walking robot",
+        RobotKind::Arm(_) => "Arm",
+    };
+    section(ui, "Robot", |ui| {
+        read_only(ui, "Name", &cfg.name, NAME);
+        read_only(ui, "Kind", kind, KIND);
+    });
+    match &mut cfg.kind {
+        RobotKind::Mobile(m) => {
+            form.table = "type.mobile".into();
+            section(ui, "Body", |ui| {
+                form.drive(ui, &mut m.drive);
+                form.numbers(ui, &SIZE, &mut m.size);
+                form.number(ui, &MASS, &mut m.mass);
+                form.number(ui, &WHEEL_RADIUS, &mut m.wheel_radius);
+                form.number(ui, &TRACK, &mut m.track);
+            });
+            section(ui, "Speeds", |ui| {
+                form.number(ui, &MAX_SPEED, &mut m.max_speed);
+                form.number(ui, &MAX_ACCEL, &mut m.max_accel);
+                form.number(ui, &MAX_TURN, &mut m.max_turn);
+            });
+            sensors(
+                ui,
+                &mut form,
+                "type.mobile",
+                m.lidar.as_mut(),
+                m.camera.as_mut(),
+                m.lidar_3d.as_mut(),
+                m.thermal.as_mut(),
+            );
+        }
+        RobotKind::Drone(d) => {
+            form.table = "type.drone".into();
+            section(ui, "Body", |ui| {
+                form.number(ui, &MASS, &mut d.mass);
+                form.number(ui, &ARM_LENGTH, &mut d.arm_length);
+                form.number(ui, &ROTOR_RADIUS, &mut d.rotor_radius);
+                form.number(ui, &MAX_THRUST, &mut d.max_thrust);
+                form.number(ui, &MOTOR_LAG, &mut d.motor_lag);
+            });
+            section(ui, "Speeds", |ui| {
+                form.number(ui, &MAX_SPEED, &mut d.max_speed);
+                form.number(ui, &MAX_CLIMB, &mut d.max_climb);
+                form.number(ui, &MAX_ACCEL, &mut d.max_accel);
+                form.number(ui, &CRUISE, &mut d.cruise_height);
+            });
+            sensors(
+                ui,
+                &mut form,
+                "type.drone",
+                d.lidar.as_mut(),
+                d.camera.as_mut(),
+                d.lidar_3d.as_mut(),
+                d.thermal.as_mut(),
+            );
+        }
+        RobotKind::Legged(l) => {
+            form.table = "type.legged".into();
+            section(ui, "Body", |ui| {
+                form.numbers(ui, &STANDING, &mut l.size);
+                form.number(ui, &MASS, &mut l.mass);
+            });
+            section(ui, "Speeds", |ui| {
+                form.number(ui, &MAX_SPEED, &mut l.max_speed);
+                form.number(ui, &MAX_ACCEL, &mut l.max_accel);
+                form.number(ui, &MAX_TURN, &mut l.max_turn);
+                form.number(ui, &MAX_SIDEWAYS, &mut l.max_sideways);
+                form.flag(ui, &PLAN_SIDEWAYS, &mut l.plan_sideways);
+            });
+            sensors(
+                ui,
+                &mut form,
+                "type.legged",
+                l.lidar.as_mut(),
+                l.camera.as_mut(),
+                l.lidar_3d.as_mut(),
+                l.thermal.as_mut(),
+            );
+        }
+        RobotKind::Arm(a) => {
+            form.table = "type.arm".into();
+            section(ui, "Arm", |ui| {
+                read_only(ui, "Model", &a.urdf.display().to_string(), MODEL);
+                read_only(ui, "Tool link", &a.tool_link, TOOL_LINK);
+                form.number(ui, &ARM_SPEED, &mut a.speed);
+                form.numbers(ui, &HOME, &mut a.home);
+                form.numbers(ui, &TOOL_OFFSET, &mut a.tool_offset);
+            });
+            if let Some(g) = &mut a.gripper {
+                form.table = "type.arm.gripper".into();
+                section(ui, "Gripper", |ui| form.number(ui, &REACH, &mut g.reach));
+            }
+            if let Some(c) = &mut a.camera {
+                form.table = "type.arm.camera".into();
+                section(ui, "Camera", |ui| form.camera(ui, c));
+            }
+        }
+    }
+    form.changed
+}
+
+/// The sensors of a robot that moves, as its file has them.
+fn sensors(
+    ui: &mut egui::Ui,
+    form: &mut Form<'_>,
+    base: &str,
+    lidar: Option<&mut Lidar>,
+    camera: Option<&mut Camera>,
+    lidar_3d: Option<&mut Lidar3d>,
+    thermal: Option<&mut Camera>,
+) {
+    if let Some(l) = lidar {
+        form.table = format!("{base}.lidar");
+        section(ui, "Laser scanner", |ui| {
+            form.numbers(ui, &POSITION, &mut l.position);
+            form.number(ui, &RANGE, &mut l.range);
+            form.number(ui, &MIN_RANGE, &mut l.min_range);
+            form.whole(ui, &RAYS, &mut l.rays);
+            form.number(ui, &SCAN_WIDTH, &mut l.fov);
+            form.number(ui, &NOISE, &mut l.noise);
+        });
+    }
+    if let Some(c) = camera {
+        form.table = format!("{base}.camera");
+        section(ui, "Camera", |ui| form.camera(ui, c));
+    }
+    if let Some(l) = lidar_3d {
+        form.table = format!("{base}.lidar_3d");
+        section(ui, "3D lidar", |ui| {
+            form.numbers(ui, &POSITION, &mut l.position);
+            form.number(ui, &RANGE, &mut l.range);
+            form.number(ui, &MIN_RANGE, &mut l.min_range);
+            form.number(ui, &NOISE, &mut l.noise);
+        });
+    }
+    if let Some(c) = thermal {
+        form.table = format!("{base}.thermal");
+        section(ui, "Thermal camera", |ui| {
+            form.numbers(ui, &POSITION, &mut c.position);
+            form.number(ui, &TILT, &mut c.tilt);
+        });
+    }
+}
+
+/// One value in the robot's file: its table, its key and its text.
+#[derive(PartialEq)]
+struct Entry {
+    table: String,
+    key: &'static str,
+    value: String,
+}
+
+#[derive(Default)]
+struct Entries(Vec<Entry>);
+
+impl Entries {
+    fn put(&mut self, table: &str, key: &'static str, value: String) {
+        self.0.push(Entry {
+            table: table.to_owned(),
+            key,
+            value,
+        });
+    }
+
+    fn sensors(
+        &mut self,
+        t: &str,
+        lidar: Option<&Lidar>,
+        camera: Option<&Camera>,
+        lidar_3d: Option<&Lidar3d>,
+        thermal: Option<&Camera>,
+    ) {
+        if let Some(l) = lidar {
+            let t = format!("{t}.lidar");
+            self.put(&t, "position", list(&l.position));
+            self.put(&t, "range", num(l.range));
+            self.put(&t, "min_range", num(l.min_range));
+            self.put(&t, "rays", l.rays.to_string());
+            self.put(&t, "fov", num(l.fov));
+            self.put(&t, "noise", num(l.noise));
+        }
+        if let Some(c) = camera {
+            self.camera(&format!("{t}.camera"), c);
+        }
+        if let Some(l) = lidar_3d {
+            let t = format!("{t}.lidar_3d");
+            self.put(&t, "position", list(&l.position));
+            self.put(&t, "range", num(l.range));
+            self.put(&t, "min_range", num(l.min_range));
+            self.put(&t, "noise", num(l.noise));
+        }
+        if let Some(c) = thermal {
+            let t = format!("{t}.thermal");
+            self.put(&t, "position", list(&c.position));
+            self.put(&t, "tilt", num(c.tilt));
+        }
+    }
+
+    fn camera(&mut self, t: &str, c: &Camera) {
+        self.put(t, "position", list(&c.position));
+        self.put(t, "tilt", num(c.tilt));
+        self.put(t, "fov", num(c.fov));
+        self.put(t, "range", num(c.range));
+    }
+}
+
+/// Every value that the window changes, as the robot's file would have it.
+fn entries(cfg: &RobotConfig) -> Vec<Entry> {
+    let mut all = Entries::default();
+    match &cfg.kind {
+        RobotKind::Mobile(m) => {
+            let t = "type.mobile";
+            let drive = match m.drive {
+                Drive::Differential => "\"differential\"",
+                Drive::Omni => "\"omni\"",
+            };
+            all.put(t, "drive", drive.to_owned());
+            all.put(t, "size", list(&m.size));
+            all.put(t, "mass", num(m.mass));
+            all.put(t, "wheel_radius", num(m.wheel_radius));
+            all.put(t, "track", num(m.track));
+            all.put(t, "max_speed", num(m.max_speed));
+            all.put(t, "max_accel", num(m.max_accel));
+            all.put(t, "max_turn", num(m.max_turn));
+            all.sensors(
+                t,
+                m.lidar.as_ref(),
+                m.camera.as_ref(),
+                m.lidar_3d.as_ref(),
+                m.thermal.as_ref(),
+            );
+        }
+        RobotKind::Drone(d) => {
+            let t = "type.drone";
+            all.put(t, "mass", num(d.mass));
+            all.put(t, "arm_length", num(d.arm_length));
+            all.put(t, "rotor_radius", num(d.rotor_radius));
+            all.put(t, "max_thrust", num(d.max_thrust));
+            all.put(t, "motor_lag", num(d.motor_lag));
+            all.put(t, "max_speed", num(d.max_speed));
+            all.put(t, "max_climb", num(d.max_climb));
+            all.put(t, "max_accel", num(d.max_accel));
+            all.put(t, "cruise_height", num(d.cruise_height));
+            all.sensors(
+                t,
+                d.lidar.as_ref(),
+                d.camera.as_ref(),
+                d.lidar_3d.as_ref(),
+                d.thermal.as_ref(),
+            );
+        }
+        RobotKind::Legged(l) => {
+            let t = "type.legged";
+            all.put(t, "size", list(&l.size));
+            all.put(t, "mass", num(l.mass));
+            all.put(t, "max_speed", num(l.max_speed));
+            all.put(t, "max_accel", num(l.max_accel));
+            all.put(t, "max_turn", num(l.max_turn));
+            all.put(t, "max_sideways", num(l.max_sideways));
+            all.put(t, "plan_sideways", l.plan_sideways.to_string());
+            all.sensors(
+                t,
+                l.lidar.as_ref(),
+                l.camera.as_ref(),
+                l.lidar_3d.as_ref(),
+                l.thermal.as_ref(),
+            );
+        }
+        RobotKind::Arm(a) => {
+            let t = "type.arm";
+            all.put(t, "speed", num(a.speed));
+            all.put(t, "home", list(&a.home));
+            all.put(t, "tool_offset", list(&a.tool_offset));
+            if let Some(g) = &a.gripper {
+                all.put("type.arm.gripper", "reach", num(g.reach));
+            }
+            if let Some(c) = &a.camera {
+                all.camera("type.arm.camera", c);
+            }
+        }
+    }
+    all.0
+}
+
+/// A number as the robot's file has it.
+fn num(v: f64) -> String {
+    let v = (v * 1e6).round() / 1e6;
+    format!("{v:?}")
+}
+
+fn list(values: &[f64]) -> String {
+    let all: Vec<String> = values.iter().copied().map(num).collect();
+    format!("[{}]", all.join(", "))
+}
+
+/// One change to the robot's file, and the values it is for.
+struct Write {
+    table: String,
+    key: String,
+    value: String,
+    ids: Vec<String>,
+}
+
+/// The robot file's text with the values of `now` where they differ from
+/// those of `before`, or what is wrong with those that cannot be so.
+fn apply(text: &str, before: &RobotConfig, now: &RobotConfig) -> Result<String, Wrong> {
+    let mut writes: Vec<Write> = Vec::new();
+    for (old, new) in entries(before).iter().zip(&entries(now)) {
+        if old == new {
+            continue;
+        }
+        let id = format!("{}.{}", new.table, new.key);
+        let head = format!("[{}]", new.table);
+        let own_table = text.lines().any(|l| l.trim() == head);
+        // A sensor written on one line, `lidar = { … }`, is written again
+        // whole.
+        let sensor = new.table.matches('.').count() >= 2 && !own_table;
+        let (table, key, value) = match new.table.rsplit_once('.') {
+            Some((table, key)) if sensor => {
+                let Some(value) = inline(now, key) else {
+                    continue;
+                };
+                (table.to_owned(), key.to_owned(), value)
+            }
+            _ => (new.table.clone(), new.key.to_owned(), new.value.clone()),
+        };
+        let same = |w: &Write| w.table == table && w.key == key;
+        match writes.iter().position(same) {
+            Some(i) => writes[i].ids.push(id),
+            None => writes.push(Write {
+                table,
+                key,
+                value,
+                ids: vec![id],
+            }),
+        }
+    }
+    // One change may need another first, as more thrust for more mass.
+    let mut text = text.to_owned();
+    let mut wrong = Wrong::new();
+    loop {
+        let mut done = false;
+        wrong.clear();
+        writes.retain(|w| match set(&text, &w.table, &w.key, &w.value) {
+            Ok(new) => {
+                text = new;
+                done = true;
+                false
+            }
+            Err(e) => {
+                for id in &w.ids {
+                    wrong.insert(id.clone(), format!("{e:#}"));
+                }
+                true
+            }
+        });
+        if !done || writes.is_empty() {
+            break;
+        }
+    }
+    if wrong.is_empty() {
+        Ok(text)
+    } else {
+        Err(wrong)
+    }
+}
+
+/// A sensor's whole value, as one line of the robot's file.
+fn inline(cfg: &RobotConfig, sensor: &str) -> Option<String> {
+    match sensor {
+        "lidar" => cfg.lidar().map(lidar_text),
+        "camera" => {
+            let (c, own) = cfg.camera();
+            own.then(|| camera_text(&c))
+        }
+        "lidar_3d" => {
+            let (l, own) = cfg.lidar_3d()?;
+            own.then(|| lidar_3d_text(&l))
+        }
+        "thermal" => cfg.thermal().map(camera_text),
+        "gripper" => match &cfg.kind {
+            RobotKind::Arm(a) => a.gripper.as_ref().map(gripper_text),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn lidar_text(l: &Lidar) -> String {
+    let mut parts = vec![
+        format!("position = {}", list(&l.position)),
+        format!("rays = {}", l.rays),
+        format!("min_range = {}", num(l.min_range)),
+        format!("range = {}", num(l.range)),
+        format!("noise = {}", num(l.noise)),
+    ];
+    if l.fov != 360.0 {
+        parts.push(format!("fov = {}", num(l.fov)));
+    }
+    if !l.spinning {
+        parts.push("spinning = false".to_owned());
+    }
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn camera_text(c: &Camera) -> String {
+    let [w, h] = c.size;
+    let parts = [
+        format!("position = {}", list(&c.position)),
+        format!("tilt = {}", num(c.tilt)),
+        format!("fov = {}", num(c.fov)),
+        format!("size = [{w}, {h}]"),
+        format!("range = {}", num(c.range)),
+        format!("scan = {}", c.scan),
+    ];
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn lidar_3d_text(l: &Lidar3d) -> String {
+    let parts = [
+        format!("position = {}", list(&l.position)),
+        format!("channels = {}, rays = {}", l.channels, l.rays),
+        format!("spread = {}", list(&l.spread)),
+        format!("min_range = {}", num(l.min_range)),
+        format!("range = {}", num(l.range)),
+        format!("noise = {}", num(l.noise)),
+    ];
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn gripper_text(g: &Gripper) -> String {
+    let joints: Vec<String> = g.joints.iter().map(|j| format!("{j:?}")).collect();
+    let parts = [
+        format!("joints = [{}]", joints.join(", ")),
+        format!("open = {}", list(&g.open)),
+        format!("closed = {}", list(&g.closed)),
+        format!("reach = {}", num(g.reach)),
+    ];
+    format!("{{ {} }}", parts.join(", "))
+}
+
+/// Where `key` is in `[table]`: whether its value fits on its line, and the
+/// note after it with the column that it starts at.
+type Found = (bool, Option<(usize, String)>);
+
+fn find(text: &str, table: &str, key: &str) -> Option<Found> {
+    let head = format!("[{table}]");
+    let mut inside = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            inside = trimmed == head;
+            continue;
+        }
+        let is_it = line.split('=').next().is_some_and(|k| k.trim() == key);
+        if !inside || !line.contains('=') || !is_it {
+            continue;
+        }
+        let (code, note) = split_note(line);
+        let open: i32 = code
+            .chars()
+            .map(|c| match c {
+                '[' | '{' => 1,
+                ']' | '}' => -1,
+                _ => 0,
+            })
+            .sum();
+        let note = note.map(|n| (code.len(), n.to_owned()));
+        return Some((open <= 0, note));
+    }
+    None
+}
+
+/// A line of the robot's file, and the note after `#` on it.
+fn split_note(line: &str) -> (&str, Option<&str>) {
+    let mut quoted = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => return (&line[..i], Some(&line[i..])),
+            _ => {}
+        }
+    }
+    (line, None)
+}
+
+/// Puts `key = value` into `[table]` of a robot file's text, and keeps the
+/// note after the old value where it was.
+fn set(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String> {
+    match find(text, table, key) {
+        Some((false, _)) => {
+            let text = RobotConfig::remove(text, table, key)?;
+            RobotConfig::change(&text, table, key, value)
+        }
+        Some((true, Some((column, note)))) => {
+            let used = key.len() + 3 + value.len();
+            let gap = " ".repeat(column.saturating_sub(used).max(1));
+            RobotConfig::change(text, table, key, &format!("{value}{gap}{note}"))
+        }
+        _ => RobotConfig::change(text, table, key, value),
+    }
+}

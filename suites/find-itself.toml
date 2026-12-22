@@ -1,8 +1,8 @@
-# Run it with: robo-test suites/lost.toml
+# Run it with: robo-test suites/find-itself.toml
 # The warehouse as it changes from day to day, and a robot that somebody
 # picks up and puts down elsewhere on its way. It must notice that it is lost,
 # find where it stands, and go on.
-name = "Warehouse, robot carried away"
+name = "Warehouse: moved, it finds itself again"
 robot = "../robots/amr.toml"
 scene = "../scenes/warehouse.toml"
 runs = 50

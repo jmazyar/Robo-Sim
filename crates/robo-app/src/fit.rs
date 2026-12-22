@@ -223,7 +223,9 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
                             edited = true;
                         }
                     }
-                });
+                })
+                .response
+                .on_hover_text("Which way it points on the robot");
             if ui.small_button("Remove").clicked() {
                 gone = Some(i);
             }

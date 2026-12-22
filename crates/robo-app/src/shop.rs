@@ -207,6 +207,7 @@ pub fn window(
     mut files: ResMut<Files>,
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
+    mut importer: ResMut<Importer>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let finished = match &shop.work {
@@ -269,7 +270,7 @@ pub fn window(
                 let color = if shop.failed { red() } else { orange() };
                 ui.colored_label(color, &shop.message);
             }
-            import(ui, &mut shop, &files);
+            import(ui, &mut shop, &files, &mut importer);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Search");
@@ -361,10 +362,16 @@ fn list(
     }
 }
 
-fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files) {
+fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files, importer: &mut Importer) {
     egui::CollapsingHeader::new("Import a robot or a scene")
         .default_open(!shop.file.is_empty())
         .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.weak("New to this? The wizard helps:");
+                if ui.button("Import step by step…").clicked() {
+                    importer.open = true;
+                }
+            });
             ui.label("Drop a file on this window, or enter its path. Robots: URDF, xacro, SDF or MJCF. Scenes: Gazebo worlds (SDF) or MJCF.");
             ui.add(egui::TextEdit::singleline(&mut shop.file).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {

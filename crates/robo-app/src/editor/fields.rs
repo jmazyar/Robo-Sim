@@ -193,6 +193,12 @@ fn on_floor(centre: f32, height: f32) -> bool {
     (centre - height / 2.0).abs() < 1e-3
 }
 
+const MOTION: &str = "Fixed: it never moves. Loose: it can be pushed, and picked up by arms. \
+                      Walks: it goes back and forth.";
+const WALKS: &str = "It goes back and forth between where it is and this x and y, in metres, \
+                     at this speed.";
+const MASS: &str = "How heavy it is. Heavy things are harder to push.";
+
 /// Whether it stands still, can be pushed, or walks.
 fn motion(
     ui: &mut egui::Ui,
@@ -201,7 +207,7 @@ fn motion(
     (walk_to, speed): (&mut Option<[f32; 2]>, &mut f32),
 ) -> bool {
     let mut busy = false;
-    ui.label("It");
+    ui.label("It").on_hover_text(MOTION);
     let (fixed, loose, walks) = (
         mass.is_none() && walk_to.is_none(),
         mass.is_some() && walk_to.is_none(),
@@ -218,13 +224,13 @@ fn motion(
     }
     ui.end_row();
     if let Some([x, y]) = walk_to {
-        ui.label("Walks to");
+        ui.label("Walks to").on_hover_text(WALKS);
         busy |= number(ui, x, -200.0..=200.0, " m");
         busy |= number(ui, y, -200.0..=200.0, " m");
         busy |= number(ui, speed, 0.05..=5.0, " m/s");
         ui.end_row();
     } else if let Some(m) = mass {
-        ui.label("Mass");
+        ui.label("Mass").on_hover_text(MASS);
         busy |= number(ui, m, 0.01..=10_000.0, " kg");
         ui.end_row();
     }

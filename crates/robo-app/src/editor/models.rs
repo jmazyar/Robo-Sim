@@ -19,6 +19,7 @@ const CAD: [&str; 7] = ["step", "stp", "iges", "igs", "sldprt", "f3d", "fcstd"];
 const FORMATS: &str = "STL, OBJ or DAE files. From a CAD program, such as SolidWorks, Fusion, \
                        Onshape, Inventor, or FreeCAD, save or export the part or assembly as \
                        STL. The file is copied next to the scenes, so that the scene keeps it.";
+const XYZ: &str = "x, y and height, in metres";
 const UP: &str = "Tick this if it lies on its side: many OBJ and DAE files, and some CAD \
                   programs, such as SolidWorks, have y up, not z.";
 const UNITS_HINT: &str = "STL files do not say their units. Choose the one it was drawn in, so \
@@ -204,7 +205,7 @@ fn model(
         ui.weak(format!("{x:.2} × {y:.2} × {z:.2} m"));
     }
     egui::Grid::new(("model fields", i)).show(ui, |ui| {
-        ui.label("Position");
+        ui.label("Position").on_hover_text(XYZ);
         ui.horizontal(|ui| {
             let [x, y, z] = &mut m.pos;
             busy |= number(ui, x, -200.0..=200.0, " m");

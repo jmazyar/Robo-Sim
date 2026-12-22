@@ -4,6 +4,7 @@ import json
 import math
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -174,6 +175,48 @@ class Test(unittest.TestCase):
         width, height = robosim_ai._resized(8000, 6000)
         self.assertLessEqual(width, 2576)
         self.assertAlmostEqual(width / height, 4 / 3, delta=0.01)
+
+    def test_finds_a_crate(self):
+        with robosim.Simulation("amr", "warehouse") as sim:
+            crate = robosim.find(sim, "the crate")
+            self.assertIsNotNone(crate)
+            self.assertEqual(crate.name, "crate")
+            x, y, _ = sim.robot.position
+            cx, cy, _ = crate.position
+            self.assertLess(math.hypot(cx - x, cy - y), 1.5)
+            # What is not there is not found, and that is no error.
+            self.assertIsNone(robosim.find(sim, "unicorn", places=False))
+
+    def test_says_and_checks_the_voice(self):
+        # Without a voice on this computer, the words are printed instead.
+        with robosim.Simulation("amr", "empty") as sim:
+            sim.robot.say("hello")
+            self.assertTrue(sim.step())
+        done = subprocess.run(
+            [sys.executable, "python/robosim_voice.py", "check"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        found = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(set(found), {"listen", "speak", "speaker", "missing"})
+        self.assertIsInstance(found["missing"], list)
+
+    def test_reads_sound_files(self):
+        import wave
+
+        import robosim_voice
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sound.wav"
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(8000)
+                w.writeframes(struct.pack("<6h", 0, 9, 16384, 9, -16384, 9))
+            samples, rate = robosim_voice._read_wav(path)
+        self.assertEqual((samples, rate), ([0.0, 0.5, -0.5], 8000))
+        self.assertEqual(robosim_voice._resample(samples, 8000, 16000)[:3], [0.0, 0.25, 0.5])
 
     def test_errors_are_exceptions(self):
         with self.assertRaisesRegex(robosim.RoboSimError, "nobody"):

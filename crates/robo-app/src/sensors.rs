@@ -247,10 +247,14 @@ pub fn window(
 
 fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut seen.sensor, Sensor::Camera, "Camera");
-        ui.selectable_value(&mut seen.sensor, Sensor::Depth, "Depth");
-        ui.selectable_value(&mut seen.sensor, Sensor::Points, "3D points");
-        ui.selectable_value(&mut seen.sensor, Sensor::Thermal, "Thermal");
+        ui.selectable_value(&mut seen.sensor, Sensor::Camera, "Camera")
+            .on_hover_text("A picture of what its camera sees");
+        ui.selectable_value(&mut seen.sensor, Sensor::Depth, "Depth")
+            .on_hover_text("How far away everything is: light is near, dark is far");
+        ui.selectable_value(&mut seen.sensor, Sensor::Points, "3D points")
+            .on_hover_text("What a 3D lidar measures, seen from above");
+        ui.selectable_value(&mut seen.sensor, Sensor::Thermal, "Thermal")
+            .on_hover_text("How warm everything is: people are warm");
     });
     ui.separator();
     if session.real_robot().is_some() && !session.is_practice() {
@@ -291,7 +295,7 @@ const MADE_UP_LIDAR: &str =
 const COLOURS: &str = "Seen from above: blue is low, red is high.";
 const PLACES: &str =
     "Positions are x ahead, y left and z up, in metres. Tilt and fov are in degrees.";
-const EDIT: &str = "Robot > Choose sensors… writes the file for you. Or edit it in any text editor, then load the robot again.";
+const EDIT: &str = "Robot > Choose sensors… writes the file for you, and Robot > Robot properties… moves a sensor. Or edit the file in any text editor, then load the robot again.";
 
 /// What a simulated sensor is, and how to put it somewhere else.
 fn about_simulated(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {

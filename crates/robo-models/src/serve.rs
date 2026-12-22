@@ -5,7 +5,7 @@ use crate::library;
 use anyhow::{Context, bail, ensure};
 use robo_brain::State;
 use robo_brain::kinematics::Chain;
-use robo_link::{Address, Driver, Report, Terms};
+use robo_link::{Address, Audio, Driver, Report, Terms};
 use robo_msgs::{
     Camera, Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors,
     Step, Time, Twist,
@@ -93,6 +93,17 @@ enum Request {
     Look,
     /// The thermal camera's picture, in the answer's `thermal`.
     Feel,
+    /// Says `text` on a real robot's speaker. The answer's `spoken` tells
+    /// whether it was sent there: never in a simulation.
+    Say {
+        text: String,
+    },
+    /// What a real robot's microphone hears during `seconds`, in the
+    /// answer's `audio` and `rate`. Null in a simulation, and without a
+    /// microphone.
+    Hear {
+        seconds: f64,
+    },
 }
 
 fn one() -> u64 {
@@ -142,6 +153,7 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
     let request = serde_json::from_str(line).context("not a valid request")?;
     let look = matches!(request, Request::Look);
     let feel = matches!(request, Request::Feel);
+    let (say, hear) = talks(&request);
     match request {
         Request::Start {
             robot,
@@ -194,7 +206,51 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             Run::Real(run) => run.thermal()?,
         };
     }
+    if say {
+        let spoken = match run {
+            Run::Sim(_) => false,
+            Run::Real(run) => run.report.speaker && run.error.is_none(),
+        };
+        state["spoken"] = json!(spoken);
+    }
+    if hear {
+        let [audio, rate] = match run {
+            Run::Sim(_) => sound(None),
+            Run::Real(run) => sound(run.heard.as_ref()),
+        };
+        state["audio"] = audio;
+        state["rate"] = rate;
+    }
     Ok(state)
+}
+
+/// Whether a request is `say`, and whether it is `hear`.
+fn talks(request: &Request) -> (bool, bool) {
+    let say = matches!(request, Request::Say { .. });
+    (say, matches!(request, Request::Hear { .. }))
+}
+
+/// What a program gets of a microphone's sound: 16-bit samples with the low
+/// byte first, in base64, and how many come per second. Null if none came.
+fn sound(audio: Option<&Audio>) -> [Value; 2] {
+    match audio {
+        Some(a) => {
+            let bytes: Vec<u8> = a.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            [json!(base64(&bytes)), json!(a.rate)]
+        }
+        None => [Value::Null, json!(Audio::RATE)],
+    }
+}
+
+/// The longest that `hear` listens, in seconds.
+const MOST_HEARD: f64 = 60.0;
+
+fn check_hearing(seconds: f64) -> anyhow::Result<()> {
+    ensure!(
+        (0.0..=MOST_HEARD).contains(&seconds),
+        "seconds must be between 0 and {MOST_HEARD}"
+    );
+    Ok(())
 }
 
 /// What a program gets of a camera's picture: the colour of every pixel, and
@@ -485,6 +541,7 @@ impl Guest {
         let request = serde_json::from_str(line).context("not a valid request")?;
         let look = matches!(request, Request::Look);
         let feel = matches!(request, Request::Feel);
+        let (say, hear) = talks(&request);
         if let Some(seconds) = self.act(runner, seen, request)? {
             return Ok(Answer::After(seconds));
         }
@@ -494,6 +551,15 @@ impl Guest {
         }
         if feel {
             state["thermal"] = self.thermal(runner);
+        }
+        // A simulated robot has no speaker and hears nothing.
+        if say {
+            state["spoken"] = json!(false);
+        }
+        if hear {
+            let [audio, rate] = sound(None);
+            state["audio"] = audio;
+            state["rate"] = rate;
         }
         Ok(Answer::Now(done(state)))
     }
@@ -568,7 +634,8 @@ impl Guest {
                 );
                 runner.carry_now(&self.scene, far);
             }
-            Request::Look | Request::Feel => {}
+            Request::Hear { seconds } => check_hearing(seconds)?,
+            Request::Look | Request::Feel | Request::Say { .. } => {}
         }
         Ok(None)
     }
@@ -684,6 +751,8 @@ struct Real {
     manual: Option<Twist>,
     seen: Sensors,
     report: Report,
+    /// What the microphone heard: since `hear` began, or the last minute.
+    heard: Option<Audio>,
     /// The last thing that went wrong, until the next request.
     error: Option<String>,
     start: Instant,
@@ -721,6 +790,7 @@ impl Real {
             manual: None,
             seen: Sensors::default(),
             report: Report::default(),
+            heard: None,
             error: None,
             start: Instant::now(),
             places,
@@ -747,6 +817,9 @@ impl Real {
             let mut report = self.driver.poll();
             self.seen.update(std::mem::take(&mut report.sensors));
             self.error = report.error.take().or(self.error.take());
+            if let Some(sound) = report.sound.take() {
+                Audio::gather(&mut self.heard, sound);
+            }
             self.report = report;
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -825,6 +898,20 @@ impl Real {
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
             Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
             Request::Look | Request::Feel => {}
+            Request::Say { text } => {
+                if self.report.speaker {
+                    self.driver.say(text);
+                    // Long enough for the driver to send it, or to fail.
+                    self.wait(0.05);
+                }
+            }
+            Request::Hear { seconds } => {
+                check_hearing(seconds)?;
+                self.heard = None;
+                if self.report.microphone {
+                    self.wait(seconds);
+                }
+            }
         }
         // Commands go out at once.
         self.wait(0.0);
@@ -1065,6 +1152,27 @@ name = "crate"
     }
 
     #[test]
+    fn a_simulation_neither_speaks_nor_hears() {
+        let replies = talk(
+            r#"{"do":"start","robot":"amr","scene":"empty"}
+            {"do":"say","text":"Hello"}
+            {"do":"hear","seconds":1}
+            {"do":"hear","seconds":-1}"#,
+        );
+        assert!(replies[..3].iter().all(|r| r["ok"] == true), "{replies:?}");
+        assert_eq!(replies[1]["state"]["spoken"], false);
+        assert!(replies[2]["state"]["audio"].is_null());
+        assert_eq!(replies[2]["state"]["rate"], 16000);
+        assert_eq!(replies[3]["ok"], false);
+        assert_eq!(sound(None)[0], Value::Null);
+        let audio = Audio {
+            rate: 8000,
+            samples: vec![1, -1],
+        };
+        assert_eq!(sound(Some(&audio))[0], "AQD//w==");
+    }
+
+    #[test]
     fn mistakes_are_answered() {
         let replies = talk(
             "nonsense\n{\"do\":\"step\",\"seconds\":1}\n{\"do\":\"start\",\"robot\":\"nobody\",\"scene\":\"empty\"}\n",
@@ -1088,6 +1196,16 @@ name = "crate"
             panic!("start waited");
         };
         assert!(reply.contains(r#""ok":true"#), "{reply}");
+        let said = r#"{"do":"say","text":"Hi"}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, said) else {
+            panic!("say waited");
+        };
+        assert!(reply.contains(r#""spoken":false"#), "{reply}");
+        let heard = r#"{"do":"hear","seconds":0.5}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, heard) else {
+            panic!("hear waited");
+        };
+        assert!(reply.contains(r#""audio":null"#), "{reply}");
         let drive = r#"{"do":"drive","linear":[0.5,0,0],"turn":0}"#;
         let driven = guest.answer(&mut runner, &mut seen, drive);
         assert!(matches!(driven, Answer::Now(_)));

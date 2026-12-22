@@ -1,6 +1,7 @@
 //! Connects the brain to robots. Each kind of robot speaks its own language;
 //! an adapter translates it to and from the messages that the brain knows.
 
+mod audio;
 mod camera;
 mod driver;
 mod frames;
@@ -12,6 +13,7 @@ mod slam;
 mod unitree;
 mod ur;
 
+pub use audio::Audio;
 pub use camera::{Cloud, Picture};
 pub use driver::{Costmap, Driver, Frame, Report, Terms};
 pub use frames::Frames;
@@ -105,6 +107,16 @@ pub trait RobotLink: Send + Sync {
     /// the last call.
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         None
+    }
+    /// What the robot's microphone heard since the last call. None if
+    /// nothing came, or the robot has no microphone.
+    fn audio(&mut self) -> Option<Audio> {
+        None
+    }
+    /// Says `text` on the robot's speaker, without waiting for it. False if
+    /// the robot has no speaker.
+    fn say(&mut self, _text: &str) -> anyhow::Result<bool> {
+        Ok(false)
     }
     /// Where the robot's parts are, from ROS's tf, if it sends them.
     fn frames(&self) -> Option<Frames> {

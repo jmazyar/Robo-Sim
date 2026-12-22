@@ -7,7 +7,7 @@ python fetch.py                                # in the simulation
 python fetch.py --real tcp/192.168.1.20:7447   # on the real robot
 ```
 
-[examples/fetch.py](../examples/fetch.py) looks around for a crate, drives to it, and stops in front of it. The [Python page](python.md) explains the rest of `robosim`.
+[examples/fetch.py](../examples/fetch.py) looks around for a crate, drives to it, and stops in front of it. In the app, **Find** in the panel does the same for any thing, and the robot can [listen and speak](#talking-to-the-robot). The [Python page](python.md) explains the rest of `robosim`.
 
 In the app, **Program → Tell it what to do…** does all of this in one window: write the task, have the program written, read it, and run it with the robot in the view.
 
@@ -77,6 +77,77 @@ sim.robot.see(red_things)
 ```
 
 **Finder** sends each picture to Claude and asks for the things that you describe. It understands descriptions such as "the crate nearest the door" and needs no training, but each picture takes a few seconds, and Claude's use is paid. `Finder(names, model=..., effort="low")` chooses Claude's model and how hard it looks.
+
+## Finding things
+
+In the app, type the name of a thing, such as `crate`, under **Find or say** in the panel, or pick one of the scene's things from the ▾ menu beside it, and choose **Find**. It sends the robot to look for it, and shows the program in the Program window. It runs this program, which you can write yourself too:
+
+```python
+import robosim
+
+robosim.main(lambda sim: robosim.find(sim, "crate") is not None)
+```
+
+`robosim.find(sim, "crate")` does what a person would do:
+
+1. The robot turns once around and looks.
+2. If no crate is in sight, it goes to the scene's places one by one and looks around there. Places whose name mentions the thing, such as "Crates", come first, then the nearest.
+3. When it sees one, it goes there and stops in front of it.
+
+It says what it does as it goes: "Looking around for crate", "Going to look from Aisle 1", "Found a crate 2.1 m away", "In front of the crate." It returns the thing, or None if it found none. `find(sim, "crate", places=False)` only looks around where the robot stands.
+
+In the simulation, things are recognized by their names. A real robot needs a detector, as for `see`:
+
+```python
+crate = robosim.find(sim, "crate", robosim.Colors({"crate": (194, 148, 92)}))
+```
+
+[examples/fetch.py](../examples/fetch.py) is the same in a program of its own.
+
+## Talking to the robot
+
+The robot can speak, and listen to what you say. Both work offline, on your own computer: nothing is sent to the internet.
+
+**To listen**, the computer needs two Python packages:
+
+```sh
+pip install sounddevice faster-whisper
+```
+
+The first time it listens, it downloads a speech model of about 150 MB. After that, it needs no internet. On Linux, `sounddevice` also needs `sudo apt install libportaudio2`.
+
+**To speak**, it uses the computer's own voices:
+
+| Computer | Voice | Needs |
+| --- | --- | --- |
+| Windows | Windows voices | nothing |
+| macOS | `say` | nothing |
+| Linux | `spd-say` or `espeak-ng` | `sudo apt install espeak-ng` |
+
+With `pip install pyttsx3`, that is used first on every computer.
+
+**In the app**, **Program → Voice…** shows what works on this computer and what to install, and sets how long it listens, the speech model, and whether it answers out loud. **Speak** in the panel, under **Find or say**, listens for four seconds. Then:
+
+| You say | The robot |
+| --- | --- |
+| "go to the kitchen" | goes to the scene's place of that name |
+| "find the crate" | looks for a crate, as **Find** does |
+| "stop" | stops |
+| anything else | gets it as a task in **Tell it what to do…**, which writes a program for it |
+
+**In a program**, `robot.say("I found the crate.")` speaks, and `robot.listen(seconds=5)` returns the words it heard:
+
+```python
+def task(sim):
+    sim.robot.say("Where shall I go?")
+    place = sim.robot.listen()
+    sim.robot.go_to(place)
+    sim.run_until_done(60)
+```
+
+If the computer cannot speak, `say` prints the words instead, so the program goes on.
+
+**On a real robot**, `say` and `listen` use the robot's own speaker and microphone when it has them: through ROS 2 with `sound_play` and `audio_capture`. [The guide](guide.md#5-move-to-the-real-robot) shows how to set them up. A robot without them uses the computer's.
 
 ## Names in scenes
 

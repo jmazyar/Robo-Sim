@@ -1,14 +1,14 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
-use crate::{Address, Answer, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic};
+use crate::{Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic};
 use anyhow::{Context, anyhow};
 use robo_msgs::moveit::{MoveGroupGoal, MoveGroupResult, error_text};
 use robo_msgs::{
-    Command, CompressedImage, GoalAnswer, GoalInfo, GoalStatus, GoalStatusArray, Gripper, Header,
-    Image, JointState, JointTrajectory, JointTrajectoryPoint, NavPath, OccupancyGrid, PointCloud2,
-    PoseStamped, PoseWithCovarianceStamped, RobotConfig, RobotKind, Sensors, Text, TfMessage, Time,
-    Topics, TwistStamped, decode, encode,
+    AudioData, AudioInfo, Command, CompressedImage, GoalAnswer, GoalInfo, GoalStatus,
+    GoalStatusArray, Gripper, Header, Image, JointState, JointTrajectory, JointTrajectoryPoint,
+    NavPath, OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig,
+    RobotKind, Sensors, SoundRequest, Text, TfMessage, Time, Topics, TwistStamped, decode, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
@@ -389,6 +389,63 @@ enum Camera {
     Compressed(Latest<CompressedImage>),
 }
 
+/// Sound that is not taken after this many bytes is thrown away: about two
+/// minutes at 16000 samples per second.
+const MOST_HEARD: usize = 4_000_000;
+
+/// The robot's microphone: what it sent and was not taken yet, and how its
+/// sound is stored.
+struct Microphone {
+    heard: Arc<Mutex<Vec<u8>>>,
+    info: Latest<AudioInfo>,
+    rate: u32,
+    channels: u8,
+}
+
+impl Microphone {
+    /// Listens to audio_capture's sound on `topic`, and to its settings on
+    /// `audio_info` next to it.
+    fn listen(link: &Link, topic: &str) -> anyhow::Result<Self> {
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let write = heard.clone();
+        link.each(topic, move |msg: AudioData| {
+            let mut heard = crate::lock(&write);
+            // Nobody takes it: old sound is worth nothing.
+            if heard.len() > MOST_HEARD {
+                heard.clear();
+            }
+            heard.extend_from_slice(crate::audio::wave_data(&msg.data));
+        })?;
+        let info = match topic.rsplit_once('/') {
+            Some((space, _)) => format!("{space}/audio_info"),
+            None => "audio_info".into(),
+        };
+        Ok(Self {
+            heard,
+            info: link.latest_kept(&info)?,
+            rate: Audio::RATE,
+            channels: 1,
+        })
+    }
+
+    /// The whole samples that came since the last time.
+    fn take(&mut self) -> Option<Audio> {
+        if let Some(info) = self.info.take()
+            && info.sample_rate > 0
+        {
+            (self.rate, self.channels) = (info.sample_rate, info.channels.max(1));
+        }
+        let frame = 2 * usize::from(self.channels);
+        let mut heard = crate::lock(&self.heard);
+        let whole = heard.len() / frame * frame;
+        if whole == 0 {
+            return None;
+        }
+        let bytes: Vec<u8> = heard.drain(..whole).collect();
+        Some(Audio::from_s16le(&bytes, self.rate, self.channels))
+    }
+}
+
 /// The brain's end of the connection.
 pub struct ToRobot {
     link: Link,
@@ -415,6 +472,7 @@ pub struct ToRobot {
     depth_taken: Option<anyhow::Result<Picture>>,
     thermal: Option<Camera>,
     cloud: Option<Latest<PointCloud2>>,
+    microphone: Option<Microphone>,
     /// The range sensors' topics, and their newest readings.
     ranges: Vec<Option<Latest<robo_msgs::Range>>>,
     ranges_heard: Vec<robo_msgs::Range>,
@@ -498,6 +556,10 @@ impl ToRobot {
             cloud: match topics.cloud.trim() {
                 "" => None,
                 topic => Some(link.latest(topic)?),
+            },
+            microphone: match topics.audio.trim() {
+                "" => None,
+                topic => Some(Microphone::listen(&link, topic)?),
             },
             frames,
             costmaps: [
@@ -679,6 +741,19 @@ impl RobotLink for ToRobot {
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         let points = self.cloud.as_ref()?.take()?;
         Some(Cloud::from_msg(&points))
+    }
+
+    fn audio(&mut self) -> Option<Audio> {
+        self.microphone.as_mut()?.take()
+    }
+
+    fn say(&mut self, text: &str) -> anyhow::Result<bool> {
+        let topic = self.topics.speech.trim();
+        if topic.is_empty() {
+            return Ok(false);
+        }
+        self.link.publish(topic, &SoundRequest::say(text), true)?;
+        Ok(true)
     }
 
     fn frames(&self) -> Option<Frames> {
