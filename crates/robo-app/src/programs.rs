@@ -10,6 +10,8 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
 use robo_models::serve::{Answer, Guest};
+use robo_sim::scene::Place;
+use robo_sim::suite::{Goal, Hand};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -42,6 +44,9 @@ const AI: &str = "An AI writes the program from what you tell it: Claude, after 
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
 const REAL: &str = "Programs run in the simulation. Disconnect the real robot first.";
+const RECORD: &str = "Choose Record, then send the robot as usual: clicks in the view, \
+                      places, the drive pad, the arm picture and the gripper. Each goal \
+                      becomes a line of the program. An arm's tool comes back pointing down.";
 
 /// The Program window: the task, the program, and what runs.
 #[derive(Resource, Default)]
@@ -65,6 +70,15 @@ struct Job {
     link: Option<Link>,
 }
 
+/// What the window shows of the session.
+struct Now {
+    real: bool,
+    /// How many steps were recorded, while recording.
+    recorded: Option<usize>,
+    robot: String,
+    scene: String,
+}
+
 /// What was chosen in the window.
 enum Todo {
     Write,
@@ -73,6 +87,9 @@ enum Todo {
     Open,
     Save,
     Example(usize),
+    Record,
+    Recorded,
+    Forget,
 }
 
 impl Programs {
@@ -94,10 +111,13 @@ impl Programs {
         say(&self.output, line.into());
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, real: bool) -> Option<Todo> {
+    fn ui(&mut self, ui: &mut egui::Ui, now: &Now) -> Option<Todo> {
         let mut todo = None;
         let busy = self.job.is_some();
+        let (real, recorded) = (now.real, now.recorded);
         ui.weak(ABOUT);
+        let (robot, scene) = (&now.robot, &now.scene);
+        ui.label(format!("It drives the {robot} in the {scene} scene, as the view shows."));
         ui.add_space(4.0);
         let title = RichText::new("Tell it what to do").strong();
         ui.label(title).on_hover_text(AI);
@@ -115,6 +135,27 @@ impl Programs {
             if self.writes() {
                 ui.spinner();
                 ui.weak("The AI writes it…");
+            }
+        });
+        ui.horizontal(|ui| {
+            let title = RichText::new("Or show it").strong();
+            ui.label(title).on_hover_text(RECORD);
+            match recorded {
+                None => {
+                    if ui.button("Record").on_hover_text(RECORD).clicked() {
+                        todo = Some(Todo::Record);
+                    }
+                }
+                Some(steps) => {
+                    ui.label(format!("Recording: {steps} steps"));
+                    let make = egui::Button::new("Make a program of it");
+                    if ui.add_enabled(steps > 0, make).clicked() {
+                        todo = Some(Todo::Recorded);
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        todo = Some(Todo::Forget);
+                    }
+                }
             }
         });
         ui.separator();
@@ -199,6 +240,21 @@ impl Programs {
                 let (name, text) = EXAMPLES[i];
                 self.code = text.to_owned();
                 self.file = format!("programs/{name}");
+                Ok(())
+            }
+            Todo::Record => {
+                session.recording = Some(Vec::new());
+                Ok(())
+            }
+            Todo::Recorded => {
+                let goals = session.recording.take().unwrap_or_default();
+                self.code = recorded(&goals, session, options);
+                self.file = "programs/recorded.py".to_owned();
+                self.say("The program is made, in place of the one shown. Read it, then Run.");
+                Ok(())
+            }
+            Todo::Forget => {
+                session.recording = None;
                 Ok(())
             }
         };
@@ -436,19 +492,96 @@ pub fn window(
     let ctx = contexts.ctx_mut()?;
     let mut open = true;
     let mut todo = None;
-    let real = session.is_real();
+    let now = Now {
+        real: session.is_real(),
+        recorded: session.recording.as_ref().map(Vec::len),
+        robot: session.cfg.name.clone(),
+        scene: session.scene_name.clone(),
+    };
     egui::Window::new("Program")
         .open(&mut open)
         .default_pos([PANEL_WIDTH + 80.0, MENU_HEIGHT + 40.0])
         .default_width(540.0)
         .show(ctx, |ui| {
-            todo = programs.ui(ui, real);
+            todo = programs.ui(ui, &now);
         });
     show.program = open;
     if let Some(todo) = todo {
         programs.act(todo, files.0.folder(), &mut session, &options);
     }
     Ok(())
+}
+
+/// A program that gives the robot these goals, one after the other. Goals at
+/// a place of the scene go there by its name.
+fn recorded(goals: &[Goal], session: &Session, options: &Options) -> String {
+    let robot = crate::library::id(&options.robot);
+    let scene = crate::library::id(&options.scene);
+    let mut code = format!(
+        "\"\"\"Recorded in Robo-Sim: the same program in the simulation and on the real\n\
+         robot. Run it from the Program window, or beside robosim.py:\n\n    \
+         python recorded.py\n    python recorded.py --real ADDRESS --scene {scene}\n\
+         \"\"\"\n\nimport robosim\n\n\ndef task(sim):\n    robot = sim.robot\n"
+    );
+    for goal in goals {
+        code += &format!("    {}\n", line(goal, session));
+        code += "    if not sim.run_until_done():\n        return False\n";
+    }
+    code += &format!(
+        "    return True\n\n\nif __name__ == \"__main__\":\n    \
+         ok = robosim.main(task, robot={robot:?}, scene={scene:?})\n    \
+         raise SystemExit(0 if ok else 1)\n"
+    );
+    code
+}
+
+/// One goal as a line of Python.
+fn line(goal: &Goal, session: &Session) -> String {
+    let arm = session.is_arm();
+    let near = |a: f64, b: f32| (a - f64::from(b)).abs() < 0.01;
+    let at_place = |at: [f64; 3], heading: Option<f64>| {
+        let same = |p: &&Place| {
+            let here = (at.iter().zip(p.at)).all(|(a, b)| near(*a, b));
+            let way = match (heading, p.heading) {
+                (Some(a), Some(b)) => near(a, b),
+                (None, None) => true,
+                // An arm's tool points down at any place.
+                _ => arm,
+            };
+            here && way
+        };
+        session.places.iter().find(same)
+    };
+    let place = match *goal {
+        Goal::At(at) => at_place(at, None),
+        Goal::Facing { at, heading } => at_place(at, Some(heading)),
+        _ => None,
+    };
+    if let Some(place) = place {
+        return format!("robot.go_to({:?})", place.name);
+    }
+    let [x, y, z] = goal.point().unwrap_or_default().map(number);
+    match *goal {
+        Goal::Hand(Hand::Close) => "robot.grip()".to_owned(),
+        Goal::Hand(Hand::Open) => "robot.grip(close=False)".to_owned(),
+        Goal::Line { .. } => format!("robot.move_tool({x}, {y}, {z}, straight=True)"),
+        _ if arm => format!("robot.move_tool({x}, {y}, {z})"),
+        Goal::Facing { heading, .. } => {
+            let way = number(heading.to_radians());
+            format!("robot.navigate_to({x}, {y}, {z}, heading={way})")
+        }
+        Goal::At(_) => format!("robot.navigate_to({x}, {y}, {z})"),
+    }
+}
+
+/// A number as short as Python takes it: 1.5, not 1.500000.
+fn number(v: f64) -> String {
+    let text = format!("{v:.3}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    match text {
+        "-0" => "0".to_owned(),
+        _ => text.to_owned(),
+    }
 }
 
 /// Puts the Python modules where programs find them, in the data folder.
@@ -525,5 +658,24 @@ fn file_name(task: &str) -> String {
     match words.join("_") {
         n if n.is_empty() => "program.py".to_owned(),
         n => format!("{n}.py"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_short() {
+        assert_eq!(number(1.5), "1.5");
+        assert_eq!(number(10.0), "10");
+        assert_eq!(number(-0.0001), "0");
+        assert_eq!(number(0.1234), "0.123");
+    }
+
+    #[test]
+    fn file_names_come_from_the_task() {
+        assert_eq!(file_name("Find the red crate, then stop"), "find_the_red_crate.py");
+        assert_eq!(file_name("!!"), "program.py");
     }
 }

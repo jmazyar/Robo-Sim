@@ -3,8 +3,10 @@
 
 use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{Command, Inertial, Pose, RobotConfig, RobotKind, Step, Twist};
-use robo_sim::scene::{BoxItem, CylinderItem, Surface};
+use robo_sim::scene::{BoxItem, CylinderItem, Surface, Zone};
+use robo_sim::suite::{Expect, Goal, Pass, Suite, Vary};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
+use std::path::PathBuf;
 
 fn load(robot: &str, scene: &str) -> (RobotConfig, Scene) {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -51,6 +53,59 @@ fn laser_scanners_turn() {
     let took = f64::from(scan.time_increment) * scan.ranges.len() as f64;
     assert!((took - f64::from(scan.scan_time)).abs() < 1e-3);
     assert!(scan.header.stamp.secs() < sim.time(), "stamped when it began");
+}
+
+/// The robot plans its way around a zone to keep out of, and a suite checks
+/// where it went.
+#[test]
+fn robots_keep_out_of_zones() {
+    let (cfg, mut scene) = load("amr", "empty");
+    scene.start = [-3.0, 0.0, 0.0];
+    scene.zones = vec![
+        Zone {
+            name: "Middle".into(),
+            at: [0.0, 0.0],
+            size: [1.0, 3.0],
+            keep_out: true,
+        },
+        Zone {
+            name: "Dock".into(),
+            at: [3.0, 0.0],
+            size: [1.0, 1.0],
+            keep_out: false,
+        },
+    ];
+    let expect = |thing: &str, ends_in: Option<&str>, never_in: Option<&str>| Expect {
+        thing: thing.into(),
+        ends_in: ends_in.map(Into::into),
+        never_in: never_in.map(Into::into),
+    };
+    let suite = Suite {
+        name: "Keep out".into(),
+        robot: PathBuf::new(),
+        scene: PathBuf::new(),
+        runs: 1,
+        goals: vec![Goal::At([3.0, 0.0, 0.0])],
+        vary: Vary::default(),
+        faults: Faults::default(),
+        pass: Pass::default(),
+        expect: vec![
+            expect("robot", Some("dock"), None),
+            expect("robot", None, Some("Middle")),
+        ],
+    };
+    let out = suite.run(&cfg, &scene, 1).unwrap();
+    assert!(out.success, "{:?}", out.problem);
+    // Without keeping out, it drives straight through.
+    scene.zones[0].keep_out = false;
+    let out = suite.run(&cfg, &scene, 1).unwrap();
+    assert_eq!(out.problem.as_deref(), Some("the robot went into Middle"));
+    // A thing that is not there is an error.
+    let wrong = Suite {
+        expect: vec![expect("unicorn", Some("Dock"), None)],
+        ..suite
+    };
+    assert!(wrong.run(&cfg, &scene, 1).is_err());
 }
 
 /// A fixed box, as the scene editor makes it.

@@ -72,7 +72,9 @@ fn main() -> anyhow::Result<()> {
     cfg.slow_down(args.speed);
     let mut brain = make_brain(&cfg)?;
     if let Some(scene) = &args.scene {
-        brain.set_obstacles(&Scene::load(scene)?.obstacles(&cfg)?);
+        let scene = Scene::load(scene)?;
+        brain.set_obstacles(&scene.obstacles(&cfg)?);
+        brain.set_keep_out(&scene.keep_out());
     }
     if let Some(map) = &args.map {
         brain.set_map(GridMap::load(map)?);

@@ -13,15 +13,20 @@ This guide goes from the first start to a mission on a real robot. The first hal
 
 Put the app in a folder of its own and open it. It makes a folder named **Robo-Sim Data** beside it for robots, scenes, and settings. To move everything to another computer, copy both.
 
-You see an empty floor and a small wheeled robot. **Ctrl**+click somewhere on the floor (**Cmd**+click on a Mac), and it drives there. Build your own place with **Scene > Edit scene**, or pick a sample beside **Scene** in the panel: **warehouse** has shelves and a person walking up and down an aisle, and **workcell** has tables for arms.
+A window asks **What would you like to do?**: **Drive a robot** starts a wheeled robot in the warehouse, **Move a robot arm** an arm at a table, **Build a place** opens the scene editor, **Tell it what to do** the Program window, and **Use a real robot** the steps to connect one. Below them, **Recent** starts a robot and scene that you used before. **Help → Welcome** shows the window again.
 
-The menus at the top hold everything. The panel on the left holds what you need while the robot runs: **STOP**, the robot and the scene, its goals, and how it is doing. The line at the bottom shows whether it is a simulation or the real robot, the time, and where the robot is and how fast it goes.
+Otherwise you see an empty floor and a small wheeled robot. **Ctrl**+click somewhere on the floor (**Cmd**+click on a Mac), and it drives there. Build your own place with **Scene > Edit scene**, or pick a sample beside **Scene** in the panel: **warehouse** has shelves and a person walking up and down an aisle, and **workcell** has tables for arms.
+
+The menus at the top hold everything. The panel on the left holds what you need while the robot runs: **STOP**, the robot and the scene, its goals, and how it is doing. At its top, one switch chooses **Simulation** or **Real robot**, and the line below says what runs where: everything in the app, or the brain in the app driving the robot over the network, or a virtual robot to practise with. **Simulation** disconnects a real robot, and **Real robot** opens the steps of [5. Move to the real robot](#5-move-to-the-real-robot). The line at the bottom shows whether it is a simulation or the real robot, the time, and where the robot is and how fast it goes.
 
 | On the screen | Meaning |
 | --- | --- |
 | Red points | What the laser scanner hits |
 | Purple | The map that the robot draws while it drives |
 | Green line | The way it plans to go |
+| Arrow on the floor | The way the robot is to face at its goal |
+| Blue flags | Places, with their names |
+| Yellow frames | Zones. Red and crossed: zones to keep out of. |
 
 Turn the view with the right mouse button, move it with the middle button, and zoom with the wheel. **Space** stops the robot at any time.
 
@@ -62,6 +67,21 @@ To bring in a machine, a part, or a whole building from a CAD program, save it a
 
 Real places are not flat and not all walls are seen. **Ramp** and **Sill** add a slope and a low threshold for the robot to drive over: any box becomes a slope with **Tilt**. **Glass wall** adds a wall that laser scanners and depth cameras look through, though the robot still bumps into it. **Surface** in the window makes any box or pillar glass, or dark and shiny: lasers then get no echo from it, as from black or mirror-like surfaces. **Shape → A person** turns a pillar into a person with legs, arms and a head; **Person** adds one who walks. **Name**, such as crate or person, is what a simulated camera recognizes the thing as, for [programs that see](ai.md).
 
+**Marks** in the editor adds **Place**, **Zone**, and **Keep out**. None of them is in the robot's way. A place has a name, such as Loading station, and the robot can then be sent there by name. Set where it is, its **Height** for a drone or an arm's tool, and, with **Faces a set way**, the way the robot is to face there: 0° is along x, 90° along y. A zone is an area with a name, for [test suites](test-suites.md#what-must-hold-too) to check, such as whether a box ends in it. Tick **keep out**, and the robot plans its way around it, in the simulation and on a real robot. In the scene's file they look like this:
+
+```toml
+[[place]]
+name = "Loading station"
+at = [4.0, 2.0, 0.0]      # x, y, height
+heading = 90.0            # optional
+
+[[zone]]
+name = "Aisle"
+at = [0.0, 3.0]           # its centre
+size = [6.0, 1.5]         # length, width
+keep_out = true           # optional
+```
+
 Measure the real place with a tape, and build it the same way: the closer it is, the more the simulation says about the real robot. Set the robot's start where the real one will stand. Then save the scene.
 
 A robot with a laser scanner also avoids things that are not in the scene. A robot without one knows only the scene, and the same is true for arms.
@@ -75,10 +95,12 @@ A map made with ROS, such as with slam_toolbox, works too: choose **File → Imp
 ## 4. Give it a mission
 
 - **Wheels, legs, drones:** **Ctrl**+click on the floor (**Cmd**+click on a Mac). To choose the way it faces there, keep the button down and drag that way, as with RViz's 2D Goal Pose. An arrow shows that way as you drag, and stays at the goal until the robot gets there. **Ctrl+Shift**+click adds more stops. To put the robot somewhere else at once, facing a way you choose, use **Robot → Put it somewhere…**.
-- **By hand:** hold the arrow keys or **W A S D** to drive a robot on wheels or legs, and **Q** and **E** to step sideways if it can. A robot with a laser scanner draws a map of the place as it goes, also when driven by hand: open **Map** in the panel to save it or make a scene of it.
+- **Places:** if the scene has places, the panel lists them under **Places**. Click a name to go there now, or **then** beside it to go there after the current goal.
+- **By hand:** the **Drive** window at the bottom right has arrows: hold one to drive forward or back, turn, step sideways if the robot can, or climb and sink with a drone. The slider sets the speed, and **Stop** stops. It drives a real robot too, within its speed limits. **Robot → Drive pad** shows it again. The arrow keys or **W A S D** do the same, and **Q** and **E** step sideways. A robot with a laser scanner draws a map of the place as it goes, also when driven by hand: open **Map** in the panel to save it or make a scene of it.
 - **Arms:** **Ctrl**+click where the tool should go: it goes there at the height set in the panel, and **Ctrl+Shift**+click adds it as the next step. Or set the tool's position in the panel, then choose **Go**. **Then go** adds the position as the next step, and **Then straight** too, but the tool moves along a straight line, as MoveL does in ABB's RAPID: for welding, gluing, or going straight down into a box. An arm with a gripper also has **Close** and **Open**, which take or put down what is at the tool point. The steps make up the arm's **Program** in the panel: **✖** removes a step, and **Run it** runs them all again. In a test suite, a straight move is written `{ line = [x, y, z] }`.
-- **By hand:** the arrow keys drive the robot.
+- **An arm by hand:** **Robot → Move the arm…** shows the arm from above and from the side. Drag the tool's tip, the ring, to where it should go, or drag a joint, a dot, to turn it. The arm moves when you let go, around obstacles. Each joint also has a slider, and **Home** brings the arm back. It works the same on a real arm.
 - **In words, or with a program:** open **Program → Tell it what to do…**, write the task, such as "find the crate and stop in front of it", and choose **Write the program**: an AI writes a Python program for it, which shows in the window. Read it, change it if you like, and choose **Run**: it drives the robot here, in the view, and what it prints shows below. **Open**, **Save**, and the examples are there too, for programs of your own. Programs are kept in the `programs` folder of `Robo-Sim Data`, and the same program runs on the real robot: see [AI](ai.md) and [Python](python.md). This needs [Python](https://www.python.org), and for the AI, `pip install anthropic` and `ant auth login`.
+- **By showing it:** in the same window, choose **Record** under **Or show it**, then send the robot as usual: clicks, places, the Drive window, the keys, the arm's picture, and the gripper. Each goal becomes a line. When you drive by hand, it keeps where the robot stopped and the way it faced. **Make a program of it** writes `programs/recorded.py`, with the names of places where a goal is at one. The window says which robot and scene the program drives.
 
 A robot with a laser scanner draws a map while it drives. **Save map**, under **Map** in the panel, keeps it in the `maps` folder of `Robo-Sim Data`, in the format of ROS. The real robot can start from it, and even find where it stands on it.
 
@@ -102,7 +124,7 @@ To only see what a robot senses, choose **Robot → Connect to a real robot…**
 
 ### Page 1: test the mission
 
-**Test it 20 times** repeats your mission with other starts and with sensors as bad as real ones. Two choices make it harder: **Move loose things a little**, those with a mass, in every run, and **Carry the robot elsewhere once**, early in every run. If a run fails, choose **Watch** beside it to see why. Usually a gap is too narrow or a goal is too close to a wall. Change the mission or the scene, and test again.
+**Test it 20 times** repeats your mission with other starts and with sensors as bad as real ones. Two choices make it harder: **Move loose things a little**, those with a mass, in every run, and **Carry the robot elsewhere once**, early in every run. If a run fails, choose **Watch** beside it to see why. The test also checks that the robot never enters a zone to keep out of. Usually a gap is too narrow or a goal is too close to a wall. Change the mission or the scene, and test again.
 
 ### Page 2: connect
 

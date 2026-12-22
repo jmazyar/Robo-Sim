@@ -9,6 +9,7 @@ use robo_link::{
     Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
 };
 use robo_msgs::{Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
+use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
 use std::path::{Path, PathBuf};
@@ -79,6 +80,9 @@ pub struct Session {
     pub cfg: RobotConfig,
     pub arm: Option<ArmInfo>,
     pub scene_name: String,
+    /// The scene's places and zones, to show and to go to.
+    pub places: Vec<Place>,
+    pub zones: Vec<Zone>,
     mode: Mode,
     pub paused: bool,
     /// How many simulated seconds pass per real second.
@@ -101,25 +105,31 @@ pub struct Session {
     pub history: History,
     /// Everything that the sensors measured last, for a program.
     pub seen: Sensors,
+    /// The goals it was given since recording started, to make a program of.
+    pub recording: Option<Vec<Goal>>,
+    /// Whether it is driven by hand.
+    by_hand: bool,
 }
 
 impl Session {
     pub fn simulate(robot: &Path, scene: &Scene) -> anyhow::Result<Self> {
         let cfg = RobotConfig::load(robot)?;
         let run = Runner::new(&cfg, scene)?;
-        Self::new(cfg, scene.name.clone(), Mode::Simulated { run, due: 0.0 })
+        Self::new(cfg, scene, Mode::Simulated { run, due: 0.0 })
     }
 
     /// Repeats one run of a test suite exactly.
     pub fn replay(suite: &Suite, seed: u64) -> anyhow::Result<Self> {
         let cfg = RobotConfig::load(&suite.robot)?;
-        let run = suite.prepare(&cfg, &Scene::load(&suite.scene)?, seed)?;
-        let name = format!("{}, seed {seed}", suite.name);
+        let scene = Scene::load(&suite.scene)?;
+        let run = suite.prepare(&cfg, &scene, seed)?;
         let mode = Mode::Simulated {
             run: run.runner,
             due: 0.0,
         };
-        Self::new(cfg, name, mode)
+        let mut session = Self::new(cfg, &scene, mode)?;
+        session.scene_name = format!("{}, seed {seed}", suite.name);
+        Ok(session)
     }
 
     /// Picks the simulated robot up and puts it down at x, y and heading.
@@ -180,7 +190,7 @@ impl Session {
             about: RealRobot::default(),
             practice,
         };
-        Self::new(cfg, scene.name.clone(), mode)
+        Self::new(cfg, scene, mode)
     }
 
     /// Lets the real robot move, with this share of its speed limits. It keeps
@@ -203,17 +213,20 @@ impl Session {
         **twin = Simulation::new(&cfg, scene)?;
         driver.drive(Terms {
             obstacles: scene.obstacles(&cfg)?,
+            keep_out: scene.keep_out(),
             stands_at: stands_at(&cfg, scene, at_start && !find),
             map,
             find,
             cfg,
         });
+        self.places = scene.places.clone();
+        self.zones = scene.zones.clone();
         self.generation += 1;
         self.scan = None;
         Ok(())
     }
 
-    fn new(cfg: RobotConfig, scene_name: String, mode: Mode) -> anyhow::Result<Self> {
+    fn new(cfg: RobotConfig, scene: &Scene, mode: Mode) -> anyhow::Result<Self> {
         let arm = match &cfg.kind {
             RobotKind::Arm(a) => {
                 let chain = Chain::of(a)?;
@@ -228,7 +241,9 @@ impl Session {
         Ok(Self {
             arm,
             cfg,
-            scene_name,
+            scene_name: scene.name.clone(),
+            places: scene.places.clone(),
+            zones: scene.zones.clone(),
             mode,
             paused: false,
             pace: 1.0,
@@ -244,6 +259,8 @@ impl Session {
             notice: None,
             history: History::default(),
             seen: Sensors::default(),
+            recording: None,
+            by_hand: false,
         })
     }
 
@@ -251,6 +268,7 @@ impl Session {
     pub fn replace(&mut self, mut new: Session) {
         new.generation = self.generation + 1;
         new.pace = self.pace;
+        new.recording = self.recording.take();
         if new.mission.is_empty() && new.is_arm() == self.is_arm() {
             new.mission = std::mem::take(&mut self.mission);
         }
@@ -373,8 +391,41 @@ impl Session {
     /// Does this one goal, instead of what it does now.
     pub fn go_to(&mut self, goal: Goal) {
         if self.can_move() {
+            self.record(goal);
             self.mission = vec![goal];
             self.run_mission();
+        }
+    }
+
+    /// Moves an arm's tool to `pose`, turned as the pose says, as when its
+    /// joints are moved by hand. A real arm, too, avoids obstacles on its way.
+    pub fn go_pose(&mut self, pose: Pose) {
+        if !self.can_move() {
+            return;
+        }
+        self.record(Goal::At(pose.position));
+        self.mission.clear();
+        self.goal = Some(pose);
+        self.send(vec![Step::Go(pose)]);
+    }
+
+    /// Gives the robot these steps, instead of what it does now.
+    fn send(&mut self, steps: Vec<Step>) {
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                run.manual = None;
+                // It takes the first one as soon as it has seen something.
+                run.goals = steps.into();
+                run.goal = None;
+            }
+            Mode::Real { driver, .. } => driver.go(steps),
+        }
+    }
+
+    /// Remembers a goal, while recording.
+    pub fn record(&mut self, goal: Goal) {
+        if let Some(goals) = &mut self.recording {
+            goals.push(goal);
         }
     }
 
@@ -386,15 +437,7 @@ impl Session {
         }
         // An arm that only grips stays where it is.
         self.goal = goals.iter().find_map(|g| g.pose().copied()).or(self.goal);
-        match &mut self.mode {
-            Mode::Simulated { run, .. } => {
-                run.manual = None;
-                // It takes the first one as soon as it has seen something.
-                run.goals = goals.into();
-                run.goal = None;
-            }
-            Mode::Real { driver, .. } => driver.go(goals),
-        }
+        self.send(goals);
     }
 
     /// Goes there after the goals it already has.
@@ -407,6 +450,7 @@ impl Session {
         if !self.can_move() {
             return;
         }
+        self.record(next);
         if self.goal.is_none() {
             self.mission = vec![next];
             return self.run_mission();
@@ -436,6 +480,18 @@ impl Session {
     /// Moves it directly, as long as this is called again and again. `None`
     /// ends it.
     pub fn manual(&mut self, twist: Option<Twist>) {
+        // A recording goes where driving by hand ended, facing the same way.
+        if twist.is_none()
+            && std::mem::take(&mut self.by_hand)
+            && let Some(pose) = self.pose()
+        {
+            let heading = pose.yaw().to_degrees();
+            self.record(Goal::Facing {
+                at: pose.position,
+                heading,
+            });
+        }
+        self.by_hand |= twist.is_some();
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 if twist.is_some() {

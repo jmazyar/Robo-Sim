@@ -87,12 +87,67 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                 let target = (&mut c.walk_to, &mut c.speed);
                 busy |= motion(ui, c.pos, &mut c.mass, target);
             }
+            Item::Place(i) => {
+                let Some(p) = scene.places.get_mut(i) else {
+                    return;
+                };
+                let [x, y, z] = &mut p.at;
+                row(ui, "At", &mut [x, y], place, " m");
+                row(ui, "Height", &mut [z], 0.0..=50.0, " m");
+                faces(ui, &mut p.heading);
+                if let Some(heading) = &mut p.heading {
+                    row(ui, "Way", &mut [heading], -180.0..=180.0, "°");
+                }
+                busy |= label(ui, &mut p.name);
+            }
+            Item::Zone(i) => {
+                let Some(z) = scene.zones.get_mut(i) else {
+                    return;
+                };
+                let [x, y] = &mut z.at;
+                row(ui, "Centre", &mut [x, y], place, " m");
+                let [l, w] = &mut z.size;
+                row(ui, "Size", &mut [l, w], 0.1..=200.0, " m");
+                keep_out(ui, &mut z.keep_out);
+                busy |= label(ui, &mut z.name);
+            }
         }
     });
     if item != Item::Start {
         gone = ui.button("Remove").clicked();
     }
     (busy, gone)
+}
+
+/// The name that programs, missions and test suites call a place or a zone
+/// by. Returns whether it is being typed.
+fn label(ui: &mut egui::Ui, name: &mut String) -> bool {
+    let hint = "What programs, missions and test suites call it, such as Loading station.";
+    ui.label("Name").on_hover_text(hint);
+    let field = ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
+    ui.end_row();
+    field.has_focus()
+}
+
+/// Whether the robot is to face a set way at a place.
+fn faces(ui: &mut egui::Ui, heading: &mut Option<f32>) {
+    let hint = "0° is along x, 90° along y. Without it, the robot stops there facing \
+                any way. An arm's tool always points down.";
+    ui.label("Faces").on_hover_text(hint);
+    let mut set = heading.is_some();
+    if ui.checkbox(&mut set, "a set way").changed() {
+        *heading = set.then_some(0.0);
+    }
+    ui.end_row();
+}
+
+/// Whether the robot plans its way around a zone.
+fn keep_out(ui: &mut egui::Ui, keep_out: &mut bool) {
+    let hint = "The robot plans its way around it, in the simulation and on a real robot. \
+                Without it, the zone is a mark for test suites to check.";
+    ui.label("Robots").on_hover_text(hint);
+    ui.checkbox(keep_out, "keep out");
+    ui.end_row();
 }
 
 /// A person instead of a cylinder.

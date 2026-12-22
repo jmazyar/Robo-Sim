@@ -155,6 +155,10 @@ pub fn panel(
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(6.0);
                 update_banner(ui, &mut updater, &files.0, &mut exit);
+                ui.add_enabled_ui(!editor.open, |ui| {
+                    where_it_runs(ui, &mut session, &options, &mut real);
+                });
+                ui.add_space(4.0);
                 what(ui, &mut session, &mut options, &mut files);
                 ui.separator();
                 controls(ui, &mut session, &options, editor.open);
@@ -212,14 +216,37 @@ pub fn panel(
     }
     if show.welcome {
         let mut open = true;
-        let mut start = false;
+        let mut start = None;
         egui::Window::new("Welcome to Robo-Sim")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, [PANEL_WIDTH / 2.0, 0.0])
-            .show(ctx, |ui| start = welcome(ui));
-        if !open || start {
+            .show(ctx, |ui| start = welcome(ui, &files.1.recent));
+        let chosen = start.is_some();
+        match start {
+            Some(Start::Try(robot, scene)) => {
+                let find = |all: &[PathBuf], name: &str| {
+                    all.iter().find(|f| id(f) == name).cloned()
+                };
+                let found = (find(&files.0.robots, robot), find(&files.0.scenes, scene));
+                match found {
+                    (Some(r), Some(s)) => use_pair(r, s, &mut session, &mut options, &mut files),
+                    _ => {
+                        let text = format!("{robot} or {scene} is not in the data folder.");
+                        session.error = Some(text);
+                    }
+                }
+            }
+            Some(Start::Recent(robot, scene)) => {
+                use_pair(robot, scene, &mut session, &mut options, &mut files)
+            }
+            Some(Start::Edit) => editor.start(&mut session, &mut options),
+            Some(Start::Program) => show.program = true,
+            Some(Start::Real) => real.show(Purpose::Drive),
+            Some(Start::Close) | None => {}
+        }
+        if !open || chosen {
             show.welcome = false;
             if !files.1.welcomed {
                 files.1.welcomed = true;
@@ -231,46 +258,160 @@ pub fn panel(
     Ok(())
 }
 
-/// The first steps, on the first start and from the Help menu. True when closed.
-fn welcome(ui: &mut egui::Ui) -> bool {
-    ui.set_max_width(420.0);
-    let tips = [
+/// What the welcome window was asked for.
+enum Start {
+    /// A robot and a scene, by their names in the data folder.
+    Try(&'static str, &'static str),
+    Recent(PathBuf, PathBuf),
+    Edit,
+    Program,
+    Real,
+    Close,
+}
+
+/// The first steps, on the first start and from the Help menu.
+fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
+    ui.set_max_width(460.0);
+    let mut start = None;
+    ui.label(RichText::new("What would you like to do?").strong());
+    ui.add_space(4.0);
+    let tasks = [
         (
-            "Send the robot somewhere",
-            "Ctrl+click on the floor (Cmd+click on a Mac). With Shift too, it adds stops after \
-             it. Space stops the robot.",
+            "Drive a robot",
+            "A wheeled robot in a warehouse. Hold the arrows of the Drive pad, or Ctrl+click \
+             on the floor (Cmd+click on a Mac) to send it there.",
+            Start::Try("amr", "warehouse"),
         ),
         (
-            "Look around",
-            "Drag to turn the view, with Shift to move it, and scroll to zoom. The right and \
-             middle mouse buttons turn and move it too.",
+            "Move a robot arm",
+            "An arm at a table. Drag its joints or its tool in the arm's picture, or move a box \
+             with its gripper.",
+            Start::Try("arm6", "workcell"),
         ),
         (
-            "Pick a robot and a place",
-            "Use the pickers on the left. File > Get robots… has many robots from many makers. \
-             It starts on an empty floor: Scene > Edit scene builds your own place, and the \
-             warehouse and workcell scenes are samples to load.",
+            "Build a place",
+            "Walls, shelves, people, places to send the robot to, and zones to keep out of.",
+            Start::Edit,
         ),
         (
-            "Draw a map",
-            "A robot with a laser scanner draws the place while it drives. The Map part of the \
-             panel saves the map and turns it into a scene.",
+            "Tell it what to do",
+            "In words, in Python, or by recording what you show it. Programs run here and on \
+             the real robot alike.",
+            Start::Program,
         ),
         (
-            "Take it to the real robot",
-            "Robot > Run on the real robot… tests the mission, connects, checks what the robot \
-             sends, and then lets it drive, slowly at first.",
+            "Use a real robot",
+            "The same brain and programs drive it, slowly at first. Practise with a virtual \
+             robot if you have none at hand.",
+            Start::Real,
         ),
     ];
-    for (head, text) in tips {
-        ui.label(RichText::new(head).strong());
-        ui.label(text);
-        ui.add_space(6.0);
+    for (head, text, task) in tasks {
+        ui.horizontal_top(|ui| {
+            let title = RichText::new(head).strong();
+            let button = egui::Button::new(title).min_size(egui::vec2(150.0, 30.0));
+            if ui.add(button).clicked() {
+                start = Some(task);
+            }
+            ui.add(egui::Label::new(text).wrap());
+        });
+        ui.add_space(2.0);
     }
-    ui.weak("Help > User guide explains everything. Help > Welcome shows this again.");
+    let recent: Vec<_> = (recent.iter())
+        .filter(|(r, s)| r.exists() && s.exists())
+        .collect();
+    if !recent.is_empty() {
+        ui.add_space(6.0);
+        ui.label(RichText::new("Recent").strong());
+        ui.horizontal_wrapped(|ui| {
+            for (robot, scene) in recent {
+                let name = format!("{} in {}", label(robot), label(scene));
+                if ui.button(name).clicked() {
+                    start = Some(Start::Recent(robot.clone(), scene.clone()));
+                }
+            }
+        });
+    }
+    ui.add_space(6.0);
+    ui.weak(TIPS);
     ui.add_space(4.0);
-    ui.button("Start").clicked()
+    if ui.button("Close").clicked() {
+        start = Some(Start::Close);
+    }
+    start
 }
+
+const TIPS: &str = "Drag to turn the view, with Shift to move it, and scroll to zoom. Help > \
+                    User guide explains everything, and Help > Welcome shows this again.";
+
+/// Simulates this robot in this scene, and remembers them as recent.
+fn use_pair(
+    robot: PathBuf,
+    scene: PathBuf,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) {
+    if options.edited.is_some() {
+        session.error = Some(EDITED.into());
+        return;
+    }
+    options.robot = robot;
+    options.scene = scene;
+    options.replay = None;
+    session.mission.clear();
+    restart(session, options);
+    if let Some(arm) = session.arm {
+        options.tool = arm.tool;
+    }
+    remember(files, options);
+}
+
+const EDITED: &str = "The scene has changes. Save or discard them in the scene editor first.";
+
+/// Keeps the robot and scene at the top of the recent ones.
+fn remember(files: &mut Files, options: &Options) {
+    let pair = (options.robot.clone(), options.scene.clone());
+    let recent = &mut files.1.recent;
+    recent.retain(|p| *p != pair);
+    recent.insert(0, pair);
+    recent.truncate(6);
+    files.0.save_settings(&files.1);
+}
+
+/// One switch between the simulation and the real robot, and what runs where.
+fn where_it_runs(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &Options,
+    real: &mut RealWindow,
+) {
+    let here = !session.is_real();
+    let half = egui::vec2((ui.available_width() - 8.0) / 2.0, 26.0);
+    ui.horizontal(|ui| {
+        let sim = ui.add(egui::Button::selectable(here, "Simulation").min_size(half));
+        if sim.on_hover_text(SIMULATION).clicked() && !here {
+            restart(session, options);
+        }
+        let robot = ui.add(egui::Button::selectable(!here, "Real robot").min_size(half));
+        if robot.on_hover_text(REAL_ROBOT).clicked() && here {
+            real.show(Purpose::Drive);
+        }
+    });
+    ui.weak(match session.real_robot() {
+        None => RUNS_HERE,
+        Some(_) if session.is_practice() => RUNS_VIRTUAL,
+        Some(_) => RUNS_REAL,
+    });
+}
+
+const SIMULATION: &str = "Everything runs in this app. Choosing it disconnects a real robot.";
+const REAL_ROBOT: &str = "Connects step by step, and tests the mission first.";
+const RUNS_HERE: &str = "The robot, its sensors and its brain all run in this app.";
+const RUNS_VIRTUAL: &str = "A virtual robot runs beside the app. The brain drives it over the \
+                            network, as it would a real one.";
+const RUNS_REAL: &str = "The brain runs in this app and drives the robot over the network. The \
+                         view shows what the robot measures.";
 
 /// Who made the app and with what, from Help > About Robo-Sim.
 fn credits(ui: &mut egui::Ui) {
@@ -482,6 +623,13 @@ impl Menus<'_> {
             if item.on_hover_text(PUT).clicked() {
                 self.options.place_robot = !self.options.place_robot;
                 ui.close();
+            }
+            let arm = self.session.is_arm();
+            if entry(ui, !arm, "Drive pad", "") {
+                self.show.pad = true;
+            }
+            if entry(ui, arm, "Move the arm…", "") {
+                self.show.arm = true;
             }
             if entry(ui, true, "Sensors…", "") {
                 self.show.sensors = true;
@@ -738,12 +886,11 @@ fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: 
     }
     if let Some(robot) = robot {
         use_robot(robot, session, options, &files.0);
+        remember(files, options);
     }
     if let Some(scene) = scene {
-        options.scene = scene;
-        options.replay = None;
-        session.mission.clear();
-        restart(session, options);
+        let robot = options.robot.clone();
+        use_pair(robot, scene, session, options, files);
     }
 }
 
@@ -885,6 +1032,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
             .response
             .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
+        places(ui, session);
         program(ui, session);
     } else {
         ui.label(format!("{SEND} on the floor to send the robot there."))
@@ -893,9 +1041,43 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         if matches!(session.cfg.kind, RobotKind::Drone(_)) {
             ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"));
         }
+        places(ui, session);
         mission(ui, session);
     }
 }
+
+/// The scene's places. A click sends the robot there; "then" after what it
+/// does now.
+fn places(ui: &mut egui::Ui, session: &mut Session) {
+    if session.places.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new("Places").strong()).on_hover_text(PLACES);
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        for place in &session.places {
+            let go = ui.button(place.name.as_str()).on_hover_text("Go there now");
+            if go.clicked() {
+                chosen = Some((place.goal(), false));
+            }
+            let then = ui.small_button("then").on_hover_text(LATER);
+            if then.clicked() {
+                chosen = Some((place.goal(), true));
+            }
+            ui.add_space(6.0);
+        }
+    });
+    match chosen {
+        Some((goal, true)) => session.then(goal),
+        Some((goal, false)) => session.go_to(goal),
+        None => {}
+    }
+}
+
+const PLACES: &str = "Scene > Edit scene adds them, with Marks > Place. Programs go to them \
+                      by name too.";
+const LATER: &str = "Go there after what it does now";
 
 const FACING: &str = "With Shift too, it adds a stop. Drag on instead of letting go, to choose the way it faces there.";
 const PUT: &str = "Click where the robot is to stand, and drag the way it is to face. It knows where it was put. Hold Shift as you let go to keep that from it, as when somebody carries a real robot away: can it find itself?";

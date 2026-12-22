@@ -495,10 +495,20 @@ class Robot:
         found.sort(key=lambda t: (t.distance is None, t.distance or 0.0))
         return found
 
+    @property
+    def places(self):
+        """The scene's places by name: x, y, z, and the way to face there in
+        degrees, or None for any."""
+        places = self._sim._state.get("places") or []
+        return {p["name"]: (*p["at"], p.get("heading")) for p in places}
+
     def go_to(self, thing, stop=0.8, above=0.1):
-        """Goes to a thing that `see` found, and stops `stop` metres before
-        it, facing it. An arm moves its tool to `above` metres over it. Wait
-        until `reached`."""
+        """Goes to a place of the scene, by its name, or to a thing that `see`
+        found, and stops `stop` metres before it, facing it. An arm moves its
+        tool to `above` metres over a thing. Wait until `reached`."""
+        if isinstance(thing, str):
+            self._go_to_place(thing)
+            return
         if thing.position is None:
             raise RoboSimError(
                 f"where the {thing.name} is was not measured: the camera needs depth"
@@ -513,6 +523,20 @@ class Robot:
         if far > stop:
             rx, ry = x - (x - rx) / far * stop, y - (y - ry) / far * stop
         self.navigate_to(rx, ry, heading=heading)
+
+    def _go_to_place(self, name):
+        places = self.places
+        key = name.strip().lower()
+        place = next((p for n, p in places.items() if n.strip().lower() == key), None)
+        if place is None:
+            known = ", ".join(places) or "none"
+            raise RoboSimError(f"the scene has no place '{name}'. Its places: {known}")
+        x, y, z, heading = place
+        if self.tool is not None:
+            self.move_tool(x, y, z)
+        else:
+            heading = None if heading is None else math.radians(heading)
+            self.navigate_to(x, y, z, heading=heading)
 
     def navigate_to(self, x, y, z=0.0, heading=None):
         """Plans a way there and drives, walks or flies it.
@@ -749,6 +773,8 @@ class Connection(_Program):
                on the local network.
     namespace  ROS 2 only: put before every topic, to tell robots apart
     speed      the part of the robot's speed limits to use, up to 1. Start low.
+    scene      optional, as for Simulation: its places to go to, and its zones
+               to keep out of, at their positions on the robot's map
     time_limit, answer_timeout, data, program  as for Simulation
 
     `step` waits until the time has really passed. The robot moves only when
@@ -765,6 +791,7 @@ class Connection(_Program):
         *,
         namespace="",
         speed=0.2,
+        scene="",
         time_limit=None,
         answer_timeout=None,
         data=None,
@@ -777,6 +804,7 @@ class Connection(_Program):
             address=str(address),
             namespace=str(namespace),
             speed=speed,
+            scene=str(scene),
         )
 
     @property
@@ -804,7 +832,9 @@ def main(task, robot="amr", scene="warehouse", **options):
     """
     parser = argparse.ArgumentParser(description=(task.__doc__ or "").strip() or None)
     parser.add_argument("--robot", default=robot, help="the robot file or name")
-    parser.add_argument("--scene", default=scene, help="the scene, in a simulation")
+    parser.add_argument(
+        "--scene", help="the scene; on a real robot only for its places and zones"
+    )
     parser.add_argument(
         "--real", metavar="ADDRESS", nargs="?", const="", help="drive the real robot"
     )
@@ -813,12 +843,18 @@ def main(task, robot="amr", scene="warehouse", **options):
     parser.add_argument("--time-limit", type=float, help="in seconds")
     args = parser.parse_args()
     if args.real is None:
+        scene = args.scene or scene
         sim = Simulation(
-            args.robot, args.scene, seed=args.seed, time_limit=args.time_limit, **options
+            args.robot, scene, seed=args.seed, time_limit=args.time_limit, **options
         )
     else:
         sim = Connection(
-            args.robot, args.real, speed=args.speed, time_limit=args.time_limit, **options
+            args.robot,
+            args.real,
+            speed=args.speed,
+            scene=args.scene or "",
+            time_limit=args.time_limit,
+            **options,
         )
     with sim:
         return task(sim)

@@ -1117,6 +1117,9 @@ pub struct Obstacle {
     pub position: [f64; 3],
     pub yaw: f64,
     pub shape: ObstacleShape,
+    /// It can be picked up: an arm does not keep clear of it, but once its
+    /// gripper takes it, of what it carries.
+    pub loose: bool,
 }
 
 #[derive(Clone, Debug)]

@@ -140,6 +140,21 @@ class Test(unittest.TestCase):
             x, y, _ = sim.robot.position
             self.assertTrue(0.5 < math.hypot(2.75 - x, 0.5 - y) < 1.4, (x, y))
 
+    def test_goes_to_places_by_name(self):
+        scene = (
+            'name = "Places"\nfloor = [12.0, 12.0]\n\n[[place]]\nname = "Dock"\n'
+            "at = [2.0, 1.0, 0.0]\nheading = 90.0\n"
+        )
+        with robosim.Simulation("amr", scene) as sim:
+            self.assertEqual(sim.robot.places, {"Dock": (2.0, 1.0, 0.0, 90.0)})
+            sim.robot.go_to("dock")
+            self.assertTrue(sim.run_until_done(30))
+            x, y, _ = sim.robot.position
+            self.assertLess(math.hypot(x - 2, y - 1), 0.2)
+            self.assertAlmostEqual(sim.robot.heading, math.pi / 2, delta=0.1)
+            with self.assertRaisesRegex(robosim.RoboSimError, "Dock"):
+                sim.robot.go_to("Kitchen")
+
     def test_thermal_camera_and_range_sensors(self):
         with robosim.Simulation("amr", "empty") as sim:
             heat = sim.robot.thermal()

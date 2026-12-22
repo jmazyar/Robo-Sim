@@ -2,6 +2,7 @@
 
 use crate::Noise;
 use crate::robots::Colors;
+use crate::suite::Goal;
 use anyhow::{Context, ensure};
 use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
@@ -26,6 +27,60 @@ pub struct Scene {
     pub cylinders: Vec<CylinderItem>,
     #[serde(default, rename = "mesh", skip_serializing_if = "Vec::is_empty")]
     pub meshes: Vec<MeshItem>,
+    /// Spots with a name, such as "Loading station", to send the robot to.
+    #[serde(default, rename = "place", skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<Place>,
+    /// Areas with a name, such as "Zone B": for test suites to check, and for
+    /// the robot to keep out of.
+    #[serde(default, rename = "zone", skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<Zone>,
+}
+
+/// A spot with a name, to send the robot to.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub name: String,
+    /// x and y, and for an arm's tool also the height.
+    pub at: [f32; 3],
+    /// The way to face there, in degrees: 0 along x, 90 along y. None for any.
+    pub heading: Option<f32>,
+}
+
+/// An area on the floor with a name.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    pub name: String,
+    /// The centre: x and y.
+    pub at: [f32; 2],
+    /// The length along x, and the width along y.
+    pub size: [f32; 2],
+    /// The robot plans its way around it, as if something were there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_out: bool,
+}
+
+impl Place {
+    /// Where to go: facing the heading there, if it has one.
+    pub fn goal(&self) -> Goal {
+        let at = self.at.map(f64::from);
+        match self.heading {
+            Some(heading) => Goal::Facing {
+                at,
+                heading: heading.into(),
+            },
+            None => Goal::At(at),
+        }
+    }
+}
+
+impl Zone {
+    pub fn contains(&self, [x, y]: [f64; 2]) -> bool {
+        let [cx, cy] = self.at.map(f64::from);
+        let [l, w] = self.size.map(f64::from);
+        (x - cx).abs() <= l / 2.0 && (y - cy).abs() <= w / 2.0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -473,7 +528,21 @@ impl Scene {
             boxes,
             cylinders: posts,
             meshes: Vec::new(),
+            places: Vec::new(),
+            zones: Vec::new(),
         }
+    }
+
+    /// The zones to keep out of, as `Brain::set_keep_out` takes them.
+    pub fn keep_out(&self) -> Vec<[f64; 4]> {
+        let area = |z: &Zone| [z.at[0], z.at[1], z.size[0], z.size[1]].map(f64::from);
+        let areas = self.zones.iter().filter(|z| z.keep_out);
+        areas.map(area).collect()
+    }
+
+    pub fn zone(&self, name: &str) -> Option<&Zone> {
+        let same = |z: &&Zone| z.name.eq_ignore_ascii_case(name.trim());
+        self.zones.iter().find(same)
     }
 
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -511,20 +580,22 @@ impl Scene {
     /// from loose objects, which they may have to pick up.
     pub fn obstacles(&self, robot: &RobotConfig) -> anyhow::Result<Vec<Obstacle>> {
         let arm = matches!(robot.kind, RobotKind::Arm(_));
-        let known = |mass: Option<f32>, walks: bool| !walks && !(arm && mass.is_some());
+        // What an arm can pick up is loose; for other robots it is in the way.
+        let loose = |mass: Option<f32>| arm && mass.is_some();
         let mut out = Vec::new();
         for b in &self.boxes {
             // Ramps are driven over.
-            if known(b.mass, b.walk_to.is_some()) && b.pitch == 0.0 {
+            if b.walk_to.is_none() && b.pitch == 0.0 {
                 out.push(Obstacle {
                     position: b.pos.map(f64::from),
                     yaw: b.yaw.into(),
                     shape: ObstacleShape::Box(b.size.map(f64::from)),
+                    loose: loose(b.mass),
                 });
             }
         }
         for c in &self.cylinders {
-            if known(c.mass, c.walk_to.is_some()) {
+            if c.walk_to.is_none() {
                 out.push(Obstacle {
                     position: c.pos.map(f64::from),
                     yaw: 0.0,
@@ -532,6 +603,7 @@ impl Scene {
                         radius: c.radius.into(),
                         height: c.height.into(),
                     },
+                    loose: loose(c.mass),
                 });
             }
         }
@@ -564,6 +636,7 @@ impl Scene {
                     vertices,
                     triangles,
                 },
+                loose: false,
             });
         }
         for o in &mut out {

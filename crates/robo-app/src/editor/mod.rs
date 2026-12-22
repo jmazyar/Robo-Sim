@@ -143,6 +143,11 @@ const READY_MADE: [&str; 9] = [
     "Glass wall",
 ];
 
+/// What the marks on the floor are for.
+const MARKS: &str = "Marks are not in the robot's way. A place has a name to send the robot \
+                     to. A zone is for test suites to check, such as whether a box ends in it. \
+                     The robot plans its way around a zone to keep out of.";
+
 /// Selects and drags things in the 3D view.
 #[allow(clippy::too_many_arguments)]
 pub fn mouse(
@@ -264,6 +269,7 @@ pub fn outline(editor: Res<Editor>, options: Res<Options>, mut gizmos: Gizmos) {
             gizmos.line(a, root * Vec3::new(x, y, 0.03), Color::srgb(1.0, 0.6, 0.3));
         }
     }
+    view::draw_marks(&mut gizmos, &scene.places, &scene.zones);
     let [x, y, yaw] = scene.start;
     let from = root * Vec3::new(x, y, 0.05);
     let to = Vec3::new(x + yaw.cos(), y + yaw.sin(), 0.05);
@@ -297,15 +303,23 @@ pub fn window(
         .show(ctx, |ui| {
             ui.label(RichText::new("Add").strong());
             let middle = view::to_bevy().inverse() * orbit.target;
+            let at = rounded(middle.truncate(), editor.snap.max(0.1));
             egui::Grid::new("add").show(ui, |ui| {
                 for (i, what) in READY_MADE.into_iter().enumerate() {
                     let button = egui::Button::new(what).min_size(egui::vec2(72.0, 0.0));
                     if ui.add(button).clicked() {
-                        let at = rounded(middle.truncate(), editor.snap.max(0.1));
                         editor.selected = Some(add(&mut scene, what, at));
                     }
                     if i % 3 == 2 {
                         ui.end_row();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Marks").on_hover_text(MARKS);
+                for what in ["Place", "Zone", "Keep out"] {
+                    if ui.button(what).clicked() {
+                        editor.selected = Some(add(&mut scene, what, at));
                     }
                 }
             });
@@ -344,7 +358,6 @@ pub fn window(
             });
             ui.separator();
             let models_folder = files.0.folder().join("scenes").join("models");
-            let at = rounded(middle.truncate(), editor.snap.max(0.1));
             busy |= models(ui, &mut scene, &mut editor, &models_folder, at);
             ui.separator();
             ui.horizontal(|ui| {

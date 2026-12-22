@@ -6,6 +6,7 @@ One good run proves little: the next start, a person in another place, or a nois
 - [Writing a suite](#writing-a-suite)
 - [What changes in every run](#what-changes-in-every-run)
 - [What counts as a success](#what-counts-as-a-success)
+- [What must hold too](#what-must-hold-too)
 - [Watching a run again](#watching-a-run-again)
 - [The included suites](#the-included-suites)
 
@@ -94,6 +95,30 @@ Under `[pass]`:
 | `rate` | 1.0 | The share of runs that must succeed |
 
 A run fails at the first of these that goes wrong, and its result says which: a goal not reached in time, and why if the brain knows (no way, no sensor data, too slow), a touch, or a stop too far from a goal.
+
+An arm keeps what its gripper carries clear of obstacles too. Only what the thing was standing on may touch it.
+
+## What must hold too
+
+`[[expect]]` checks where things are, using the scene's [zones](guide.md#3-make-the-scene):
+
+```toml
+[[expect]]
+thing = "crate"
+ends_in = "Zone B"
+
+[[expect]]
+never_in = "Aisle"
+```
+
+`thing` is `"robot"` unless given, or the name of things in the scene, such as `"crate"`. Each entry has exactly one of these:
+
+| Setting | What it means |
+| --- | --- |
+| `ends_in` | The thing is in this zone when the mission is over, after things have settled for a second. With several things of that name, one is enough. |
+| `never_in` | The thing never enters this zone, checked all the time |
+
+A run that breaks one fails with a reason such as "the crate did not end in Zone B" or "the robot went into Aisle".
 
 ## Watching a run again
 

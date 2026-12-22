@@ -36,6 +36,8 @@ pub struct Settings {
     pub welcomed: bool,
     pub graphics: Graphics,
     pub theme: Theme,
+    /// The robots and scenes used last, the newest first.
+    pub recent: Vec<(PathBuf, PathBuf)>,
 }
 
 /// The colours of the panels and menus.
@@ -67,6 +69,7 @@ impl Default for Settings {
             welcomed: false,
             graphics: Graphics::Light,
             theme: Theme::Dark,
+            recent: Vec::new(),
         }
     }
 }

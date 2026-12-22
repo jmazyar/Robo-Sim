@@ -17,9 +17,10 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy::window::PrimaryWindow;
-use bevy_egui::{PrimaryEguiContext, input::EguiWantsInput};
+use bevy_egui::{EguiContexts, PrimaryEguiContext, egui, input::EguiWantsInput};
 use robo_link::Costmap;
 use robo_msgs::{Pose, RobotKind};
+use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::Goal;
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
@@ -740,7 +741,16 @@ fn draw_cloud(
 
 /// Laser points, path, goals and the robot's axes. They are few, so they are
 /// drawn every frame.
-pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos) {
+pub fn draw_overlays(
+    session: Res<Session>,
+    show: Res<Show>,
+    editor: Res<Editor>,
+    mut gizmos: Gizmos,
+) {
+    // The editor draws the scene's own, as they are changed.
+    if !editor.open {
+        draw_marks(&mut gizmos, &session.places, &session.zones);
+    }
     let lidar = session.cfg.lidar().map(|l| l.position);
     if show.laser
         && let (Some(scan), Some(pose), Some(lidar)) = (&session.scan, session.pose(), lidar)
@@ -817,6 +827,86 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
         let size = if session.is_arm() { 0.2 } else { 0.5 };
         gizmos.line(point(p), point(p) + to_bevy() * (q * axis) * size, color);
     }
+}
+
+/// How high a place's flag is, at least, in metres.
+const FLAG: f64 = 0.6;
+
+/// Places as a flag with a ring, and an arrow the way to face there. Zones as
+/// a frame on the floor, crossed out and red for those to keep out of.
+pub fn draw_marks(gizmos: &mut Gizmos, places: &[Place], zones: &[Zone]) {
+    let blue = Color::srgb(0.35, 0.65, 1.0);
+    let floor = |x: f64, y: f64| point([x, y, 0.0]) + Vec3::Y * 0.02;
+    let flat = Quat::from_rotation_x(FRAC_PI_2);
+    for place in places {
+        let [x, y, z] = place.at.map(f64::from);
+        gizmos.circle(Isometry3d::new(floor(x, y), flat), 0.25, blue);
+        let top = point([x, y, z.max(FLAG)]);
+        gizmos.line(floor(x, y), top, blue);
+        let flag = top + Vec3::new(0.2, -0.08, 0.0);
+        gizmos.linestrip([top, flag, top - Vec3::Y * 0.16], blue);
+        if let Some(heading) = place.heading {
+            let (sin, cos) = f64::from(heading).to_radians().sin_cos();
+            let to = [x + cos * 0.5, y + sin * 0.5, 0.0];
+            draw_arrow(gizmos, [x, y, 0.0], to, blue);
+        }
+    }
+    for zone in zones {
+        let color = if zone.keep_out {
+            Color::srgb(1.0, 0.3, 0.25)
+        } else {
+            Color::srgb(0.95, 0.75, 0.2)
+        };
+        let [x, y] = zone.at.map(f64::from);
+        let frame = Isometry3d::new(floor(x, y), flat);
+        gizmos.rect(frame, Vec2::from(zone.size), color);
+        if zone.keep_out {
+            let [l, w] = zone.size.map(|s| f64::from(s) / 2.0);
+            let corner = |a: f64, b: f64| floor(x + a * l, y + b * w);
+            gizmos.line(corner(-1.0, -1.0), corner(1.0, 1.0), color);
+            gizmos.line(corner(-1.0, 1.0), corner(1.0, -1.0), color);
+        }
+    }
+}
+
+/// The names of the places and zones, beside them in the 3D view.
+pub fn name_marks(
+    mut contexts: EguiContexts,
+    session: Res<Session>,
+    camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+) -> Result {
+    if session.places.is_empty() && session.zones.is_empty() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let (camera, at) = *camera;
+    let Some(shown) = camera.logical_viewport_rect() else {
+        return Ok(());
+    };
+    // From the window's pixels to egui's points.
+    let scale = window.scale_factor() / ctx.pixels_per_point();
+    let flag = |p: &Place| [p.at[0], p.at[1], p.at[2].max(FLAG as f32)];
+    let places = (session.places.iter()).map(|p| (&p.name, flag(p)));
+    let zones = (session.zones.iter()).map(|z| (&z.name, [z.at[0], z.at[1], 0.0]));
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let font = egui::FontId::proportional(13.0);
+    for (name, [x, y, z]) in places.chain(zones) {
+        let spot = to_bevy() * Vec3::new(x, y, z + 0.1);
+        let Ok(spot) = camera.world_to_viewport(at, spot) else {
+            continue;
+        };
+        if !shown.contains(spot) {
+            continue;
+        }
+        let spot = egui::pos2(spot.x * scale, spot.y * scale);
+        let below = spot + egui::vec2(1.0, 1.0);
+        let (shadow, white) = (egui::Color32::BLACK, egui::Color32::WHITE);
+        let bottom = egui::Align2::CENTER_BOTTOM;
+        painter.text(below, bottom, name, font.clone(), shadow);
+        painter.text(spot, bottom, name, font.clone(), white);
+    }
+    Ok(())
 }
 
 /// An arrow on the floor from where `pose` is, the way it faces, as RViz

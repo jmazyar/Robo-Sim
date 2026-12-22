@@ -153,6 +153,14 @@ impl Chain {
             .sum()
     }
 
+    /// For each joint that moves, in the order of `limits`: which of
+    /// [`Self::frames`] it is, and whether it slides instead of turning.
+    pub fn moving(&self) -> Vec<(usize, bool)> {
+        (self.joints.iter().enumerate())
+            .filter_map(|(i, j)| Some((i, j.drive.as_ref()?.slides)))
+            .collect()
+    }
+
     pub fn tool(&self, q: &[f64]) -> Isometry3<f64> {
         *self.frames(q).last().expect("a chain has joints")
     }
