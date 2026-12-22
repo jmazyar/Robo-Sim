@@ -16,6 +16,8 @@ shot() {
 shot amr --robot amr --scene warehouse --goal 10,6,0 --skip 14
 shot drone --robot quadcopter --scene warehouse --goal 10,6,1.5 --skip 12
 shot arm --robot arm6 --scene workcell --goal 0.5,-0.3,0.25 --skip 1.1
+shot hospital --robot amr --scene hospital --goal 7.5,2.6,0 --skip 15
+shot drone-course --robot quadcopter --scene drone_course --goal 3,0,1.5 --skip 10
 shot walking --robot unitree_go2 --scene warehouse --goal 10,6,0 --skip 4.2 --close-up
 shot market-arm --robot abb_irb120 --scene empty --goal 0.35,-0.25,0.35 --skip 1.1
 shot editor --robot amr --scene warehouse --edit

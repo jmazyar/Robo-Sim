@@ -74,8 +74,9 @@ impl Robot {
     pub fn bodies(&self, world: &PhysicsWorld) -> Vec<RigidBodyHandle> {
         match self {
             Robot::Mobile(r) => {
-                let wheels = r.wheels.iter().filter_map(|w| world.impulse_joints.get(*w));
-                wheels.map(|j| j.body2()).chain([r.body]).collect()
+                let joints = r.wheels.iter().chain(&r.castors);
+                let parts = joints.filter_map(|j| world.impulse_joints.get(*j));
+                parts.map(|j| j.body2()).chain([r.body]).collect()
             }
             Robot::Drone(r) => vec![r.body],
             Robot::Legged(r) => vec![r.body],
