@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Opens exported files in MuJoCo and Gazebo, and lets the brain drive a robot
-# inside Gazebo, through ROS 2. Everything runs in Docker.
+# Opens exported files in MuJoCo and Gazebo, checks the Isaac Sim files with
+# USD, and lets the brain drive a robot inside Gazebo, through ROS 2.
+# Everything runs in Docker.
 # Build first: docker compose -f dev/compose.yaml run --rm build
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -13,7 +14,7 @@ docker build -q -t robo-sim-simulators dev/tests/simulators >/dev/null
 rm -rf $out && mkdir -p $out
 for job in "amr warehouse" "agv_omni warehouse" "quadcopter warehouse" "arm6 workcell"; do
   read -r robot scene <<< "$job"
-  for format in gazebo mujoco urdf; do
+  for format in gazebo mujoco isaac urdf; do
     docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work robo-sim-dev target/release/robo-check \
       export "robots/$robot.toml" "scenes/$scene.toml" --for $format --to "$out/$robot-$format"
   done
@@ -22,6 +23,8 @@ sims() { docker run --rm --cpus 4 --memory 6g -v "$PWD:/work:ro" -w /work robo-s
 
 echo "== MuJoCo"
 sims "/opt/sims/bin/python dev/tests/simulators/check_mujoco.py $out/*-mujoco/scene.xml"
+echo "== Isaac Sim files"
+sims "/opt/sims/bin/python dev/tests/simulators/check_usd.py $out/*-isaac/scene.usda"
 echo "== URDF"
 sims "for f in $out/*-urdf/*.urdf; do check_urdf \$f >/dev/null && echo \"ok      \$f\"; done"
 echo "== Gazebo"

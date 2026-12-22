@@ -62,7 +62,7 @@ impl Export<'_> {
                     s,
                     "        <collision name=\"collision_{i}\"><geometry>{geometry}</geometry></collision>\n        \
                      <visual name=\"visual_{i}\"><geometry>{geometry}</geometry>{}</visual>",
-                    material(t.color)
+                    t.color.map_or(String::new(), material)
                 )?;
             }
             s.push_str("      </link>\n    </model>\n");

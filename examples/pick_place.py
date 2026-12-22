@@ -23,9 +23,26 @@ def move(sim, x, y, z, straight=False):
     """Moves the tool there, pointing down, and waits until it is there.
     `straight`: along a straight line, as when it goes down to the cube."""
     sim.robot.move_tool(x, y, z, straight=straight)
-    if sim.run_until_done(20):
+    if wait(sim, 20):
         return True
     print(f"Could not get there: {sim.robot.reason or sim.robot.status}")
+    if not straight:
+        return False
+    # Some lines bend the arm into itself on the way. A normal move takes
+    # another way, which is fine over short distances like these.
+    print("Trying a normal move instead")
+    return move(sim, x, y, z)
+
+
+def wait(sim, seconds):
+    """Steps until the arm is there, or cannot get there. Returns whether it
+    is there."""
+    end = sim.time + seconds
+    while sim.time < end and sim.step(0.1):
+        if sim.robot.reached:
+            return True
+        if sim.robot.status == "blocked":
+            return False
     return False
 
 
@@ -52,9 +69,7 @@ def task(sim):
     print("Lifting it, and carrying it over")
     if not move(sim, cube_x, cube_y, cube_z + LIFT, straight=True):
         return False
-    # Along a straight line too, so the arm keeps the pose that reached the
-    # cube: a new pose for the new spot might fold the arm into itself.
-    if not move(sim, put_x, put_y, put_z + LIFT, straight=True):
+    if not move(sim, put_x, put_y, put_z + LIFT):
         return False
     print("Putting it down")
     if not move(sim, put_x, put_y, put_z, straight=True) or not grip(sim, close=False):

@@ -101,3 +101,104 @@ fn reads_what_gazebo_accepts() {
     assert_eq!(scene.meshes.len(), 1, "the ramp is a 3D model");
     assert!(scene.clearance([scene.start[0], scene.start[1]]) > 0.5);
 }
+
+#[test]
+fn isaac_sim_gets_a_scene_and_what_its_script_needs() {
+    let dir = folder("isaac");
+    for (robot, scene, kind) in [
+        ("amr", "warehouse", "mobile"),
+        ("arm6", "workcell", "arm"),
+    ] {
+        let cfg = RobotConfig::load(root().join(format!("robots/{robot}.toml"))).unwrap();
+        let scene = Scene::load(root().join(format!("scenes/{scene}.toml"))).unwrap();
+        let to = dir.join(robot);
+        export(&cfg, &scene, Format::Isaac, &to).unwrap();
+        for file in ["robot.urdf", "isaac_sim.py", "README.txt"] {
+            assert!(to.join(file).is_file(), "{robot}: no {file}");
+        }
+        let setup = std::fs::read_to_string(to.join("setup.json")).unwrap();
+        let setup: serde_json::Value = serde_json::from_str(&setup).unwrap();
+        assert_eq!(setup["kind"], kind);
+        assert_eq!(setup["fixed_base"], kind == "arm");
+        assert_eq!(setup["robot"], "robot.urdf");
+        assert_eq!(setup["scene"], "scene.usda");
+        let t = &cfg.topics;
+        for (key, name) in [
+            ("cmd_vel", &t.cmd_vel),
+            ("odom", &t.odom),
+            ("scan", &t.scan),
+            ("joint_states", &t.joint_states),
+            ("joint_trajectory", &t.joint_trajectory),
+            ("gripper", &t.gripper),
+        ] {
+            let name = name.trim_start_matches('/');
+            assert_eq!(setup["topics"][key], name, "{key}");
+        }
+        assert_eq!(setup["start"].as_array().map(Vec::len), Some(4));
+        let base = setup["base_link"].as_str().unwrap();
+        let urdf = std::fs::read_to_string(to.join("robot.urdf")).unwrap();
+        assert!(urdf.contains(&format!("<link name=\"{base}\">")), "{base}");
+        if kind == "arm" {
+            assert!(setup["lidar"].is_null());
+            assert!(setup["drive"].is_null());
+            let joints = setup["arm_joints"].as_array().unwrap();
+            assert_eq!(joints.len(), 6);
+            assert!(!setup["gripper_joints"].as_array().unwrap().is_empty());
+        } else {
+            assert_eq!(setup["drive"], "differential");
+            assert_eq!(setup["lidar"]["link"], "laser");
+            assert_eq!(setup["lidar"]["samples"], 360);
+            assert!(setup["limits"]["forward"].as_f64().unwrap() > 0.0);
+        }
+
+        let usd = std::fs::read_to_string(to.join("scene.usda")).unwrap();
+        assert!(usd.starts_with("#usda 1.0\n"));
+        check_usd(&usd);
+        assert!(usd.contains("def PhysicsScene \"PhysicsScene\""));
+        // Both scenes have loose objects.
+        assert!(usd.contains("\"PhysicsRigidBodyAPI\", \"PhysicsMassAPI\""));
+    }
+}
+
+/// Brackets in pairs outside of strings, and no two prims at the same path.
+fn check_usd(usd: &str) {
+    let mut open = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in usd.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '(' | '[' | '{' => open.push(c),
+            ')' | ']' | '}' => {
+                let pair = match c {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                assert_eq!(open.pop(), Some(pair), "a lone {c}");
+            }
+            _ => {}
+        }
+    }
+    assert!(open.is_empty(), "not closed: {open:?}");
+    assert!(!quoted);
+    let mut paths = std::collections::HashSet::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut next = None;
+    for line in usd.lines().map(str::trim) {
+        if line.starts_with("def ") {
+            let name = line.split('"').nth(1).unwrap();
+            let full = format!("{}/{name}", path.join("/"));
+            assert!(paths.insert(full.clone()), "{full} is there twice");
+            next = Some(name);
+        } else if line == "{" {
+            path.push(next.take().expect("a prim's body"));
+        } else if line == "}" {
+            path.pop();
+        }
+    }
+    assert!(path.is_empty());
+}
