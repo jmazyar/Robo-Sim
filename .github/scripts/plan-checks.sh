@@ -65,6 +65,10 @@ while IFS= read -r file; do
     robots/* | scenes/* | suites/*)
       linux=true suites=true
       ;;
+    # How the tests run: cargo-nextest.
+    .config/*)
+      linux=true
+      ;;
     .github/workflows/ci.yml | .github/scripts/*)
       lint=true
       ;;
