@@ -675,7 +675,10 @@ mod tests {
 
     #[test]
     fn file_names_come_from_the_task() {
-        assert_eq!(file_name("Find the red crate, then stop"), "find_the_red_crate.py");
+        assert_eq!(
+            file_name("Find the red crate, then stop"),
+            "find_the_red_crate.py"
+        );
         assert_eq!(file_name("!!"), "program.py");
     }
 }

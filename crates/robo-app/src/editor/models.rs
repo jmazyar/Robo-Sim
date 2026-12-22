@@ -87,7 +87,10 @@ fn import(
     if CAD.contains(&ext.as_str()) {
         bail!("{ext} files cannot be read: save the part as STL in its CAD program, and add that");
     }
-    ensure!(READ.contains(&ext.as_str()), "only STL, OBJ and DAE files can be added");
+    ensure!(
+        READ.contains(&ext.as_str()),
+        "only STL, OBJ and DAE files can be added"
+    );
     ensure!(file.is_file(), "there is no file {}", file.display());
     std::fs::create_dir_all(folder)?;
     let Some(name) = file.file_name() else {

@@ -359,7 +359,7 @@ fn write_packages(download: &Path, files: &[String]) -> anyhow::Result<()> {
             }
         }
         if out != text {
-            fs::write(&path, out)?;
+            fs::write(path, out)?;
         }
     }
     Ok(())

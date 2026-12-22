@@ -52,7 +52,10 @@ fn laser_scanners_turn() {
     assert!(scan.time_increment > 0.0);
     let took = f64::from(scan.time_increment) * scan.ranges.len() as f64;
     assert!((took - f64::from(scan.scan_time)).abs() < 1e-3);
-    assert!(scan.header.stamp.secs() < sim.time(), "stamped when it began");
+    assert!(
+        scan.header.stamp.secs() < sim.time(),
+        "stamped when it began"
+    );
 }
 
 /// The robot plans its way around a zone to keep out of, and a suite checks
@@ -361,7 +364,12 @@ fn a_carried_robot_finds_itself_again() {
     let (state, _) = run.run_to(Pose::at(goal), 120.0).unwrap();
     let at = position(&run.sim);
     println!("carried: {state:?} at {at:?} after {:.1} s", run.sim.time());
-    assert_eq!(state, State::Reached, "ended at {at:?}: {:?}", run.brain.reason());
+    assert_eq!(
+        state,
+        State::Reached,
+        "ended at {at:?}: {:?}",
+        run.brain.reason()
+    );
     assert!(distance(at, goal) < 0.3, "ended at {at:?}");
 }
 
@@ -658,7 +666,12 @@ fn an_arm_moves_its_tool_in_a_straight_line() {
     for _ in 0..10 * STEPS_PER_SECOND {
         run.step().unwrap();
     }
-    assert_eq!(run.brain.state(), State::Reached, "{:?}", run.brain.reason());
+    assert_eq!(
+        run.brain.state(),
+        State::Reached,
+        "{:?}",
+        run.brain.reason()
+    );
 }
 
 #[test]
@@ -865,7 +878,10 @@ fn legged_robots_step_sideways_only_if_they_may() {
         }
         let at = position(&run.sim);
         assert!(distance(at, [0.0, 3.0, 0.0]) < 0.3, "{allowed}: at {at:?}");
-        assert!(sideways <= allowed + 0.08, "{allowed}: {sideways} m/s sideways");
+        assert!(
+            sideways <= allowed + 0.08,
+            "{allowed}: {sideways} m/s sideways"
+        );
     }
 }
 
@@ -893,7 +909,10 @@ fn sample_scenes_have_room() {
         }
         if robot == "amr" {
             let [x, y, _] = scene.start;
-            assert!(scene.clearance([x, y]) > 0.4, "{name}: no room at the start");
+            assert!(
+                scene.clearance([x, y]) > 0.4,
+                "{name}: no room at the start"
+            );
             for place in &scene.places {
                 let room = scene.clearance([place.at[0], place.at[1]]);
                 assert!(room > 0.4, "{name}: no room at {}", place.name);
@@ -994,7 +1013,10 @@ fn range_sensors_depth_scanners_and_thermal_cameras() {
     assert_eq!(scan.ranges.len(), 160);
     assert!((scan.angle_min + 35f32.to_radians()).abs() < 0.01);
     let ahead = scan.ranges[80];
-    assert!((2.5..2.8).contains(&ahead), "the depth camera's scan: {ahead} m");
+    assert!(
+        (2.5..2.8).contains(&ahead),
+        "the depth camera's scan: {ahead} m"
+    );
     let heat = sim.feel(cfg.thermal().unwrap());
     let warmest = heat.celsius.iter().copied().fold(0.0, f32::max);
     assert!(warmest > 30.0, "the person is {warmest} °C");

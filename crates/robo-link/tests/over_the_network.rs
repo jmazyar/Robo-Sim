@@ -150,7 +150,10 @@ fn the_robots_own_map_lies_where_the_robot_says_it_is() {
     let walls = &report.view.map;
     assert!(walls.len() > 30, "{walls:?}");
     for &[x, y] in walls.iter() {
-        assert!((x + 2.0).abs() < 0.15 && (-4.15..2.15).contains(&y), "{x} {y}");
+        assert!(
+            (x + 2.0).abs() < 0.15 && (-4.15..2.15).contains(&y),
+            "{x} {y}"
+        );
     }
 }
 

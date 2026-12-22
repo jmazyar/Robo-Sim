@@ -121,7 +121,10 @@ mod tests {
         assert_eq!(frames.base("base_link"), "base_link");
         let laser = frames.place("laser", "base_footprint").unwrap();
         let at = laser.translation.vector;
-        assert!((at - nalgebra::Vector3::new(0.3, 0.2, 0.3)).norm() < 1e-4, "{at}");
+        assert!(
+            (at - nalgebra::Vector3::new(0.3, 0.2, 0.3)).norm() < 1e-4,
+            "{at}"
+        );
         assert!(frames.place("odom", "base_link").is_none());
         let below: Vec<&str> = (frames.below("base_link").iter())
             .map(|(name, _, _)| *name)
