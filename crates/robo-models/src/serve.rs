@@ -224,8 +224,8 @@ const NO_THERMAL: &str =
 
 /// The colours of pixels, without their opacity.
 fn rgb(rgba: &[u8]) -> Vec<u8> {
-    let pixels = rgba.chunks_exact(4);
-    pixels.flat_map(|p| [p[0], p[1], p[2]]).collect()
+    let (pixels, _) = rgba.as_chunks::<4>();
+    pixels.iter().flat_map(|[r, g, b, _]| [*r, *g, *b]).collect()
 }
 
 /// Distances in metres as millimetres, two bytes each with the low one first,

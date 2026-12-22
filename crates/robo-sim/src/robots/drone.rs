@@ -129,12 +129,21 @@ impl DroneSim {
         let total = body.mass() * pull.dot(up);
         let lever = 4.0 * FRAC_1_SQRT_2 * self.cfg.arm_length as f32;
         let top = self.cfg.max_thrust as f32 / 4.0;
+        // Staying level comes first, as in real flight controllers: turning
+        // gets only the thrust that every rotor has left.
+        let level = ROTORS.map(|([x, y], _)| {
+            total / 4.0 + y.signum() * torque.x / lever - x.signum() * torque.y / lever
+        });
+        let room = level
+            .iter()
+            .map(|t| t.min(top - t).max(0.0))
+            .fold(f32::INFINITY, f32::min);
+        let yaw = (torque.z / (4.0 * ROTOR_DRAG)).clamp(-room, room);
         let follow = 1.0 - (-dt / self.cfg.motor_lag as f32).exp();
         let mut reaction = 0.0;
         let pose = *body.position();
-        for (thrust, ([x, y], spin)) in self.thrust.iter_mut().zip(ROTORS) {
-            let want = total / 4.0 + y.signum() * torque.x / lever - x.signum() * torque.y / lever
-                + spin * torque.z / (4.0 * ROTOR_DRAG);
+        for ((thrust, base), ([x, y], spin)) in self.thrust.iter_mut().zip(level).zip(ROTORS) {
+            let want = base + spin * yaw;
             *thrust += (want.clamp(0.0, top) - *thrust) * follow;
             reaction += spin * ROTOR_DRAG * *thrust;
             let arm = self.cfg.arm_length as f32;

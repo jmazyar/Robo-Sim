@@ -36,6 +36,9 @@ const TOLD: f64 = 2.0;
 const SEARCH_EVERY: u32 = 20;
 /// Scans in a row that do not fit the map at all, before it searches.
 const DOUBTS: u32 = 5;
+/// How fast a robot that cannot tell where it stands turns on the spot, for
+/// another view, in rad/s.
+const LOOK_AROUND: f64 = 0.3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Motion {
@@ -599,7 +602,14 @@ impl Navigator {
         if self.finding {
             self.state = State::Locating;
             self.velocity = Vector2::zeros();
-            return Twist::default();
+            // One view was not enough: it turns on the spot for another, as a
+            // person would turn it. Drones find themselves otherwise.
+            let mut out = Twist::default();
+            let unsure = self.reason.is_some() && self.motion != Motion::Flying;
+            if unsure && self.can_turn(1.0) {
+                out.angular[2] = LOOK_AROUND.min(self.max_turn);
+            }
+            return out;
         }
         let pose = self.corrected(&odom.pose);
         if let Some((until, dir)) = self.backing {
