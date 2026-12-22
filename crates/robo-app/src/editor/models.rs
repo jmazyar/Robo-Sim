@@ -122,7 +122,9 @@ fn import(
     stand(&mut model, found, at);
     scene.meshes.push(model);
     let name = name.to_string_lossy();
-    Ok(format!("Added {name}. Check its units and which way is up, below."))
+    Ok(format!(
+        "Added {name}. Check its units and which way is up, below."
+    ))
 }
 
 /// The scene's 3D models, each with where it stands, and adding more.

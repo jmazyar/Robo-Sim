@@ -117,7 +117,9 @@ impl Programs {
         let (real, recorded) = (now.real, now.recorded);
         ui.weak(ABOUT);
         let (robot, scene) = (&now.robot, &now.scene);
-        ui.label(format!("It drives the {robot} in the {scene} scene, as the view shows."));
+        ui.label(format!(
+            "It drives the {robot} in the {scene} scene, as the view shows."
+        ));
         ui.add_space(4.0);
         let title = RichText::new("Tell it what to do").strong();
         ui.label(title).on_hover_text(AI);

@@ -268,7 +268,10 @@ fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
     }
     let mut shown = !seen.hide_points;
     let count = seen.points.len();
-    ui.checkbox(&mut shown, format!("Show the {count} points in the 3D view"));
+    ui.checkbox(
+        &mut shown,
+        format!("Show the {count} points in the 3D view"),
+    );
     seen.hide_points = !shown;
 }
 

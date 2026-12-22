@@ -365,7 +365,9 @@ fn cloud_settings(
                 choices.insert(0, (Colour::Camera, "camera"));
             }
             for (colour, text) in choices {
-                changed |= ui.selectable_value(&mut cloud.colour, colour, text).changed();
+                changed |= ui
+                    .selectable_value(&mut cloud.colour, colour, text)
+                    .changed();
             }
         });
         let size = egui::Slider::new(&mut cloud.size, 0.005..=0.1).text("point size  m");

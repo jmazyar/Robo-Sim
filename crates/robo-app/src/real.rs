@@ -10,8 +10,8 @@ use egui::{Color32, RichText};
 use robo_brain::GridMap;
 use robo_link::{Address, Offer, Picture, SlamOrder};
 use robo_msgs::{
-    Connection, Driving, LaserScan, Mapping, Motion, Position, RobotConfig, RobotKind, Slam, Topics,
-    Twist,
+    Connection, Driving, LaserScan, Mapping, Motion, Position, RobotConfig, RobotKind, Slam,
+    Topics, Twist,
 };
 use robo_sim::suite::{Expect, Pass, Report, Suite, Vary};
 use robo_sim::{Faults, Scene};
@@ -1262,7 +1262,9 @@ fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWindow) {
         let below = frames.below(base);
         let title = format!("Frames from tf ({})", below.len());
         egui::CollapsingHeader::new(title).show(ui, |ui| {
-            ui.weak(format!("From {base}, in metres. View > Frames (tf) shows them."));
+            ui.weak(format!(
+                "From {base}, in metres. View > Frames (tf) shows them."
+            ));
             egui::Grid::new("frames").show(ui, |ui| {
                 for (name, parent, place) in &below {
                     let t = place.translation.vector;
@@ -1580,7 +1582,11 @@ fn who_does_what(
         ui.label("Position");
         let choices = [
             (Position::App, "This app: odometry and laser", None),
-            (Position::Robot, "The robot's own, on a topic (AMCL)", no_pose),
+            (
+                Position::Robot,
+                "The robot's own, on a topic (AMCL)",
+                no_pose,
+            ),
             (Position::Tf, "The robot's tf (any SLAM, AMCL)", not_ros),
             (Position::Odometry, "Odometry alone", None),
         ];

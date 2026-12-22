@@ -61,8 +61,7 @@ impl Expect {
             (None, Some(name)) => (name, true),
             _ => anyhow::bail!("each [[expect]] needs either ends_in or never_in"),
         };
-        let zone = (scene.zone(name))
-            .with_context(|| format!("the scene has no zone '{name}'"))?;
+        let zone = (scene.zone(name)).with_context(|| format!("the scene has no zone '{name}'"))?;
         Ok((zone, never))
     }
 
@@ -95,10 +94,15 @@ fn broken(expect: &[(&Expect, &Zone, bool)], sim: &Simulation, end: bool) -> Opt
 pub enum Goal {
     At([f64; 3]),
     /// An arm's tool along a straight line, written `{ line = [x, y, z] }`.
-    Line { line: [f64; 3] },
+    Line {
+        line: [f64; 3],
+    },
     /// A place to stand, facing `heading` degrees there: 0 along x, 90 along
     /// y. Written `{ at = [x, y, z], heading = 90.0 }`.
-    Facing { at: [f64; 3], heading: f64 },
+    Facing {
+        at: [f64; 3],
+        heading: f64,
+    },
     Hand(Hand),
 }
 
