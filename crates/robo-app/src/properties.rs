@@ -1094,9 +1094,9 @@ fn find(text: &str, table: &str, key: &str) -> Option<Found> {
     let head = format!("[{table}]");
     let mut inside = false;
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            inside = trimmed == head;
+        let code = split_note(line).0.trim();
+        if code.starts_with('[') {
+            inside = code == head;
             continue;
         }
         let is_it = line.split('=').next().is_some_and(|k| k.trim() == key);
@@ -1113,18 +1113,33 @@ fn find(text: &str, table: &str, key: &str) -> Option<Found> {
 /// How many more brackets a line opens than it closes, outside of strings
 /// and notes.
 fn depth(line: &str) -> i32 {
-    let mut quoted = false;
     let mut open = 0;
-    for c in line.chars() {
+    for (_, c) in code(line) {
         match c {
-            '"' => quoted = !quoted,
-            '#' if !quoted => break,
-            '[' | '{' if !quoted => open += 1,
-            ']' | '}' if !quoted => open -= 1,
+            '#' => break,
+            '[' | '{' => open += 1,
+            ']' | '}' => open -= 1,
             _ => {}
         }
     }
     open
+}
+
+/// The characters of a line that are not in a string, with where they are.
+/// TOML has "strings" with \" in them, and 'literal strings'.
+fn code(line: &str) -> Vec<(usize, char)> {
+    let (mut out, mut quote, mut escaped) = (Vec::new(), None, false);
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None => out.push((i, c)),
+        }
+    }
+    out
 }
 
 /// Puts `key = value` in place of a value of `[table]` that spans lines. It
@@ -1138,9 +1153,9 @@ fn replace_lines(text: &str, table: &str, key: &str, value: &str) -> anyhow::Res
             open += depth(line);
             continue;
         }
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            inside = trimmed == head;
+        let code = split_note(line).0.trim();
+        if code.starts_with('[') {
+            inside = code == head;
         }
         let is_it = line.split('=').next().is_some_and(|k| k.trim() == key);
         if inside && !done && line.contains('=') && is_it {
@@ -1158,15 +1173,10 @@ fn replace_lines(text: &str, table: &str, key: &str, value: &str) -> anyhow::Res
 
 /// A line of the robot's file, and the note after `#` on it.
 fn split_note(line: &str) -> (&str, Option<&str>) {
-    let mut quoted = false;
-    for (i, c) in line.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            '#' if !quoted => return (&line[..i], Some(&line[i..])),
-            _ => {}
-        }
+    match code(line).into_iter().find(|(_, c)| *c == '#') {
+        Some((i, _)) => (&line[..i], Some(&line[i..])),
+        None => (line, None),
     }
-    (line, None)
 }
 
 /// Puts `key = value` into `[table]` of a robot file's text, and keeps the
@@ -1180,5 +1190,20 @@ fn set(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String
             RobotConfig::change(text, table, key, &format!("{value}{gap}{note}"))
         }
         _ => RobotConfig::change(text, table, key, value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_and_brackets_in_strings_are_text() {
+        let line = r#"name = "Bot #1 \"[\"" # the note"#;
+        let code = r#"name = "Bot #1 \"[\"" "#;
+        assert_eq!(split_note(line), (code, Some("# the note")));
+        assert_eq!(split_note("urdf = 'a#b.urdf'"), ("urdf = 'a#b.urdf'", None));
+        assert_eq!(depth("home = [  # '"), 1);
+        assert_eq!(depth("size = [1, 2] # ]"), 0);
     }
 }
