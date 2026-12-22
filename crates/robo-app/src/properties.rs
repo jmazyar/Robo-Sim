@@ -395,8 +395,17 @@ fn forget_made_lidar(cfg: &mut RobotConfig) {
         RobotKind::Legged(l) => (&mut l.lidar, &l.camera),
         RobotKind::Arm(_) => return,
     };
+    // Only one that is just as the camera makes it: a scanner of the file's
+    // own at the camera's place stays.
     let made = match (lidar.as_ref(), camera) {
-        (Some(l), Some(c)) => c.scan && l.position == c.position,
+        (Some(l), Some(c)) if c.scan => {
+            let m = Lidar::from_camera(c);
+            let numbers = [l.range, l.min_range, l.noise, l.fov];
+            l.position == m.position
+                && l.rays == m.rays
+                && !l.spinning
+                && numbers == [m.range, m.min_range, m.noise, m.fov]
+        }
         _ => false,
     };
     if made {
@@ -538,6 +547,7 @@ impl Form<'_> {
         let wrong = self.name(ui, field);
         let drag = egui::DragValue::new(v)
             .range(field.min..=field.max)
+            .clamp_existing_to_range(false)
             .suffix(field.unit);
         self.changed |= ui.add(drag).on_hover_text(field.about).changed();
         end(ui, wrong);
@@ -584,11 +594,16 @@ fn end(ui: &mut egui::Ui, wrong: Option<String>) {
     }
 }
 
+/// A number to drag or type. A value in the file outside the field's range
+/// stays as it is until it is changed, so it does not count as a change.
 fn drag<'a>(v: &'a mut f64, field: &Field) -> egui::DragValue<'a> {
-    let speed = (v.abs() * 0.005).max(0.001);
+    // Degrees move by at least a tenth, so that 0° does not crawl.
+    let least = if field.unit == "°" { 0.1 } else { 0.001 };
+    let speed = (v.abs() * 0.005).max(least);
     egui::DragValue::new(v)
         .speed(speed)
         .range(field.min..=field.max)
+        .clamp_existing_to_range(false)
         .max_decimals(4)
         .suffix(field.unit)
 }
@@ -1089,18 +1104,56 @@ fn find(text: &str, table: &str, key: &str) -> Option<Found> {
             continue;
         }
         let (code, note) = split_note(line);
-        let open: i32 = code
-            .chars()
-            .map(|c| match c {
-                '[' | '{' => 1,
-                ']' | '}' => -1,
-                _ => 0,
-            })
-            .sum();
         let note = note.map(|n| (code.len(), n.to_owned()));
-        return Some((open <= 0, note));
+        return Some((depth(line) <= 0, note));
     }
     None
+}
+
+/// How many more brackets a line opens than it closes, outside of strings
+/// and notes.
+fn depth(line: &str) -> i32 {
+    let mut quoted = false;
+    let mut open = 0;
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted => break,
+            '[' | '{' if !quoted => open += 1,
+            ']' | '}' if !quoted => open -= 1,
+            _ => {}
+        }
+    }
+    open
+}
+
+/// Puts `key = value` in place of a value of `[table]` that spans lines. It
+/// does not take the key out first, as the robot's file may need it.
+fn replace_lines(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String> {
+    let head = format!("[{table}]");
+    let (mut inside, mut open, mut done) = (false, 0, false);
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if open > 0 {
+            open += depth(line);
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            inside = trimmed == head;
+        }
+        let is_it = line.split('=').next().is_some_and(|k| k.trim() == key);
+        if inside && !done && line.contains('=') && is_it {
+            open = depth(line);
+            done = true;
+            out.push(format!("{key} = {value}"));
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    let text = out.join("\n") + "\n";
+    RobotConfig::parse(&text)?;
+    Ok(text)
 }
 
 /// A line of the robot's file, and the note after `#` on it.
@@ -1120,10 +1173,7 @@ fn split_note(line: &str) -> (&str, Option<&str>) {
 /// note after the old value where it was.
 fn set(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String> {
     match find(text, table, key) {
-        Some((false, _)) => {
-            let text = RobotConfig::remove(text, table, key)?;
-            RobotConfig::change(&text, table, key, value)
-        }
+        Some((false, _)) => replace_lines(text, table, key, value),
         Some((true, Some((column, note)))) => {
             let used = key.len() + 3 + value.len();
             let gap = " ".repeat(column.saturating_sub(used).max(1));
