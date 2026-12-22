@@ -140,6 +140,8 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 
 /// How to start the new version once it is in place.
 pub enum Launch {
+    /// A program, started as it is. Not on macOS, where the app is a bundle.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Program(PathBuf),
     /// A macOS app bundle, started with `open`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
