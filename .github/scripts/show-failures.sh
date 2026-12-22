@@ -81,7 +81,7 @@ EOF
   all)
     # All of it, in notes of up to 3000 characters, as a note holds no more.
     chunk=""
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
       if (( ${#chunk} + ${#line} > 3000 )); then
         note "$3" "$chunk"
         chunk=""

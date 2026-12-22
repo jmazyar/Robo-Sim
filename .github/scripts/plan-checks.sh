@@ -59,17 +59,33 @@ add_test() {
 while IFS= read -r file; do
   [[ -n "$file" ]] || continue
   case $file in
-    crates/* | Cargo.toml | Cargo.lock)
+    # The test suites run robo-test, which is made of these crates only.
+    crates/robo-sim/* | crates/robo-brain/* | crates/robo-msgs/* | Cargo.toml | Cargo.lock)
       lint=true linux=true suites=true
+      ;;
+    crates/*)
+      lint=true linux=true
       ;;
     robots/* | scenes/* | suites/*)
       linux=true suites=true
+      ;;
+    # Built into robo-models, and its tests read every file.
+    catalog/*)
+      linux=true
+      ;;
+    # Built into the app: a file that is gone or renamed breaks the build.
+    python/* | examples/* | assets/*)
+      lint=true
+      ;;
+    # Settings for the compiler, some for Windows only.
+    .cargo/*)
+      lint=true linux=true windows=true
       ;;
     # How the tests run: cargo-nextest.
     .config/*)
       linux=true
       ;;
-    .github/workflows/ci.yml | .github/scripts/*)
+    .github/workflows/check.yml | .github/scripts/*)
       lint=true
       ;;
   esac

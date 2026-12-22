@@ -68,6 +68,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Check builds stay optimized, as the physics in the tests needs, but skip
+  # what only the downloads need: no whole-program optimization, parallel code
+  # generation, and one panic strategy, so that dependencies build once for the
+  # programs and the tests. Build/Release keeps Cargo.toml's settings.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_PANIC: unwind
 
 defaults:
   run:
@@ -114,8 +121,11 @@ jobs:
           if [[ "$EVENT" == push ]]; then
             # The commit of the last checked push on this branch that passed:
             # the newest passed run whose commit message ends with ", check".
-            for sha in $(gh run list --workflow ci.yml --branch "$BRANCH" --event push \
-              --status success --limit 50 --json headSha --jq '.[].headSha'); do
+            # ci.yml is this workflow's older name.
+            for sha in $(for workflow in check.yml ci.yml; do
+              gh run list --workflow "$workflow" --branch "$BRANCH" --event push \
+                --status success --limit 50 --json headSha --jq '.[].headSha' 2>/dev/null || true
+            done); do
               message=$(git log -1 --format=%B "$sha" 2> /dev/null | sed '/^$/d' | tail -n 1) || continue
               if [[ "${message,,}" == *", check" ]]; then
                 export LAST=$sha
@@ -134,6 +144,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.lint == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      broken: ${{ steps.compiles.outputs.broken }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -151,16 +164,44 @@ jobs:
       - name: What Clippy found
         if: failure()
         run: bash .github/scripts/show-failures.sh cargo "$RUNNER_TEMP/clippy.log"
+      # Without Clippy's -D warnings, only real errors count. Clippy built
+      # everything already, so this is quick.
+      - name: Does the code compile?
+        id: compiles
+        if: failure()
+        run: cargo check --workspace --all-targets --locked --quiet || echo broken=true >> "$GITHUB_OUTPUT"
+
+  # Code that does not compile fails every other job too, after a long build:
+  # they are stopped. Formatting and Clippy's own findings stop nothing, so
+  # that every problem shows in one run.
+  stop:
+    name: Stop the other jobs
+    needs: lint
+    if: failure() && needs.lint.outputs.broken == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Does not compile::The other jobs were stopped, as they would fail too."
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   linux:
     name: Tests (Linux)
     needs: plan
     if: needs.plan.outputs.linux == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      # Also when tests fail: otherwise new libraries build again in every run
+      # until one passes.
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libx11-dev
       - uses: taiki-e/install-action@nextest
       # Optimized: the physics in the tests is many times faster. Nextest runs
@@ -175,10 +216,13 @@ jobs:
     needs: plan
     if: needs.plan.outputs.windows == 'true'
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run --workspace --locked --release --profile ci 2>&1 | tee tests.log
         shell: bash
@@ -192,6 +236,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.suites == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -207,6 +252,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.robots != ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -245,7 +291,10 @@ jobs:
           fetch-depth: 0
       - name: Build the programs in the development image
         run: |
-          if ! env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm build 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+          # As light as the other checks' builds: see env at the top.
+          if ! env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm \
+            -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"; then
             # Killed for want of memory: no "error" line, so say it.
             if grep -q -E 'SIGKILL|signal: 9' "$RUNNER_TEMP/build.log"; then
               echo "::error title=Build::The compiler was stopped, most likely for want of memory."
