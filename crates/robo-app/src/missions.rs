@@ -7,14 +7,14 @@
 
 use crate::ai::Choice;
 use crate::files::write_atomic;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::programs::Programs;
 use crate::session::Session;
 use crate::theme::{green, orange, red};
 use crate::{Options, Show, library, update, view};
 use anyhow::{anyhow, bail, ensure};
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -830,19 +830,16 @@ pub fn draw(missions: Res<Missions>, mut gizmos: Gizmos) {
     }
 }
 
-pub fn window(
-    mut contexts: EguiContexts,
+/// The inside of the AI missions window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
     mut missions: ResMut<Missions>,
     mut programs: ResMut<Programs>,
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
     options: Res<Options>,
     files: Res<Files>,
-) -> Result {
-    if !show.missions {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
+) {
     let now = Now {
         real: session.is_real(),
         busy: programs.busy(),
@@ -853,18 +850,8 @@ pub fn window(
         robot: session.cfg.name.clone(),
         scene: session.scene_name.clone(),
     };
-    let mut open = true;
-    let mut todo = None;
-    egui::Window::new("AI missions")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 120.0, MENU_HEIGHT + 60.0])
-        .default_width(480.0)
-        .show(ctx, |ui| {
-            todo = missions.ui(ui, &now);
-        });
-    show.missions = open;
-    let Some(todo) = todo else {
-        return Ok(());
+    let Some(todo) = missions.ui(ui, &now) else {
+        return;
     };
     let folder = files.0.folder();
     let ai = &files.1.ai;
@@ -902,7 +889,6 @@ pub fn window(
     if let Err(e) = done {
         missions.said = format!("{e:#}");
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -4,12 +4,12 @@
 use crate::displays::{DEPTH_COLOUR, Displays, LIDAR_COLOUR};
 use crate::editor::Editor;
 use crate::library::Graphics;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
+use crate::panel::Files;
 use crate::sensors::{Seen, tint};
 use crate::session::Session;
 use crate::{Options, Show};
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::{CameraOutputMode, Viewport, visibility::RenderLayers};
+use bevy::camera::{CameraOutputMode, visibility::RenderLayers};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::light::CascadeShadowConfigBuilder;
@@ -415,7 +415,7 @@ pub const ADD_STOP: &str = "Ctrl+Shift+click";
 /// without a drag is left to [`click_goal`].
 #[allow(clippy::too_many_arguments)]
 pub fn move_camera(
-    camera: Single<(&mut Orbit, &mut Transform, &mut Camera), With<Camera3d>>,
+    camera: Single<(&mut Orbit, &mut Transform, &Camera), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -426,15 +426,15 @@ pub fn move_camera(
     options: Res<Options>,
     mut pressed: Local<Option<(Vec2, bool)>>,
 ) {
-    let (mut orbit, mut at, mut camera) = camera.into_inner();
+    let (mut orbit, mut at, camera) = camera.into_inner();
+    let over = over_view(camera, &window, &egui);
     // Where the left button went down, and whether it was dragged since.
     let free = !editor.open && !options.place_robot;
     // A drag with Ctrl (Cmd on a Mac) is for the goal, in [`click_goal`].
     let command = keys.any_pressed(COMMAND);
     if !free || !buttons.pressed(MouseButton::Left) {
         *pressed = None;
-    } else if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() && !command
-    {
+    } else if buttons.just_pressed(MouseButton::Left) && over && !command {
         *pressed = window.cursor_position().map(|p| (p, false));
     }
     if let Some((from, dragged)) = &mut *pressed
@@ -442,7 +442,7 @@ pub fn move_camera(
     {
         *dragged |= now.distance(*from) > DRAG;
     }
-    if !egui.wants_any_pointer_input() {
+    if over {
         let left = matches!(*pressed, Some((_, true)));
         let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         if buttons.pressed(MouseButton::Right) || (left && !shift) {
@@ -465,28 +465,15 @@ pub fn move_camera(
     let new = Transform::from_translation(orbit.target + turn * Vec3::Z * orbit.distance)
         .with_rotation(turn);
     at.set_if_neq(new);
+}
 
-    // Between the panel, the menu bar and the status bar.
-    let scale = window.scale_factor();
-    let left = (PANEL_WIDTH * scale) as u32;
-    let (top, bottom) = ((MENU_HEIGHT * scale) as u32, (STATUS_HEIGHT * scale) as u32);
-    let (w, h) = (window.physical_width(), window.physical_height());
-    let area = if w > left + 50 && h > top + bottom + 50 {
-        Some((
-            UVec2::new(left, top),
-            UVec2::new(w - left, h - top - bottom),
-        ))
-    } else {
-        None
-    };
-    let shown = camera.viewport.as_ref();
-    if shown.map(|v| (v.physical_position, v.physical_size)) != area {
-        camera.viewport = area.map(|(corner, size)| Viewport {
-            physical_position: corner,
-            physical_size: size,
-            ..default()
-        });
-    }
+/// The mouse is over the 3D view, wherever it is docked, and not over a window
+/// or a panel.
+pub fn over_view(camera: &Camera, window: &Window, egui: &EguiWantsInput) -> bool {
+    let view = camera.logical_viewport_rect();
+    let at = window.cursor_position();
+    let inside = at.zip(view).is_some_and(|(at, view)| view.contains(at));
+    inside && !egui.wants_any_pointer_input()
 }
 
 /// A left click on the floor with Ctrl (Cmd on a Mac) sends a wheeled robot or
@@ -518,7 +505,7 @@ pub fn click_goal(
         Some(to_bevy().inverse() * hit)
     };
     if options.place_robot && !editor.open {
-        if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+        if buttons.just_pressed(MouseButton::Left) && over_view(camera, &window, &egui) {
             *pressed = under_mouse(0.0);
         } else if buttons.just_released(MouseButton::Left)
             && let Some(from) = pressed.take()
@@ -560,7 +547,7 @@ pub fn click_goal(
         _ => 0.0,
     };
     let level = if session.is_arm() { height as f32 } else { 0.0 };
-    if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+    if buttons.just_pressed(MouseButton::Left) && over_view(camera, &window, &egui) {
         *click = window.cursor_position();
         *pressed = under_mouse(level);
     }

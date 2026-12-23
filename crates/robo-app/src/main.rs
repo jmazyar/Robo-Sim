@@ -7,6 +7,7 @@ mod browse;
 mod chrome;
 mod code;
 mod displays;
+mod dock;
 mod editor;
 mod files;
 mod fit;
@@ -361,6 +362,7 @@ fn main() -> anyhow::Result<()> {
             brightness: 450.0,
             ..default()
         })
+        .insert_resource(dock::Dock::new(library.folder(), args.screenshot.is_some()))
         .insert_resource(Files(library, settings))
         .insert_resource(Shop::new(args.library)?)
         .insert_resource(options)
@@ -457,25 +459,23 @@ fn main() -> anyhow::Result<()> {
                 panel::style.run_if(run_once),
                 panel::panel,
                 view::name_marks,
-                shop::window,
+                shop::finish,
                 importer::window,
-                graphs::window,
                 real::window,
-                sensors::window,
-                fit::window,
-                properties::window,
-                displays::window,
-                (programs::window, missions::window).chain(),
+                sensors::asked,
                 voice::window,
+                // The windows that dock, and the 3D view's place.
+                dock::dock,
                 pad::pad,
                 arm::window,
-                (settings::window, pyenv::window, terminal::window),
+                settings::window,
                 ai::window,
                 mapping::window,
                 editor::window,
             )
                 .chain(),
-        );
+        )
+        .add_systems(Last, dock::keep);
     if let Some(path) = args.screenshot {
         app.insert_resource(Picture(path))
             .insert_resource(WinitSettings::continuous())

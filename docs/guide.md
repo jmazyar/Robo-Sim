@@ -34,6 +34,8 @@ The app draws only as often as something changes, and stops simulating while not
 
 **View → Settings…** gathers all settings in one window, each with a short explanation: the theme, the graphics, **Units** (whether the app shows and takes angles in degrees, the default, or in radians; files always keep degrees), whether to check for updates, the data folder (with a button that opens it), the namespace and the saved address of each real robot (**Forget** removes one), the list of recent robots and scenes, and whether the welcome window shows at the next start. Every change is saved at once.
 
+The windows beside the 3D view dock. Drag a window by its tab to the left, right, top or bottom of the view, or of another window, to dock it there; drop it on another window's tabs to stack the two as tabs; drag the line between two windows to give one more room; or drag it out to let it float. The **×** on a tab closes the window, and the 3D view itself never closes. **Program**, **AI missions**, **Graphs** and **Terminal** open below the view the first time, stacked as tabs, and the others float; after that, a window opens where it was last. **View → Windows** shows or hides each one, and **View → Windows → Reset layout** puts them all back where they first open. The layout is kept in **layout.json** in the data folder, so the app starts as you left it.
+
 In the view:
 
 | Do this | And |

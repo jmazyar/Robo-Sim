@@ -3,12 +3,11 @@
 //! robot from its topics.
 
 use crate::Show;
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::{PictureView, RealWindow};
 use crate::session::{RealRobot, Session};
 use crate::theme::orange;
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::{Color32, RichText};
 use robo_link::{Cloud, Picture};
 use robo_msgs::Pose;
@@ -276,28 +275,16 @@ pub fn tint(height: f32) -> [f32; 3] {
     }
 }
 
-pub fn window(
-    mut contexts: EguiContexts,
-    session: Res<Session>,
-    mut show: ResMut<Show>,
-    mut seen: ResMut<Seen>,
-    mut real: ResMut<RealWindow>,
-) -> Result {
+/// Opens the Sensors window when the steps to the real robot ask for it.
+pub fn asked(mut show: ResMut<Show>, mut real: ResMut<RealWindow>) {
     if std::mem::take(&mut real.show_sensors) {
         show.sensors = true;
     }
-    if !show.sensors {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    egui::Window::new("Sensors")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
-        .default_width(480.0)
-        .show(ctx, |ui| contents(ui, &session, &mut seen));
-    show.sensors = open;
-    Ok(())
+}
+
+/// The inside of the Sensors window, which docks.
+pub fn tab(InMut(ui): InMut<egui::Ui>, session: Res<Session>, mut seen: ResMut<Seen>) {
+    contents(ui, &session, &mut seen);
 }
 
 fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {

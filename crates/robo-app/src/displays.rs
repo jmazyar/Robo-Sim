@@ -2,11 +2,10 @@
 //! the measured points of the 3D lidar and of the depth camera, as point
 //! clouds that stay for a while.
 
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
 use crate::sensors::{Moment, Seen, place, tint};
 use crate::session::Session;
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Picture;
 use robo_msgs::{Camera, Pose};
@@ -324,49 +323,37 @@ const SIZE: &str = "How big each point is drawn";
 const DECAY: &str = "How long measured points stay, as RViz's decay time: the view then \
                      fills up as the robot moves. 0 keeps only the newest.";
 
-pub fn window(
-    mut contexts: EguiContexts,
+/// The inside of the Displays window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
     session: Res<Session>,
     mut show: ResMut<crate::Show>,
     mut displays: ResMut<Displays>,
-) -> Result {
-    if !show.displays {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
+) {
     let mut changed = false;
     let (cloud_text, depth_text) = sources(&session);
     let show = &mut *show;
-    egui::Window::new("Displays")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
-        .default_width(330.0)
-        .show(ctx, |ui| {
-            ui.weak(ABOUT);
-            ui.add_space(4.0);
-            let toggles = [
-                (&mut show.grid, "Floor grid", "Lines every metre"),
-                (&mut show.laser, "Laser scan", LASER),
-                (&mut show.map, "Map", MAP),
-                (&mut show.path, "Path and goals", PATH),
-                (&mut show.frames, "Frames (tf)", FRAMES),
-                (&mut show.costmaps, "Costmaps and plan", COSTMAPS),
-            ];
-            for (on, name, kind) in toggles {
-                ui.checkbox(on, name).on_hover_text(kind);
-            }
-            ui.separator();
-            let lidar = &mut displays.lidar;
-            changed |= cloud_settings(ui, lidar, "3D lidar points", "lidar", &cloud_text);
-            let depth = &mut displays.depth;
-            changed |= cloud_settings(ui, depth, "Depth camera points", "depth", &depth_text);
-        });
+    ui.weak(ABOUT);
+    ui.add_space(4.0);
+    let toggles = [
+        (&mut show.grid, "Floor grid", "Lines every metre"),
+        (&mut show.laser, "Laser scan", LASER),
+        (&mut show.map, "Map", MAP),
+        (&mut show.path, "Path and goals", PATH),
+        (&mut show.frames, "Frames (tf)", FRAMES),
+        (&mut show.costmaps, "Costmaps and plan", COSTMAPS),
+    ];
+    for (on, name, kind) in toggles {
+        ui.checkbox(on, name).on_hover_text(kind);
+    }
+    ui.separator();
+    let lidar = &mut displays.lidar;
+    changed |= cloud_settings(ui, lidar, "3D lidar points", "lidar", &cloud_text);
+    let depth = &mut displays.depth;
+    changed |= cloud_settings(ui, depth, "Depth camera points", "depth", &depth_text);
     if changed {
         displays.version += 1;
     }
-    show.displays = open;
-    Ok(())
 }
 
 /// A cloud's line in the window, and its settings. Returns whether they

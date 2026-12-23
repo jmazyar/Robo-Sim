@@ -245,7 +245,7 @@ pub fn mouse(
             let way = (z - from.z) / dir.z;
             (way > 0.0 && way.is_finite()).then(|| (from + way * dir).truncate())
         };
-        if buttons.just_pressed(MouseButton::Left) && !egui.wants_any_pointer_input() {
+        if buttons.just_pressed(MouseButton::Left) && view::over_view(camera, &window, &egui) {
             let hit = pick(&scene, from, dir);
             editor.selected = hit.map(|h| h.0);
             editor.drag = hit.and_then(|(item, way)| {

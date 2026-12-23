@@ -3,11 +3,10 @@
 //! so nobody has to edit it by hand.
 
 use crate::files::write_atomic;
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
-use crate::{Options, Show, restart};
+use crate::{Options, restart};
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use robo_msgs::{Camera, RangeKind, RangeSensor, RobotConfig, RobotKind};
 
@@ -138,28 +137,9 @@ const THERMALS: [(&str, f64, [usize; 2]); 4] = [
     ("Seek Mosaic Core", 56.0, [320, 240]),
 ];
 
-pub fn window(
-    mut contexts: EguiContexts,
-    mut session: ResMut<Session>,
-    options: Res<Options>,
-    mut show: ResMut<Show>,
-) -> Result {
-    if !show.fit {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    egui::Window::new("Choose sensors")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 40.0, MENU_HEIGHT + 40.0])
-        .default_width(520.0)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(560.0)
-                .show(ui, |ui| contents(ui, &mut session, &options));
-        });
-    show.fit = open;
-    Ok(())
+/// The inside of the Choose sensors window, which docks.
+pub fn tab(InMut(ui): InMut<egui::Ui>, mut session: ResMut<Session>, options: Res<Options>) {
+    contents(ui, &mut session, &options);
 }
 
 fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {

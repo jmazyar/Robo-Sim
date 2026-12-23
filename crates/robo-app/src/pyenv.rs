@@ -6,13 +6,13 @@
 use crate::Show;
 use crate::files::locked;
 use crate::library::WhichPython;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::programs;
 use crate::terminal::strip_ansi;
 use crate::update::command;
 use bevy::ecs::system::InMut;
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, VecDeque};
@@ -48,6 +48,7 @@ const REMOVE: &str = "Deletes Robo-Sim's Python, its packages and its downloads.
                       use this computer's Python.";
 const TERMINAL: &str = "Type commands, such as pip install, with this Python.";
 const NOT_SET_UP: &str = "Set up Robo-Sim's Python first.";
+const FIRST_TIME: &str = "The first time, uv downloads Python. That takes a minute or so.";
 /// What to do when Python did not start.
 pub const NO_PYTHON: &str = "Install Python 3 from python.org, or choose Program > Python setup… \
                              > Set up Robo-Sim's Python.";
@@ -335,7 +336,8 @@ fn unpack(file: &Path, into: &Path) -> bool {
         quote(into)
     );
     command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script.as_str()])
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(script)
         .stdin(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
@@ -438,8 +440,9 @@ fn make_env(data: &Path, log: &Log) -> Result<(), String> {
         tell(log, "The environment is there already.");
         return Ok(());
     }
-    tell(log, format!("Making the environment with Python {PYTHON_VERSION}…"));
-    tell(log, "The first time, uv downloads Python. That takes a minute or so.");
+    let making = format!("Making the environment with Python {PYTHON_VERSION}…");
+    tell(log, making);
+    tell(log, FIRST_TIME);
     let mut uv = uv(data);
     // With pip in it, for pip install in the Terminal.
     uv.args(["venv", "--seed", "--clear", "--python", PYTHON_VERSION])
@@ -588,29 +591,7 @@ impl PythonSetup {
     }
 }
 
-/// The Python setup window, while `show.python` is set.
-pub fn window(
-    mut contexts: EguiContexts,
-    mut show: ResMut<Show>,
-    mut setup: ResMut<PythonSetup>,
-    mut files: ResMut<Files>,
-) -> Result {
-    if !show.python {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    egui::Window::new("Python setup")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 50.0])
-        .default_width(440.0)
-        .show(ctx, |ui| body(ui, &mut setup, &mut files, &mut show));
-    show.python = open;
-    Ok(())
-}
-
-/// The inside of the Python setup window, for a dock tab.
-#[allow(dead_code)]
+/// The inside of the Python setup window, which docks.
 pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut setup: ResMut<PythonSetup>,
@@ -770,13 +751,17 @@ mod tests {
 
     #[test]
     fn uv_is_downloaded_for_each_computer() {
-        let asset = |os, arch| uv_asset(os, arch).unwrap_or_default();
-        assert_eq!(asset("windows", "x86_64"), "uv-x86_64-pc-windows-msvc.zip");
-        assert_eq!(asset("windows", "aarch64"), "uv-aarch64-pc-windows-msvc.zip");
-        assert_eq!(asset("linux", "x86_64"), "uv-x86_64-unknown-linux-gnu.tar.gz");
-        assert_eq!(asset("linux", "aarch64"), "uv-aarch64-unknown-linux-gnu.tar.gz");
-        assert_eq!(asset("macos", "x86_64"), "uv-x86_64-apple-darwin.tar.gz");
-        assert_eq!(asset("macos", "aarch64"), "uv-aarch64-apple-darwin.tar.gz");
+        let assets = [
+            ("windows", "x86_64", "uv-x86_64-pc-windows-msvc.zip"),
+            ("windows", "aarch64", "uv-aarch64-pc-windows-msvc.zip"),
+            ("linux", "x86_64", "uv-x86_64-unknown-linux-gnu.tar.gz"),
+            ("linux", "aarch64", "uv-aarch64-unknown-linux-gnu.tar.gz"),
+            ("macos", "x86_64", "uv-x86_64-apple-darwin.tar.gz"),
+            ("macos", "aarch64", "uv-aarch64-apple-darwin.tar.gz"),
+        ];
+        for (os, arch, asset) in assets {
+            assert_eq!(uv_asset(os, arch).as_deref(), Some(asset));
+        }
         assert_eq!(uv_asset("linux", "riscv64"), None);
         assert_eq!(uv_asset("freebsd", "x86_64"), None);
         // This computer has one, if the tests run on one that CI builds for.
@@ -821,7 +806,8 @@ mod tests {
         assert_eq!(packages("yolo"), "ultralytics");
         assert_eq!(packages("hf"), "transformers torch pillow");
         assert_eq!(packages("voice"), "sounddevice faster-whisper");
-        let other = extras("[project.optional-dependencies]\nnew = [\"a\"]\nai = [\"b\"]\n");
+        let text = "[project.optional-dependencies]\nnew = [\"a\"]\nai = [\"b\"]\n";
+        let other = extras(text);
         let names: Vec<&str> = other.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["ai", "new"]);
         assert!(extras("not toml [").is_empty());
@@ -831,7 +817,8 @@ mod tests {
     fn installed_packages_are_listed() {
         let json = br#"[{"name":"Faster_Whisper","version":"1.0"},{"name":"pillow"}]"#;
         let listed = parse_list(json);
-        assert!(listed.contains("faster-whisper") && listed.contains("pillow"));
+        assert!(listed.contains("faster-whisper"));
+        assert!(listed.contains("pillow"));
         assert_eq!(normal("torch>=2.0"), "torch");
         let voice = EXTRAS.iter().find(|e| e.name == "voice").unwrap();
         assert!(!has(&listed, voice));

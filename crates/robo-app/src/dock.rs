@@ -35,11 +35,13 @@ enum Tab {
     Properties,
     Voice,
     Faults,
+    Terminal,
+    Python,
 }
 
 impl Tab {
     /// Every window that can close.
-    const TOOLS: [Tab; 10] = [
+    const TOOLS: [Tab; 12] = [
         Tab::Program,
         Tab::Missions,
         Tab::Graphs,
@@ -50,6 +52,8 @@ impl Tab {
         Tab::Properties,
         Tab::Voice,
         Tab::Faults,
+        Tab::Terminal,
+        Tab::Python,
     ];
 
     fn title(self) -> &'static str {
@@ -65,13 +69,18 @@ impl Tab {
             Tab::Properties => "Robot properties",
             Tab::Voice => "Voice",
             Tab::Faults => "Faults",
+            Tab::Terminal => "Terminal",
+            Tab::Python => "Python setup",
         }
     }
 
     /// Opens below the 3D view the first time, stacked with the others that
-    /// do: programs and graphs need width more than height.
+    /// do: programs, graphs and commands need width more than height.
     fn below(self) -> bool {
-        matches!(self, Tab::Program | Tab::Missions | Tab::Graphs)
+        matches!(
+            self,
+            Tab::Program | Tab::Missions | Tab::Graphs | Tab::Terminal
+        )
     }
 
     /// Where it floats the first time, in `area`, as big as its window was
@@ -82,6 +91,8 @@ impl Tab {
             Tab::Fit => (520.0, 560.0),
             Tab::Robots | Tab::Sensors | Tab::Missions => (480.0, 540.0),
             Tab::Properties => (460.0, 560.0),
+            Tab::Terminal => (640.0, 360.0),
+            Tab::Python => (440.0, 520.0),
             Tab::Graphs | Tab::Voice => (420.0, 400.0),
             Tab::Displays | Tab::Faults | Tab::View => (340.0, 420.0),
         };
@@ -108,6 +119,8 @@ fn is_wanted(world: &World, tab: Tab) -> bool {
         Tab::Properties => show.properties,
         Tab::Voice => world.resource::<Voice>().open,
         Tab::Faults => show.faults,
+        Tab::Terminal => show.terminal,
+        Tab::Python => show.python,
     }
 }
 
@@ -128,6 +141,8 @@ fn set_wanted(world: &mut World, tab: Tab, open: bool) {
                 Tab::Fit => &mut show.fit,
                 Tab::Properties => &mut show.properties,
                 Tab::Faults => &mut show.faults,
+                Tab::Terminal => &mut show.terminal,
+                Tab::Python => &mut show.python,
                 _ => return,
             };
             *flag = open;
@@ -624,6 +639,8 @@ fn body(world: &mut World, tab: Tab, ui: &mut egui::Ui) {
         Tab::Properties => world.run_system_cached_with(crate::properties::tab, ui),
         Tab::Voice => world.run_system_cached_with(crate::voice::tab, ui),
         Tab::Faults => world.run_system_cached_with(crate::panel::faults_tab, ui),
+        Tab::Terminal => world.run_system_cached_with(crate::terminal::tab, ui),
+        Tab::Python => world.run_system_cached_with(crate::pyenv::tab, ui),
     };
     if let Err(e) = shown {
         warn!("The {} window could not be shown: {e}", tab.title());

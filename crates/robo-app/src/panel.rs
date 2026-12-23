@@ -162,15 +162,6 @@ pub fn panel(
                 });
             });
         });
-    if show.faults && !session.is_real() {
-        let mut open = true;
-        egui::Window::new("Faults")
-            .open(&mut open)
-            .resizable(false)
-            .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
-            .show(ctx, |ui| faults(ui, &mut session, &mut options));
-        show.faults = open;
-    }
     if show.keys {
         let mut open = true;
         egui::Window::new("Keyboard shortcuts")
@@ -545,6 +536,8 @@ const MAPS: &str = "Drive around so the robot maps the place, then keep the map 
 const PROGRAM: &str = "Give it a mission in plain words, or write or record a Python program";
 const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
 const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
+const RESET_LAYOUT: &str = "Programs, graphs and the terminal go below the 3D view again, and the \
+                            other windows float";
 
 /// What each export is for.
 fn export_tip(format: Format) -> &'static str {
@@ -567,6 +560,33 @@ impl Menus<'_> {
         if item.clicked() {
             self.editor.add_model(self.session, self.options);
             ui.close();
+        }
+    }
+
+    /// Each window that docks, to show or hide it, and the first layout.
+    fn windows(&mut self, ui: &mut egui::Ui) {
+        let real = self.session.is_real();
+        let show = &mut *self.show;
+        let windows = [
+            (&mut show.program, "Program"),
+            (&mut show.missions, "AI missions"),
+            (&mut self.graphs.open, "Graphs"),
+            (&mut show.terminal, "Terminal"),
+            (&mut show.python, "Python setup"),
+            (&mut self.shop.open, "Robots"),
+            (&mut show.displays, "Displays"),
+            (&mut show.sensors, "Sensors"),
+            (&mut show.fit, "Choose sensors"),
+            (&mut show.properties, "Robot properties"),
+            (&mut self.voice.open, "Voice"),
+        ];
+        for (open, name) in windows {
+            ui.checkbox(open, name);
+        }
+        ui.add_enabled_ui(!real, |ui| ui.checkbox(&mut show.faults, "Faults"));
+        ui.separator();
+        if tip(ui, true, "Reset layout", RESET_LAYOUT) {
+            crate::dock::reset_layout();
         }
     }
 
@@ -815,6 +835,7 @@ impl Menus<'_> {
             if entry(ui, true, "Graphs…", "") {
                 self.graphs.open = true;
             }
+            ui.menu_button("Windows", |ui| self.windows(ui));
             ui.separator();
             if tip(ui, true, "Settings…", SETTINGS) {
                 self.show.settings = true;
@@ -1189,8 +1210,11 @@ fn edit_bar(
     show: &Show,
 ) {
     let hint = show.click_hint.filter(|at| at.elapsed() < HINT_TIME);
+    // In the corner of the 3D view, wherever it is docked.
+    let view = crate::dock::view_rect(ctx);
+    let corner = view.map_or(egui::pos2(PANEL_WIDTH, MENU_HEIGHT), |view| view.min);
     egui::Area::new("modes".into())
-        .fixed_pos(egui::pos2(PANEL_WIDTH + 12.0, MENU_HEIGHT + 10.0))
+        .fixed_pos(corner + egui::vec2(12.0, 10.0))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
@@ -1507,6 +1531,19 @@ fn percent(v: &mut f64, max: f64) -> egui::Slider<'_> {
         *v * 100.0
     })
     .max_decimals(1)
+}
+
+/// The inside of the Faults window, which docks.
+pub fn faults_tab(
+    InMut(ui): InMut<egui::Ui>,
+    mut session: ResMut<Session>,
+    mut options: ResMut<Options>,
+) {
+    if session.is_real() {
+        ui.label("Faults are for the simulated robot. Disconnect the real robot first.");
+        return;
+    }
+    faults(ui, &mut session, &mut options);
 }
 
 /// Makes the simulated robot as imperfect as real ones, or worse: its sensors,
