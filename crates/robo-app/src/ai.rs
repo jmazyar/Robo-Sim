@@ -3,11 +3,12 @@
 //! window. `python/robosim_ai.py` does the work.
 
 use crate::files::locked;
+use crate::{Options, Show};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, CHAT_PORT, Chats, Programs};
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
-use crate::{Options, Show};
+use crate::text_menu;
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -462,7 +463,9 @@ impl Ai {
             let field = egui::TextEdit::singleline(&mut choice.model)
                 .hint_text(hint)
                 .desired_width(220.0);
-            changed |= ui.add(field).on_hover_text(MODEL).changed();
+            let field = ui.add(field).on_hover_text(MODEL);
+            text_menu::menu(&field, true);
+            changed |= field.changed();
             let button = ui.add_enabled(!busy, egui::Button::new("List models"));
             list = button.on_hover_text(LIST).clicked();
         });
@@ -487,7 +490,9 @@ impl Ai {
                 let field = egui::TextEdit::singleline(&mut choice.base_url)
                     .hint_text(hint)
                     .desired_width(260.0);
-                changed |= ui.add(field).on_hover_text(BASE_URL).changed();
+                let field = ui.add(field).on_hover_text(BASE_URL);
+                text_menu::menu(&field, true);
+                changed |= field.changed();
             });
         }
 
@@ -509,7 +514,7 @@ impl Ai {
                     .password(true)
                     .hint_text("paste the key")
                     .desired_width(220.0);
-                ui.add(field).on_hover_text(KEY_PLAIN);
+                text_menu::secret(&ui.add(field).on_hover_text(KEY_PLAIN));
                 let can = !self.key.trim().is_empty();
                 if ui.add_enabled(can, egui::Button::new("Save")).clicked() {
                     save = Some(true);
@@ -548,7 +553,7 @@ impl Ai {
                 let field = egui::TextEdit::singleline(&mut self.pull)
                     .hint_text(SUGGESTED[0].0)
                     .desired_width(260.0);
-                ui.add(field).on_hover_text(HUGGING_FACE);
+                text_menu::menu(&ui.add(field).on_hover_text(HUGGING_FACE), true);
                 let can = !busy && !self.pull.trim().is_empty();
                 let button = ui.add_enabled(can, egui::Button::new("Download"));
                 pull = button.on_hover_text(PULL).clicked();
@@ -613,7 +618,7 @@ impl Ai {
             .hint_text("Optional: why does it stop before the crate?")
             .desired_rows(2)
             .desired_width(f32::INFINITY);
-        ui.add(field);
+        text_menu::menu(&ui.add(field), true);
         let mut stop = false;
         ui.horizontal(|ui| {
             let busy = self.job.is_some();

@@ -879,7 +879,11 @@ fn sensors(
                 form.number(ui, &NOISE, &mut l.noise);
             });
         }
-        many => several(ui, "Laser scanners", many.iter().map(|l| (&*l.name, l.position))),
+        many => several(
+            ui,
+            "Laser scanners",
+            many.iter().map(|l| (&*l.name, l.position)),
+        ),
     }
     match cameras {
         [] => {}
@@ -911,13 +915,21 @@ fn sensors(
                 form.number(ui, &TILT, &mut c.tilt);
             });
         }
-        many => several(ui, "Thermal cameras", many.iter().map(|c| (&*c.name, c.position))),
+        many => several(
+            ui,
+            "Thermal cameras",
+            many.iter().map(|c| (&*c.name, c.position)),
+        ),
     }
 }
 
 /// Several sensors of one kind: where each is. Only the robot's file changes
 /// them.
-fn several(ui: &mut egui::Ui, title: &str, all: impl Iterator<Item = (&str, [f64; 3])>) {
+fn several<'a>(
+    ui: &mut egui::Ui,
+    title: &str,
+    all: impl Iterator<Item = (&'a str, [f64; 3])>,
+) {
     section(ui, title, |ui| {
         for (name, [x, y, z]) in all {
             read_only(ui, name, &format!("at [{x}, {y}, {z}]"), SEVERAL);
@@ -1006,13 +1018,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_speed", num(m.max_speed));
             all.put(t, "max_accel", num(m.max_accel));
             all.put(t, "max_turn", num(m.max_turn));
-            all.sensors(
-                t,
-                &m.lidars,
-                &m.cameras,
-                &m.lidars_3d,
-                &m.thermals,
-            );
+            all.sensors(t, &m.lidars, &m.cameras, &m.lidars_3d, &m.thermals);
         }
         RobotKind::Drone(d) => {
             let t = "type.drone";
@@ -1025,13 +1031,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_climb", num(d.max_climb));
             all.put(t, "max_accel", num(d.max_accel));
             all.put(t, "cruise_height", num(d.cruise_height));
-            all.sensors(
-                t,
-                &d.lidars,
-                &d.cameras,
-                &d.lidars_3d,
-                &d.thermals,
-            );
+            all.sensors(t, &d.lidars, &d.cameras, &d.lidars_3d, &d.thermals);
         }
         RobotKind::Legged(l) => {
             let t = "type.legged";
@@ -1042,13 +1042,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_turn", num(l.max_turn));
             all.put(t, "max_sideways", num(l.max_sideways));
             all.put(t, "plan_sideways", l.plan_sideways.to_string());
-            all.sensors(
-                t,
-                &l.lidars,
-                &l.cameras,
-                &l.lidars_3d,
-                &l.thermals,
-            );
+            all.sensors(t, &l.lidars, &l.cameras, &l.lidars_3d, &l.thermals);
         }
         RobotKind::Arm(a) => {
             let t = "type.arm";

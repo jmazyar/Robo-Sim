@@ -1932,8 +1932,8 @@ fn cut(text: &str, table: &str, key: &str, value: bool) -> String {
             // `[table.key]`, `[[table.key]]` of a list of them, and
             // `[table.key.more]`, but not `[table.keys]`.
             let found = header(line);
-            let rest = (found.strip_prefix(&own))
-                .or_else(|| found.strip_prefix('[')?.strip_prefix(&own));
+            let rest =
+                (found.strip_prefix(&own)).or_else(|| found.strip_prefix('[')?.strip_prefix(&own));
             skipping = rest.is_some_and(|r| r.starts_with(']') || r.starts_with('.'));
         }
         open = depth(line);

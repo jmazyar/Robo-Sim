@@ -135,6 +135,41 @@ impl Simulation {
         look
     }
 
+    /// Whether `camera` sees a thing called `words`, such as "crate": the
+    /// middle of one is in its view, and nothing hides it. Much cheaper than
+    /// `look`: one ray for each thing of that name.
+    pub fn sees(&self, camera: &Camera, words: &str) -> bool {
+        let [width, height] = camera.size.map(|v| v.clamp(1, 1024) as f32);
+        let (origin, rotation) = self.mount(camera.position);
+        let back = aim(rotation, camera).inverse();
+        let wide = (camera.fov.to_radians() as f32 / 2.0).tan();
+        let high = wide * height / width;
+        let range = camera.range as f32;
+        let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
+        let filter = QueryFilter::new().predicate(&stops);
+        let query = self.world.query_pipeline_with_filter(filter);
+        let wanted = |id: ColliderHandle| self.names.get(&id).is_some_and(|n| is_called(n, words));
+        (self.names.iter())
+            .filter(|(_, name)| is_called(name, words))
+            .filter_map(|(id, _)| self.world.colliders.get(*id))
+            .any(|c| {
+                let to = c.position().translation - origin;
+                // x ahead, y left, z up.
+                let seen = back * to;
+                let far = to.length();
+                if seen.x <= 0.0
+                    || seen.y.abs() > wide * seen.x
+                    || seen.z.abs() > high * seen.x
+                    || far > range
+                {
+                    return false;
+                }
+                let ray = Ray::new(origin, to / far);
+                let hit = query.cast_ray_and_get_normal(&ray, far, true);
+                hit.is_some_and(|(id, _)| wanted(id))
+            })
+    }
+
     /// What `lidar` measures now: the points it hits, in the world. z is up.
     pub fn sweep(&self, lidar: &Lidar3d) -> Vec<[f32; 3]> {
         let (origin, rotation) = self.mount(lidar.position);
@@ -225,6 +260,24 @@ impl Simulation {
 fn aim(rotation: Rotation, camera: &Camera) -> Rotation {
     let yaw = Rotation::from_rotation_z(camera.yaw.to_radians() as f32);
     rotation * yaw * Rotation::from_rotation_y(camera.tilt.to_radians() as f32)
+}
+
+/// Whether a thing called `name` is what `words` ask for: the same name, or
+/// one that holds them, such as "Crate 2" for "crate". Neither case nor "a",
+/// "an" or "the" before them matters.
+fn is_called(name: &str, words: &str) -> bool {
+    let words = words.trim();
+    let bare = ["a ", "an ", "the "]
+        .iter()
+        .find_map(|a| {
+            let head = words.get(..a.len())?;
+            head.eq_ignore_ascii_case(a).then_some(&words[a.len()..])
+        })
+        .unwrap_or(words)
+        .trim();
+    let (name, bare) = (name.as_bytes(), bare.as_bytes());
+    let same = |w: &[u8]| w.eq_ignore_ascii_case(bare);
+    !bare.is_empty() && name.windows(bare.len()).any(same)
 }
 
 /// The named things in a picture: the lowest and the highest pixel of each,

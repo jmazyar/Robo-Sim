@@ -7,7 +7,7 @@ use crate::{Carry, Faults, Noise, Runner, STEPS_PER_SECOND, Simulation};
 use anyhow::{Context, ensure};
 use robo_brain::{State, kinematics::Chain};
 use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Navigation, Planner};
-use robo_msgs::{Pose, RobotConfig, RobotKind, Step, ToolName};
+use robo_msgs::{Pose, RobotConfig, RobotKind, Step, ToolName, Words};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,8 @@ pub struct Suite {
     /// Where to go, one after the other: x, y, z in metres. For an arm, where
     /// to move the tool, from the arm's base, "close" and "open" for its
     /// gripper, which are "on" and "off" for other tools, or `{ tool =
-    /// "suction" }` to fit another tool.
+    /// "suction" }` to fit another tool. Any robot also takes `{ wait = 2.0 }`
+    /// and `{ say = "hello" }`, and those that turn `{ find = "crate" }`.
     pub goals: Vec<Goal>,
     #[serde(default)]
     pub vary: Vary,
@@ -114,6 +115,19 @@ pub enum Goal {
     Tool {
         tool: ToolName,
     },
+    /// Stands still for this many seconds, written `{ wait = 2.0 }`.
+    Wait {
+        wait: f64,
+    },
+    /// Says the words, written `{ say = "hello" }`.
+    Say {
+        say: Words,
+    },
+    /// Turns on the spot until the camera sees a thing with this name,
+    /// written `{ find = "crate" }`.
+    Find {
+        find: Words,
+    },
 }
 
 /// For a gripper, and the same for every other tool: "close" or "on" turns it
@@ -135,6 +149,9 @@ impl Goal {
             Goal::Facing { at, heading } => Step::Go(facing(*at, *heading)),
             Goal::Hand(h) => Step::Grip(matches!(h, Hand::Close)),
             Goal::Tool { tool } => Step::UseTool(*tool),
+            Goal::Wait { wait } => Step::Wait(*wait),
+            Goal::Say { say } => Step::Say(*say),
+            Goal::Find { find } => Step::Find(*find),
         }
     }
 
@@ -142,6 +159,7 @@ impl Goal {
         match self {
             Goal::At(p) | Goal::Line { line: p } | Goal::Facing { at: p, .. } => Some(*p),
             Goal::Hand(_) | Goal::Tool { .. } => None,
+            Goal::Wait { .. } | Goal::Say { .. } | Goal::Find { .. } => None,
         }
     }
 }
@@ -153,6 +171,8 @@ pub fn facing(at: [f64; 3], heading: f64) -> Pose {
 
 /// The longest a suite's mission may take, in simulated seconds.
 const MAX_TIME: f64 = 3600.0;
+/// The longest a robot may wait in one step, in seconds.
+pub const MAX_WAIT: f64 = 600.0;
 /// The most boxes a suite may put in the way.
 const MAX_BOXES: u32 = 1000;
 
@@ -399,6 +419,13 @@ impl Suite {
                 "goal {}: its x, y, z and heading must not hold inf or nan",
                 i + 1
             );
+            if let Goal::Wait { wait } = goal {
+                ensure!(
+                    wait.is_finite() && *wait > 0.0 && *wait <= MAX_WAIT,
+                    "goal {}: wait must be more than 0 and at most {MAX_WAIT} seconds, not {wait}",
+                    i + 1
+                );
+            }
         }
         Ok(())
     }
@@ -622,7 +649,11 @@ impl Suite {
                     out.problem = Some(why);
                     break 'goals;
                 }
-                if run.brain.state() == State::Reached {
+                if let Some(why) = run.failed.take() {
+                    out.problem = Some(format!("goal {}: {why}", i + 1));
+                    break 'goals;
+                }
+                if run.done() {
                     break;
                 }
             }
@@ -794,7 +825,11 @@ mod tests {
         let names: Vec<_> = choices.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             names,
-            ["planner = a-star", "planner = theta-star", "planner = rrt-star"]
+            [
+                "planner = a-star",
+                "planner = theta-star",
+                "planner = rrt-star"
+            ]
         );
         assert_eq!(choices[2].1.planner, Planner::RrtStar);
         assert_eq!(choices[2].1.mapping, MapMethod::Build);

@@ -9,7 +9,9 @@ use robo_brain::{GridMap, State, View};
 use robo_link::{
     Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
 };
-use robo_msgs::{Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist};
+use robo_msgs::{
+    Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist, Words,
+};
 use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
@@ -128,6 +130,8 @@ pub struct Session {
     /// An arm's joints that move, in the order of its model: their names,
     /// and whether they slide, in metres, instead of turning.
     moving: Vec<(String, bool)>,
+    /// What a real robot's mission said, to speak it.
+    said: Vec<Words>,
 }
 
 impl Session {
@@ -294,6 +298,7 @@ impl Session {
             by_hand: false,
             angles: Angles::Degrees,
             moving,
+            said: Vec::new(),
         })
     }
 
@@ -362,6 +367,15 @@ impl Session {
         if let Mode::Real { driver, .. } = &self.mode {
             driver.say(text);
         }
+    }
+
+    /// The words that the mission said since this was last asked, to speak
+    /// them.
+    pub fn take_said(&mut self) -> Vec<Words> {
+        if let Mode::Simulated { run, .. } = &mut self.mode {
+            self.said.append(&mut run.said);
+        }
+        std::mem::take(&mut self.said)
     }
 
     /// What the real robot's microphone heard since this was last asked.
@@ -474,9 +488,9 @@ impl Session {
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.manual = None;
+                run.forget_steps();
                 // It takes the first one as soon as it has seen something.
                 run.goals = steps.into();
-                run.goal = None;
             }
             Mode::Real { driver, .. } => driver.go(steps),
         }
@@ -511,7 +525,9 @@ impl Session {
             return;
         }
         self.record(next);
-        if self.goal.is_none() {
+        // Waiting or looking around, it has no goal to show, but is busy.
+        let busy = matches!(&self.mode, Mode::Simulated { run, .. } if run.busy());
+        if self.goal.is_none() && !busy {
             self.mission = vec![next];
             return self.run_mission();
         }
@@ -580,8 +596,7 @@ impl Session {
             Mode::Simulated { run, .. } => {
                 if twist.is_some() {
                     self.goal = None;
-                    run.goals.clear();
-                    run.goal = None;
+                    run.forget_steps();
                     run.brain.cancel();
                 }
                 run.manual = twist;
@@ -627,8 +642,7 @@ impl Session {
         self.goal = None;
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
-                run.goals.clear();
-                run.goal = None;
+                run.forget_steps();
                 run.manual = None;
                 run.brain.cancel();
             }
@@ -784,11 +798,13 @@ impl Session {
                 twin.mirror(&report.sensors);
                 twin.animate(dt as f32);
                 self.view = report.view;
-                self.goal = match report.goal {
-                    Some(Step::Go(p) | Step::Line(p)) => Some(p),
-                    Some(Step::Grip(_)) => self.goal,
+                // A step that goes somewhere is the new goal; another, such
+                // as gripping, keeps it.
+                self.goal = match &report.goal {
+                    Some(step) => step.pose().copied().or(self.goal),
                     None => None,
                 };
+                self.said.extend(report.said);
                 if let Some(file) = report.saved {
                     self.notice = Some(format!("The map was saved as {}", file.display()));
                 }
@@ -848,6 +864,9 @@ impl Session {
         }
         self.measure();
         if let Mode::Simulated { run, .. } = &mut self.mode {
+            if let Some(why) = run.failed.take() {
+                self.error = Some(format!("The mission stopped: {why}."));
+            }
             let reached = run.brain.state() == State::Reached;
             let more = !run.goals.is_empty();
             if let Some(p) = run.goal.as_ref().and_then(Step::pose) {
@@ -878,6 +897,6 @@ fn stands_at(cfg: &RobotConfig, scene: &Scene, at_start: bool) -> Option<[f64; 3
 /// held, and every body stands still.
 fn at_rest(run: &Runner, view: &View) -> bool {
     let done = matches!(view.state, State::Idle | State::Reached);
-    let told = !run.goals.is_empty() || run.manual.is_some();
+    let told = !run.goals.is_empty() || run.manual.is_some() || run.busy();
     done && !told && run.sim.time() > 1.0 && run.sim.at_rest()
 }

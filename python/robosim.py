@@ -654,6 +654,19 @@ class Robot:
             raise RoboSimError("a real robot's camera needs a detector, such as robosim.Yolo()")
         return _things_in(self.camera(camera), detector, name)
 
+    def find(self, name, detector=None):
+        """Turns on the spot, a little at a time, until the camera sees a
+        thing whose name contains `name`, such as "crate". Returns it, the
+        nearest if there are several, or None after a full turn. It stays
+        where it is: `go_to` the thing next. An arm only looks once. To also
+        look from the scene's places and go to the thing, use
+        robosim.find(sim, name).
+
+        detector  as for `see`. In a simulation, things are recognized by
+                  their names when none is given. A real robot needs one.
+        """
+        return _look_around(self._sim, detector, _without_article(name))
+
     @property
     def places(self):
         """The scene's places by name: x, y, z, and the way to face there in

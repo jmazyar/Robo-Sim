@@ -173,8 +173,8 @@ impl TryFrom<ToolFile> for Tool {
         };
         let name = (own.name.or(own.base))
             .context("each [[type.arm.tool]] needs a name, or `use` for a ready-made tool")?;
-        let kind = (own.kind.or(base.kind))
-            .with_context(|| format!("the tool '{name}' needs a kind"))?;
+        let kind =
+            (own.kind.or(base.kind)).with_context(|| format!("the tool '{name}' needs a kind"))?;
         let reach = own.reach.or(base.reach).unwrap_or(GRASP);
         let fingers = match (own.joints, own.open, own.closed) {
             (Some(joints), Some(open), Some(closed)) => Some(Gripper {
@@ -234,8 +234,8 @@ fn ready_made(name: &str) -> anyhow::Result<ToolFile> {
             READY_MADE_TOOLS.join(", ")
         ),
     };
-    let file: ToolFile = toml::from_str(text)
-        .with_context(|| format!("in robots/tools/{name}.toml"))?;
+    let file: ToolFile =
+        toml::from_str(text).with_context(|| format!("in robots/tools/{name}.toml"))?;
     ensure!(
         file.base.is_none() && file.name.is_none(),
         "robots/tools/{name}.toml must have neither `use` nor `name`"
@@ -414,8 +414,7 @@ impl ToolName {
 
     pub fn as_str(&self) -> &str {
         // Always made of a whole `str`.
-        std::str::from_utf8(&self.bytes[..usize::from(self.len)])
-            .unwrap_or_default()
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
     }
 }
 
@@ -435,6 +434,57 @@ impl<'de> Deserialize<'de> for ToolName {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let name = String::deserialize(d)?;
         Self::new(&name).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A few words that can be copied like a number, such as what a robot says or
+/// the name of what it looks for. At most [`Words::MAX`] bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Words {
+    len: u8,
+    bytes: [u8; Words::MAX],
+}
+
+impl Words {
+    pub const MAX: usize = 63;
+
+    pub fn new(words: &str) -> anyhow::Result<Self> {
+        ensure!(
+            !words.trim().is_empty() && words.len() <= Self::MAX,
+            "words must have 1 to {} bytes, and '{words}' has {}",
+            Self::MAX,
+            words.len()
+        );
+        let mut bytes = [0; Self::MAX];
+        bytes[..words.len()].copy_from_slice(words.as_bytes());
+        Ok(Self {
+            len: words.len() as u8,
+            bytes,
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Always made of a whole `str`.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
+impl fmt::Debug for Words {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl fmt::Display for Words {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Words {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let words = String::deserialize(d)?;
+        Self::new(&words).map_err(serde::de::Error::custom)
     }
 }
 
@@ -467,9 +517,8 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "flange");
         assert_eq!(tools[0].kind, ToolKind::None);
-        let text = format!(
-            "{ARM}[type.arm.gripper]\njoints = [\"a\"]\nopen = [0.05]\nclosed = [0.0]\n"
-        );
+        let text =
+            format!("{ARM}[type.arm.gripper]\njoints = [\"a\"]\nopen = [0.05]\nclosed = [0.0]\n");
         let fitted = arm(&text)?.fitted_at_start();
         assert_eq!(fitted.name, "gripper");
         assert_eq!(fitted.offset, [0.0, 0.0, 0.04]);
@@ -543,6 +592,9 @@ mod tests {
         assert_eq!(format!("{name:?}"), "\"suction\"");
         assert!(ToolName::new("").is_err());
         assert!(ToolName::new(&"x".repeat(32)).is_err());
+        assert_eq!(Words::new("a red crate")?.to_string(), "a red crate");
+        assert!(Words::new(" ").is_err());
+        assert!(Words::new(&"x".repeat(64)).is_err());
         Ok(())
     }
 }

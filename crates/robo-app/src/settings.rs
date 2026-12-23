@@ -1,10 +1,11 @@
 //! One window for all of the app's settings. They are kept in settings.toml,
 //! in the data folder.
 
-use crate::Show;
 use crate::library::{Angles, Graphics, Theme, WhichPython, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
+use crate::Show;
+use crate::text_menu;
 use crate::theme::set_theme;
 use crate::update::{self, Updater};
 use bevy::prelude::*;
@@ -146,7 +147,9 @@ pub fn window(
                 ui.label("Namespace").on_hover_text(NAMESPACE);
                 let field = egui::TextEdit::singleline(&mut settings.namespace);
                 let field = field.hint_text("none");
-                changed |= ui.add_sized([200.0, 20.0], field).changed();
+                let field = ui.add_sized([200.0, 20.0], field);
+                text_menu::menu(&field, true);
+                changed |= field.changed();
             });
             ui.label("Addresses").on_hover_text(ADDRESSES);
             let mut forget = None;

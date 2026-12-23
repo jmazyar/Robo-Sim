@@ -5,11 +5,12 @@ use crate::browse::{self, Browser};
 use crate::editor::{Editor, is_model};
 use crate::importer::Importer;
 use crate::library::id;
+use crate::{Options, Show, restart, update};
 use crate::panel::{Files, use_robot};
 use crate::programs::Programs;
 use crate::session::Session;
+use crate::text_menu;
 use crate::theme::{blue, green, orange, red};
-use crate::{Options, Show, restart, update};
 use bevy::prelude::*;
 use bevy::window::FileDragAndDrop;
 use bevy_egui::egui;
@@ -517,7 +518,8 @@ fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &mut Files, importer: &mut 
             ui.horizontal(|ui| {
                 let width = ui.available_width() - 70.0;
                 let field = egui::TextEdit::singleline(&mut shop.file).desired_width(width);
-                ui.add(field);
+                let field = ui.add(field);
+                text_menu::menu(&field, true);
                 browse = ui.button("Browse…").on_hover_text(BROWSE).clicked();
             });
             if browse {

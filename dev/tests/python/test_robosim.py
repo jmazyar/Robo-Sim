@@ -609,6 +609,19 @@ class Test(unittest.TestCase):
             # What is not there is not found, and that is no error.
             self.assertIsNone(robosim.find(sim, "unicorn", places=False))
 
+    def test_robot_finds_and_stays(self):
+        scene = (
+            'name = "Crate behind"\nfloor = [12.0, 12.0]\n\n[[box]]\npos = [-3.0, 0.5, 0.25]\n'
+            'size = [0.5, 0.5, 0.5]\nmass = 8.0\ncolor = [0.76, 0.58, 0.36]\nname = "crate"\n'
+        )
+        with robosim.Simulation("amr", scene) as sim:
+            crate = sim.robot.find("a crate")
+            self.assertIsNotNone(crate)
+            self.assertEqual(crate.name, "crate")
+            x, y, _ = sim.robot.position
+            self.assertLess(math.hypot(x, y), 0.3)
+            self.assertIsNone(sim.robot.find("unicorn"))
+
     def test_says_and_checks_the_voice(self):
         # Without a voice on this computer, the words are printed instead.
         with robosim.Simulation("amr", "empty") as sim:

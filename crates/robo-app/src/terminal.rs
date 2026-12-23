@@ -4,8 +4,8 @@
 
 use crate::files::locked;
 use crate::panel::Files;
+use crate::{programs, pyenv, text_menu};
 use crate::update::{command, open_page};
-use crate::{programs, pyenv};
 use bevy::ecs::system::InMut;
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -510,6 +510,7 @@ fn body(ui: &mut egui::Ui, terminal: &mut Terminal, data: &Path) {
                 .hint_text("such as y, then Enter")
                 .desired_width((ui.available_width() - 120.0).max(80.0));
             let typed = ui.add(field).on_hover_text(ANSWER);
+            text_menu::menu(&typed, true);
             let enter = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Send").on_hover_text(ANSWER).clicked() || enter {
                 terminal.send();
@@ -538,6 +539,7 @@ fn body(ui: &mut egui::Ui, terminal: &mut Terminal, data: &Path) {
             .font(egui::TextStyle::Monospace)
             .desired_width((ui.available_width() - 60.0).max(80.0));
         let typed = ui.add(field);
+        text_menu::menu(&typed, true);
         let enter = typed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let run = ui.button("Run").clicked() || enter;
         let command = terminal.input.trim().to_owned();

@@ -9,14 +9,15 @@ use crate::library::Angles;
 use crate::panel::{Files, make_scene};
 use crate::session::Session;
 use crate::theme::orange;
+use crate::voice::Voice;
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::{Color32, RichText, Stroke};
 use robo_brain::{CELL, State, Workings};
-use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Planner, RobotConfig};
+use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Planner, RobotConfig, Words};
 use robo_sim::scene::Place;
-use robo_sim::suite::{Goal, Hand};
+use robo_sim::suite::{Goal, Hand, MAX_WAIT};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,8 +84,8 @@ pub struct Navigation {
     patrol: Patrol,
     picture: Option<Picture>,
     saved: Option<Saved>,
-    /// The place to add as a step, in the scene's list.
-    chosen: usize,
+    /// The step to add, as chosen in the Steps section.
+    new_step: NewStep,
     /// Show what the methods of navigation try.
     workings: bool,
     /// The simulation that was last told about `workings`.
@@ -102,6 +103,7 @@ pub fn tab(
     mut files: ResMut<Files>,
     mut importer: ResMut<Importer>,
     editor: Res<Editor>,
+    voice: Res<Voice>,
 ) {
     let nav = &mut *nav;
     let session = &mut *session;
@@ -114,7 +116,7 @@ pub fn tab(
     ui.add_enabled_ui(!editor.open && session.can_move(), |ui| {
         section(ui, "Places", true, |ui| places(ui, session));
         section(ui, "Steps", true, |ui| {
-            steps(ui, session, &mut nav.chosen, angles);
+            steps(ui, session, &mut nav.new_step, voice.things(), angles);
         });
         section(ui, "Patrol", false, |ui| nav.patrol.ui(ui, session));
     });
@@ -143,23 +145,21 @@ fn methods(ui: &mut egui::Ui, nav: &mut Navigation, session: &mut Session, optio
     let mut chosen = None;
     let free = !real && options.replay.is_none();
     ui.add_enabled_ui(free, |ui| {
-        egui::Grid::new("methods")
-            .num_columns(2)
-            .show(ui, |ui| {
-                if arm {
-                    let new = pick(ui, "Arm planning", now.arm_planner, &ArmPlanner::ALL);
-                    chosen = new.map(|m| ("arm_planner", m.name()));
-                    return;
-                }
-                let new = pick(ui, "Map", now.mapping, &MapMethod::ALL);
-                chosen = chosen.or(new.map(|m| ("mapping", m.name())));
-                let new = pick(ui, "Finding itself", now.localization, &Localization::ALL);
-                chosen = chosen.or(new.map(|m| ("localization", m.name())));
-                let new = pick(ui, "Planning", now.planner, &Planner::ALL);
-                chosen = chosen.or(new.map(|m| ("planner", m.name())));
-                let new = pick(ui, "Driving", now.driving, &DriveMethod::ALL);
-                chosen = chosen.or(new.map(|m| ("driving", m.name())));
-            });
+        egui::Grid::new("methods").num_columns(2).show(ui, |ui| {
+            if arm {
+                let new = pick(ui, "Arm planning", now.arm_planner, &ArmPlanner::ALL);
+                chosen = new.map(|m| ("arm_planner", m.name()));
+                return;
+            }
+            let new = pick(ui, "Map", now.mapping, &MapMethod::ALL);
+            chosen = chosen.or(new.map(|m| ("mapping", m.name())));
+            let new = pick(ui, "Finding itself", now.localization, &Localization::ALL);
+            chosen = chosen.or(new.map(|m| ("localization", m.name())));
+            let new = pick(ui, "Planning", now.planner, &Planner::ALL);
+            chosen = chosen.or(new.map(|m| ("planner", m.name())));
+            let new = pick(ui, "Driving", now.driving, &DriveMethod::ALL);
+            chosen = chosen.or(new.map(|m| ("driving", m.name())));
+        });
     });
     if !arm {
         ui.weak(now.mapping.about());
@@ -276,8 +276,15 @@ fn places(ui: &mut egui::Ui, session: &mut Session) {
 }
 
 /// The steps that the robot was given last, to do them again. Each can be
-/// removed, and going to a place added.
-fn steps(ui: &mut egui::Ui, session: &mut Session, chosen: &mut usize, angles: Angles) {
+/// removed, and another added: going to a place, waiting, saying words or
+/// finding a thing.
+fn steps(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    new: &mut NewStep,
+    things: &[String],
+    angles: Angles,
+) {
     if session.mission.is_empty() {
         ui.weak(NO_STEPS);
     } else {
@@ -308,31 +315,145 @@ fn steps(ui: &mut egui::Ui, session: &mut Session, chosen: &mut usize, angles: A
             }
         });
     }
-    add_step(ui, session, chosen);
+    add_step(ui, session, new, things);
 }
 
-/// Adds going to a place as the next step. Finding things and saying words
-/// are for programs: a step is where to go, or what the gripper does.
-fn add_step(ui: &mut egui::Ui, session: &mut Session, chosen: &mut usize) {
-    let Some(last) = session.places.len().checked_sub(1) else {
-        return;
-    };
-    *chosen = (*chosen).min(last);
+/// What the Steps section adds.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Place,
+    Wait,
+    Say,
+    Find,
+}
+
+impl Kind {
+    const ALL: [Kind; 4] = [Kind::Place, Kind::Wait, Kind::Say, Kind::Find];
+
+    fn text(self) -> &'static str {
+        match self {
+            Kind::Place => "go to",
+            Kind::Wait => "wait",
+            Kind::Say => "say",
+            Kind::Find => "find",
+        }
+    }
+}
+
+/// The step to add, as chosen in the Steps section.
+struct NewStep {
+    kind: Kind,
+    /// The place to go to, in the scene's list.
+    place: usize,
+    /// How long to wait.
+    seconds: f64,
+    /// What to say, or the thing to find.
+    words: String,
+}
+
+impl Default for NewStep {
+    fn default() -> Self {
+        Self {
+            kind: Kind::Place,
+            place: 0,
+            seconds: 2.0,
+            words: String::new(),
+        }
+    }
+}
+
+impl NewStep {
+    /// The goal, if what was typed makes one.
+    fn goal(&self, places: &[Place]) -> Option<Goal> {
+        let words = Words::new(self.words.trim()).ok();
+        match self.kind {
+            Kind::Place => places.get(self.place).map(Place::goal),
+            Kind::Wait => Some(Goal::Wait { wait: self.seconds }),
+            Kind::Say => words.map(|say| Goal::Say { say }),
+            Kind::Find => words.map(|find| Goal::Find { find }),
+        }
+    }
+}
+
+/// Adds a step after the others: going to a place, waiting, saying words, or
+/// turning around until the camera sees a thing. `things`: the scene's.
+fn add_step(ui: &mut egui::Ui, session: &mut Session, new: &mut NewStep, things: &[String]) {
+    let places = session.places.len();
+    if places == 0 && new.kind == Kind::Place {
+        new.kind = Kind::Wait;
+    }
+    new.place = new.place.min(places.saturating_sub(1));
     let mut add = false;
-    ui.horizontal(|ui| {
-        ui.label("Then go to");
-        egui::ComboBox::from_id_salt("step place")
-            .selected_text(session.places[*chosen].name.as_str())
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Then");
+        egui::ComboBox::from_id_salt("step kind")
+            .selected_text(new.kind.text())
             .show_ui(ui, |ui| {
-                for (i, place) in session.places.iter().enumerate() {
-                    ui.selectable_value(&mut *chosen, i, place.name.as_str());
+                for kind in Kind::ALL {
+                    if kind != Kind::Place || places > 0 {
+                        ui.selectable_value(&mut new.kind, kind, kind.text());
+                    }
                 }
             });
-        add = ui.button("Add").on_hover_text(LATER).clicked();
+        match new.kind {
+            Kind::Place => {
+                egui::ComboBox::from_id_salt("step place")
+                    .selected_text(session.places[new.place].name.as_str())
+                    .show_ui(ui, |ui| {
+                        for (i, place) in session.places.iter().enumerate() {
+                            ui.selectable_value(&mut new.place, i, place.name.as_str());
+                        }
+                    });
+            }
+            Kind::Wait => {
+                let seconds = egui::DragValue::new(&mut new.seconds)
+                    .range(0.1..=MAX_WAIT)
+                    .speed(0.1)
+                    .suffix(" s");
+                ui.add(seconds);
+            }
+            Kind::Say | Kind::Find => {
+                let hint = match new.kind {
+                    Kind::Say => "hello",
+                    _ => "crate",
+                };
+                let field = egui::TextEdit::singleline(&mut new.words)
+                    .hint_text(hint)
+                    .char_limit(Words::MAX)
+                    .desired_width(110.0);
+                let response = ui.add(field);
+                crate::text_menu::menu(&response, true);
+                if new.kind == Kind::Find && !things.is_empty() {
+                    ui.menu_button("▾", |ui| {
+                        for thing in things {
+                            if ui.button(thing.as_str()).clicked() {
+                                new.words.clone_from(thing);
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("The scene's things");
+                }
+            }
+        }
+        let goal = new.goal(&session.places);
+        let button = ui.add_enabled(goal.is_some(), egui::Button::new("Add"));
+        add = button.on_hover_text(hover(new.kind)).clicked();
     });
-    if add {
-        let goal = session.places[*chosen].goal();
+    if add && let Some(goal) = new.goal(&session.places) {
         session.then(goal);
+    }
+}
+
+/// What adding a step of this kind does.
+fn hover(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Place => LATER,
+        Kind::Wait => "Stand still this long, after what it does now",
+        Kind::Say => "Say the words, after what it does now",
+        Kind::Find => "Turn on the spot until the camera sees it, after what it does now. A real \
+                       robot needs a program to find things.",
     }
 }
 
@@ -348,7 +469,27 @@ fn step_text(goal: &Goal, arm: bool, angles: Angles) -> String {
         Goal::Hand(Hand::Close) => "Close the gripper".into(),
         Goal::Hand(Hand::Open) => "Open the gripper".into(),
         Goal::Tool { tool } => format!("Use the {tool}"),
+        Goal::Wait { wait } => format!("Wait {} s", number(*wait)),
+        Goal::Say { say } => format!("Say \"{say}\""),
+        Goal::Find { find } => format!("Find {}", with_article(find.as_str())),
     }
+}
+
+/// Seconds as short as they go: 2, not 2.0.
+fn number(v: f64) -> String {
+    let text = format!("{v:.1}");
+    text.trim_end_matches(".0").to_owned()
+}
+
+/// "a crate" for "crate", and "the crate" as it is.
+fn with_article(thing: &str) -> String {
+    let words = thing.trim();
+    let first = words.split(' ').next().unwrap_or_default();
+    if ["a", "an", "the"].iter().any(|a| first.eq_ignore_ascii_case(a)) {
+        return words.to_owned();
+    }
+    let an = words.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
+    format!("{} {words}", if an { "an" } else { "a" })
 }
 
 /// A patrol's stops and how it goes, as chosen in the window, and the patrol
@@ -912,7 +1053,11 @@ fn draw_workings(painter: &egui::Painter, picture: &Picture, w: &Workings) {
     }
     for (i, way) in w.trajectories.iter().enumerate() {
         let picked = w.chosen == Some(i);
-        let stroke = if picked { Stroke::new(2.0, ROBOT) } else { thin };
+        let stroke = if picked {
+            Stroke::new(2.0, ROBOT)
+        } else {
+            thin
+        };
         for pair in way.windows(2) {
             painter.line_segment([picture.at(pair[0]), picture.at(pair[1])], stroke);
         }

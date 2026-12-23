@@ -466,6 +466,9 @@ fn main() -> anyhow::Result<()> {
             EguiPrimaryContextPass,
             (
                 panel::style.run_if(run_once),
+                // What was chosen in a text box's right-click menu, before
+                // the boxes are drawn.
+                text_menu::apply,
                 panel::panel,
                 view::name_marks,
                 shop::finish,

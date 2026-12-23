@@ -596,6 +596,13 @@ pub enum Step {
     Grip(bool),
     /// Fits an arm with another of its tools.
     UseTool(ToolName),
+    /// Stands still for this many seconds.
+    Wait(f64),
+    /// Says these words through the app's speaker.
+    Say(Words),
+    /// Turns on the spot until its camera sees a thing with this name, such
+    /// as "crate", or until it has turned a full circle.
+    Find(Words),
 }
 
 impl Step {
@@ -603,6 +610,7 @@ impl Step {
         match self {
             Step::Go(p) | Step::Line(p) => Some(p),
             Step::Grip(_) | Step::UseTool(_) => None,
+            Step::Wait(_) | Step::Say(_) | Step::Find(_) => None,
         }
     }
 }

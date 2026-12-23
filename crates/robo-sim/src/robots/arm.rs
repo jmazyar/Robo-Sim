@@ -319,26 +319,14 @@ impl ArmSim {
                 (0.006, 0.025, 0.3, 1.0, true),
                 (0.006, -0.025, 0.3, 1.0, true),
             ],
-            ToolKind::Suction => &[
-                (0.008, 0.0, 0.0, 0.85, false),
-                (0.02, 0.0, 0.85, 1.0, true),
-            ],
-            ToolKind::Magnet => &[
-                (0.035, 0.0, 0.0, 0.9, false),
-                (0.035, 0.0, 0.9, 1.0, true),
-            ],
-            ToolKind::Pen => &[
-                (0.006, 0.0, 0.0, 0.9, false),
-                (0.002, 0.0, 0.9, 1.0, true),
-            ],
+            ToolKind::Suction => &[(0.008, 0.0, 0.0, 0.85, false), (0.02, 0.0, 0.85, 1.0, true)],
+            ToolKind::Magnet => &[(0.035, 0.0, 0.0, 0.9, false), (0.035, 0.0, 0.9, 1.0, true)],
+            ToolKind::Pen => &[(0.006, 0.0, 0.0, 0.9, false), (0.002, 0.0, 0.9, 1.0, true)],
             ToolKind::Torch => &[
                 (0.015, 0.0, 0.0, 0.85, false),
                 (0.006, 0.0, 0.85, 1.0, true),
             ],
-            ToolKind::Screwdriver => &[
-                (0.025, 0.0, 0.0, 0.7, false),
-                (0.003, 0.0, 0.7, 1.0, true),
-            ],
+            ToolKind::Screwdriver => &[(0.025, 0.0, 0.0, 0.7, false), (0.003, 0.0, 0.7, 1.0, true)],
         };
         parts
             .iter()
@@ -613,8 +601,7 @@ fn above_top(c: &Collider, tool: &Pose) -> Option<f32> {
     let at = c.position().inverse() * tool.translation;
     let up = c.position().rotation.inverse() * Vector::Z;
     // The face that looks up most.
-    let k = (0..3_usize)
-        .max_by(|&a, &b| up[a].abs().total_cmp(&up[b].abs()))?;
+    let k = (0..3_usize).max_by(|&a, &b| up[a].abs().total_cmp(&up[b].abs()))?;
     let over = (0..3).filter(|&j| j != k).all(|j| at[j].abs() <= half[j]);
     let height = up[k].signum() * at[k] - half[k];
     let fits = up[k].abs() >= FLAT && over && height >= -0.005;

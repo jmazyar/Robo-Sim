@@ -1,11 +1,12 @@
 # Run it with: robo-test suites/compare-planners.toml
 # The same short trip around a shelf, planned in three ways. The suite passes
 # or fails as the robot's own file has it, with A*; [compare] then repeats the
-# runs with each planner and reports how each did.
+# run with Theta* and RRT* and reports how each did. Set runs higher, and add
+# "a-star" to the list, to compare over many starts.
 name = "Warehouse: planners compared"
 robot = "../robots/amr.toml"
 scene = "../scenes/warehouse.toml"
-runs = 3
+runs = 1           # kept short: each choice repeats the runs
 goals = [[-5.0, 2.0, 0.0]]   # Aisle 1, around the end of a shelf
 
 [vary]
@@ -18,7 +19,7 @@ tolerance = 0.2     # metres from the goal
 max_collisions = 0
 rate = 1.0
 
-# Each list is tried on its own: here three planners. Others are mapping,
+# Each list is tried on its own: here two planners. Others are mapping,
 # localization, driving and arm_planner, such as driving = ["follow", "dwa"].
 [compare]
-planner = ["a-star", "theta-star", "rrt-star"]
+planner = ["theta-star", "rrt-star"]

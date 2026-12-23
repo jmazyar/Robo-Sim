@@ -6,12 +6,13 @@
 
 use crate::ai::Choice;
 use crate::files::locked;
+use crate::{Options, Show};
 use crate::panel::Files;
 use crate::programs::{self, Programs};
 use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
-use crate::{Options, Show};
+use crate::text_menu;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
@@ -213,6 +214,11 @@ impl Voice {
         self.start(Kind::Listen, folder, &args)
     }
 
+    /// The names of the things in the scene, such as crate and person.
+    pub fn things(&self) -> &[String] {
+        &self.things
+    }
+
     /// Notes the things of the scene, once per session.
     fn look(&mut self, session: &Session, options: &Options) {
         if self.seen == Some(session.generation) {
@@ -293,7 +299,7 @@ pub fn panel_ui(ui: &mut egui::Ui, voice: &mut Voice, session: &Session) {
             .hint_text("crate")
             .desired_width(120.0);
         let hint = "What to look for, such as crate or person.";
-        ui.add(field).on_hover_text(hint);
+        text_menu::menu(&ui.add(field).on_hover_text(hint), true);
         if !voice.things.is_empty() {
             ui.menu_button("▾", |ui| {
                 ui.weak("In this scene:");
@@ -394,6 +400,15 @@ pub fn window(
             }
         };
         if let Err(e) = done {
+            voice.said = format!("{e:#}");
+        }
+    }
+    // What the mission's steps said.
+    for words in session.take_said() {
+        let text = words.to_string();
+        if session.real_robot().is_some_and(|r| r.speaker) {
+            session.say(text);
+        } else if let Err(e) = say(&text, folder) {
             voice.said = format!("{e:#}");
         }
     }

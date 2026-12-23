@@ -1,8 +1,10 @@
 //! A right-click menu for text boxes: undo, redo, cut, copy, paste and select
-//! all. What is chosen is done in the next frame, as the keys would do it,
-//! while the box has the focus again.
+//! all. What is chosen is done at the start of the next frame, as the keys
+//! would do it, while the box has the focus again. One box at a time can have
+//! a choice waiting, so `apply` needs to know no box by name.
 
-use bevy_egui::egui;
+use bevy::prelude::*;
+use bevy_egui::{EguiClipboard, EguiContexts, egui};
 
 /// What was chosen in the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,19 +17,31 @@ pub enum Edit {
     SelectAll,
 }
 
-/// Where the choice waits for the next frame.
-fn key(id: egui::Id) -> egui::Id {
-    id.with("text menu")
+/// Where the choice waits for the next frame, with the box it is for.
+fn waiting() -> egui::Id {
+    egui::Id::new("text menu")
 }
 
-/// Shows the menu on a right click on the text box `id`. `editable` is false
-/// for a box that can only be read: it offers copy and select all only.
-pub fn menu(response: &egui::Response, id: egui::Id, editable: bool) {
-    let ctx = response.ctx.clone();
-    let state = egui::TextEdit::load_state(&ctx, id);
-    let range = state.and_then(|s| s.cursor.char_range());
-    let selected = range.is_some_and(|r| r.primary != r.secondary);
+/// Shows the menu on a right click on a text box, given what showing the box
+/// returned. `editable` is false for a box that can only be read: it offers
+/// copy and select all only.
+pub fn menu(response: &egui::Response, editable: bool) {
+    show(response, editable, true);
+}
+
+/// The menu of a box for a secret, such as a key: it pastes, but neither
+/// copies nor cuts, so that the key does not land in the clipboard.
+pub fn secret(response: &egui::Response) {
+    show(response, true, false);
+}
+
+fn show(response: &egui::Response, editable: bool, copies: bool) {
+    let id = response.id;
     response.context_menu(|ui| {
+        let ctx = ui.ctx().clone();
+        let state = egui::TextEdit::load_state(&ctx, id);
+        let range = state.and_then(|s| s.cursor.char_range());
+        let selected = copies && range.is_some_and(|r| r.primary != r.secondary);
         let mut chosen = None;
         let items = [
             (Edit::Undo, "Undo", "Ctrl+Z", editable),
@@ -48,29 +62,30 @@ pub fn menu(response: &egui::Response, id: egui::Id, editable: bool) {
             }
         }
         if let Some(edit) = chosen {
-            ctx.data_mut(|d| d.insert_temp(key(id), edit));
+            ctx.data_mut(|d| d.insert_temp(waiting(), (id, edit)));
             ctx.memory_mut(|m| m.request_focus(id));
             ctx.request_repaint();
         }
     });
 }
 
-/// Whether the menu asks to paste into the box `id`, so that the clipboard is
-/// read only then.
-pub fn wants_paste(ctx: &egui::Context, id: egui::Id) -> bool {
-    ctx.data(|d| d.get_temp(key(id))) == Some(Edit::Paste)
+/// A system, before the windows are drawn: does what was chosen in a text
+/// box's menu. The clipboard is read only for Paste.
+pub fn apply(mut contexts: EguiContexts, mut clipboard: ResMut<EguiClipboard>) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    take(ctx, || clipboard.get_text());
+    Ok(())
 }
 
-/// Before the text box `id` is shown: does what was chosen in its menu, with
-/// `pasted`, the clipboard's text, for Paste.
-pub fn apply(ctx: &egui::Context, id: egui::Id, pasted: Option<String>) {
-    let Some(edit) = ctx.data_mut(|d| d.remove_temp::<Edit>(key(id))) else {
+/// Does what waits, if anything, with `pasted` giving the clipboard's text.
+fn take(ctx: &egui::Context, pasted: impl FnOnce() -> Option<String>) {
+    let Some((id, edit)) = take_waiting(ctx) else {
         return;
     };
     let event = match edit {
         Edit::Copy => egui::Event::Copy,
         Edit::Cut => egui::Event::Cut,
-        Edit::Paste => match pasted {
+        Edit::Paste => match pasted() {
             Some(text) => egui::Event::Paste(text),
             None => return,
         },
@@ -80,6 +95,15 @@ pub fn apply(ctx: &egui::Context, id: egui::Id, pasted: Option<String>) {
     };
     ctx.memory_mut(|m| m.request_focus(id));
     ctx.input_mut(|i| i.events.push(event));
+}
+
+/// What waits, taken away so that it is done once.
+fn take_waiting(ctx: &egui::Context) -> Option<(egui::Id, Edit)> {
+    ctx.data_mut(|d| {
+        let found = d.get_temp(waiting());
+        d.remove::<(egui::Id, Edit)>(waiting());
+        found
+    })
 }
 
 /// Ctrl and `key`, or Cmd and `key` on macOS.
@@ -101,12 +125,12 @@ mod tests {
     fn a_choice_waits_for_the_box_and_is_done_once() {
         let ctx = egui::Context::default();
         let id = egui::Id::new("code");
-        ctx.data_mut(|d| d.insert_temp(key(id), Edit::Paste));
-        assert!(wants_paste(&ctx, id));
-        apply(&ctx, id, Some("print(1)".into()));
-        assert!(!wants_paste(&ctx, id));
+        ctx.data_mut(|d| d.insert_temp(waiting(), (id, Edit::Paste)));
+        take(&ctx, || Some("print(1)".into()));
         let pasted = egui::Event::Paste("print(1)".into());
         assert!(ctx.input(|i| i.events.contains(&pasted)));
+        // Done once: the clipboard is not read again.
+        take(&ctx, || panic!("read the clipboard again"));
     }
 
     #[test]
