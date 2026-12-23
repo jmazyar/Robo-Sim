@@ -3,8 +3,9 @@
 mod changes;
 mod fields;
 mod models;
+mod wizard;
 
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, SAMPLES, free_name, orange};
 use crate::session::Session;
 use crate::view::{self, Orbit};
 use crate::{Options, restart};
@@ -20,6 +21,7 @@ use models::models;
 use robo_sim::Scene;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use wizard::Wizard;
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -40,14 +42,17 @@ pub struct Editor {
     undo: Vec<Scene>,
     name: String,
     message: String,
+    /// The file of another scene that Save would write over, while it asks
+    /// whether to.
+    replace: Option<PathBuf>,
     /// The scene that the 3D view shows.
     shown: Option<Scene>,
-    /// The file of a 3D model to add, as typed, and one that was dropped on
-    /// the window.
-    model_file: String,
-    dropped: Option<PathBuf>,
-    /// Shows the 3D models next time, with the file field ready to type in.
-    find_models: bool,
+    /// The wizard that adds a 3D model, while it is open.
+    wizard: Option<Wizard>,
+    /// The folder that the wizard showed last, to start there again.
+    last_folder: Option<PathBuf>,
+    /// Opens the settings of the newest 3D model next time.
+    show_new: bool,
     /// The boxes around 3D models, by their file and whether y is up.
     sizes: HashMap<(PathBuf, bool), ([f32; 3], [f32; 3])>,
 }
@@ -62,10 +67,11 @@ impl Default for Editor {
             undo: Vec::new(),
             name: String::new(),
             message: String::new(),
+            replace: None,
             shown: None,
-            model_file: String::new(),
-            dropped: None,
-            find_models: false,
+            wizard: None,
+            last_folder: None,
+            show_new: false,
             sizes: HashMap::new(),
         }
     }
@@ -76,8 +82,7 @@ impl Editor {
         match options.scene() {
             Ok(scene) => {
                 let id = crate::library::id(&options.scene);
-                let built_in = id == "empty" || crate::panel::SAMPLES.contains(&id.as_str());
-                self.name = if built_in {
+                self.name = if is_sample(&id) {
                     format!("My {}", scene.name.to_lowercase())
                 } else {
                     scene.name.clone()
@@ -86,6 +91,7 @@ impl Editor {
                 self.selected = None;
                 self.drag = None;
                 self.message.clear();
+                self.replace = None;
                 self.shown = Some(scene);
                 session.paused = true;
             }
@@ -93,21 +99,30 @@ impl Editor {
         }
     }
 
-    /// Opens the editor at its 3D models, to add one to the scene.
+    /// Opens the editor and the wizard that adds a 3D model to the scene.
     pub fn add_model(&mut self, session: &mut Session, options: &mut Options) {
         if !self.open {
             self.start(session, options);
         }
-        self.find_models = self.open;
+        if self.open {
+            self.open_wizard();
+        }
     }
 
-    /// Adds the 3D model in this file to the scene.
+    /// Opens the wizard that adds a 3D model, unless it is open.
+    fn open_wizard(&mut self) {
+        self.wizard.get_or_insert_with(Wizard::default);
+    }
+
+    /// Opens the wizard at its check, with the 3D model in this file.
     pub fn drop_model(&mut self, file: PathBuf) {
-        self.dropped = Some(file);
+        let wizard = self.wizard.get_or_insert_with(Wizard::default);
+        wizard.dropped(file);
     }
 
     fn close(&mut self, session: &mut Session) {
         self.open = false;
+        wizard::close(self);
         self.selected = None;
         self.drag = None;
         session.paused = false;
@@ -140,6 +155,14 @@ impl Editor {
         }
     }
 }
+
+/// Whether a scene, by its file name, comes with the app. Those are kept as
+/// they are.
+fn is_sample(id: &str) -> bool {
+    id == "empty" || SAMPLES.contains(&id)
+}
+
+const SAMPLE: &str = "Sample scenes are kept as they are, so save it under another name.";
 
 /// The ready-made things to add, three to a row.
 const READY_MADE: [&str; 9] = [
@@ -313,6 +336,8 @@ pub fn window(
     // While a value is dragged, only the frame follows. The rest comes at the end.
     let mut busy = editor.drag.is_some();
     let mut done = false;
+    let middle = view::to_bevy().inverse() * orbit.target;
+    let at = rounded(middle.truncate(), editor.snap.max(0.1));
     egui::Window::new("Scene editor")
         .open(&mut open)
         .resizable(false)
@@ -320,8 +345,6 @@ pub fn window(
         .default_width(260.0)
         .show(ctx, |ui| {
             ui.label(RichText::new("Add").strong());
-            let middle = view::to_bevy().inverse() * orbit.target;
-            let at = rounded(middle.truncate(), editor.snap.max(0.1));
             egui::Grid::new("add").show(ui, |ui| {
                 for (i, what) in READY_MADE.into_iter().enumerate() {
                     let button = egui::Button::new(what).min_size(egui::vec2(72.0, 0.0));
@@ -381,31 +404,31 @@ pub fn window(
                 busy |= number(ui, width, 1.0..=200.0, " m");
             });
             ui.separator();
-            let models_folder = files.0.folder().join("scenes").join("models");
-            busy |= models(ui, &mut scene, &mut editor, &models_folder, at);
+            busy |= models(ui, &mut scene, &mut editor);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.add(egui::TextEdit::singleline(&mut editor.name).desired_width(190.0));
             });
+            let id = file_name(&editor.name);
+            let scenes = files.0.folder().join("scenes");
+            let file = scenes.join(format!("{id}.toml"));
+            let sample = is_sample(&id);
+            // Another scene of this name is there.
+            let other = file.exists() && file != options.scene;
+            if editor.replace.as_ref().is_some_and(|f| *f != file) {
+                editor.replace = None;
+            }
+            let mut save_to = None;
             ui.horizontal(|ui| {
-                let id = file_name(&editor.name);
-                let file = files.0.folder().join("scenes").join(format!("{id}.toml"));
-                let text = if file.exists() { "Replace" } else { "Save" };
-                if ui
-                    .add_enabled(!id.is_empty() && !busy, egui::Button::new(text))
-                    .clicked()
-                {
-                    scene.name = editor.name.trim().to_owned();
-                    editor.message = match save(&scene, &file) {
-                        Ok(()) => {
-                            done = true;
-                            options.scene = file;
-                            files.0.refresh();
-                            "Saved".into()
-                        }
-                        Err(e) => format!("{e:#}"),
-                    };
+                let text = if other { "Replace…" } else { "Save" };
+                let can = !id.is_empty() && !busy && !sample;
+                if ui.add_enabled(can, egui::Button::new(text)).clicked() {
+                    if other {
+                        editor.replace = Some(file.clone());
+                    } else {
+                        save_to = Some(file.clone());
+                    }
                 }
                 let undo = egui::Button::new("Undo");
                 if ui.add_enabled(!editor.undo.is_empty(), undo).clicked() {
@@ -427,10 +450,47 @@ pub fn window(
                     }
                 }
             });
+            if sample && !id.is_empty() {
+                let (free, _, free_file) = free_name(editor.name.trim(), &scenes, &options.maps);
+                ui.colored_label(orange(), SAMPLE);
+                let button = egui::Button::new(format!("Save as '{free}'"));
+                if ui.add_enabled(!busy, button).clicked() {
+                    editor.name = free;
+                    save_to = Some(free_file);
+                }
+            }
+            if editor.replace.is_some() {
+                let name = editor.name.trim().to_owned();
+                let text = format!("A scene called '{name}' is there already.");
+                ui.colored_label(orange(), text);
+                ui.horizontal(|ui| {
+                    ui.label("Replace it?");
+                    if ui.button("Yes").clicked() {
+                        save_to = editor.replace.take();
+                    }
+                    if ui.button("No").clicked() {
+                        editor.replace = None;
+                    }
+                });
+            }
+            if let Some(file) = save_to {
+                scene.name = editor.name.trim().to_owned();
+                editor.message = match save(&scene, &file) {
+                    Ok(()) => {
+                        done = true;
+                        options.scene = file;
+                        files.0.refresh();
+                        "Saved".into()
+                    }
+                    Err(e) => format!("{e:#}"),
+                };
+            }
             if !editor.message.is_empty() {
                 ui.label(&editor.message);
             }
         });
+    // Its Finish adds the model to the scene.
+    wizard::show(ctx, &mut editor, &mut scene, &mut files, &session, at);
     if busy {
         if editor.shown.as_ref() != Some(&scene) {
             options.edited = Some(scene);

@@ -54,7 +54,7 @@ A detector gets a picture and returns what it recognized. Choose one for each pl
 | `robosim.Names()` | Recognizes the scene's things by their names | — | nothing |
 | `robosim.Colors({"crate": (194, 148, 92)})` | Finds patches of a colour | The same | nothing |
 | `robosim.Yolo()` | — | Recognizes 80 kinds of everyday things, such as people, chairs, and bottles, or what your own model was trained on | `pip install ultralytics` |
-| `robosim_ai.Finder(["red crate", "open door"])` | Finds what you describe in words | The same | `pip install anthropic`, and an Anthropic account |
+| `robosim_ai.Finder(["red crate", "open door"])` | Finds what you describe in words | The same | an [AI service](#ai-services) that sees pictures |
 | A function of your own | Anything | Anything | your choice |
 
 In the simulation, `see()` uses `Names()` unless it is given another detector. A real robot always needs one:
@@ -76,7 +76,15 @@ def red_things(picture):
 sim.robot.see(red_things)
 ```
 
-**Finder** sends each picture to Claude and asks for the things that you describe. It understands descriptions such as "the crate nearest the door" and needs no training, but each picture takes a few seconds, and Claude's use is paid. `Finder(names, model=..., effort="low")` chooses Claude's model and how hard it looks.
+**Finder** sends each picture to an AI and asks for the things that you describe. It understands descriptions such as "the crate nearest the door" and needs no training, but each picture takes a few seconds. It uses Claude unless you choose another [AI service](#ai-services) that sees pictures:
+
+```python
+finder = robosim_ai.Finder(["red crate"])                       # Claude
+finder = robosim_ai.Finder(["red crate"], provider="gemini")    # Google's Gemini
+finder = robosim_ai.Finder(["red crate"], provider="ollama")    # on your own computer
+```
+
+`model=...` chooses the model, and `effort="low"` how hard Claude looks. A service without a model that sees pictures, such as Groq, says so: name one with `model=...`.
 
 ## Finding things
 
@@ -174,6 +182,14 @@ python -m robosim_ai "find the crate and stop in front of it" -o fetch.py
 python fetch.py
 ```
 
+That uses Claude. Any other [AI service](#ai-services) works the same way, with `--provider`:
+
+```sh
+pip install openai
+export GEMINI_API_KEY=...       # on Windows: set GEMINI_API_KEY=...
+python -m robosim_ai "find the crate" --provider gemini -o fetch.py
+```
+
 To fix a program that stopped with an error, give it the program and what Python printed:
 
 ```sh
@@ -181,7 +197,7 @@ python fetch.py 2> error.txt
 python -m robosim_ai "find the crate" --fix fetch.py --error error.txt -o fetch.py
 ```
 
-The model gets the task, the robot's file and the scene's file if it finds them, and all of `robosim`, so it uses only what exists. It writes a complete program with `robosim.main`, which takes `--real` like any other. Read the program before it drives a real robot.
+The model gets the task, the robot's file and the scene's file if it finds them, and what `robosim` has, so it uses only what exists: Claude reads all of `robosim.py`; other services get a short summary of its functions, which fits the smaller memory of models on your own computer. It writes a complete program with `robosim.main`, which takes `--real` like any other. Read the program before it drives a real robot.
 
 | Option | |
 | --- | --- |
@@ -190,8 +206,9 @@ The model gets the task, the robot's file and the scene's file if it finds them,
 | `--run` | then run it in the simulation |
 | `--fix fetch.py --error error.txt` | fix that program, with what Python printed when it stopped, instead of writing a new one |
 | `--effort high` | how hard Claude thinks: `low`, `medium`, `high`, `xhigh`, or `max` |
-| `--model` | another Claude model |
-| `--provider openai --model NAME --base-url URL` | another service that speaks OpenAI's API, such as a model on your own computer in [Ollama](https://ollama.com) (`--base-url http://localhost:11434/v1`) or LM Studio: `pip install openai` |
+| `--provider gemini` | another [AI service](#ai-services): `claude` (the default), `openai`, `gemini`, `deepseek`, `qwen`, `kimi`, `mistral`, `groq`, `openrouter`, `huggingface`, `ollama`, `lmstudio`, or `custom` |
+| `--model NAME` | another model of that service; `python -m robosim_ai --list-models --provider gemini` lists them |
+| `--base-url URL` | another address for the service, such as `--provider custom --base-url http://my-server:8000/v1` for any service that speaks OpenAI's API |
 
 From Python:
 
@@ -199,6 +216,128 @@ From Python:
 import robosim_ai
 
 program = robosim_ai.write_program("pick up the red cube", robot="arm6", scene="workcell")
+program = robosim_ai.write_program("find the crate", provider="deepseek")
+```
+
+## AI services
+
+Robo-Sim can ask many AI services. Claude is the default. Every other one speaks OpenAI's API, so it needs one Python package, `pip install openai`, and a key, which you get from the service's website and put in an environment variable:
+
+```sh
+export DEEPSEEK_API_KEY=sk-...          # macOS and Linux
+set DEEPSEEK_API_KEY=sk-...             # Windows
+```
+
+| `--provider` | Service | Costs | Key in |
+| --- | --- | --- | --- |
+| `claude` | [Claude](https://platform.claude.com), by Anthropic | paid | `ant auth login`, or `ANTHROPIC_API_KEY` |
+| `openai` | [OpenAI](https://platform.openai.com/api-keys) | paid | `OPENAI_API_KEY` |
+| `gemini` | [Gemini](https://aistudio.google.com/apikey), by Google | free tier, then paid | `GEMINI_API_KEY` |
+| `deepseek` | [DeepSeek](https://platform.deepseek.com/api_keys) | paid, very cheap | `DEEPSEEK_API_KEY` |
+| `qwen` | [Qwen](https://modelstudio.console.alibabacloud.com/), by Alibaba (international) | free trial quota, then paid | `DASHSCOPE_API_KEY` |
+| `kimi` | [Kimi](https://platform.kimi.ai/), by Moonshot AI | paid | `MOONSHOT_API_KEY` |
+| `mistral` | [Mistral AI](https://console.mistral.ai/api-keys) | free plan to try, then paid | `MISTRAL_API_KEY` |
+| `groq` | [Groq](https://console.groq.com/keys): open models, very fast | free tier with limits | `GROQ_API_KEY` |
+| `openrouter` | [OpenRouter](https://openrouter.ai/keys): hundreds of models with one key | some models free | `OPENROUTER_API_KEY` |
+| `huggingface` | [Hugging Face](https://huggingface.co/settings/tokens): open models from the Hub | monthly free credits, then paid | `HF_TOKEN` |
+| `ollama` | [Ollama](https://ollama.com), on your own computer | free | no key |
+| `lmstudio` | [LM Studio](https://lmstudio.ai), on your own computer | free | no key |
+| `custom` | any other service that speaks OpenAI's API, with `--base-url` | — | `ROBO_SIM_AI_KEY`, if it needs one |
+
+`custom` has its own variable, `ROBO_SIM_AI_KEY`, so that an OpenAI key is never sent to another company's server. Only when `--base-url` is OpenAI's own address (`https://api.openai.com/v1`) does it fall back to `OPENAI_API_KEY`.
+
+Each service has a model it uses unless you choose another with `--model`. Models come and go, so ask the service which it has now:
+
+```sh
+python -m robosim_ai --providers                          # every service, and whether its key is set
+python -m robosim_ai --list-models --provider deepseek    # the models it has now
+```
+
+Which is best? Claude writes the most reliable programs. Gemini, Groq, and OpenRouter's free models cost nothing to try. Ollama and LM Studio keep everything on your computer and work without the internet, but small models write weaker programs. To find things in pictures, the service needs a model that sees pictures: Groq, LM Studio, and `custom` have none by default.
+
+## Models on your own computer
+
+[Ollama](https://ollama.com) runs AI models on your own computer: free, private, and without the internet once a model is downloaded. A model of 7 billion parameters ("7b") needs about 8 GB of memory; larger ones write better programs but need more.
+
+1. Install Ollama from [ollama.com/download](https://ollama.com/download) and start it. On Windows and macOS, it starts with its app; on Linux, `ollama serve`.
+2. Download a model:
+
+   ```sh
+   python -m robosim_ai --pull qwen2.5-coder:7b
+   ```
+
+   It says how far it got: `Downloading qwen2.5-coder:7b: 42%`, then `Done: qwen2.5-coder:7b`. `ollama pull qwen2.5-coder:7b` does the same.
+3. Use it:
+
+   ```sh
+   python -m robosim_ai "find the crate" --provider ollama --model qwen2.5-coder:7b -o fetch.py
+   ```
+
+**Models from Hugging Face.** Ollama also downloads models straight from the [Hugging Face](https://huggingface.co/models?library=gguf) hub, by the name `hf.co/USER/REPO`, or `hf.co/USER/REPO:QUANT` for one size of it. The model must come as GGUF files:
+
+```sh
+python -m robosim_ai --pull hf.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
+python -m robosim_ai "find the crate" --provider ollama --model hf.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
+```
+
+Good models to start with: `qwen2.5-coder:7b` writes programs, and `qwen2.5vl:7b` sees pictures, for `Finder(..., provider="ollama")`.
+
+**LM Studio** does the same with a window: download a model in it, load it, and start its server. `--provider lmstudio` then uses the loaded model.
+
+**Room for the whole task.** A model reads only as much as fits in its *context length*. Writing a program takes about 8,000 tokens: the rules, the robot's and the scene's files, and a short summary of `robosim`. Some Ollama versions give models only 4,096 unless told otherwise, and then quietly drop the rest, so the program comes out wrong. To give it more room, either:
+
+- in the Ollama app, open **Settings** and move **Context length** to 16k or more, or
+- start Ollama with the environment variable `OLLAMA_CONTEXT_LENGTH=16384`, such as `OLLAMA_CONTEXT_LENGTH=16384 ollama serve`.
+
+In LM Studio, set **Context Length** when you load the model.
+
+## Explaining a run
+
+The AI can look at what happened in a run and explain it: what the robot did, what went wrong or looks odd, such as bumping into things, going back and forth, being slow, or drifting off, and what to change in the program or the robot's settings. Put what was recorded in a folder, with any of these files:
+
+| File | What is in it |
+| --- | --- |
+| `run.csv` | the numbers from the app's graphs: a header row, then one row of numbers for each moment |
+| `program.py` | the program |
+| `output.txt` | what it printed |
+| `robot.toml`, `scene.toml` | the robot's and the scene's files |
+| `events.txt` | what happened, such as bumps |
+
+```sh
+python -m robosim_ai --analyze my_run
+python -m robosim_ai --analyze my_run --question "Why does it stop before the shelf?" -o answer.md
+```
+
+The answer is shown, and written to `-o` if given. A long `run.csv` is summed up first, with the smallest, largest, average and last value of each column and 200 of its rows, so a long run costs no more than a short one. `--provider` and `--model` choose the AI, as above. From Python:
+
+```python
+print(robosim_ai.analyze_run("my_run", "Why is it so slow?"))
+```
+
+## The AI pilot
+
+The AI can also drive the robot itself, live. Every second, it gets the task, where the robot is, how fast it goes, what its laser sees ahead, left, right and behind, what its camera recognizes, and what came of its last actions. It answers with one action: drive at a speed for a few seconds, go to a position or one of the scene's places, stop, say something, or finish.
+
+```sh
+python -m robosim_ai --pilot "drive to the kitchen and say hello" --robot amr --scene home
+python -m robosim_ai --pilot "look for the crate" --provider gemini --seconds 60
+```
+
+It prints each action and why, such as `12.0 s  go to Kitchen: the task names it`. It stops when the AI says it is done, after `--seconds` (120 unless given), or when three answers in a row make no sense. It is a robosim program like any other, so it runs in the app's view, and on the real robot with `--real`.
+
+**Safety.** The AI's speeds are kept within the robot's limits from its file, and every drive stops by itself after at most five seconds. Still, an AI can misjudge what it sees. Try a task in the simulation first. On a real robot, start slowly with `--speed 0.2`, keep people away, and **keep the emergency stop at hand**.
+
+From Python:
+
+```python
+import robosim, robosim_ai
+
+def task(sim):
+    """Lets an AI drive to the kitchen."""
+    return robosim_ai.pilot(sim, "drive to the kitchen", provider="deepseek")
+
+if __name__ == "__main__":
+    robosim.main(task, scene="home")
 ```
 
 ## Moving to the real robot
@@ -206,5 +345,10 @@ program = robosim_ai.write_program("pick up the red cube", robot="arm6", scene="
 - **The camera.** The robot file names its camera's topic, and the depth camera's, in `[topics]` as `camera` and `depth`. Without depth, `see()` gives directions but not positions. `see()` takes the depth picture only when it is as large as the colour picture, as aligned depth from RealSense and similar cameras is. See [Run on a real robot](real-robots.md).
 - **Where the camera is.** `camera` in the robot file gives its position, tilt, and field of view, which `position` is worked out from. Measure them on the robot.
 - **The detector.** Choose one that works there: `Colors`, `Yolo`, `Finder`, or your own.
+- **The AI pilot.** Its speeds are kept within the robot's limits, but keep the emergency stop at hand.
 - **Positions.** On the real robot, positions count from where the robot was switched on, or from its own map. Programs that use what they see, rather than fixed positions from the scene, carry over best.
 - **Speed.** `--speed 0.2`, the default, uses a fifth of the robot's speed limits. Keep the emergency stop at hand.
+
+## Chat apps
+
+Cursor, VS Code, Windsurf and other AI chat apps can see and drive the robot too: see [Chat apps](chat-apps.md).

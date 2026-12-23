@@ -2,8 +2,7 @@
 //! come from the controller's RTDE interface, and motions go there as small
 //! programs. The robot must be in remote control mode.
 
-use crate::json::dial;
-use crate::{Address, RobotLink, lock};
+use crate::{Address, CONNECT_AGAIN, RobotLink, dial, lock};
 use anyhow::{Context, bail, ensure};
 use robo_msgs::{Command, Header, JointState, JointTrajectory, Sensors};
 use std::fmt::Write as _;
@@ -38,6 +37,9 @@ pub(crate) struct Ur {
     script: TcpStream,
     shared: Arc<Mutex<Shared>>,
     moving: bool,
+    /// Whether `send` has said once that the connection ended. The status
+    /// keeps saying it.
+    told: bool,
 }
 
 impl Ur {
@@ -95,6 +97,7 @@ impl Ur {
             script,
             shared,
             moving: false,
+            told: false,
         })
     }
 }
@@ -203,6 +206,11 @@ impl RobotLink for Ur {
     }
 
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {
+        // Nothing more is sent once the connection ended. That is said once:
+        // the status keeps saying it.
+        if lock(&self.shared).closed && std::mem::replace(&mut self.told, true) {
+            return Ok(());
+        }
         if let Some(problem) = self.status() {
             bail!(problem);
         }
@@ -230,21 +238,36 @@ impl RobotLink for Ur {
     fn status(&self) -> Option<String> {
         let s = lock(&self.shared);
         if s.closed {
-            return Some("The robot closed the connection.".into());
+            return Some(format!("The robot closed the connection. {CONNECT_AGAIN}"));
         }
         if !s.heard {
             return None;
         }
-        match (s.robot_mode, s.safety_mode) {
-            (_, 3) => Some("Protective stop. Release it on the teach pendant.".into()),
-            (_, 5..=7) => Some("Emergency stop. Release it on the teach pendant.".into()),
-            (7, _) => None,
-            _ => Some(
-                "The robot is off. Switch it on and release the brakes on the teach pendant."
-                    .into(),
-            ),
-        }
+        problem(s.robot_mode, s.safety_mode).map(String::from)
     }
+}
+
+const SAFEGUARD: &str = "Safeguard stop: something such as a light curtain or a door is \
+                         open. Close it, and the robot can go on.";
+const EMERGENCY: &str = "Emergency stop. Release the emergency stop button, then reset it on \
+                         the teach pendant.";
+
+/// Why the controller would not run a program, from its robot mode and safety
+/// mode as RTDE reports them. None: it would.
+fn problem(robot_mode: i32, safety_mode: i32) -> Option<&'static str> {
+    Some(match (robot_mode, safety_mode) {
+        (_, 3) => "Protective stop. Release it on the teach pendant.",
+        // The safeguard input is open, also in automatic mode.
+        (_, 5 | 12) => SAFEGUARD,
+        (_, 6 | 7) => EMERGENCY,
+        (_, 13) => "Hold the enabling switch in its middle position to let the robot move.",
+        // Recovery, violation and fault.
+        (_, 4 | 8 | 9) => "The robot's safety system reports a fault: see the teach pendant.",
+        // Normal and reduced.
+        (7, 1 | 2) => return None,
+        (7, _) => "The robot's safety system does not let it move now: see the teach pendant.",
+        _ => "The robot is off. Switch it on and release the brakes on the teach pendant.",
+    })
 }
 
 impl Drop for Ur {
@@ -264,6 +287,20 @@ impl Drop for Ur {
 mod tests {
     use super::*;
     use robo_msgs::{JointTrajectoryPoint, Time};
+
+    #[test]
+    fn every_safety_stop_is_told() {
+        assert_eq!(problem(7, 1), None);
+        assert_eq!(problem(7, 2), None);
+        assert!(problem(7, 5).unwrap().starts_with("Safeguard stop"));
+        assert!(problem(7, 12).unwrap().starts_with("Safeguard stop"));
+        assert!(problem(7, 7).unwrap().starts_with("Emergency stop"));
+        assert!(problem(7, 13).unwrap().contains("enabling switch"));
+        for fault in [4, 8, 9, 10, 11] {
+            assert!(problem(7, fault).is_some(), "{fault}");
+        }
+        assert!(problem(3, 1).unwrap().contains("off"));
+    }
 
     #[test]
     fn programs_use_the_controllers_joint_order() {

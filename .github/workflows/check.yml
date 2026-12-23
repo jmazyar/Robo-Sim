@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       lint:
-        description: Formatting and Clippy
+        description: Formatting and Clippy, and a test of this workflow's scripts
         type: boolean
         default: true
       linux:
@@ -96,6 +96,7 @@ jobs:
       windows: ${{ steps.plan.outputs.windows }}
       suites: ${{ steps.plan.outputs.suites }}
       screenshots: ${{ steps.plan.outputs.screenshots }}
+      scripts: ${{ steps.plan.outputs.scripts }}
       robots: ${{ steps.plan.outputs.robots }}
       connections: ${{ steps.plan.outputs.connections }}
     steps:
@@ -170,6 +171,17 @@ jobs:
         id: compiles
         if: failure()
         run: cargo check --workspace --all-targets --locked --quiet || echo broken=true >> "$GITHUB_OUTPUT"
+
+  # The workflow's own scripts: quick, and without building anything.
+  scripts:
+    name: CI scripts
+    needs: plan
+    if: needs.plan.outputs.scripts == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash .github/scripts/test-plan-checks.sh
 
   # Code that does not compile fails every other job too, after a long build:
   # they are stopped. Formatting and Clippy's own findings stop nothing, so
@@ -303,10 +315,14 @@ jobs:
           restore-keys: docker-
       - name: Build the programs in the development image
         run: |
-          # As light as the other checks' builds: see env at the top.
+          # As light as the other checks' builds: see env at the top. Only the
+          # programs the connection tests run: robo-brain-node and robo-sim-node
+          # (robo-link), robo-check and robo-serve (robo-models). Not the app:
+          # dev/screenshots.sh builds that itself.
           if ! env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm \
             -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-            build 2>&1 | tee "$RUNNER_TEMP/build.log"; then
+            build cargo build --release --locked -p robo-link -p robo-models \
+            2>&1 | tee "$RUNNER_TEMP/build.log"; then
             # Killed for want of memory: no "error" line, so say it.
             if grep -q -E 'SIGKILL|signal: 9' "$RUNNER_TEMP/build.log"; then
               echo "::error title=Build::The compiler was stopped, most likely for want of memory."

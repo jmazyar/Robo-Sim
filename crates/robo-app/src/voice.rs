@@ -4,6 +4,7 @@
 //! program for. Listening and speaking run offline in Python, with
 //! `robosim_voice.py`.
 
+use crate::ai::Choice;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, Programs};
 use crate::session::Session;
@@ -241,6 +242,7 @@ impl Voice {
         session: &mut Session,
         options: &Options,
         folder: &Path,
+        ai: &Choice,
     ) -> String {
         let names: Vec<String> = session.places.iter().map(|p| p.name.clone()).collect();
         match understand(text, &names, &self.things) {
@@ -259,7 +261,7 @@ impl Voice {
                 Ok(()) => format!("Looking for the {thing}."),
                 Err(e) => format!("I cannot look for it: {e:#}"),
             },
-            Heard::Task(task) => match programs.ask(&task, folder, options) {
+            Heard::Task(task) => match programs.ask(&task, folder, options, ai) {
                 Ok(()) => "The AI writes a program for it: see the Program window.".to_owned(),
                 Err(e) => format!("I cannot do that: {e:#}"),
             },
@@ -414,7 +416,9 @@ pub fn window(
             Kind::Listen => {
                 let text = done.out.lines().rfind(|l| !l.trim().is_empty());
                 let text = text.unwrap_or_default().trim().to_owned();
-                let did = voice.obey(&text, &mut programs, &mut session, &options, folder);
+                let ai = &files.1.ai;
+                let (programs, session) = (&mut programs, &mut session);
+                let did = voice.obey(&text, programs, session, &options, folder, ai);
                 if programs.busy() {
                     show.program = true;
                 }

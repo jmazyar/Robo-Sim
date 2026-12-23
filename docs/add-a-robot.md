@@ -98,7 +98,7 @@ A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
-For walking robots, `max_sideways` in `[type.legged]` says how fast it can walk sideways when told to, in m/s: with **Q** and **E**, or by a program. 0, the default, means not at all. The brain itself walks it sideways on its way only with `plan_sideways = true`, as for Spot. Leave that out when the robot's usual mode walks best ahead and back and turns, as a Go2's sport mode does: the brain then turns it instead.
+For walking robots, `max_sideways` in `[type.legged]` says how fast it can walk sideways when told to, in m/s: with the drive pad's side arrows, **Q** and **E**, or by a program. 0, the default, gives half its speed ahead. The brain itself walks it sideways on its way only with `plan_sideways = true`, as for Spot. Leave that out when the robot's usual mode walks best ahead and back and turns, as a Go2's sport mode does: the brain then turns it instead.
 
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.
 

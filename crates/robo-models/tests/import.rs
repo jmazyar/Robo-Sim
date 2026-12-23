@@ -121,6 +121,11 @@ fn missing_meshes_become_boxes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// Two links, and a joint that hangs the first on itself: no tree.
+const LOOP: &str = "<robot name='x'><link name='a'/><link name='b'/>\
+                    <joint name='j' type='fixed'><parent link='a'/>\
+                    <child link='a'/></joint></robot>";
+
 #[test]
 fn bad_files_leave_nothing_behind() {
     let dir = folder("bad");
@@ -129,6 +134,7 @@ fn bad_files_leave_nothing_behind() {
         ("empty.urdf", "<robot name='x'></robot>"),
         ("broken.urdf", "<robot name='x'><link name="),
         ("picture.png", "not a robot"),
+        ("loop.urdf", LOOP),
     ] {
         fs::write(dir.join(name), text).unwrap();
         assert!(

@@ -21,10 +21,12 @@ pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
 pub use slam::SlamOrder;
 
+use anyhow::Context;
 use robo_msgs::{
     Command, Connection, JointState, NavPath, OccupancyGrid, PoseStamped,
     PoseWithCovarianceStamped, RobotConfig, Sensors,
 };
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -201,6 +203,29 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
         Connection::Ur => Box::new(ur::Ur::connect(address)?),
         Connection::Json => Box::new(json::Json::connect(address)?),
     })
+}
+
+/// The end of a message about a connection that ended. Nothing more is sent
+/// on it.
+const CONNECT_AGAIN: &str = "Connect again to continue.";
+
+/// Connects by TCP without waiting for minutes.
+fn dial(to: &str) -> anyhow::Result<TcpStream> {
+    let all = to
+        .to_socket_addrs()
+        .with_context(|| format!("'{to}' is not a valid address"))?;
+    let mut last = None;
+    for a in all {
+        match TcpStream::connect_timeout(&a, Duration::from_secs(3)) {
+            Ok(s) => {
+                s.set_nodelay(true)?;
+                return Ok(s);
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.map_or_else(|| anyhow::anyhow!("no such host"), Into::into))
+        .with_context(|| format!("cannot connect to {to}"))
 }
 
 /// A thread that failed must not take the connection down with it.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Decides which parts of the Check workflow run, and prints them as outputs:
 #   lint, linux, windows, suites, screenshots   true or false
+#   scripts       true to test the workflow's own scripts (test-plan-checks.sh)
 #   robots        robots of catalog/ by name, "all", or nothing
 #   connections   tests in dev/tests by name, or nothing
 # Started by hand, it takes what was ticked. After a push, it looks at the
@@ -11,7 +12,8 @@
 # check, if known), BEFORE (the commit before the push), and for a start by
 # hand LINT, LINUX, WINDOWS, SUITES, SCREENSHOTS, ROBOTS and CONNECTIONS as
 # ticked.
-# FILES, one per line, stands in for the changed files when testing this.
+# FILES, one per line, stands in for the changed files when testing this:
+# .github/scripts/test-plan-checks.sh does.
 set -euo pipefail
 
 every_test() {
@@ -26,6 +28,8 @@ if [[ "$EVENT" == workflow_dispatch ]]; then
   echo "windows=$WINDOWS"
   echo "suites=$SUITES"
   echo "screenshots=$SCREENSHOTS"
+  # Quick, and about the workflow itself: with formatting and Clippy.
+  echo "scripts=$LINT"
   # Names may be separated by spaces or commas.
   echo "robots=$(tr ',' ' ' <<< "$ROBOTS" | xargs)"
   case $CONNECTIONS in
@@ -47,7 +51,7 @@ else
   changed=$(git diff --name-only HEAD^ HEAD)
 fi
 
-lint=false linux=false windows=false suites=false
+lint=false linux=false windows=false suites=false scripts=false
 robots=() tests=()
 add_test() {
   local name
@@ -85,8 +89,14 @@ while IFS= read -r file; do
     .config/*)
       linux=true
       ;;
-    .github/workflows/check.yml | .github/scripts/*)
-      lint=true
+    # The workflow may have changed how formatting and Clippy run, so run
+    # them. Its scripts have a test of their own, which is enough when only
+    # they changed.
+    .github/workflows/check.yml)
+      lint=true scripts=true
+      ;;
+    .github/scripts/*)
+      scripts=true
       ;;
   esac
   case $file in
@@ -104,8 +114,9 @@ while IFS= read -r file; do
     catalog/*.toml) [[ -f "$file" && "${robots[*]}" != all ]] && robots+=("$(basename "$file" .toml)") ;;
     dev/tests/*) add_test "$(cut -d/ -f3 <<< "$file")" ;;
     dev/compose.yaml | dev/Dockerfile) add_test ros2 ;;
-    examples/adapter.py) add_test json ;;
-    examples/serial_robot.py | examples/arduino_robot.ino) add_test serial ;;
+    # serial_robot.py runs adapter.py too.
+    examples/adapter.py) add_test json serial ;;
+    examples/serial_robot.py | examples/arduino_robot/*) add_test serial ;;
     examples/wander.py | examples/fetch.py | examples/patrol.py | examples/follow.py) add_test python ;;
     examples/map_room.py | examples/pick_place.py | examples/voice.py | python/*) add_test python ;;
   esac
@@ -116,5 +127,6 @@ echo "linux=$linux"
 echo "windows=$windows"
 echo "suites=$suites"
 echo "screenshots=false"
+echo "scripts=$scripts"
 echo "robots=${robots[*]}"
 echo "connections=${tests[*]}"

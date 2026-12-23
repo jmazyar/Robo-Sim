@@ -5,6 +5,7 @@
 //! can therefore be driven through the standard Zenoh bridge, with no adapter.
 
 mod config;
+pub mod limits;
 pub mod moveit;
 
 pub use config::*;

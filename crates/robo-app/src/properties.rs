@@ -189,7 +189,7 @@ const CRUISE: Field = Field {
     key: "cruise_height",
     name: "Flight height",
     unit: " m",
-    min: 0.0,
+    min: 0.1,
     max: 1000.0,
     about: "How high it flies to goals that do not give a height, in metres.",
 };

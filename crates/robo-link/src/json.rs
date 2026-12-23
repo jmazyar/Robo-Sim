@@ -2,7 +2,7 @@
 //! next to the robot, in any language, that speaks JSON over TCP. One message
 //! per line. `examples/adapter.py` explains the messages and is a start.
 
-use crate::{Address, RobotLink, lock};
+use crate::{Address, CONNECT_AGAIN, RobotLink, dial, lock};
 use anyhow::{Context, bail};
 use robo_msgs::{
     Command, Header, Imu, JointState, LaserScan, Odometry, Pose, PoseStamped, Sensors, Twist,
@@ -10,12 +10,14 @@ use robo_msgs::{
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Longer lines are not from an adapter.
 const MAX_LINE: u64 = 1_000_000;
+/// A message that did not parse is told until this many good ones came.
+const FORGIVEN_AFTER: u32 = 20;
 
 #[derive(Deserialize)]
 struct Message {
@@ -77,13 +79,36 @@ struct Joints {
 #[derive(Default)]
 struct Shared {
     sensors: Sensors,
+    /// What the adapter itself says, such as its battery.
     status: Option<String>,
-    closed: bool,
+    /// Why the last message that did not parse did not, and how many good
+    /// ones came since.
+    invalid: Option<(String, u32)>,
+    /// Why the connection ended, once it did.
+    closed: Option<String>,
+}
+
+impl Shared {
+    /// What the user should know first: that the connection ended, then that
+    /// messages do not parse, then what the adapter says.
+    fn status(&self) -> Option<String> {
+        let invalid = self.invalid.as_ref().map(|(why, _)| why.clone());
+        let first = self.closed.clone().or(invalid);
+        first.or_else(|| self.status.clone())
+    }
+
+    /// Notes how the connection ended, unless it ended before.
+    fn close(&mut self, why: String) {
+        self.closed.get_or_insert(why);
+    }
 }
 
 pub struct Json {
     stream: TcpStream,
     shared: Arc<Mutex<Shared>>,
+    /// Whether `send` has said once that the connection ended. The status
+    /// keeps saying it.
+    told: bool,
 }
 
 impl Json {
@@ -98,40 +123,39 @@ impl Json {
         let (read, write) = (stream.try_clone()?, shared.clone());
         std::thread::spawn(move || {
             listen(read, &write);
-            let mut shared = lock(&write);
-            shared.closed = true;
-            shared
-                .status
-                .get_or_insert("The adapter closed the connection.".into());
+            lock(&write).close(format!("The adapter closed the connection. {CONNECT_AGAIN}"));
         });
-        Ok(Self { stream, shared })
+        Ok(Self {
+            stream,
+            shared,
+            told: false,
+        })
     }
 
+    /// Sends one whole line, or ends the connection: part of a line followed
+    /// by the next message would be nonsense to the adapter.
     fn write(&mut self, message: serde_json::Value) -> anyhow::Result<()> {
-        if lock(&self.shared).closed {
-            bail!("the adapter closed the connection");
-        }
-        writeln!(self.stream, "{message}").context("cannot send to the adapter")
-    }
-}
-
-/// Connects without waiting for minutes.
-pub(crate) fn dial(to: &str) -> anyhow::Result<TcpStream> {
-    let all = to
-        .to_socket_addrs()
-        .with_context(|| format!("'{to}' is not a valid address"))?;
-    let mut last = None;
-    for a in all {
-        match TcpStream::connect_timeout(&a, Duration::from_secs(3)) {
-            Ok(s) => {
-                s.set_nodelay(true)?;
-                return Ok(s);
+        let closed = lock(&self.shared).closed.clone();
+        if let Some(why) = closed {
+            // Once: the status keeps saying it.
+            if std::mem::replace(&mut self.told, true) {
+                return Ok(());
             }
-            Err(e) => last = Some(e),
+            bail!(why);
         }
+        let line = format!("{message}\n");
+        if let Err(e) = self.stream.write_all(line.as_bytes()) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+            let why = format!(
+                "Sending to the adapter failed ({e}), so the connection was ended. \
+                 {CONNECT_AGAIN}"
+            );
+            lock(&self.shared).close(why.clone());
+            self.told = true;
+            bail!(why);
+        }
+        Ok(())
     }
-    Err(last.map_or_else(|| anyhow::anyhow!("no such host"), Into::into))
-        .with_context(|| format!("cannot connect to {to}"))
 }
 
 fn listen(stream: TcpStream, shared: &Mutex<Shared>) {
@@ -146,16 +170,26 @@ fn listen(stream: TcpStream, shared: &Mutex<Shared>) {
         }
         // A message that does not parse counts as not received, so the brain's
         // sensor timeout stops the robot.
-        match serde_json::from_str::<Message>(&line) {
-            Ok(m) => store(m, start.elapsed().as_secs_f64(), &mut lock(shared)),
+        let parsed = serde_json::from_str::<Message>(&line);
+        let mut guard = lock(shared);
+        match parsed {
+            Ok(m) => store(m, start.elapsed().as_secs_f64(), &mut guard),
             Err(e) => {
-                lock(shared).status = Some(format!("The adapter sent an invalid message: {e}"))
+                let why = format!("The adapter sent an invalid message: {e}");
+                guard.invalid = Some((why, 0));
             }
         }
     }
 }
 
 fn store(m: Message, now: f64, shared: &mut Shared) {
+    let forgiven = shared.invalid.as_mut().is_some_and(|(_, good)| {
+        *good += 1;
+        *good >= FORGIVEN_AFTER
+    });
+    if forgiven {
+        shared.invalid = None;
+    }
     if let Some(o) = m.odom {
         let (sin, cos) = (o.yaw / 2.0).sin_cos();
         shared.sensors.odom = Some(Odometry {
@@ -189,12 +223,22 @@ fn store(m: Message, now: f64, shared: &mut Shared) {
         });
     }
     if let Some(j) = m.joints {
-        shared.sensors.joints = Some(JointState {
-            header: Header::new(now, ""),
-            name: j.names,
-            position: j.positions,
-            ..Default::default()
-        });
+        // Each joint's name needs its position.
+        let (names, positions) = (j.names.len(), j.positions.len());
+        if names == positions {
+            shared.sensors.joints = Some(JointState {
+                header: Header::new(now, ""),
+                name: j.names,
+                position: j.positions,
+                ..Default::default()
+            });
+        } else {
+            let why = format!(
+                "The adapter sent {names} joint names and {positions} positions: they must be \
+                 as many."
+            );
+            shared.invalid = Some((why, 0));
+        }
     }
     if let Some(b) = m.bumper {
         shared.sensors.bumper = Some(b);
@@ -244,7 +288,7 @@ impl RobotLink for Json {
     }
 
     fn status(&self) -> Option<String> {
-        lock(&self.shared).status.clone()
+        lock(&self.shared).status()
     }
 
     fn can_land(&self) -> bool {
@@ -260,5 +304,47 @@ impl Drop for Json {
     fn drop(&mut self) {
         // Also ends the thread.
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(text: &str) -> Message {
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn joints_without_their_positions_are_not_used() {
+        let mut shared = Shared::default();
+        let odd = r#"{"joints": {"names": ["a", "b"], "positions": [0.1]}, "bumper": true}"#;
+        store(message(odd), 1.0, &mut shared);
+        assert!(shared.sensors.joints.is_none());
+        // The rest of the message counts.
+        assert_eq!(shared.sensors.bumper, Some(true));
+        let status = shared.status().unwrap();
+        assert!(status.contains("2 joint names and 1 positions"), "{status}");
+        let even = r#"{"joints": {"names": ["a"], "positions": [0.1]}}"#;
+        store(message(even), 1.1, &mut shared);
+        assert_eq!(shared.sensors.joints.unwrap().position, [0.1]);
+    }
+
+    #[test]
+    fn the_status_tells_what_matters_most() {
+        let mut shared = Shared::default();
+        store(message(r#"{"status": "battery 80%"}"#), 0.0, &mut shared);
+        assert_eq!(shared.status().as_deref(), Some("battery 80%"));
+        shared.invalid = Some(("The adapter sent an invalid message".into(), 0));
+        assert!(shared.status().unwrap().contains("invalid"));
+        // Good messages make it forgotten.
+        for _ in 0..FORGIVEN_AFTER {
+            store(message("{}"), 0.0, &mut shared);
+        }
+        assert_eq!(shared.status().as_deref(), Some("battery 80%"));
+        // An ended connection comes first, and the first reason stays.
+        shared.close(format!("The adapter closed the connection. {CONNECT_AGAIN}"));
+        shared.close("Later".into());
+        assert!(shared.status().unwrap().ends_with(CONNECT_AGAIN));
     }
 }

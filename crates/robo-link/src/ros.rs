@@ -12,7 +12,7 @@ use robo_msgs::{
     NavPath, OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig,
     RobotKind, Sensors, SoundRequest, Text, TfMessage, Time, Topics, TwistStamped, decode, encode,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -322,6 +322,10 @@ fn offer(key: &str) -> Option<Offer> {
 
 /// How long Nav2 or MoveIt has to take a goal, or to say why it gave up.
 const ANSWER: Duration = Duration::from_secs(5);
+/// Nav2 reports on a goal many times per second while it drives. After this
+/// long without a word, it is not driving any more.
+const NAV2_QUIET: Duration = Duration::from_secs(10);
+const NAV2_STOPPED: &str = "Nav2 stopped reporting on the goal. Is it still running?";
 const NO_NAV2: &str =
     "Nav2 did not take the goal. Is it running, and is the action's name right in the robot file?";
 const NO_MOVEIT: &str = "MoveIt did not take the goal. Is move_group running, and is the action's name right in the robot file?";
@@ -358,6 +362,14 @@ struct ActionGoal {
     state: Navigation,
     /// When MoveIt was asked why it gave up.
     asked_at: Option<Instant>,
+    /// When Nav2 last reported on the goal, if it did.
+    reported_at: Option<Instant>,
+}
+
+/// The start of every action's feedback: which goal it is about.
+#[derive(Deserialize)]
+struct Feedback {
+    goal_id: [u8; 16],
 }
 
 /// A new id for a goal: from the time, and a count for goals sent at once.
@@ -389,6 +401,32 @@ fn navigation_of(status: i8, planner: Planner) -> Option<Navigation> {
 enum Camera {
     Raw(Latest<Image>),
     Compressed(Latest<CompressedImage>),
+}
+
+impl Camera {
+    /// Listens to `topic` unless it is empty.
+    fn listen(link: &Link, topic: &str) -> anyhow::Result<Option<Self>> {
+        Ok(match topic.trim() {
+            "" => None,
+            // image_transport's name for compressed pictures.
+            topic if topic.ends_with("compressed") => Some(Self::Compressed(link.latest(topic)?)),
+            topic => Some(Self::Raw(link.latest(topic)?)),
+        })
+    }
+
+    /// The newest picture, if one arrived since the last call.
+    fn take(&self) -> Option<anyhow::Result<Picture>> {
+        match self {
+            Self::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
+            Self::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
+        }
+    }
+}
+
+/// The time now, as ROS stamps messages.
+fn now() -> f64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap_or_default().as_secs_f64()
 }
 
 /// Sound that is not taken after this many bytes is thrown away: about two
@@ -484,6 +522,7 @@ pub struct ToRobot {
     plan: Option<Latest<NavPath>>,
     action: Arc<Mutex<Option<ActionGoal>>>,
     nav2_status: Latest<GoalStatusArray>,
+    nav2_feedback: Latest<Feedback>,
     /// For arms: MoveIt's, its planning group, and the speed to move at.
     moveit: Option<(Latest<GoalStatusArray>, String, f64)>,
     goal: Latest<PoseStamped>,
@@ -513,40 +552,18 @@ impl ToRobot {
                 link.latest(&topics.scan)?,
                 link.latest(&topics.joint_states)?,
             ),
-            located: match topics.pose.trim() {
-                "" => None,
-                topic => Some(link.latest(topic)?),
-            },
+            located: maybe(&link, &topics.pose, false)?,
             imu: match cfg.imu() {
                 Some(_) => maybe(&link, &topics.imu, false)?,
                 None => None,
             },
-            map: match topics.map.trim() {
-                "" => None,
-                topic => Some(link.latest_kept(topic)?),
-            },
-            camera: match topics.camera.trim() {
-                "" => None,
-                // image_transport's name for compressed pictures.
-                topic if topic.ends_with("compressed") => {
-                    Some(Camera::Compressed(link.latest(topic)?))
-                }
-                topic => Some(Camera::Raw(link.latest(topic)?)),
-            },
-            depth: match topics.depth.trim() {
-                "" => None,
-                topic => Some(link.latest(topic)?),
-            },
+            map: maybe(&link, &topics.map, true)?,
+            camera: Camera::listen(&link, &topics.camera)?,
+            depth: maybe(&link, &topics.depth, false)?,
             depth_scan,
             scan_heard: false,
             depth_taken: None,
-            thermal: match topics.thermal.trim() {
-                "" => None,
-                topic if topic.ends_with("compressed") => {
-                    Some(Camera::Compressed(link.latest(topic)?))
-                }
-                topic => Some(Camera::Raw(link.latest(topic)?)),
-            },
+            thermal: Camera::listen(&link, &topics.thermal)?,
             ranges: (0..cfg.ranges().len())
                 .map(|i| {
                     let topic = topics.ranges.get(i).map_or("", String::as_str);
@@ -555,10 +572,7 @@ impl ToRobot {
                 .collect::<anyhow::Result<_>>()?,
             // Nothing is known until something is heard.
             ranges_heard: vec![robo_msgs::Range::default(); cfg.ranges().len()],
-            cloud: match topics.cloud.trim() {
-                "" => None,
-                topic => Some(link.latest(topic)?),
-            },
+            cloud: maybe(&link, &topics.cloud, false)?,
             microphone: match topics.audio.trim() {
                 "" => None,
                 topic => Some(Microphone::listen(&link, topic)?),
@@ -571,6 +585,7 @@ impl ToRobot {
             plan: maybe(&link, &topics.plan, false)?,
             action: Arc::new(Mutex::new(None)),
             nav2_status: link.latest(&format!("{}/_action/status", topics.navigate))?,
+            nav2_feedback: link.latest(&format!("{}/_action/feedback", topics.navigate))?,
             moveit: match &cfg.kind {
                 RobotKind::Arm(a) => {
                     let status = link.latest(&format!("{}/_action/status", topics.move_group))?;
@@ -611,6 +626,7 @@ impl ToRobot {
             sent_at: Instant::now(),
             state: Navigation::Sent,
             asked_at: None,
+            reported_at: None,
         });
         let write = self.action.clone();
         let key = self.link.action(self.action_name(planner), "send_goal");
@@ -719,10 +735,7 @@ impl RobotLink for ToRobot {
     }
 
     fn camera(&mut self) -> Option<anyhow::Result<Picture>> {
-        match self.camera.as_ref()? {
-            Camera::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
-            Camera::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
-        }
+        self.camera.as_ref()?.take()
     }
 
     fn depth(&mut self) -> Option<anyhow::Result<Picture>> {
@@ -734,10 +747,7 @@ impl RobotLink for ToRobot {
     }
 
     fn thermal(&mut self) -> Option<anyhow::Result<Picture>> {
-        match self.thermal.as_ref()? {
-            Camera::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
-            Camera::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
-        }
+        self.thermal.as_ref()?.take()
     }
 
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
@@ -773,11 +783,8 @@ impl RobotLink for ToRobot {
     }
 
     fn set_pose(&mut self, pose: &PoseWithCovarianceStamped) -> anyhow::Result<()> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
         let mut pose = pose.clone();
-        pose.header.stamp = Header::new(now.as_secs_f64(), "").stamp;
+        pose.header.stamp = Time::from_secs(now());
         self.link.publish("initialpose", &pose, true)
     }
 
@@ -808,6 +815,11 @@ impl RobotLink for ToRobot {
         let found = (statuses.iter())
             .flat_map(|s| &s.status_list)
             .find(|s| s.goal_info.goal_id == goal.id);
+        // Its status changes seldom; its feedback comes all the time.
+        let fed = self.nav2_feedback.take();
+        if goal.planner == Planner::Nav2 && fed.is_some_and(|f| f.goal_id == goal.id) {
+            goal.reported_at = Some(Instant::now());
+        }
         let mut ask = None;
         match found.map(|s| s.status) {
             // MoveIt tells why in the result.
@@ -834,6 +846,12 @@ impl RobotLink for ToRobot {
                 Some(_) => navigation_of(GoalStatus::ABORTED, goal.planner)?,
                 None => Navigation::Failed(goal.planner.silent().into()),
             };
+        }
+        // Only once its feedback came: a bridge may not pass it on.
+        if goal.state == Navigation::Moving
+            && goal.reported_at.is_some_and(|at| at.elapsed() > NAV2_QUIET)
+        {
+            goal.state = Navigation::Failed(NAV2_STOPPED.into());
         }
         let state = goal.state.clone();
         // Its answer takes the lock.
@@ -904,10 +922,7 @@ impl RobotLink for ToRobot {
         match cmd {
             // A lost velocity is replaced 50 ms later; a late one is harmful.
             Command::Velocity(t) if self.topics.cmd_vel_stamped => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default();
-                let header = Header::new(now.as_secs_f64(), "base_link");
+                let header = Header::new(now(), "base_link");
                 let msg = TwistStamped { header, twist: *t };
                 self.link.publish(&self.topics.cmd_vel, &msg, false)
             }
@@ -955,13 +970,18 @@ fn closes(g: &Gripper, t: &JointTrajectory) -> Option<bool> {
     Some(off(&g.closed) < off(&g.open))
 }
 
+/// Velocities as they arrive: plain or stamped, as the robot file says.
+enum Velocity {
+    Plain(Latest<robo_msgs::Twist>),
+    Stamped(Latest<TwistStamped>),
+}
+
 /// The robot's end of the connection: for the simulator and for drivers.
 pub struct ToBrain {
     link: Link,
     topics: Topics,
     is_arm: bool,
-    velocity: Latest<robo_msgs::Twist>,
-    stamped: Latest<TwistStamped>,
+    velocity: Velocity,
     trajectory: Latest<robo_msgs::JointTrajectory>,
     gripper: Option<(Gripper, Latest<robo_msgs::JointTrajectory>)>,
 }
@@ -972,8 +992,12 @@ impl ToBrain {
         let topics = cfg.topics.clone();
         Ok(Self {
             is_arm: matches!(cfg.kind, RobotKind::Arm(_)),
-            velocity: link.latest(&topics.cmd_vel)?,
-            stamped: link.latest(&topics.cmd_vel)?,
+            // Each command is read once, as the type that it is.
+            velocity: if topics.cmd_vel_stamped {
+                Velocity::Stamped(link.latest(&topics.cmd_vel)?)
+            } else {
+                Velocity::Plain(link.latest(&topics.cmd_vel)?)
+            },
             trajectory: link.latest(&topics.joint_trajectory)?,
             gripper: match &cfg.kind {
                 RobotKind::Arm(a) => match &a.gripper {
@@ -1017,11 +1041,11 @@ impl ToBrain {
             return Some(Command::Gripper(close));
         }
         if self.is_arm {
-            self.trajectory.take().map(Command::Trajectory)
-        } else if self.topics.cmd_vel_stamped {
-            self.stamped.take().map(|m| Command::Velocity(m.twist))
-        } else {
-            self.velocity.take().map(Command::Velocity)
+            return self.trajectory.take().map(Command::Trajectory);
+        }
+        match &self.velocity {
+            Velocity::Plain(plain) => plain.take().map(Command::Velocity),
+            Velocity::Stamped(stamped) => stamped.take().map(|m| Command::Velocity(m.twist)),
         }
     }
 }

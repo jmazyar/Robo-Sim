@@ -1,7 +1,9 @@
 // No console window beside the app on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod arm;
+mod browse;
 mod chrome;
 mod code;
 mod displays;
@@ -222,6 +224,8 @@ pub struct Show {
     arm: bool,
     /// The window with all the settings.
     settings: bool,
+    /// The window to choose the AI.
+    ai: bool,
     /// The steps to map a real place and make a scene of it.
     mapping: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
@@ -373,6 +377,7 @@ fn main() -> anyhow::Result<()> {
             pad: true,
             arm: true,
             settings: false,
+            ai: false,
             mapping: false,
             click_hint: None,
             window: None,
@@ -385,6 +390,8 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<displays::Displays>()
         .init_resource::<programs::Programs>()
         .init_resource::<voice::Voice>()
+        .init_resource::<ai::Ai>()
+        .init_resource::<programs::Chats>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -409,7 +416,7 @@ fn main() -> anyhow::Result<()> {
                 editor::mouse,
                 view::click_goal,
                 advance,
-                programs::serve,
+                (programs::serve, programs::serve_chats),
                 view::rebuild,
                 ApplyDeferred,
                 view::move_shapes,
@@ -443,6 +450,7 @@ fn main() -> anyhow::Result<()> {
                 pad::pad,
                 arm::window,
                 settings::window,
+                ai::window,
                 mapping::window,
                 editor::window,
             )
@@ -462,14 +470,16 @@ fn main() -> anyhow::Result<()> {
 fn advance(
     mut session: ResMut<Session>,
     programs: Res<programs::Programs>,
+    chats: Res<programs::Chats>,
     time: Res<Time<Real>>,
     picture: Option<Res<Picture>>,
 ) {
     if picture.is_some() {
         return;
     }
-    // A program waits for the time it asked for, even when nothing moves.
-    if programs.runs() {
+    // A program or an AI chat waits for the time it asked for, even when
+    // nothing moves.
+    if programs.runs() || chats.connected() {
         session.advance_anyway(time.delta_secs_f64());
     } else {
         session.advance(time.delta_secs_f64());
@@ -555,16 +565,20 @@ fn save_power(
     real: Res<RealWindow>,
     updater: Res<Updater>,
     programs: Res<programs::Programs>,
+    ai: Res<ai::Ai>,
+    chats: Res<programs::Chats>,
     mut settings: ResMut<WinitSettings>,
 ) {
     let second = |part: f64| Duration::from_secs_f64(1.0 / part);
-    let (focused, unfocused) = if session.is_moving() || programs.runs() {
+    // A chat app waits for every answer: it is answered quickly.
+    let working = programs.busy() || ai.busy() || chats.listens();
+    let (focused, unfocused) = if session.is_moving() || programs.runs() || chats.connected() {
         (UpdateMode::reactive_low_power(second(60.0)), second(30.0))
     } else if session.is_lively() {
         (UpdateMode::reactive_low_power(second(30.0)), second(15.0))
     } else if !session.paused && !session.rests() {
         (UpdateMode::reactive_low_power(second(15.0)), second(15.0))
-    } else if shop.busy() || real.busy() || updater.busy() || programs.busy() {
+    } else if shop.busy() || real.busy() || updater.busy() || working {
         (UpdateMode::reactive_low_power(second(10.0)), second(5.0))
     } else {
         (UpdateMode::reactive_low_power(second(1.0)), second(1.0))

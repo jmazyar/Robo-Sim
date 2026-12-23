@@ -250,6 +250,11 @@ impl ArmSim {
 
     /// Moves the fingers, and takes or lets go of what is between them.
     fn use_hand(&mut self, world: &mut PhysicsWorld) {
+        // Finding the tool takes a while: only when there is something to do.
+        let idle = |h: &Hand| h.held.is_none() && h.order.is_none();
+        if self.hand.as_ref().is_none_or(idle) {
+            return;
+        }
         let tool = self.tool(world);
         let Some(hand) = &mut self.hand else { return };
         if let Some((body, at)) = hand.held {

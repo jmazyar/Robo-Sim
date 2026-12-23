@@ -3,7 +3,7 @@
 //! clouds that stay for a while.
 
 use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
-use crate::sensors::{place, tint};
+use crate::sensors::{Moment, Seen, place, tint};
 use crate::session::Session;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -47,6 +47,9 @@ pub struct Cloud {
     frames: VecDeque<(Instant, Vec<Point>)>,
     /// What the newest came from, so that a real robot's is taken once.
     source: Option<usize>,
+    /// The simulation when the newest was measured: while it stays the same,
+    /// measuring again gives the same.
+    moment: Option<Moment>,
 }
 
 #[derive(Clone, Copy)]
@@ -65,16 +68,24 @@ impl Cloud {
             decay: 0.0,
             frames: VecDeque::new(),
             source: None,
+            moment: None,
         }
     }
 
     fn add(&mut self, points: Vec<Point>) {
-        let now = Instant::now();
-        self.frames.push_back((now, points));
+        self.frames.push_back((Instant::now(), points));
+        self.forget();
+    }
+
+    /// Lets the points older than the decay time go, but always keeps the
+    /// newest. Returns whether any went.
+    fn forget(&mut self) -> bool {
+        let (now, before) = (Instant::now(), self.frames.len());
         let keep = Duration::from_secs_f32(self.decay);
         while self.frames.len() > 1 && self.frames[0].0 + keep < now {
             self.frames.pop_front();
         }
+        self.frames.len() != before
     }
 
     /// The points to draw, with their colours.
@@ -123,8 +134,9 @@ impl Default for Displays {
 pub const LIDAR_COLOUR: [f32; 3] = [1.0, 1.0, 1.0];
 pub const DEPTH_COLOUR: [f32; 3] = [0.3, 0.9, 1.0];
 
-/// Measures the clouds that are shown, a few times a second.
-pub fn measure(session: Res<Session>, mut displays: ResMut<Displays>) {
+/// Measures the clouds that are shown, a few times a second. A simulated
+/// cloud is measured again only when something moved.
+pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Displays>) {
     let displays = &mut *displays;
     if !displays.lidar.show && !displays.depth.show {
         return;
@@ -134,6 +146,7 @@ pub fn measure(session: Res<Session>, mut displays: ResMut<Displays>) {
     }
     displays.measured = Some(Instant::now());
     let real = session.real_robot().filter(|_| !session.is_practice());
+    let moment = real.is_none().then(|| Moment::of(&session));
     let mut changed = false;
     if displays.lidar.show {
         let points = match real {
@@ -144,7 +157,9 @@ pub fn measure(session: Res<Session>, mut displays: ResMut<Displays>) {
                 }
                 _ => None,
             },
+            None if displays.lidar.moment == moment => None,
             None => session.cfg.lidar_3d().map(|(lidar, _)| {
+                displays.lidar.moment = moment.clone();
                 let points = session.sim().sweep(&lidar);
                 measured(&session, points)
             }),
@@ -152,6 +167,8 @@ pub fn measure(session: Res<Session>, mut displays: ResMut<Displays>) {
         if let Some(points) = points {
             displays.lidar.add(points);
             changed = true;
+        } else {
+            changed |= displays.lidar.forget();
         }
     }
     if displays.depth.show {
@@ -170,21 +187,35 @@ pub fn measure(session: Res<Session>, mut displays: ResMut<Displays>) {
                 }
                 _ => None,
             },
-            None => {
-                let look = session.sim().look(&camera);
-                let picture = Picture {
-                    width: look.width,
-                    height: look.height,
-                    rgba: Vec::new(),
-                    metres: look.depth,
-                };
-                let pose = session.sim().truth().pose;
-                Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose))
-            }
+            // The sensors window looked already.
+            None => match seen.camera(&session) {
+                Some((picture, pose)) if displays.depth.source != Some(id(picture)) => {
+                    displays.depth.source = Some(id(picture));
+                    displays.depth.moment = None;
+                    let colours = Some(picture.rgba.as_slice());
+                    Some(depth_cloud(picture, colours, &camera, pose))
+                }
+                Some(_) => None,
+                None if displays.depth.moment == moment => None,
+                None => {
+                    displays.depth.moment = moment.clone();
+                    let look = session.sim().look(&camera);
+                    let picture = Picture {
+                        width: look.width,
+                        height: look.height,
+                        rgba: Vec::new(),
+                        metres: look.depth,
+                    };
+                    let pose = session.sim().truth().pose;
+                    Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose))
+                }
+            },
         };
         if let Some(points) = points {
             displays.depth.add(points);
             changed = true;
+        } else {
+            changed |= displays.depth.forget();
         }
     }
     if changed {
@@ -353,6 +384,7 @@ fn cloud_settings(
     if was != cloud.show {
         cloud.frames.clear();
         cloud.source = None;
+        cloud.moment = None;
         changed = true;
     }
     ui.indent(key, |ui| {

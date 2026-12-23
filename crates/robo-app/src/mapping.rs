@@ -2,8 +2,8 @@
 //! a scene of it to practise in. Each step leads to the app's own tools.
 
 use crate::editor::Editor;
-use crate::panel::{FROM_MAP, Files, MENU_HEIGHT, PANEL_WIDTH, blue, green, orange};
-use crate::real::{Purpose, RealWindow};
+use crate::panel::{FROM_MAP, Files, MENU_HEIGHT, PANEL_WIDTH, green, orange};
+use crate::real::{Purpose, RealWindow, step};
 use crate::session::Session;
 use crate::{Options, Show};
 use bevy::prelude::*;
@@ -139,20 +139,6 @@ pub fn window(
         });
     show.mapping = open;
     Ok(())
-}
-
-/// A heading with a mark that says whether the step is done.
-fn step(ui: &mut egui::Ui, number: u32, title: &str, done: bool) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let (mark, color) = if done {
-            ("✔".to_owned(), green())
-        } else {
-            (number.to_string(), blue())
-        };
-        ui.label(RichText::new(mark).strong().size(16.0).color(color));
-        ui.label(RichText::new(title).strong().size(16.0));
-    });
 }
 
 fn connect(ui: &mut egui::Ui, session: &Session, real: &mut RealWindow) {

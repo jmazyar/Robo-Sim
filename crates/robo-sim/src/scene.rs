@@ -642,7 +642,77 @@ impl Scene {
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(text)?)
+        let scene: Self = toml::from_str(text)?;
+        scene.check()?;
+        Ok(scene)
+    }
+
+    /// Whether every size and number makes sense. Each message names the
+    /// item, such as "box 12 ('crate')", the key and its value.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let [fx, fy] = self.floor;
+        ensure!(
+            fx.is_finite() && fy.is_finite() && fx > 0.0 && fy > 0.0,
+            "floor must be more than 0, not {}",
+            list(&self.floor)
+        );
+        ensure!(
+            self.start.iter().all(|v| v.is_finite()),
+            "start is {}; it must not hold inf or nan",
+            list(&self.start)
+        );
+        for (i, b) in self.boxes.iter().enumerate() {
+            let what = item("box", i, b.name.as_deref());
+            ensure!(
+                b.size.iter().all(|&s| positive(s)),
+                "{what}: size must be more than 0, not {}",
+                list(&b.size)
+            );
+            numbers(&what, "pos", &b.pos)?;
+            numbers(&what, "yaw", &[b.yaw])?;
+            numbers(&what, "pitch", &[b.pitch])?;
+            moves(&what, b.mass, b.walk_to, b.speed, b.walked)?;
+        }
+        for (i, c) in self.cylinders.iter().enumerate() {
+            let what = item("cylinder", i, c.name.as_deref());
+            ensure!(
+                positive(c.radius),
+                "{what}: radius must be more than 0, not {}",
+                c.radius
+            );
+            ensure!(
+                positive(c.height),
+                "{what}: height must be more than 0, not {}",
+                c.height
+            );
+            numbers(&what, "pos", &c.pos)?;
+            moves(&what, c.mass, c.walk_to, c.speed, c.walked)?;
+        }
+        for (i, m) in self.meshes.iter().enumerate() {
+            let what = format!("model {} ({})", i + 1, m.file.display());
+            ensure!(
+                positive(m.scale),
+                "{what}: scale must be more than 0, not {}",
+                m.scale
+            );
+            numbers(&what, "pos", &m.pos)?;
+            numbers(&what, "yaw", &[m.yaw])?;
+        }
+        for p in &self.places {
+            let what = format!("place '{}'", p.name);
+            numbers(&what, "at", &p.at)?;
+            numbers(&what, "heading", &[p.heading.unwrap_or_default()])?;
+        }
+        for z in &self.zones {
+            let what = format!("zone '{}'", z.name);
+            numbers(&what, "at", &z.at)?;
+            ensure!(
+                z.size.iter().all(|&s| positive(s)),
+                "{what}: size must be more than 0, not {}",
+                list(&z.size)
+            );
+        }
+        Ok(())
     }
 
     /// What the robot's brain may know in advance. That leaves out walking
@@ -771,8 +841,9 @@ impl Scene {
         let mut surfaces = Surfaces::new();
         let mut names = Names::new();
 
+        // Scenes from the editor or an import were not read by `parse`.
+        self.check()?;
         let [fx, fy] = self.floor;
-        ensure!(fx > 0.0 && fy > 0.0, "floor must be larger than 0");
         let floor = ColliderBuilder::cuboid(fx / 2.0, fy / 2.0, 0.1)
             .translation(Vector::new(0.0, 0.0, -0.1))
             .friction(FLOOR_GRIP);
@@ -808,7 +879,6 @@ impl Scene {
         for part in boxes.chain(cylinders) {
             let (pos, (yaw, pitch), shape, mass, look, walk_to, (speed, walked)) = part;
             let (color, surface, name) = look;
-            ensure!(mass.is_none_or(|m| m > 0.0), "mass must be greater than 0");
             let pos = Vector::from(pos);
             let radius = shape.compute_local_bounding_sphere().radius;
             let radius = radius.min(
@@ -855,11 +925,6 @@ impl Scene {
         }
 
         for c in self.cylinders.iter().filter(|c| c.person) {
-            ensure!(c.height > 0.0, "a person must be taller than 0");
-            ensure!(
-                c.mass.is_none_or(|m| m > 0.0),
-                "mass must be greater than 0"
-            );
             let pos = Vector::from(c.pos);
             let body = match (c.walk_to, c.mass) {
                 (Some(_), _) => RigidBodyBuilder::kinematic_position_based(),
@@ -939,6 +1004,58 @@ impl Scene {
     }
 }
 
+/// Numbers as a scene file has them, such as [1, 0, 1].
+fn list(v: &[f32]) -> String {
+    let all: Vec<String> = v.iter().map(f32::to_string).collect();
+    format!("[{}]", all.join(", "))
+}
+
+/// How a message names an item, counted from 1: "box 12 ('crate')".
+fn item(kind: &str, i: usize, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{kind} {} ('{name}')", i + 1),
+        None => format!("{kind} {}", i + 1),
+    }
+}
+
+fn positive(v: f32) -> bool {
+    v.is_finite() && v > 0.0
+}
+
+/// The values of `key` must be numbers: not inf or nan.
+fn numbers(what: &str, key: &str, v: &[f32]) -> anyhow::Result<()> {
+    let shown = match v {
+        [one] => one.to_string(),
+        _ => list(v),
+    };
+    ensure!(
+        v.iter().all(|v| v.is_finite()),
+        "{what}: {key} is {shown}; it must not hold inf or nan"
+    );
+    Ok(())
+}
+
+/// The mass of an object, and how it walks.
+fn moves(
+    what: &str,
+    mass: Option<f32>,
+    walk_to: Option<[f32; 2]>,
+    speed: f32,
+    walked: f32,
+) -> anyhow::Result<()> {
+    if let Some(m) = mass {
+        ensure!(positive(m), "{what}: mass must be more than 0, not {m}");
+    }
+    if let Some(to) = walk_to {
+        numbers(what, "walk_to", &to)?;
+    }
+    ensure!(
+        speed.is_finite() && speed >= 0.0,
+        "{what}: speed must be 0 or more, not {speed}"
+    );
+    numbers(what, "walked", &[walked])
+}
+
 /// The point closest to `p` on the line between two ends.
 fn nearest(ends: [Option<[f32; 2]>; 2], p: [f32; 2]) -> [f32; 2] {
     let a = ends[0].unwrap_or_default();
@@ -991,6 +1108,23 @@ mod tests {
         assert!((area - 4.0 * 4.1 * 0.1).abs() < 0.1, "{area}");
         // It loads like any other scene.
         Scene::parse(&toml::to_string(&scene).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_size_names_the_item_and_its_value() {
+        let text = "name = \"Test\"\nfloor = [10.0, 10.0]\n\
+                    [[box]]\npos = [0.0, 0.0, 0.5]\nsize = [1.0, 1.0, 1.0]\n\
+                    [[box]]\npos = [2.0, 0.0, 0.5]\nsize = [1.0, 0.0, 1.0]\nname = \"crate\"\n";
+        let error = Scene::parse(text).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "box 2 ('crate'): size must be more than 0, not [1, 0, 1]"
+        );
+        let walker = "name = \"Test\"\nfloor = [10.0, 10.0]\n\
+                      [[cylinder]]\npos = [0.0, 0.0, 0.9]\nradius = 0.3\nheight = 1.8\n\
+                      person = true\nwalk_to = [3.0, 0.0]\nspeed = -1.0\n";
+        let error = Scene::parse(walker).unwrap_err().to_string();
+        assert_eq!(error, "cylinder 1: speed must be 0 or more, not -1");
     }
 
     /// Writes the files into a folder of their own, and loads the first as

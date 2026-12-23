@@ -461,19 +461,29 @@ pub fn move_camera(
         orbit.distance = (orbit.distance * (-0.12 * lines).exp()).clamp(0.15, 80.0);
     }
     let turn = Quat::from_euler(EulerRot::YXZ, orbit.yaw, -orbit.pitch, 0.0);
-    *at = Transform::from_translation(orbit.target + turn * Vec3::Z * orbit.distance)
+    // Written only when it changes, so that a still view costs nothing.
+    let new = Transform::from_translation(orbit.target + turn * Vec3::Z * orbit.distance)
         .with_rotation(turn);
+    at.set_if_neq(new);
 
     // Between the panel, the menu bar and the status bar.
     let scale = window.scale_factor();
     let left = (PANEL_WIDTH * scale) as u32;
     let (top, bottom) = ((MENU_HEIGHT * scale) as u32, (STATUS_HEIGHT * scale) as u32);
     let (w, h) = (window.physical_width(), window.physical_height());
-    camera.viewport = (w > left + 50 && h > top + bottom + 50).then(|| Viewport {
-        physical_position: UVec2::new(left, top),
-        physical_size: UVec2::new(w - left, h - top - bottom),
-        ..default()
-    });
+    let area = if w > left + 50 && h > top + bottom + 50 {
+        Some((UVec2::new(left, top), UVec2::new(w - left, h - top - bottom)))
+    } else {
+        None
+    };
+    let shown = camera.viewport.as_ref();
+    if shown.map(|v| (v.physical_position, v.physical_size)) != area {
+        camera.viewport = area.map(|(corner, size)| Viewport {
+            physical_position: corner,
+            physical_size: size,
+            ..default()
+        });
+    }
 }
 
 /// A left click on the floor with Ctrl (Cmd on a Mac) sends a wheeled robot or

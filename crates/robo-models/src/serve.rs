@@ -6,6 +6,7 @@ use anyhow::{Context, bail, ensure};
 use robo_brain::State;
 use robo_brain::kinematics::Chain;
 use robo_link::{Address, Audio, Driver, Report, Terms};
+use robo_msgs::limits::{self, Limits};
 use robo_msgs::{
     Camera, Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors,
     Step, Time, Twist,
@@ -337,6 +338,35 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// What a program's `drive` asks for, within the robot's speed limits, and a
+/// note for the answer if it asked for more.
+fn drive(
+    robot: &RobotConfig,
+    linear: [f64; 3],
+    turn: f64,
+) -> anyhow::Result<(Twist, Option<String>)> {
+    let limits = limits::of(&robot.kind).context("arms cannot drive")?;
+    ensure!(
+        linear.iter().chain([&turn]).all(|v| v.is_finite()),
+        "the speed is not a number"
+    );
+    let asked = Twist {
+        linear,
+        angular: [0.0, 0.0, turn],
+    };
+    let given = limits.clamp(&asked);
+    Ok((given, (given != asked).then(|| limited(&limits))))
+}
+
+/// Tells the robot's speed limits, for a `drive` that asked for more.
+fn limited(l: &Limits) -> String {
+    let [ahead, aside, climb, turn] = [l.ahead, l.aside, l.climb, l.turn].map(round);
+    format!(
+        "the speed was limited to the robot's: up to {ahead} m/s ahead, {aside} m/s sideways, \
+         {climb} m/s up and down, and {turn} rad/s turning"
+    )
+}
+
 /// Where to go, as the brain takes it.
 fn goal(to: [f64; 3], heading: Option<f64>, down: bool) -> anyhow::Result<Pose> {
     ensure!(to.iter().all(|v| v.is_finite()), "the goal is not a number");
@@ -399,7 +429,10 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
     });
     let tool = (chain.zip(seen.joints.as_ref())).and_then(|(chain, j)| {
         let q: Option<Vec<f64>> = (chain.limits.iter())
-            .map(|l| Some(j.position[j.name.iter().position(|n| *n == l.name)?]))
+            .map(|l| {
+                let i = j.name.iter().position(|n| *n == l.name)?;
+                j.position.get(i).copied()
+            })
             .collect();
         let at: [f64; 3] = chain.tool(&q?).translation.vector.into();
         Some(at.map(round))
@@ -532,6 +565,8 @@ pub struct Guest {
     plotted: BTreeMap<String, f64>,
     /// Whether it plotted something since [`Guest::take_plots`].
     fresh: bool,
+    /// For the answer to the last request, such as that `drive` was limited.
+    note: Option<String>,
 }
 
 impl Guest {
@@ -546,6 +581,7 @@ impl Guest {
             chain,
             plotted: BTreeMap::new(),
             fresh: false,
+            note: None,
         })
     }
 
@@ -600,6 +636,7 @@ impl Guest {
         seen: &mut Sensors,
         request: Request,
     ) -> anyhow::Result<Option<f64>> {
+        self.note = None;
         match request {
             // The simulation runs already.
             Request::Start { .. } => {}
@@ -628,16 +665,11 @@ impl Guest {
                 }
             }
             Request::Drive { linear, turn } => {
-                ensure!(self.chain.is_none(), "arms cannot drive");
-                ensure!(
-                    linear.iter().chain([&turn]).all(|v| v.is_finite()),
-                    "the speed is not a number"
-                );
+                // As a real robot is limited.
+                let (twist, note) = drive(&self.robot, linear, turn)?;
                 runner.brain.cancel();
-                runner.manual = Some(Twist {
-                    linear,
-                    angular: [0.0, 0.0, turn],
-                });
+                runner.manual = Some(twist);
+                self.note = note;
             }
             Request::Joints { positions, seconds } => {
                 self.move_joints(runner, seen, positions, seconds)?
@@ -773,7 +805,7 @@ impl Guest {
         let [odom, scan, joints, tool, imu, ranges] = readings(seen, self.chain.as_ref());
         let estimate = (runner.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
-        json!({
+        let mut state = json!({
             "robot": self.robot.name,
             "real": false,
             "time": runner.sim.time(),
@@ -790,7 +822,11 @@ impl Guest {
             "ranges": ranges,
             "touching": touched,
             "places": self.scene.places,
-        })
+        });
+        if let Some(note) = &self.note {
+            state["note"] = json!(note);
+        }
+        state
     }
 }
 
@@ -810,6 +846,8 @@ struct Real {
     heard: Option<Audio>,
     /// The last thing that went wrong, until the next request.
     error: Option<String>,
+    /// For the answer to the last request, such as that `drive` was limited.
+    note: Option<String>,
     start: Instant,
     /// The scene's, if one was given.
     places: Vec<Place>,
@@ -847,6 +885,7 @@ impl Real {
             report: Report::default(),
             heard: None,
             error: None,
+            note: None,
             start: Instant::now(),
             places,
             keep_out,
@@ -901,6 +940,7 @@ impl Real {
 
     fn answer(&mut self, request: Request) -> anyhow::Result<()> {
         self.error = None;
+        self.note = None;
         match request {
             Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
             Request::Step { seconds } => {
@@ -927,16 +967,11 @@ impl Real {
                 self.driver.go(vec![step]);
             }
             Request::Drive { linear, turn } => {
-                ensure!(self.chain.is_none(), "arms cannot drive");
-                ensure!(
-                    linear.iter().chain([&turn]).all(|v| v.is_finite()),
-                    "the speed is not a number"
-                );
+                // The driver keeps to the same limits.
+                let (twist, note) = drive(&self.slow, linear, turn)?;
                 self.allow_moving();
-                self.manual = Some(Twist {
-                    linear,
-                    angular: [0.0, 0.0, turn],
-                });
+                self.manual = Some(twist);
+                self.note = note;
             }
             Request::Joints { .. } => {
                 bail!("a real arm moves its tool with go, so that it avoids obstacles")
@@ -1014,7 +1049,7 @@ impl Real {
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         // The best it knows: its estimate, or else its odometry.
         let known = view.pose.or(self.seen.odom.as_ref().map(|o| o.pose));
-        json!({
+        let mut state = json!({
             "robot": self.robot.name,
             "real": true,
             "time": self.start.elapsed().as_secs_f64(),
@@ -1034,7 +1069,11 @@ impl Real {
             "error": self.error,
             "driving": self.driving,
             "places": self.places,
-        })
+        });
+        if let Some(note) = &self.note {
+            state["note"] = json!(note);
+        }
+        state
     }
 }
 
@@ -1100,6 +1139,47 @@ mod tests {
         assert_eq!(replies[4]["state"]["status"], "reached");
         let rays = replies[4]["state"]["scan"]["ranges"].as_array().unwrap();
         assert_eq!(rays.len(), 360);
+    }
+
+    #[test]
+    fn drive_keeps_to_the_speed_limits() {
+        let replies = talk(
+            r#"{"do":"start","robot":"amr","scene":"empty"}
+            {"do":"drive","linear":[5,1,0],"turn":9}
+            {"do":"step","seconds":2}
+            {"do":"drive","linear":[0.5,0,0],"turn":0}"#,
+        );
+        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+        // As on a real robot: 1.2 m/s ahead and never sideways.
+        let note = replies[1]["state"]["note"].as_str().unwrap();
+        assert!(note.contains("1.2 m/s ahead, 0 m/s sideways"), "{note}");
+        let p = &replies[2]["state"]["position"];
+        let x = p[0].as_f64().unwrap();
+        assert!(x < 2.5, "{x}");
+        // Slow enough: nothing to say, and the note is gone.
+        assert!(replies[2]["state"].get("note").is_none());
+        assert!(replies[3]["state"].get("note").is_none());
+    }
+
+    #[test]
+    fn joints_without_positions_are_left_out() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/arm6.toml")).unwrap();
+        let RobotKind::Arm(arm) = &robot.kind else {
+            panic!("not an arm");
+        };
+        let chain = Chain::of(arm).unwrap();
+        // Some drivers send names without positions.
+        let seen = Sensors {
+            joints: Some(robo_msgs::JointState {
+                name: chain.limits.iter().map(|l| l.name.clone()).collect(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let [_, _, joints, tool, ..] = readings(&seen, Some(&chain));
+        assert!(tool.is_null());
+        assert_eq!(joints, json!({}));
     }
 
     #[test]

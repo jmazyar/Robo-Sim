@@ -10,7 +10,7 @@ use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
     Command, Connection, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose,
     PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step,
-    Twist,
+    Twist, limits,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 /// The robot stops when the program above did not call `poll` for this long:
 /// then nobody can press STOP any more.
 const UNATTENDED: f64 = 2.0;
+/// Said then. The app or a program without a window can be the one asking.
+const UNASKED: &str = "No request came for 2 s: the app or the program did not respond, so the \
+                       robot was stopped.";
 /// After this long without any measurement, the robot must not go on by itself
 /// when the connection is back: nobody expects it to move then.
 const UNHEARD: f64 = 2.0;
@@ -31,6 +34,8 @@ const SLAM_ANSWER: Duration = Duration::from_secs(30);
 const NO_SPEAKER: &str = "This robot has no speaker: its topic is speech in [topics].";
 /// A direct command counts for this long. Hold the button to keep moving.
 const MANUAL: f64 = 0.3;
+/// The brain's map, which is large, is shown again at most this often.
+const MAP_EVERY: f64 = 0.5;
 
 /// Turns and shifts positions from the robot's own origin, which is often where
 /// it was switched on, to the one of the scene.
@@ -247,7 +252,7 @@ impl Driver {
             goal: None,
             later: VecDeque::new(),
             manual: None,
-            limits: [0.0; 2],
+            limits: None,
             moving: false,
             nav2_drives: false,
             moveit_moves: false,
@@ -384,8 +389,8 @@ struct Work {
     goal: Option<Step>,
     later: VecDeque<Step>,
     manual: Option<(Twist, f64)>,
-    /// The fastest it may drive and turn when moved directly.
-    limits: [f64; 2],
+    /// The fastest it may go each way when moved directly. None: not at all.
+    limits: Option<limits::Limits>,
     /// Whether the last velocity was not zero.
     moving: bool,
     /// Who does what, as the robot file says.
@@ -415,6 +420,8 @@ impl Work {
         let mut next = Instant::now();
         let mut counts = [0u32; 4];
         let (mut counted_at, mut heard_at) = (0.0, None);
+        // Whether scans changed the map since it was shown, and when it was.
+        let (mut map_changed, mut map_shown) = (false, f64::NEG_INFINITY);
         for tick in 0u64.. {
             let now = self.start.elapsed().as_secs_f64();
             if matches!(self.take_orders(now), Next::End) {
@@ -484,7 +491,7 @@ impl Work {
                 };
                 if unattended && (self.goal.is_some() || self.manual.is_some()) {
                     self.stop();
-                    error = Some("The window did not respond, so the robot was stopped.".into());
+                    error = Some(UNASKED.into());
                 }
                 let silent = heard_at.is_none_or(|t| now - t > UNHEARD);
                 if silent && self.goal.is_some() {
@@ -549,13 +556,12 @@ impl Work {
                 (counts, counted_at) = ([0; 4], now);
                 rates
             });
-            self.report(
-                seen,
-                error,
-                new_rates,
-                heard_at.map(|t| now - t),
-                arrived[1] || new_map,
-            );
+            map_changed |= arrived[1];
+            let show_map = new_map || (map_changed && now - map_shown >= MAP_EVERY);
+            if show_map {
+                (map_changed, map_shown) = (false, now);
+            }
+            self.report(seen, error, new_rates, heard_at.map(|t| now - t), show_map);
             next = (next + Duration::from_millis(10)).max(Instant::now());
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
@@ -585,11 +591,7 @@ impl Work {
                             if find && has_map && cfg.position() == Position::App {
                                 brain.find_position();
                             }
-                            self.limits = match &cfg.kind {
-                                RobotKind::Mobile(m) => [m.max_speed, m.max_turn],
-                                RobotKind::Legged(l) => [l.max_speed, l.max_turn],
-                                RobotKind::Drone(_) | RobotKind::Arm(_) => [0.0; 2],
-                            };
+                            self.limits = limits::of(&cfg.kind);
                             self.brain = brain;
                             // The new brain needs the robot's map again.
                             if let Some((_, used)) = &mut self.robot_map {
@@ -618,14 +620,13 @@ impl Work {
                         self.set_goals(vec![goal]);
                     }
                 }
-                Ok(Order::Manual(mut twist)) if self.driving && !self.arm => {
+                Ok(Order::Manual(twist)) if self.driving && !self.arm => {
                     if self.goal.is_some() {
                         self.stop();
                     }
-                    let [speed, turn] = self.limits;
-                    twist.linear = twist.linear.map(|v| v.clamp(-speed, speed));
-                    twist.angular = twist.angular.map(|v| v.clamp(-turn, turn));
-                    self.manual = Some((twist, now));
+                    if let Some(limits) = self.limits {
+                        self.manual = Some((limits.clamp(&twist), now));
+                    }
                 }
                 Ok(Order::Go(_) | Order::Later(_) | Order::Manual(_)) => {}
                 Ok(Order::SaveMap(path)) => {

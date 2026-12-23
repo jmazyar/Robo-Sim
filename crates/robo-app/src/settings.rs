@@ -25,6 +25,7 @@ const ADDRESSES: &str = "The address used last for each robot. Change it on the 
                          of the real robot window.";
 const FORGET: &str = "The address is no longer kept. The app then searches the local network, \
                       or asks for it again.";
+const AI: &str = "Which AI writes programs, answers about runs and drives, and its key.";
 const RECENT: &str = "The robots and scenes used last, which the welcome window offers.";
 const WELCOME: &str = "The window with the first steps. It shows at the next start, and closing \
                        it there turns this off again. Help > Welcome shows it at any time.";
@@ -96,6 +97,14 @@ pub fn window(
             } else {
                 ui.weak(DEVELOPMENT);
             }
+
+            heading(ui, "AI");
+            ui.horizontal(|ui| {
+                ui.label(format!("Chosen: {}", settings.ai.label()));
+                if ui.button("AI settings…").on_hover_text(AI).clicked() {
+                    show.ai = true;
+                }
+            });
 
             heading(ui, "Data folder");
             let folder = files.0.folder().to_string_lossy().into_owned();

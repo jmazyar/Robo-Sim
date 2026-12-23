@@ -64,7 +64,6 @@ impl Simulation {
         let turn = rotation * Rotation::from_rotation_y(camera.tilt.to_radians() as f32);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
-        let colors: HashMap<ColliderHandle, [f32; 3]> = self.colors.iter().copied().collect();
         let light = Vector::from(LIGHT).normalize();
         let range = camera.range as f32;
         let rows = |rows: Range<usize>| {
@@ -82,7 +81,7 @@ impl Simulation {
                     let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);
                     match hit {
                         Some((id, hit)) => {
-                            let color = colors.get(&id).copied().unwrap_or([0.6; 3]);
+                            let color = self.palette.get(&id).copied().unwrap_or([0.6; 3]);
                             let lit = 0.4 + 0.6 * hit.normal.dot(light).max(0.0);
                             let distance = hit.time_of_impact;
                             part.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
@@ -130,7 +129,12 @@ impl Simulation {
                 pixels,
             })
             .collect();
-        (look.things).sort_by(|a, b| b.pixels.cmp(&a.pixels).then(a.area.cmp(&b.area)));
+        // The same order in every run: ties go by name.
+        (look.things).sort_by(|a, b| {
+            (b.pixels.cmp(&a.pixels))
+                .then(a.area.cmp(&b.area))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         look
     }
 

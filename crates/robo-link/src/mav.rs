@@ -21,6 +21,11 @@ const OFFBOARD: u32 = 6;
 /// PX4 wants to see setpoints for a while before it enters offboard.
 const WARM_UP: Duration = Duration::from_millis(1200);
 const RETRY: Duration = Duration::from_millis(1500);
+/// PX4 sends a heartbeat every second: after this long without one, the
+/// status says so.
+const SILENT: Duration = Duration::from_secs(2);
+const NO_ATTITUDE: &str = "Waiting for the drone's attitude (ATTITUDE_QUATERNION) before \
+                           starting the motors.";
 
 struct Vehicle {
     /// Where to send to, and the drone's numbers.
@@ -48,7 +53,7 @@ impl Shared {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     /// Nothing is sent: the drone does what the pilot wants.
     Waiting,
@@ -129,7 +134,7 @@ impl Px4 {
         self.sequence = self.sequence.wrapping_add(1);
         let mut bytes = Vec::with_capacity(280);
         if mavlink::write_v2_msg(&mut bytes, header, msg).is_ok() {
-            // A lost message is replaced soon, and silence is noticed below.
+            // A lost message is replaced soon, and silence shows in the status.
             let _ = self.socket.send_to(&bytes, to);
         }
     }
@@ -265,10 +270,7 @@ impl RobotLink for Px4 {
                     Phase::Starting { since, asked }
                 }
             }
-            Phase::Flying if !armed => Phase::Waiting,
-            Phase::Flying if !offboard => Phase::Released,
-            Phase::Landing if !armed => Phase::Waiting,
-            other => other,
+            other => settle(other, armed, offboard),
         };
         match self.phase {
             // Wait on the ground until it is ready to climb.
@@ -286,8 +288,17 @@ impl RobotLink for Px4 {
             .as_ref()
             .map(|m| format!(" The drone says: {m}"))
             .unwrap_or_default();
+        let silence = v.heard.elapsed();
+        if silence > SILENT && self.phase != Phase::Released {
+            let seconds = silence.as_secs();
+            return Some(format!(
+                "No heartbeat from the drone for {seconds} s. Check its connection and address."
+            ));
+        }
         match self.phase {
             Phase::Waiting => None,
+            // Setpoints need the heading, which comes with the attitude.
+            Phase::Starting { .. } if v.rotation.is_none() => Some(format!("{NO_ATTITUDE}{said}")),
             Phase::Starting { .. } => Some(format!("Starting the motors.{said}")),
             Phase::Flying => v.message.clone(),
             Phase::Landing => Some("Landing.".into()),
@@ -317,6 +328,19 @@ impl Drop for Px4 {
     fn drop(&mut self) {
         // PX4 notices the missing setpoints and follows its own fail-safe.
         self.shared.closed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What follows `phase` when the app asks for nothing new, now that the drone
+/// is `armed` or not and in `offboard` or not.
+fn settle(phase: Phase, armed: bool, offboard: bool) -> Phase {
+    match phase {
+        // Disarmed in flight, by the pilot or by the drone's safety system:
+        // the app must never arm it again by itself.
+        Phase::Flying if !armed || !offboard => Phase::Released,
+        // Down after the landing that the app asked for.
+        Phase::Landing if !armed => Phase::Waiting,
+        other => other,
     }
 }
 
@@ -407,6 +431,20 @@ fn to_z_up([w, x, y, z]: [f64; 4]) -> Option<Rotation3<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drone_disarmed_in_flight_is_not_armed_again() {
+        // The pilot disarms, or the drone does after a fail-safe.
+        assert_eq!(settle(Phase::Flying, false, true), Phase::Released);
+        // The pilot chooses another mode.
+        assert_eq!(settle(Phase::Flying, true, false), Phase::Released);
+        assert_eq!(settle(Phase::Flying, true, true), Phase::Flying);
+        // Released stays released, even when armed and in offboard again.
+        assert_eq!(settle(Phase::Released, true, true), Phase::Released);
+        // After a landing that the app asked for, it may take off again.
+        assert_eq!(settle(Phase::Landing, false, false), Phase::Waiting);
+        assert_eq!(settle(Phase::Landing, true, true), Phase::Landing);
+    }
 
     #[test]
     fn axes_are_converted() {

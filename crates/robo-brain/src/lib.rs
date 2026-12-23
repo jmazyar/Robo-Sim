@@ -11,7 +11,7 @@ mod maps;
 mod navigator;
 mod planner;
 
-pub use grid::{CELL, GridMap};
+pub use grid::{CELL, GridMap, NoWay};
 pub use maps::Found;
 
 use std::sync::Arc;

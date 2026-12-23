@@ -1,5 +1,6 @@
 //! Live graphs of what the robot does, and their export.
 
+use crate::ai::Ai;
 use crate::panel::{Files, PANEL_WIDTH};
 use crate::session::Session;
 use bevy::prelude::*;
@@ -16,6 +17,8 @@ const KEEP: f64 = 600.0;
 const SHOWN: f64 = 30.0;
 const CSV: &str = "Save what was measured as a table, for a spreadsheet, in recordings in the \
                    data folder";
+const ASK: &str = "The AI reads what was measured, the program and what it printed, and says \
+                   what happened. You can ask it a question too.";
 const PLOTTED: &str = "What the running program plots with robot.plot(name, value). A new \
                        program starts them again.";
 
@@ -102,7 +105,7 @@ impl History {
 
 /// All values of some histories as one table, in the order of time, with a
 /// column for each of their names.
-fn csv(histories: &[&History]) -> String {
+pub(crate) fn csv(histories: &[&History]) -> String {
     let width: usize = histories.iter().map(|h| h.names.len()).sum();
     let mut out = String::from("\"time s\"");
     for name in histories.iter().flat_map(|h| &h.names) {
@@ -155,6 +158,7 @@ pub fn window(
     mut graphs: ResMut<Graphs>,
     session: Res<Session>,
     files: Res<Files>,
+    mut ai: ResMut<Ai>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let mut open = graphs.open;
@@ -176,8 +180,14 @@ pub fn window(
                         Err(e) => format!("{e:#}"),
                     };
                 }
-                ui.label(&graphs.message);
+                let ask = ui.button("Ask the AI about this run…");
+                if ask.on_hover_text(ASK).clicked() {
+                    ai.ask_about_run();
+                }
             });
+            if !graphs.message.is_empty() {
+                ui.label(&graphs.message);
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if !history.samples.is_empty() {
                     if session.is_arm() {

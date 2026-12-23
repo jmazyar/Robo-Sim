@@ -212,8 +212,9 @@ pub fn clean_up(work: &Path) {
     }
 }
 
-/// Opens a web page or a folder.
-pub fn open_page(url: &str) {
+/// Opens a web page or a folder. Fails when the system has no program for
+/// it, such as xdg-open missing on WSL or a small Linux.
+pub fn try_open(path: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -221,7 +222,20 @@ pub fn open_page(url: &str) {
     } else {
         "xdg-open"
     };
-    let _ = command(program).arg(url).spawn();
+    let mut child = command(program).arg(path).spawn()?;
+    // Waited for elsewhere, so that it does not linger as a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Opens a web page or a folder, and only notes on the terminal when that
+/// failed. [`try_open`] tells the caller instead.
+pub fn open_page(url: &str) {
+    if let Err(e) = try_open(url) {
+        eprintln!("Could not open {url}: {e}");
+    }
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {

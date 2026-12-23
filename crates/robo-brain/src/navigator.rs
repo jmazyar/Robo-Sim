@@ -2,17 +2,21 @@
 //! plans with A*, follows the path, and brakes for anything in the way.
 
 use crate::localize::{align, contradicts};
-use crate::{Brain, Found, GridMap, SENSOR_TIMEOUT, State};
+use crate::{Brain, Found, GridMap, NoWay, SENSOR_TIMEOUT, State};
 use nalgebra::{Isometry2, Point2, Quaternion, Rotation2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
     Pose, RangeSensor, Sensors, Twist,
 };
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 const REPLAN_EVERY: f64 = 0.3;
+/// While there is no way, it plans again less often, up to this: the search
+/// may cover the whole map.
+const BLOCKED_REPLAN: f64 = 1.0;
+/// Range sensors that look further down than this, in degrees, see the floor.
+const LEVEL: f64 = 5.0;
 const GOAL_TOLERANCE: f64 = 0.08;
 const YAW_TOLERANCE: f64 = 0.04;
 /// Distance kept to obstacles beyond the robot's own radius when braking.
@@ -104,10 +108,14 @@ pub struct Navigator {
     /// Backs off until then, in this direction in its own frame.
     backing: Option<(f64, Vector2<f64>)>,
     reason: Option<String>,
+    /// Why the last plan found no way.
+    no_way: Option<NoWay>,
 
     goal: Option<Pose>,
     path: Vec<[f64; 2]>,
     planned_at: f64,
+    /// Seconds between plans.
+    replan_every: f64,
     state: State,
     /// Last commanded velocity in the robot's frame, to limit acceleration.
     velocity: Vector2<f64>,
@@ -220,9 +228,11 @@ impl Navigator {
             pressed: false,
             backing: None,
             reason: None,
+            no_way: None,
             goal: None,
             path: Vec::new(),
             planned_at: f64::NEG_INFINITY,
+            replan_every: REPLAN_EVERY,
             state: State::NoSensors,
             velocity: Vector2::zeros(),
             thought_at: f64::NEG_INFINITY,
@@ -296,6 +306,7 @@ impl Navigator {
                     self.finding = true;
                     self.since_search = 0;
                     self.doubts = 0;
+                    self.reason = None;
                 }
                 // What it sees now would spoil the map.
                 return;
@@ -349,15 +360,19 @@ impl Navigator {
         };
         let pose = self.corrected(&odom.pose);
         let robot = flat(&pose);
-        let map = self
-            .map
-            .get_or_insert_with(|| GridMap::around([pose.position[0], pose.position[1]]));
+        if self.map.is_none() {
+            // The same map as for planning, with what it was told of.
+            self.draw_known_map([pose.position[0], pose.position[1]], self.cruise_height);
+        }
+        let Some(map) = &mut self.map else {
+            return;
+        };
         map.begin_scan(0.2);
         for (r, s) in ranges.iter().zip(&self.range_sensors) {
             // Sensors that look down see the floor, and readings too near
             // say nothing.
             let unknown = r.range.is_nan() || r.range < r.min_range;
-            if r.max_range <= 0.0 || unknown || s.tilt.abs() > 5.0 {
+            if r.max_range <= 0.0 || unknown || s.tilt.abs() > LEVEL {
                 continue;
             }
             let hit = r.range <= r.max_range;
@@ -436,13 +451,12 @@ impl Navigator {
         })
     }
 
-    /// The fastest safe speed in direction `dir` (robot frame), judged from the
-    /// latest scan alone. Works even if the map or the plan is wrong.
-    fn speed_limit(&self, dir: Vector2<f64>, tilt: &UnitQuaternion<f64>) -> f64 {
-        // What the scanner and the range sensors see around the robot.
+    /// What the scanner and the range sensors see around the robot, in its
+    /// frame. None while a robot with a scanner has no scan yet.
+    fn seen(&self, tilt: &UnitQuaternion<f64>) -> Option<Vec<Vector2<f64>>> {
         let mut seen = self.near.clone();
         if let Some(lidar) = &self.lidar {
-            let Some(scan) = &self.scan else { return 0.0 };
+            let scan = self.scan.as_ref()?;
             for [x, y] in scan.hits() {
                 let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
                 if self.motion == Motion::Flying && (p.z - lidar.position[2]).abs() > 0.4 {
@@ -450,7 +464,16 @@ impl Navigator {
                 }
                 seen.push(p.xy());
             }
-        } else if seen.is_empty() {
+        }
+        Some(seen)
+    }
+
+    /// The fastest safe speed in direction `dir` (robot frame), judged from
+    /// what the sensors see now alone, as `seen` gives it. Works even if the
+    /// map or the plan is wrong.
+    fn speed_limit(&self, seen: Option<&[Vector2<f64>]>, dir: Vector2<f64>) -> f64 {
+        let Some(seen) = seen else { return 0.0 };
+        if seen.is_empty() {
             return f64::INFINITY;
         }
         let (shrink, margin) = match self.motion {
@@ -459,7 +482,7 @@ impl Navigator {
             _ => ((0.1 * self.radius).min(0.03), BRAKE_MARGIN),
         };
         let mut free = f64::INFINITY;
-        for p in seen {
+        for &p in seen {
             if let (Motion::Omni, Some(half)) = (self.motion, self.half) {
                 free = free.min(free_way(p, dir, half.map(|h| h + 0.03)));
                 continue;
@@ -507,21 +530,8 @@ impl Navigator {
         self.path.clear();
     }
 
-    /// The map to plan on: the areas to keep out of are blocked in it, though
-    /// finding where the robot stands does not see them.
-    fn planning_map(&self) -> Option<Cow<'_, GridMap>> {
-        let map = self.map.as_ref()?;
-        if self.keep_out.is_empty() {
-            return Some(Cow::Borrowed(map));
-        }
-        let mut map = map.clone();
-        for &[x, y, l, w] in &self.keep_out {
-            block_area(&mut map, [x, y], [l, w], 0.0);
-        }
-        Some(Cow::Owned(map))
-    }
-
-    /// Without a laser scanner, the map holds the obstacles that were given.
+    /// Without a laser scanner, the map starts from the one it was given, and
+    /// holds the obstacles that were given.
     fn draw_known_map(&mut self, at: [f64; 2], height: f64) {
         let mut map = self.known.clone().unwrap_or_else(|| GridMap::around(at));
         for p in &self.bumps {
@@ -616,7 +626,8 @@ impl Navigator {
             if now < until {
                 let tilt = UnitQuaternion::from_euler_angles(0.0, 0.0, pose.yaw()).inverse()
                     * rotation(&pose);
-                let speed = self.speed_limit(dir, &tilt).min(BACK_OFF);
+                let seen = self.seen(&tilt);
+                let speed = self.speed_limit(seen.as_deref(), dir).min(BACK_OFF);
                 self.velocity = dir * speed;
                 self.state = State::Moving;
                 return Twist {
@@ -691,25 +702,45 @@ impl Navigator {
             return out;
         }
 
-        if now - self.planned_at > REPLAN_EVERY || self.path.is_empty() {
+        // Without a path, it plans at once, unless it just found no way.
+        let lost_way = self.path.is_empty() && self.state != State::Blocked;
+        if now - self.planned_at > self.replan_every || lost_way {
             self.planned_at = now;
             let margin = match self.motion {
                 Motion::Flying => 3.0 * PLAN_MARGIN,
                 _ => PLAN_MARGIN,
             };
-            let plan = (self.planning_map())
-                .and_then(|m| m.plan(at.into(), target.into(), self.radius + margin, &self.path));
-            self.state = if plan.is_some() {
-                State::Moving
-            } else {
-                State::Blocked
-            };
-            self.path = plan.unwrap_or_default();
+            let plan = self.map.as_ref().map(|m| {
+                m.plan(
+                    at.into(),
+                    target.into(),
+                    self.radius + margin,
+                    &self.path,
+                    &self.keep_out,
+                )
+            });
+            match plan {
+                Some(Ok(path)) => {
+                    self.state = State::Moving;
+                    self.path = path;
+                    self.no_way = None;
+                    self.replan_every = REPLAN_EVERY;
+                }
+                failed => {
+                    self.state = State::Blocked;
+                    self.path.clear();
+                    self.no_way = failed.and_then(Result::err);
+                    self.replan_every = (2.0 * self.replan_every).min(BLOCKED_REPLAN);
+                }
+            }
         }
         if self.path.is_empty() || !level {
             self.velocity = Vector2::zeros();
             return out;
         }
+        // What the sensors see now, for every speed limit below.
+        let seen = self.seen(&tilt);
+        let seen = seen.as_deref();
 
         // Where to go, in the robot's frame.
         let to_aim = (heading.inverse() * (self.aim(at) - at).push(0.0)).xy();
@@ -727,19 +758,19 @@ impl Navigator {
             if turn.abs() > 0.1 && !self.can_turn(turn) {
                 // Too tight to turn here.
                 out.angular[2] = 0.0;
-                let back = self.speed_limit(-Vector2::x(), &tilt);
-                let ahead = self.speed_limit(Vector2::x(), &tilt);
+                let back = self.speed_limit(seen, -Vector2::x());
+                let ahead = self.speed_limit(seen, Vector2::x());
                 if back > 0.02 || ahead <= 0.02 {
                     -Vector2::x() * back.min(BACK_OFF)
                 } else {
                     Vector2::x() * ahead.min(BACK_OFF)
                 }
             } else {
-                let limit = self.speed_limit(Vector2::x(), &tilt);
+                let limit = self.speed_limit(seen, Vector2::x());
                 if limit < 0.02 && turn.abs() < 0.1 {
                     // The path passes too close to something. From a little
                     // farther back, there is room to turn.
-                    let back = self.speed_limit(-Vector2::x(), &tilt);
+                    let back = self.speed_limit(seen, -Vector2::x());
                     -Vector2::x() * back.min(BACK_OFF)
                 } else {
                     Vector2::x() * speed.min(limit)
@@ -761,9 +792,9 @@ impl Navigator {
             }
             // It may still slide in another direction than it wants to go.
             if let Some(slide) = moving.try_normalize(0.2) {
-                speed = speed.min(self.speed_limit(slide, &tilt));
+                speed = speed.min(self.speed_limit(seen, slide));
             }
-            let limit = self.speed_limit(dir, &tilt);
+            let limit = self.speed_limit(seen, dir);
             // Too close to something to go straight for the path: step aside,
             // as little as possible.
             let aside = (limit < 0.02)
@@ -771,7 +802,7 @@ impl Navigator {
                     [0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0]
                         .map(|a| Rotation2::new(a) * dir)
                         .into_iter()
-                        .find(|d| self.speed_limit(*d, &tilt) > BACK_OFF)
+                        .find(|d| self.speed_limit(seen, *d) > BACK_OFF)
                 })
                 .flatten();
             let want = match aside {
@@ -838,8 +869,9 @@ impl Brain for Navigator {
             let within = |r: &robo_msgs::Range| {
                 r.max_range > 0.0 && (r.min_range..=r.max_range).contains(&r.range)
             };
+            // Those that look down see the floor, which is not in the way.
             self.near = (sensors.ranges.iter().zip(&self.range_sensors))
-                .filter(|(r, _)| within(r))
+                .filter(|(r, s)| within(r) && s.tilt.abs() <= LEVEL)
                 .map(|(r, s)| {
                     let a = s.yaw.to_radians();
                     let at = Vector2::new(s.position[0], s.position[1]);
@@ -857,7 +889,8 @@ impl Brain for Navigator {
     }
 
     fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
+        let blocked = self.no_way.filter(|_| self.state == State::Blocked);
+        (self.reason.as_deref()).or_else(|| blocked.and_then(NoWay::says))
     }
 
     fn set_map(&mut self, map: GridMap) {
@@ -885,6 +918,8 @@ impl Brain for Navigator {
             self.map = None;
         }
         self.planned_at = f64::NEG_INFINITY;
+        self.replan_every = REPLAN_EVERY;
+        self.no_way = None;
         self.state = State::Moving;
     }
 
@@ -895,11 +930,15 @@ impl Brain for Navigator {
     fn set_keep_out(&mut self, areas: &[[f64; 4]]) {
         self.keep_out = areas.to_vec();
         self.path.clear();
+        self.planned_at = f64::NEG_INFINITY;
     }
 
     fn cancel(&mut self) {
         self.goal = None;
         self.path.clear();
+        // Also when it backs off after a bump.
+        self.backing = None;
+        self.velocity = Vector2::zeros();
         self.state = State::Idle;
     }
 
@@ -1161,6 +1200,95 @@ mod tests {
         // farther, it would still have room to brake.
         b.sense(&reading(0.2, 0.05), 0.2);
         assert!(speed(b.think(0.2)) <= 0.0);
+    }
+
+    /// What a range sensor in front of the robot without a scanner reads.
+    fn reading(t: f64, range: f32) -> Sensors {
+        Sensors {
+            scan: None,
+            ranges: vec![robo_msgs::Range {
+                header: Header::new(t, "range_0"),
+                max_range: 4.0,
+                range,
+                ..Default::default()
+            }],
+            ..sensors(t, f32::INFINITY)
+        }
+    }
+
+    #[test]
+    fn a_range_sensor_that_looks_at_the_floor_does_not_stop_it() {
+        let mut b = brain();
+        b.lidar = None;
+        // It looks down at the floor 10 cm ahead of it.
+        b.range_sensors = vec![RangeSensor {
+            position: [0.3, 0.0, 0.07],
+            tilt: 45.0,
+            ..sonar()
+        }];
+        b.set_goal(Pose::at([5.0, 0.0, 0.0]));
+        let mut last = 0.0;
+        for i in 0..4 {
+            let t = i as f64 * 0.1;
+            b.sense(&reading(t, 0.1), t);
+            last = speed(b.think(t));
+        }
+        assert!(last > 0.0, "{last}");
+    }
+
+    #[test]
+    fn range_sensors_keep_the_obstacles_that_were_given() {
+        let mut b = brain();
+        b.lidar = None;
+        b.range_sensors = vec![sonar()];
+        b.set_obstacles(&[Obstacle {
+            position: [3.0, 2.0, 0.2],
+            yaw: 0.0,
+            shape: ObstacleShape::Box([0.4, 0.4, 0.4]),
+            loose: false,
+        }]);
+        b.set_goal(Pose::at([5.0, 0.0, 0.0]));
+        // A reading comes before the brain thinks.
+        b.sense(&reading(0.0, 2.0), 0.0);
+        let map = b.map.as_ref().expect("a map");
+        let near = |[x, y]: [f64; 2]| (x - 3.0).abs() < 0.3 && (y - 2.0).abs() < 0.3;
+        assert!(map.occupied().any(near));
+    }
+
+    #[test]
+    fn stop_also_ends_backing_off_after_a_bump() {
+        let mut b = brain();
+        b.set_goal(Pose::at([5.0, 0.0, 0.0]));
+        b.sense(&sensors(0.0, f32::INFINITY), 0.0);
+        b.think(0.0);
+        let bump = Sensors {
+            bumper: Some(true),
+            ..sensors(0.1, f32::INFINITY)
+        };
+        b.sense(&bump, 0.1);
+        assert!(speed(b.think(0.1)) < 0.0);
+        b.cancel();
+        assert_eq!(speed(b.think(0.15)), 0.0);
+        assert_eq!(b.state(), State::Idle);
+    }
+
+    #[test]
+    fn a_blocked_robot_plans_again_only_now_and_then_and_says_why() {
+        let mut b = brain();
+        b.set_keep_out(&[[3.0, 0.0, 1.0, 1.0]]);
+        b.set_goal(Pose::at([3.0, 0.0, 0.0]));
+        let mut plans = 0;
+        for i in 0..40 {
+            let t = i as f64 * 0.05;
+            b.sense(&sensors(t, f32::INFINITY), t);
+            let before = b.planned_at;
+            b.think(t);
+            plans += usize::from(b.planned_at != before);
+        }
+        assert_eq!(b.state(), State::Blocked);
+        // At 0, 0.65 and 1.7 s, instead of 40 times.
+        assert!(plans <= 4, "{plans}");
+        assert_eq!(b.reason(), NoWay::KeptOut.says());
     }
 
     #[test]

@@ -193,6 +193,7 @@ A Python program can ask what the camera sees and go there: `robot.see()` return
 | [Other simulators](docs/other-simulators.md) | Import from and export to Gazebo, MuJoCo, and URDF |
 | [Python](docs/python.md) | Controlling robots from Python, in the simulation and for real |
 | [AI](docs/ai.md) | Seeing things with the camera, detectors, and programs from plain language |
+| [Chat apps](docs/chat-apps.md) | Letting AI chats in Cursor, VS Code, Windsurf and others see and drive the robot |
 | [Design](dev/design.md) | For developers: the code and the choices behind it |
 
 ## Robots in the library

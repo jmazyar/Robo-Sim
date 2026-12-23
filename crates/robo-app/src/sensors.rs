@@ -4,12 +4,13 @@
 
 use crate::Show;
 use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, orange};
-use crate::real::RealWindow;
+use crate::real::{PictureView, RealWindow};
 use crate::session::{RealRobot, Session};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_link::{Cloud, Picture};
+use robo_msgs::Pose;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,11 +37,19 @@ pub struct Seen {
     /// What was measured, in the world. z is up.
     pub points: Vec<[f32; 3]>,
     picture: Option<Arc<Picture>>,
+    /// The simulated camera's picture with its colours and distances, and
+    /// where the robot stood, so that the depth display looks only once.
+    camera: Option<(u32, Arc<Picture>, Pose)>,
     /// Why there is nothing to show.
     problem: Option<String>,
-    texture: Option<(egui::TextureHandle, Arc<Picture>)>,
-    /// When it was measured last, and with which sensor.
+    texture: PictureView,
+    /// When it was last due to measure, and with which sensor.
     made: Option<(Instant, Sensor)>,
+    /// When the points last changed.
+    changed: Option<Instant>,
+    /// The simulation when it was measured, and with which sensor: while it
+    /// stays the same, so does what is measured.
+    moment: Option<(Moment, Sensor)>,
     /// Points clicked in the picture, to measure between: where in the
     /// picture, from 0 to 1, and where in front of the camera, in metres.
     marks: Vec<([f32; 2], [f32; 3])>,
@@ -49,7 +58,36 @@ pub struct Seen {
 impl Seen {
     /// When the points were measured last.
     pub fn made(&self) -> Option<Instant> {
-        self.made.map(|(at, _)| at)
+        self.changed
+    }
+
+    /// The simulated camera's newest picture, with where the robot stood, if
+    /// the window measured one in this simulation.
+    pub(crate) fn camera(&self, session: &Session) -> Option<(&Arc<Picture>, &Pose)> {
+        let (generation, picture, pose) = self.camera.as_ref()?;
+        (*generation == session.generation).then_some((picture, pose))
+    }
+}
+
+/// The simulated world at one moment. Measuring it again gives the same as
+/// long as this stays the same, such as while the robot rests.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Moment {
+    generation: u32,
+    time: f64,
+    robot: Pose,
+    things: Vec<([f32; 3], [f32; 4])>,
+}
+
+impl Moment {
+    pub(crate) fn of(session: &Session) -> Self {
+        let sim = session.sim();
+        Self {
+            generation: session.generation,
+            time: sim.time(),
+            robot: sim.truth().pose,
+            things: sim.poses(),
+        }
     }
 }
 
@@ -72,9 +110,20 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     };
     let real = session.real_robot().filter(|_| !session.is_practice());
     if let Some(robot) = real {
+        seen.camera = None;
+        seen.moment = None;
         from_robot(&session, robot, seen, due);
+        if due {
+            seen.changed = Some(Instant::now());
+        }
     } else if due {
-        simulate(&session, seen);
+        // Measured again only when something moved, or another sensor is chosen.
+        let moment = Some((Moment::of(&session), seen.sensor));
+        if seen.moment != moment {
+            simulate(&session, seen);
+            seen.moment = moment;
+            seen.changed = Some(Instant::now());
+        }
     }
     if due {
         seen.made = Some((Instant::now(), seen.sensor));
@@ -84,20 +133,25 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
 fn simulate(session: &Session, seen: &mut Seen) {
     let sim = session.sim();
     seen.problem = None;
+    seen.camera = None;
     match seen.sensor {
         Sensor::Camera | Sensor::Depth => {
             let look = sim.look(&session.cfg.camera().0);
-            let picture = match seen.sensor {
-                Sensor::Depth => Picture::from_depth(look.width, look.height, &look.depth),
-                // The simulated camera also knows how far each pixel is.
-                _ => Picture {
-                    width: look.width,
-                    height: look.height,
-                    rgba: look.rgba,
-                    metres: look.depth,
-                },
-            };
-            seen.picture = Some(Arc::new(picture));
+            // The simulated camera also knows how far each pixel is.
+            let camera = Arc::new(Picture {
+                width: look.width,
+                height: look.height,
+                rgba: look.rgba,
+                metres: look.depth,
+            });
+            seen.picture = Some(match seen.sensor {
+                Sensor::Depth => {
+                    let (w, h) = (camera.width, camera.height);
+                    Arc::new(Picture::from_depth(w, h, &camera.metres))
+                }
+                _ => camera.clone(),
+            });
+            seen.camera = Some((session.generation, camera, sim.truth().pose));
             seen.points = look.points;
         }
         Sensor::Points => {
@@ -380,67 +434,50 @@ const AS_CLICKED: &str =
 /// The picture, and the distances in it, where they are known: under the
 /// mouse, and between two clicked points.
 fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>, fov: f64) {
-    let shown = seen.texture.as_ref().map(|(_, shown)| shown);
-    if shown.is_none_or(|shown| !Arc::ptr_eq(shown, picture)) {
-        let size = [picture.width, picture.height];
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
-        let options = egui::TextureOptions::LINEAR;
-        match &mut seen.texture {
-            Some((texture, shown)) => {
-                texture.set(image, options);
-                *shown = picture.clone();
-            }
-            None => {
-                let texture = ui.ctx().load_texture("sensor", image, options);
-                seen.texture = Some((texture, picture.clone()));
-            }
-        }
-    }
     let (w, h) = (picture.width, picture.height);
     let measured = picture.metres.len() == w * h && w > 0;
-    if let Some((texture, _)) = &seen.texture {
-        let width = ui.available_width().max(160.0);
-        let tall = h as f32 / w.max(1) as f32;
-        let size = egui::vec2(width, width * tall);
-        let image = egui::Image::new(texture)
-            .fit_to_exact_size(size)
-            .sense(egui::Sense::click());
-        let mut response = ui.add(image);
-        let rect = response.rect;
-        // Where the mouse is in the picture, from 0 to 1, and that point.
-        let at = |pos: egui::Pos2| {
-            let along = (pos - rect.min) / rect.size();
-            let u = ((along.x * w as f32) as usize).min(w - 1);
-            let v = ((along.y * h as f32) as usize).min(h - 1);
-            let metres = picture.metres[v * w + u];
-            let point = (metres > 0.0).then(|| place_pixel([u, v], [w, h], fov, metres));
-            ([along.x, along.y], point)
+    let texture = seen.texture.show(ui.ctx(), "sensor", picture);
+    let width = ui.available_width().max(160.0);
+    let tall = h as f32 / w.max(1) as f32;
+    let size = egui::vec2(width, width * tall);
+    let image = egui::Image::new(texture)
+        .fit_to_exact_size(size)
+        .sense(egui::Sense::click());
+    let mut response = ui.add(image);
+    let rect = response.rect;
+    // Where the mouse is in the picture, from 0 to 1, and that point.
+    let at = |pos: egui::Pos2| {
+        let along = (pos - rect.min) / rect.size();
+        let u = ((along.x * w as f32) as usize).min(w - 1);
+        let v = ((along.y * h as f32) as usize).min(h - 1);
+        let metres = picture.metres[v * w + u];
+        let point = (metres > 0.0).then(|| place_pixel([u, v], [w, h], fov, metres));
+        ([along.x, along.y], point)
+    };
+    if measured && let Some(pos) = response.hover_pos() {
+        let (_, point) = at(pos);
+        let text = match point {
+            Some([ahead, ..]) => format!("{ahead:.2} m away"),
+            None => "Nothing measured here".to_owned(),
         };
-        if measured && let Some(pos) = response.hover_pos() {
-            let (_, point) = at(pos);
-            let text = match point {
-                Some([ahead, ..]) => format!("{ahead:.2} m away"),
-                None => "Nothing measured here".to_owned(),
-            };
-            response = response.on_hover_text_at_pointer(text);
-            if response.clicked()
-                && let (spot, Some(point)) = at(pos)
-            {
-                if seen.marks.len() >= 2 {
-                    seen.marks.clear();
-                }
-                seen.marks.push((spot, point));
+        response = response.on_hover_text_at_pointer(text);
+        if response.clicked()
+            && let (spot, Some(point)) = at(pos)
+        {
+            if seen.marks.len() >= 2 {
+                seen.marks.clear();
             }
+            seen.marks.push((spot, point));
         }
-        let painter = ui.painter_at(rect);
-        let place = |[x, y]: [f32; 2]| rect.min + egui::vec2(x, y) * rect.size();
-        let mark = Color32::from_rgb(255, 210, 0);
-        if let [(a, _), (b, _)] = seen.marks[..] {
-            painter.line_segment([place(a), place(b)], egui::Stroke::new(2.0, mark));
-        }
-        for (spot, _) in &seen.marks {
-            painter.circle_filled(place(*spot), 4.0, mark);
-        }
+    }
+    let painter = ui.painter_at(rect);
+    let place = |[x, y]: [f32; 2]| rect.min + egui::vec2(x, y) * rect.size();
+    let mark = Color32::from_rgb(255, 210, 0);
+    if let [(a, _), (b, _)] = seen.marks[..] {
+        painter.line_segment([place(a), place(b)], egui::Stroke::new(2.0, mark));
+    }
+    for (spot, _) in &seen.marks {
+        painter.circle_filled(place(*spot), 4.0, mark);
     }
     ui.weak(format!("{w} x {h} pixels"));
     if !measured {
