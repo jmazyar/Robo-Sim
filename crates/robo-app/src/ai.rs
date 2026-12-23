@@ -6,6 +6,7 @@ use crate::files::locked;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, CHAT_PORT, Chats, Programs};
 use crate::session::Session;
+use crate::terminal::{self, Terminal};
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
@@ -38,7 +39,8 @@ const ABOUT: &str = "The AI writes and fixes programs, answers questions about a
                      drive the robot in the simulation. Choose a service on the internet, or \
                      a model that runs on this computer.";
 const NO_PYTHON: &str = "Install Python 3 from python.org (on Linux, from the package \
-                         manager), then open this window again.";
+                         manager), or choose Program > Python setup… > Set up Robo-Sim's \
+                         Python. Then open this window again.";
 const SERVICE: &str = "Who answers. Services on the internet need a key from their website. \
                        Local ones run on this computer, free and offline, but need a strong \
                        computer.";
@@ -154,6 +156,15 @@ impl Choice {
             format!("{name}, after `pip install openai`, with its key in Program > AI settings")
         }
     }
+
+    /// What sets it up on this computer, to run in the Terminal.
+    fn commands(&self) -> &'static [&'static str] {
+        if self.is_claude() {
+            &["pip install anthropic", "ant auth login"]
+        } else {
+            &["pip install openai"]
+        }
+    }
 }
 
 /// A service, as robosim_ai describes it.
@@ -205,6 +216,8 @@ pub struct Ai {
     answer: Option<String>,
     /// The folder with what the AI read.
     asked: Option<PathBuf>,
+    /// A command to run in the Terminal, from a Run button.
+    run: Option<String>,
 }
 
 struct Job {
@@ -422,6 +435,15 @@ impl Ai {
         if let Some(note) = &p.note {
             ui.weak(note);
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("It needs");
+            for &command in choice.commands() {
+                ui.monospace(command);
+                if terminal::run_button(ui, command) {
+                    self.run = Some(command.to_owned());
+                }
+            }
+        });
         if p.local {
             ui.horizontal_wrapped(|ui| {
                 ui.weak("It runs on this computer: install and start");
@@ -719,7 +741,7 @@ fn chats_ui(
             let hover = format!("Copies what to add to {file}");
             if ui.small_button(app).on_hover_text(hover).clicked() {
                 // The Python that works here: chat apps may not find it alone.
-                let python = programs::python_path();
+                let python = programs::python_path(folder);
                 chats.said = match programs::install(folder) {
                     Ok(()) => {
                         ui.ctx().copy_text(chat_setup(app, folder, &python));
@@ -770,6 +792,7 @@ pub fn window(
     programs: Res<Programs>,
     options: Res<Options>,
     mut chats: ResMut<Chats>,
+    mut terminal: ResMut<Terminal>,
 ) -> Result {
     let (ai, files, session) = (&mut *ai, &mut *files, &mut *session);
     ai.finish();
@@ -793,6 +816,10 @@ pub fn window(
                 chats_ui(ui, &mut chats, session, &options, &folder);
             });
         show.ai = open;
+        if let Some(command) = ai.run.take() {
+            terminal.run(command);
+            show.terminal = true;
+        }
         if changed {
             files.0.save_settings(&files.1);
         }

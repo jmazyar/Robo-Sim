@@ -14,6 +14,8 @@ requires-python = ">=3.8"
 ai = ["anthropic", "openai"]
 # Everyday things in real camera pictures: robosim.Yolo
 yolo = ["ultralytics"]
+# Recognizing things with models from the Hugging Face Hub: robosim.HuggingFace
+hf = ["transformers", "torch", "pillow"]
 # Listening offline, for robot.listen and robosim_voice
 voice = ["sounddevice", "faster-whisper"]
 

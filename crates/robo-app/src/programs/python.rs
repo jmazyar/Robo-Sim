@@ -5,7 +5,7 @@ use crate::files::{locked, write_atomic};
 use crate::missions;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -46,9 +46,26 @@ pub(crate) fn install(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The whole path of the Python that works here, or its plain name if none
+/// The Pythons to try: Robo-Sim's own, when it is chosen and set up, or
+/// else the computer's.
+fn pythons(folder: &Path) -> Vec<PathBuf> {
+    match crate::pyenv::own_python(folder) {
+        Some(own) => vec![own],
+        None => PYTHONS.into_iter().map(PathBuf::from).collect(),
+    }
+}
+
+/// The whole path of the Python that programs use, or its plain name if none
 /// answers.
-pub(crate) fn python_path() -> String {
+pub(crate) fn python_path(folder: &Path) -> String {
+    match crate::pyenv::own_python(folder) {
+        Some(own) => own.display().to_string(),
+        None => computer_python().unwrap_or_else(|| PYTHONS[0].to_owned()),
+    }
+}
+
+/// The whole path of the computer's own Python, if one answers.
+pub(crate) fn computer_python() -> Option<String> {
     for name in PYTHONS {
         let mut command = Command::new(name);
         command
@@ -65,18 +82,18 @@ pub(crate) fn python_path() -> String {
         {
             let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if !path.is_empty() {
-                return path;
+                return Some(path);
             }
         }
     }
-    PYTHONS[0].to_owned()
+    None
 }
 
 /// Starts Python with `args`, in `folder`, where it finds `robosim`. With
 /// `app`, the program talks to the app on that port.
 pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io::Result<Child> {
     let mut last = None;
-    for name in PYTHONS {
+    for name in pythons(folder) {
         let mut command = Command::new(name);
         command
             .args(args)

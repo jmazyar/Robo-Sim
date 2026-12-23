@@ -3,6 +3,13 @@
 Written by hand for each release. The release page shows the section of its
 version.
 
+## Unreleased
+
+- **Grok.** **Program → AI settings…** also offers xAI's Grok models, which see pictures, with an `XAI_API_KEY`.
+- **Robo-Sim's own Python.** **Program → Python setup…** sets up a Python for Robo-Sim alone, in its data folder, so nothing else has to be installed: one button downloads it, and tick boxes add the AI services, YOLO, Hugging Face models and listening. **Remove** deletes it all again.
+- **A terminal inside the app.** **Program → Terminal…** runs commands, such as `pip install openai`, with the Python that the app uses, and shows what they print. Commands that the app suggests, such as in **Check setup** and the Voice window, have a **Run** button.
+- **Recognize things with models from Hugging Face.** `robosim.HuggingFace(...)` downloads a model from the Hugging Face Hub once and runs it on your computer: models that know everyday things, or ones that find what you name in words, such as "red crate". Missions on a real robot use one when no AI service is chosen.
+
 ## v0.0.1
 
 The first release. What Robo-Sim can do:

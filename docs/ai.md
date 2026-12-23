@@ -54,6 +54,7 @@ A detector gets a picture and returns what it recognized. Choose one for each pl
 | `robosim.Names()` | Recognizes the scene's things by their names | — | nothing |
 | `robosim.Colors({"crate": (194, 148, 92)})` | Finds patches of a colour | The same | nothing |
 | `robosim.Yolo()` | — | Recognizes 80 kinds of everyday things, such as people, chairs, and bottles, or what your own model was trained on | `pip install ultralytics` |
+| `robosim.HuggingFace(...)` | — | Recognizes things with a [model from the Hugging Face Hub](#models-from-hugging-face), downloaded once, then offline | `pip install transformers torch pillow` |
 | `robosim_ai.Finder(["red crate", "open door"])` | Finds what you describe in words | The same | an [AI service](#ai-services) that sees pictures |
 | A function of your own | Anything | Anything | your choice |
 
@@ -85,6 +86,30 @@ finder = robosim_ai.Finder(["red crate"], provider="ollama")    # on your own co
 ```
 
 `model=...` chooses the model, and `effort="low"` how hard Claude looks. A service without a model that sees pictures, such as Groq, says so: name one with `model=...`.
+
+### Models from Hugging Face
+
+The [Hugging Face Hub](https://huggingface.co/models?pipeline_tag=object-detection) has thousands of ready-made models that recognize things in pictures. `robosim.HuggingFace` downloads one the first time, keeps it, and then runs it on your computer, without the internet and without a key. First `pip install transformers torch pillow` (or `pip install robosim[hf]`). Two kinds work:
+
+- **Models that know a list of things**, such as [`facebook/detr-resnet-50`](https://huggingface.co/facebook/detr-resnet-50) (the default), which knows 80 everyday things: people, chairs, bottles, and more.
+- **Models that find what you name in words**, such as [`google/owlv2-base-patch16-ensemble`](https://huggingface.co/google/owlv2-base-patch16-ensemble) or [`IDEA-Research/grounding-dino-tiny`](https://huggingface.co/IDEA-Research/grounding-dino-tiny). Like `Finder`, but on your own computer and much faster. Give them `things`:
+
+```python
+detector = robosim.HuggingFace()                                       # 80 everyday things
+detector = robosim.HuggingFace("google/owlv2-base-patch16-ensemble",
+                               things=["red crate", "pallet", "person"])
+crates = sim.robot.see(detector, name="crate")
+```
+
+`smallest_score=0.3` leaves out less sure detections. Like `Yolo`, these models are made for real camera pictures, not the plain shapes of the simulation. The first picture takes longer, while the model loads; a computer with a graphics card (NVIDIA, with the CUDA build of torch) is much faster.
+
+Hugging Face is used in three ways in Robo-Sim:
+
+| What | How |
+| --- | --- |
+| Recognize things in pictures, on your computer | `robosim.HuggingFace(...)`, above |
+| A YOLO model someone trained, such as for one kind of part | Download its `.pt` file from the Hub, then `robosim.Yolo("its-file.pt")` |
+| Chat models that write programs and drive | Online, with `--provider huggingface` and a token; or downloaded to your computer through [Ollama](#models-on-your-own-computer) |
 
 ## Finding things
 
@@ -206,7 +231,7 @@ The model gets the task, the robot's file and the scene's file if it finds them,
 | `--run` | then run it in the simulation |
 | `--fix fetch.py --error error.txt` | fix that program, with what Python printed when it stopped, instead of writing a new one |
 | `--effort high` | how hard Claude thinks: `low`, `medium`, `high`, `xhigh`, or `max` |
-| `--provider gemini` | another [AI service](#ai-services): `claude` (the default), `openai`, `gemini`, `deepseek`, `qwen`, `kimi`, `mistral`, `groq`, `openrouter`, `huggingface`, `ollama`, `lmstudio`, or `custom` |
+| `--provider gemini` | another [AI service](#ai-services): `claude` (the default), `openai`, `gemini`, `deepseek`, `qwen`, `kimi`, `mistral`, `grok`, `groq`, `openrouter`, `huggingface`, `ollama`, `lmstudio`, or `custom` |
 | `--model NAME` | another model of that service; `python -m robosim_ai --list-models --provider gemini` lists them |
 | `--base-url URL` | another address for the service, such as `--provider custom --base-url http://my-server:8000/v1` for any service that speaks OpenAI's API |
 
@@ -237,6 +262,7 @@ set DEEPSEEK_API_KEY=sk-...             # Windows
 | `qwen` | [Qwen](https://modelstudio.console.alibabacloud.com/), by Alibaba (international) | free trial quota, then paid | `DASHSCOPE_API_KEY` |
 | `kimi` | [Kimi](https://platform.kimi.ai/), by Moonshot AI | paid | `MOONSHOT_API_KEY` |
 | `mistral` | [Mistral AI](https://console.mistral.ai/api-keys) | free plan to try, then paid | `MISTRAL_API_KEY` |
+| `grok` | [Grok by xAI](https://console.x.ai): the Grok models, as in X; sees pictures | paid | `XAI_API_KEY` |
 | `groq` | [Groq](https://console.groq.com/keys): open models, very fast | free tier with limits | `GROQ_API_KEY` |
 | `openrouter` | [OpenRouter](https://openrouter.ai/keys): hundreds of models with one key | some models free | `OPENROUTER_API_KEY` |
 | `huggingface` | [Hugging Face](https://huggingface.co/settings/tokens): open models from the Hub | monthly free credits, then paid | `HF_TOKEN` |

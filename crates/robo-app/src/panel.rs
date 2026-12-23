@@ -753,6 +753,15 @@ impl Menus<'_> {
             if tip(ui, true, "AI missions…", missions) {
                 self.show.missions = true;
             }
+            ui.separator();
+            let python = "Robo-Sim's own Python, its extras, or this computer's Python";
+            if tip(ui, true, "Python setup…", python) {
+                self.show.python = true;
+            }
+            let terminal = "Run commands, such as pip install, with the chosen Python";
+            if tip(ui, true, "Terminal…", terminal) {
+                self.show.terminal = true;
+            }
         });
         ui.menu_button("View", |ui| {
             if entry(ui, true, "Displays…", "") {

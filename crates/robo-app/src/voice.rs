@@ -8,7 +8,9 @@ use crate::ai::Choice;
 use crate::files::locked;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, Programs};
+use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
+use crate::terminal::{self, Terminal};
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -140,6 +142,8 @@ enum Todo {
     Listen,
     Check,
     Say(String),
+    /// Runs this command in the Terminal.
+    Terminal(String),
 }
 
 struct Job {
@@ -223,7 +227,7 @@ impl Voice {
         programs::install(folder)?;
         let child = match programs::python(folder, args, None) {
             Ok(child) => child,
-            Err(e) => anyhow::bail!("Python did not start ({e}). Install it from python.org."),
+            Err(e) => anyhow::bail!("Python did not start ({e}). {NO_PYTHON}"),
         };
         let done = Arc::default();
         wait(child, Arc::clone(&done));
@@ -336,6 +340,7 @@ pub fn panel_ui(ui: &mut egui::Ui, voice: &mut Voice, session: &Session) {
 }
 
 /// Does what was chosen, minds Python, and shows the Voice window.
+#[allow(clippy::too_many_arguments)]
 pub fn window(
     mut contexts: EguiContexts,
     mut voice: ResMut<Voice>,
@@ -344,6 +349,7 @@ pub fn window(
     mut show: ResMut<Show>,
     options: Res<Options>,
     files: Res<Files>,
+    mut terminal: ResMut<Terminal>,
 ) -> Result {
     let voice = &mut *voice;
     let folder = files.0.folder();
@@ -382,6 +388,11 @@ pub fn window(
                 Ok(())
             }
             Todo::Say(text) => say(&text, folder),
+            Todo::Terminal(command) => {
+                terminal.run(command);
+                show.terminal = true;
+                Ok(())
+            }
         };
         if let Err(e) = done {
             voice.said = format!("{e:#}");
@@ -485,12 +496,17 @@ fn voice_ui(ui: &mut egui::Ui, voice: &mut Voice) {
                         let command = line.split_once(": ").map_or(line.as_str(), |(_, c)| c);
                         ui.ctx().copy_text(command.to_owned());
                     }
+                    if let Some(command) = terminal::runnable(line)
+                        && terminal::run_button(ui, command)
+                    {
+                        voice.todo = Some(Todo::Terminal(command.to_owned()));
+                    }
                 });
             }
             if setup.missing.is_empty() {
                 ui.weak("All is there.");
             } else {
-                ui.weak("Run these in a terminal, then check again.");
+                ui.weak("Run these with Run, or in a terminal, then check again.");
             }
         }
     }

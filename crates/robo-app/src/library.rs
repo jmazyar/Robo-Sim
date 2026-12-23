@@ -51,6 +51,18 @@ pub struct Settings {
     pub ai: crate::ai::Choice,
     /// How the app shows angles. Files keep their own units.
     pub angles: Angles,
+    /// Which Python runs programs, the AI and listening.
+    pub python: WhichPython,
+}
+
+/// Which Python the app uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhichPython {
+    /// Robo-Sim's own, once it is set up, and the computer's until then.
+    #[default]
+    Own,
+    Computer,
 }
 
 /// How the app shows and takes angles: in degrees or in radians. Files keep
@@ -152,6 +164,7 @@ impl Default for Settings {
             recent_folders: Vec::new(),
             ai: crate::ai::Choice::default(),
             angles: Angles::Degrees,
+            python: WhichPython::Own,
         }
     }
 }

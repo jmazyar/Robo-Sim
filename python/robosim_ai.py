@@ -129,6 +129,16 @@ PROVIDERS = {
         "keys_url": "https://console.mistral.ai/api-keys",
         "note": "A European service. A free plan to try it, then paid.",
     },
+    "grok": {
+        "label": "Grok (xAI)",
+        "base_url": "https://api.x.ai/v1",
+        "key_env": "XAI_API_KEY",
+        "model": "grok-4.7",
+        "vision_model": "grok-4.7",
+        "local": False,
+        "keys_url": "https://console.x.ai",
+        "note": "xAI's Grok models, as in X. Sees pictures. Paid.",
+    },
     "groq": {
         "label": "Groq",
         "base_url": "https://api.groq.com/openai/v1",

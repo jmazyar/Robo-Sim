@@ -120,6 +120,12 @@ if __name__ == "__main__":
 
 ## On a real robot
 
-A real robot needs something that recognizes things in its camera's pictures: with `--provider`, an AI service that sees pictures does it, as [Finder](ai.md#detectors) does; without one, YOLO, if Ultralytics is installed. Without either, missions that look for things are refused, and `go to PLACE` still works.
+A real robot needs something that recognizes things in its camera's pictures. It uses the first of these that is there:
+
+1. With `--provider`, an AI service that sees pictures, as [Finder](ai.md#detectors) does.
+2. A [model from Hugging Face](ai.md#models-from-hugging-face) that finds what the mission names, such as "red crate", if `pip install transformers torch pillow` was done. It is downloaded the first time, then works offline.
+3. YOLO, if Ultralytics is installed. It knows 80 everyday things.
+
+Without any of them, missions that look for things are refused, and `go to PLACE` still works.
 
 Try the mission in the simulation first. On the real robot, start slowly with `--speed 0.2`, keep people away, and **keep the emergency stop at hand**.

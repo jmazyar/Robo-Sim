@@ -40,6 +40,7 @@ On a real robot, keep the emergency stop at hand.
 import argparse
 import colorsys
 import datetime
+import importlib.util
 import json
 import math
 import os
@@ -74,6 +75,9 @@ __all__ = [
 
 #: Every event line starts with this.
 PREFIX = "@mission "
+# On a real robot without an AI service: the model from the Hugging Face Hub
+# that finds what a mission names, if transformers is installed.
+HF_FINDER = "google/owlv2-base-patch16-ensemble"
 
 #: How good a photo must be, from 0 to 1, to count as good.
 GOOD = 0.6
@@ -1460,12 +1464,18 @@ def run(sim, task, *, provider=None, model=None, base_url=None, effort="low", **
 
 def real_detector(names, provider=None, base_url=None):
     """What recognizes things on a real robot: an AI that sees pictures, as
-    robosim_ai.Finder, if `provider` is given; or else YOLO, if Ultralytics
-    is there; or else None."""
+    robosim_ai.Finder, if `provider` is given; or else a model from Hugging
+    Face that finds what is named, if transformers is there; or else YOLO, if
+    Ultralytics is there; or else None."""
     if provider:
         try:
             return robosim_ai.Finder(list(names), provider=provider, base_url=base_url)
         except ValueError:
+            pass
+    if names and importlib.util.find_spec("transformers") is not None:
+        try:
+            return robosim.HuggingFace(HF_FINDER, things=list(names))
+        except Exception:  # noqa: BLE001 - not downloaded and offline, or no torch
             pass
     try:
         return robosim.Yolo()

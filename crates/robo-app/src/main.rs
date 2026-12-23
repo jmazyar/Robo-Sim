@@ -21,11 +21,13 @@ mod pad;
 mod panel;
 mod programs;
 mod properties;
+mod pyenv;
 mod real;
 mod sensors;
 mod session;
 mod settings;
 mod shop;
+mod terminal;
 mod theme;
 mod update;
 mod view;
@@ -233,6 +235,10 @@ pub struct Show {
     missions: bool,
     /// The steps to map a real place and make a scene of it.
     mapping: bool,
+    /// The window that runs commands.
+    terminal: bool,
+    /// The window that sets up Robo-Sim's own Python.
+    python: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -252,6 +258,7 @@ fn main() -> anyhow::Result<()> {
         return robo_models::serve::serve(library.folder(), input, output);
     }
     let (mut settings, told) = library.settings();
+    pyenv::choose(settings.python);
     if args.screenshot.is_some() {
         // The pictures for the README show everything the app can draw.
         settings.graphics = library::Graphics::Full;
@@ -386,6 +393,8 @@ fn main() -> anyhow::Result<()> {
             ai: false,
             missions: false,
             mapping: false,
+            terminal: false,
+            python: false,
             click_hint: None,
             window: None,
             maximized: false,
@@ -400,6 +409,8 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<ai::Ai>()
         .init_resource::<programs::Chats>()
         .init_resource::<missions::Missions>()
+        .init_resource::<terminal::Terminal>()
+        .init_resource::<pyenv::PythonSetup>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -412,6 +423,7 @@ fn main() -> anyhow::Result<()> {
                 view::count_frames,
                 icon::window_icon,
                 chrome::apply,
+                terminal::poll,
             ),
         )
         .add_systems(
@@ -457,7 +469,7 @@ fn main() -> anyhow::Result<()> {
                 voice::window,
                 pad::pad,
                 arm::window,
-                settings::window,
+                (settings::window, pyenv::window, terminal::window),
                 ai::window,
                 mapping::window,
                 editor::window,
@@ -577,10 +589,13 @@ fn save_power(
     ai: Res<ai::Ai>,
     chats: Res<programs::Chats>,
     mut settings: ResMut<WinitSettings>,
+    terminal: Res<terminal::Terminal>,
+    python: Res<pyenv::PythonSetup>,
 ) {
     let second = |part: f64| Duration::from_secs_f64(1.0 / part);
     // A chat app waits for every answer: it is answered quickly.
     let working = programs.busy() || ai.busy() || chats.listens();
+    let working = working || terminal.busy() || python.busy();
     let (focused, unfocused) = if session.is_moving() || programs.runs() || chats.connected() {
         (UpdateMode::reactive_low_power(second(60.0)), second(30.0))
     } else if session.is_lively() {

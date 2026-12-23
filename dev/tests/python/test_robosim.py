@@ -1,5 +1,6 @@
 """Run by dev/tests/python/run.sh, in a container with nothing but Python."""
 
+import base64
 import contextlib
 import json
 import math
@@ -11,8 +12,10 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, "python")
 sys.path.insert(0, "examples")
@@ -1072,6 +1075,67 @@ class Test(unittest.TestCase):
                               capture_output=True, text=True, timeout=300)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("The crate is at", done.stdout)
+
+
+class HuggingFaceTest(unittest.TestCase):
+    """robosim.HuggingFace with stand-ins for transformers and Pillow, so that
+    nothing is downloaded."""
+
+    def picture(self):
+        data = {"width": 4, "height": 2, "rgb": base64.b64encode(bytes(24)).decode(),
+                "fov": 60.0, "position": [0, 0, 0], "tilt": 0.0, "things": []}
+        return robosim.Picture(data, ((0.0, 0.0, 0.0), 0.0), False)
+
+    def stand_ins(self, task, answers):
+        asked = []
+
+        class Pipe:
+            def __init__(self):
+                self.task = task
+
+            def __call__(self, image, **options):
+                asked.append((image, options))
+                return answers
+
+        transformers = types.ModuleType("transformers")
+        transformers.pipeline = lambda model: Pipe()
+        image = types.SimpleNamespace(convert=lambda mode: f"picture in {mode}")
+        pil = types.ModuleType("PIL")
+        pil.Image = types.SimpleNamespace(open=lambda stream: image)
+        modules = {"transformers": transformers, "PIL": pil, "PIL.Image": pil.Image}
+        return mock.patch.dict(sys.modules, modules), asked
+
+    def test_a_fixed_list_model_gives_things(self):
+        box = {"xmin": 1.0, "ymin": 0.0, "xmax": 3.2, "ymax": 2.0}
+        answers = [{"label": "chair", "score": 0.9, "box": box},
+                   {"label": "cup", "score": 0.1, "box": box}]
+        modules, asked = self.stand_ins("object-detection", answers)
+        with modules:
+            found = robosim.HuggingFace()(self.picture())
+        self.assertEqual([(t.name, t.box) for t in found], [("chair", (1, 0, 3, 2))])
+        self.assertEqual(asked, [("picture in RGB", {})])
+
+    def test_a_model_that_finds_what_is_named_gets_the_names(self):
+        box = {"xmin": 0, "ymin": 0, "xmax": 2, "ymax": 2}
+        answers = [{"label": "red crate", "score": 0.5, "box": box}]
+        modules, asked = self.stand_ins("zero-shot-object-detection", answers)
+        with modules:
+            with self.assertRaises(robosim.RoboSimError):
+                robosim.HuggingFace("google/owlv2-base-patch16-ensemble")
+            finder = robosim.HuggingFace("owl", things=["red crate"])
+            found = finder(self.picture())
+        self.assertEqual([t.name for t in found], ["red crate"])
+        self.assertEqual(asked[0][1], {"candidate_labels": ["red crate"]})
+
+    def test_other_models_are_refused(self):
+        modules, _ = self.stand_ins("text-generation", [])
+        with modules, self.assertRaises(robosim.RoboSimError):
+            robosim.HuggingFace("gpt2")
+
+    def test_without_transformers_it_says_what_to_install(self):
+        with mock.patch.dict(sys.modules, {"transformers": None}):
+            with self.assertRaisesRegex(robosim.RoboSimError, "pip install transformers"):
+                robosim.HuggingFace()
 
 
 if __name__ == "__main__":

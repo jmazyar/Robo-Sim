@@ -6,7 +6,7 @@ mod link;
 mod python;
 
 pub use link::{CHAT_PORT, Chats, serve_chats};
-pub(crate) use python::{install, python, python_path};
+pub(crate) use python::{computer_python, install, python, python_path};
 
 use self::link::{Link, new_guest};
 use self::python::{keep, say};
@@ -15,7 +15,9 @@ use crate::browse::{self, Browser};
 use crate::code;
 use crate::files::{locked, write_atomic};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
+use crate::terminal::{self, Terminal};
 use crate::theme::red;
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
@@ -131,7 +133,8 @@ const OTHER_ROBOT: &str = "It is made for another kind of robot than this one, b
 const MOST_SENT: usize = 40;
 
 const ABOUT: &str = "A Python program drives the robot here, as it would drive the real \
-                     one. Python has to be installed.";
+                     one. It needs Python: this computer's, or Robo-Sim's own (Program > \
+                     Python setup…).";
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
 const REAL: &str = "Programs run in the simulation. Disconnect the real robot first.";
@@ -264,6 +267,8 @@ enum Todo {
     Fix,
     Pilot,
     AiSettings,
+    /// Runs this command in the Terminal.
+    Terminal(String),
 }
 
 impl Programs {
@@ -520,7 +525,16 @@ impl Programs {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     for line in output.iter() {
-                        ui.monospace(line);
+                        let Some(command) = terminal::runnable(line) else {
+                            ui.monospace(line);
+                            continue;
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(line);
+                            if terminal::run_button(ui, command) {
+                                todo = Some(Todo::Terminal(command.to_owned()));
+                            }
+                        });
                     }
                 });
         }
@@ -539,8 +553,8 @@ impl Programs {
             Todo::Write => self.write(folder, options, ai),
             Todo::Run => self.run(folder, session, options),
             Todo::Pilot => self.pilot(folder, session, options, ai),
-            // The window opens the AI settings.
-            Todo::AiSettings => Ok(()),
+            // The window opens the AI settings, and the Terminal.
+            Todo::AiSettings | Todo::Terminal(_) => Ok(()),
             Todo::Stop => {
                 self.stop(session);
                 Ok(())
@@ -921,7 +935,7 @@ impl Programs {
     ) -> anyhow::Result<Child> {
         let mut child = match python(folder, args, app) {
             Ok(child) => child,
-            Err(e) => bail!("Python did not start ({e}). Install it from python.org."),
+            Err(e) => bail!("Python did not start ({e}). {NO_PYTHON}"),
         };
         let (output, events) = (&self.output, &self.events);
         if let Some(out) = child.stdout.take() {
@@ -1053,6 +1067,7 @@ pub fn window(
     mut show: ResMut<Show>,
     options: Res<Options>,
     mut files: ResMut<Files>,
+    mut terminal: ResMut<Terminal>,
 ) -> Result {
     if !show.program {
         return Ok(());
@@ -1080,6 +1095,10 @@ pub fn window(
     show.program = open;
     match todo {
         Some(Todo::AiSettings) => show.ai = true,
+        Some(Todo::Terminal(command)) => {
+            terminal.run(command);
+            show.terminal = true;
+        }
         Some(todo) => {
             let chosen = match &todo {
                 Todo::Open(file) | Todo::SaveAs(file) => file.parent().map(Path::to_owned),
