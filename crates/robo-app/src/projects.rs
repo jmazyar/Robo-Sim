@@ -9,7 +9,6 @@ use crate::panel::{Files, use_pair};
 use crate::programs::Programs;
 use crate::session::Session;
 use crate::{Options, Show};
-use anyhow::Context;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use serde::{Deserialize, Serialize};
@@ -208,7 +207,8 @@ fn open_project(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(!session.is_real(), "disconnect the real robot first");
     let text = std::fs::read_to_string(file)?;
-    let project: Project = toml::from_str(&text).context("it is not a project file")?;
+    let read = toml::from_str::<Project>(&text);
+    let project = anyhow::Context::context(read, "it is not a project file")?;
     let data = files.0.folder().to_owned();
     let (robot, scene) = (data.join(&project.robot), data.join(&project.scene));
     anyhow::ensure!(robot.is_file(), "its robot {} is missing", robot.display());
