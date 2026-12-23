@@ -399,7 +399,18 @@ fn credits(ui: &mut egui::Ui) {
     });
     ui.add_space(8.0);
     ui.label("By Javad Mazyar");
-    ui.hyperlink("https://github.com/jmazyar/Robo-Sim");
+    ui.horizontal(|ui| {
+        let links = [
+            ("Source code", "https://github.com/jmazyar/Robo-Sim"),
+            ("Sponsor", "https://github.com/sponsors/jmazyar"),
+            ("PayPal", "https://paypal.me/JMazyar"),
+        ];
+        for (name, url) in links {
+            if ui.button(name).on_hover_text(url).clicked() {
+                update::open_page(url);
+            }
+        }
+    });
 }
 
 /// How much the app does now, to see what costs the most.
