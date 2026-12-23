@@ -160,15 +160,16 @@ jobs:
               echo "::error::$tag is not a version tag. Use the form v0.1, v1.2.3 or v1.2.3-beta.1."
               exit 1
             fi
+            # Cargo needs three numbers, so v0.1 builds as version 0.1.0. The tag and the
+            # release keep the name as entered.
+            version="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}${BASH_REMATCH[6]}"
+            # Only after the version is read: these tests replace BASH_REMATCH.
             # Cargo refuses numbers with a leading 0, empty parts, and a suffix
             # part that is a number with a leading 0: say so now, not after the build.
             if [[ "$tag" =~ (^v|\.)0[0-9] || "$tag" =~ \.\.|\.-|-\.|-$|\.$ || "$tag" =~ [-.]0[0-9]+(\.|$) ]]; then
               echo "::error::$tag is not a version Cargo accepts. Write numbers without a leading 0, such as v1.2.3 or v1.2.3-beta.1."
               exit 1
             fi
-            # Cargo needs three numbers, so v0.1 builds as version 0.1.0. The tag and the
-            # release keep the name as entered.
-            version="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}${BASH_REMATCH[6]}"
           fi
           if [[ "$MODE" == 'Publish release' ]]; then
             if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
