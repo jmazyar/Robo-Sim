@@ -143,8 +143,9 @@ fn a_magnet_takes_only_metal() {
 fn a_pen_draws_on_the_table() {
     let (cfg, scene) = load("arm6", "workcell");
     let mut run = Runner::new(&cfg, &scene).unwrap();
-    // The table's top is 10 cm high.
-    let (from, to) = ([0.45, -0.1, 0.102], [0.45, 0.05, 0.102]);
+    // The table's top is 10 cm high. Out where the arm is stretched, as
+    // nearer the base the pen's length folds it onto itself.
+    let (from, to) = ([0.6, -0.05, 0.102], [0.6, 0.1, 0.102]);
     let steps = vec![
         tool("pen"),
         Step::Go(down([from[0], from[1], 0.2])),

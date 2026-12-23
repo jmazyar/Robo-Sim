@@ -6,13 +6,13 @@
 
 use crate::ai::Choice;
 use crate::files::locked;
-use crate::{Options, Show};
 use crate::panel::Files;
 use crate::programs::{self, Programs};
 use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
 use crate::text_menu;
+use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;

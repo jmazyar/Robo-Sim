@@ -4,8 +4,8 @@
 
 use crate::files::locked;
 use crate::panel::Files;
-use crate::{programs, pyenv, text_menu};
 use crate::update::{command, open_page};
+use crate::{programs, pyenv, text_menu};
 use bevy::ecs::system::InMut;
 use bevy::prelude::*;
 use bevy_egui::egui;

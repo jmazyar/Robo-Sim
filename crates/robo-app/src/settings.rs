@@ -1,10 +1,10 @@
 //! One window for all of the app's settings. They are kept in settings.toml,
 //! in the data folder.
 
+use crate::Show;
 use crate::library::{Angles, Graphics, Theme, WhichPython, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
-use crate::Show;
 use crate::text_menu;
 use crate::theme::set_theme;
 use crate::update::{self, Updater};

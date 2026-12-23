@@ -1,11 +1,11 @@
 //! The import wizard: robots and scenes from other simulators, maps that ROS
 //! robots drew, and a robot made from what a ROS 2 robot tells about itself.
 
+use crate::Options;
 use crate::browse::{self, Browser};
 use crate::editor::Editor;
 use crate::files::write_atomic;
 use crate::library::{id, label};
-use crate::Options;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
 use crate::session::Session;
