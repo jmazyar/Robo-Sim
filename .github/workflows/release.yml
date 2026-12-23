@@ -357,6 +357,63 @@ jobs:
           # Only until the release job has them: the release keeps the files.
           retention-days: 1
 
+  # The README pictures, from the code being released, while the platforms
+  # build. They are saved as a commit of their own on the branch; a failure
+  # here does not hold the release back.
+  screenshots:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      # To save new screenshots.
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # To put the screenshots on top of commits pushed during the run.
+          fetch-depth: 0
+      # What the Check's builds left, so that little is compiled again. Only
+      # read: the release does not change what the Check keeps.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            .cache/cargo/registry
+            target
+          key: docker-${{ hashFiles('Cargo.lock', 'dev/Dockerfile') }}-false-16
+          restore-keys: docker-
+      - name: Screenshots
+        run: |
+          # Built as light as the Check builds: the pictures do not need the
+          # downloads' optimization.
+          env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm \
+            -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+            -e CARGO_PROFILE_RELEASE_PANIC=unwind screenshots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots/
+      # Pushes made with this run's token start no new runs.
+      - name: Save the screenshots
+        env:
+          BRANCH: ${{ github.ref_name }}
+          # Signed as whoever started the run, with GitHub's no-reply address.
+          WHO: ${{ github.actor }}
+          WHO_ID: ${{ github.actor_id }}
+        run: |
+          git add docs/screenshots
+          if git diff --cached --quiet; then
+            echo "The screenshots did not change."
+            exit 0
+          fi
+          git config user.name "$WHO"
+          git config user.email "$WHO_ID+$WHO@users.noreply.github.com"
+          git commit -m "Update the screenshots"
+          git pull --rebase origin "$BRANCH"
+          git push origin "HEAD:$BRANCH"
+          hint="New screenshots were committed to $BRANCH. Run 'git pull --rebase' before you push again."
+          echo "::notice title=Pull before you push::$hint"
+          echo "$hint" >> "$GITHUB_STEP_SUMMARY"
+
   release:
     needs: [plan, build]
     runs-on: ubuntu-24.04

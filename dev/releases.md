@@ -4,7 +4,7 @@ The [Build/Release workflow](../.github/workflows/release.yml) builds the downlo
 
 ## Make a release
 
-1. Push the commit you want to release. If the UI changed, run the [Check](../.github/workflows/check.yml) workflow with the screenshots first: it saves the new images as a commit of their own.
+1. Push the commit you want to release. The release renders the README screenshots from it while the platforms build, and saves those that changed as a commit of their own on the branch: run `git pull --rebase` afterwards. (The [Check](../.github/workflows/check.yml) workflow can still render them by hand, to see them before a release.)
 2. On GitHub, open **Actions → Build/Release → Run workflow**.
 3. Fill in the form:
 
