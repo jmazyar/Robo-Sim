@@ -878,7 +878,8 @@ impl Programs {
             return;
         }
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
-        let name = format!("unsaved-{}.py", stamp(since.map_or(0, |d| d.as_secs())));
+        let secs = since.map_or(0, |d| d.as_secs());
+        let name = format!("unsaved-{}.py", stamp(secs));
         let file = folder.join("programs").join(name);
         let kept = std::fs::create_dir_all(folder.join("programs"))
             .and_then(|()| write_atomic(&file, &self.code));
@@ -1200,9 +1201,10 @@ fn stamp(secs: u64) -> String {
     let (era, of_era) = (z / 146_097, z % 146_097);
     let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
     let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    // Months from March, so that February comes last.
+    let march = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * march + 2) / 5 + 1;
+    let month = if march < 10 { march + 3 } else { march - 9 };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
     format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")

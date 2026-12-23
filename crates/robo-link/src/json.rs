@@ -199,7 +199,7 @@ fn store(m: Message, now: f64, shared: &mut Shared) {
             child_frame_id: "base_link".into(),
             pose: Pose {
                 position: o.position,
-                orientation: (o.orientation).unwrap_or_else(|| yaw_rotation(o.yaw)),
+                orientation: o.orientation.unwrap_or_else(|| yaw_rotation(o.yaw)),
             },
             twist: Twist {
                 linear: o.velocity,

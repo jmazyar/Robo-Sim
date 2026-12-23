@@ -21,7 +21,7 @@ pub(crate) use models::is_model;
 use models::models;
 use robo_sim::Scene;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use wizard::Wizard;
 
 #[derive(Clone, Copy)]
@@ -56,6 +56,32 @@ pub struct Editor {
     show_new: bool,
     /// The boxes around 3D models, by their file and whether y is up.
     sizes: HashMap<(PathBuf, bool), ([f32; 3], [f32; 3])>,
+    /// What the scenes folder has for the name, looked at once for each name.
+    looked: Option<Looked>,
+}
+
+/// What the scenes folder has for a scene's name: whether a scene of that
+/// name is there, and for a sample scene a free name to save it under.
+#[derive(Clone, Default)]
+struct Looked {
+    name: String,
+    taken: bool,
+    free: Option<(String, PathBuf)>,
+}
+
+/// Looks in the scenes folder for `name`.
+fn look(name: &str, scenes: &Path, maps: &Path) -> Looked {
+    let id = file_name(name);
+    let taken = scenes.join(format!("{id}.toml")).exists();
+    let free = (is_sample(&id) && !id.is_empty()).then(|| {
+        let (free, _, file) = free_name(name.trim(), scenes, maps);
+        (free, file)
+    });
+    Looked {
+        name: name.to_owned(),
+        taken,
+        free,
+    }
 }
 
 impl Default for Editor {
@@ -74,6 +100,7 @@ impl Default for Editor {
             last_folder: None,
             show_new: false,
             sizes: HashMap::new(),
+            looked: None,
         }
     }
 }
@@ -93,6 +120,7 @@ impl Editor {
                 self.drag = None;
                 self.message.clear();
                 self.replace = None;
+                self.looked = None;
                 self.shown = Some(scene);
                 session.paused = true;
             }
@@ -201,7 +229,8 @@ pub fn mouse(
     buttons: Res<ButtonInput<MouseButton>>,
     egui: Res<EguiWantsInput>,
 ) {
-    if !editor.open {
+    // Nothing changes unless the button goes down or a drag goes on.
+    if !editor.open || (editor.drag.is_none() && !buttons.just_pressed(MouseButton::Left)) {
         return;
     }
     let Some(mut scene) = options.edited.clone().or_else(|| editor.shown.clone()) else {
@@ -271,15 +300,26 @@ pub fn keys(
         editor.undo(&mut session, &mut options);
         return;
     }
-    let (Some(item), Some(mut scene)) = (editor.selected, editor.shown.clone()) else {
+    let Some(item) = editor.selected else {
         return;
     };
-    if keys.any_just_pressed([KeyCode::Delete, KeyCode::Backspace]) && item != Item::Start {
+    // The scene is copied only for a key that changes it.
+    let erase = [KeyCode::Delete, KeyCode::Backspace];
+    let delete = keys.any_just_pressed(erase) && item != Item::Start;
+    let copy = control && keys.just_pressed(KeyCode::KeyD);
+    let turning = !control && keys.just_pressed(KeyCode::KeyR);
+    if !(delete || copy || turning) {
+        return;
+    }
+    let Some(mut scene) = editor.shown.clone() else {
+        return;
+    };
+    if delete {
         remove(&mut scene, item);
         editor.selected = None;
-    } else if control && keys.just_pressed(KeyCode::KeyD) {
+    } else if copy {
         editor.selected = duplicate(&mut scene, item).or(Some(item));
-    } else if !control && keys.just_pressed(KeyCode::KeyR) {
+    } else {
         turn(&mut scene, item, 15.0);
     }
     editor.apply(scene, &mut session, &mut options);
@@ -416,8 +456,14 @@ pub fn window(
             let scenes = files.0.folder().join("scenes");
             let file = scenes.join(format!("{id}.toml"));
             let sample = is_sample(&id);
+            // The folder is looked at once for each name, not in every frame.
+            if editor.looked.as_ref().is_none_or(|l| l.name != editor.name) {
+                let looked = look(&editor.name, &scenes, &options.maps);
+                editor.looked = Some(looked);
+            }
+            let Looked { taken, free, .. } = editor.looked.clone().unwrap_or_default();
             // Another scene of this name is there.
-            let other = file.exists() && file != options.scene;
+            let other = taken && file != options.scene;
             if editor.replace.as_ref().is_some_and(|f| *f != file) {
                 editor.replace = None;
             }
@@ -452,8 +498,7 @@ pub fn window(
                     }
                 }
             });
-            if sample && !id.is_empty() {
-                let (free, _, free_file) = free_name(editor.name.trim(), &scenes, &options.maps);
+            if let Some((free, free_file)) = free {
                 ui.colored_label(orange(), SAMPLE);
                 let button = egui::Button::new(format!("Save as '{free}'"));
                 if ui.add_enabled(!busy, button).clicked() {
@@ -482,6 +527,7 @@ pub fn window(
                         done = true;
                         options.scene = file;
                         files.0.refresh();
+                        editor.looked = None;
                         "Saved".into()
                     }
                     Err(e) => format!("{e:#}"),

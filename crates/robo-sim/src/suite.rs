@@ -519,14 +519,8 @@ impl Suite {
             let reached = match (&chain, &joints) {
                 (Some(chain), Some(j)) => {
                     // A joint without a position counts as missing.
-                    let value = |name: &str| {
-                        let i = j.name.iter().position(|n| n == name)?;
-                        j.position.get(i).copied()
-                    };
-                    let q: Vec<f64> = (chain.limits.iter())
-                        .filter_map(|l| value(&l.name))
-                        .collect();
-                    ensure!(q.len() == chain.limits.len(), "joints are missing");
+                    let names = chain.limits.iter().map(|l| l.name.as_str());
+                    let q = j.positions_of(names).context("joints are missing")?;
                     chain.tool(&q).translation.vector.into()
                 }
                 (Some(_), None) => anyhow::bail!("the arm reports no joints"),
