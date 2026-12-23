@@ -17,6 +17,11 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 </p>
 
 <p align="center">
+  <a href="https://github.com/sponsors/jmazyar"><img alt="Sponsor" src="https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white"></a>
+  <a href="https://paypal.me/JMazyar"><img alt="Donate with PayPal" src="https://img.shields.io/badge/PayPal-003087?style=for-the-badge&logo=paypal&logoColor=white"></a>
+</p>
+
+<p align="center">
   <img src="docs/screenshots/amr.png" width="49%" alt="A warehouse robot drives around shelves to its goal. Laser hits are red, the map it draws is purple, and its planned path is green">
   <img src="docs/screenshots/arm.png" width="49%" alt="A six-axis arm moves its tool over a table, with its joint angles in the panel">
 </p>
