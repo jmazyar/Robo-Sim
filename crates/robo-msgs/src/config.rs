@@ -2096,7 +2096,7 @@ mod tests {
         let error = |text: &str| RobotConfig::parse(text).unwrap_err().to_string();
         let same = error(&two.replace("name = \"rear\"", "name = \"front\""));
         assert!(same.contains("two are called \"front\""), "{same}");
-        let unnamed = error(&two.replace("name = \"rear\"\n", ""));
+        let unnamed = error(&two.replace("name = \"rear\"", ""));
         assert!(unnamed.contains("type.mobile.camera: sensor 2 has no name"));
         let spaced = error(&two.replace("name = \"rear\"", "name = \"the rear\""));
         assert!(spaced.contains("may only have letters"), "{spaced}");
