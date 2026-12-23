@@ -5,7 +5,7 @@ name: Check
 # dev/compose.yaml and dev/tests.
 #
 # It also starts by itself after a push whose last commit message ends with
-# ", check", and then runs only the checks that the files changed since the
+# "[check]", and then runs only the checks that the files changed since the
 # last passed check need: .github/scripts/plan-checks.sh decides. Other pushes
 # check nothing.
 on:
@@ -50,7 +50,7 @@ on:
         description: Render the README images and save them in docs/screenshots
         type: boolean
         default: false
-  # Every push starts a run, but without ", check" at the end of the last
+  # Every push starts a run, but without "[check]" at the end of the last
   # commit message, it skips everything at once.
   push:
     branches: ['**']
@@ -63,7 +63,7 @@ permissions:
 # A newer checked push replaces the checks of the one before. Runs started by
 # hand, and pushes that check nothing, are never in the way of another run.
 concurrency:
-  group: check-${{ github.ref }}-${{ github.event_name == 'push' && endsWith(github.event.head_commit.message, ', check') && 'push' || github.run_id }}
+  group: check-${{ github.ref }}-${{ github.event_name == 'push' && endsWith(github.event.head_commit.message, '[check]') && 'push' || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -85,10 +85,10 @@ defaults:
 jobs:
   plan:
     name: What to check
-    # By hand, or ", check" at the end of the last commit message.
+    # By hand, or "[check]" at the end of the last commit message.
     if: >-
       github.event_name != 'push' ||
-      endsWith(github.event.head_commit.message, ', check')
+      endsWith(github.event.head_commit.message, '[check]')
     runs-on: ubuntu-24.04
     outputs:
       lint: ${{ steps.plan.outputs.lint }}
@@ -121,13 +121,14 @@ jobs:
         run: |
           if [[ "$EVENT" == push ]]; then
             # The commit of the last checked push on this branch that passed:
-            # the newest passed run whose commit message ends with ", check".
+            # the newest passed run whose commit message ends with "[check]",
+            # or ", check" as it was before.
             for sha in $(for workflow in check.yml ci.yml; do
               gh run list --workflow "$workflow" --branch "$BRANCH" --event push \
                 --status success --limit 50 --json headSha --jq '.[].headSha' 2>/dev/null || true
             done); do
               message=$(git log -1 --format=%B "$sha" 2> /dev/null | sed '/^$/d' | tail -n 1) || continue
-              if [[ "${message,,}" == *", check" ]]; then
+              if [[ "${message,,}" == *"[check]" || "${message,,}" == *", check" ]]; then
                 export LAST=$sha
                 break
               fi
