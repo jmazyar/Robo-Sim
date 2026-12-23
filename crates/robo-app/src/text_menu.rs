@@ -98,7 +98,9 @@ fn note_selection(ctx: &egui::Context) {
         Some((id, range))
     });
     ctx.data_mut(|d| match noted {
-        Some(noted) => d.insert_temp::<Selection>(kept(), noted),
+        Some(noted) => {
+            d.insert_temp::<Selection>(kept(), noted);
+        }
         None => d.remove::<Selection>(kept()),
     });
 }
