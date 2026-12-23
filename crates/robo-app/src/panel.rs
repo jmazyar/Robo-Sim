@@ -235,7 +235,9 @@ pub fn panel(
             .collapsible(false)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(middle)
-            .show(ctx, |ui| delete_scenes(ui, &mut session, &options, &mut files));
+            .show(ctx, |ui| {
+                delete_scenes(ui, &mut session, &options, &mut files)
+            });
         show.delete_scenes = open;
     }
     if show.welcome {
@@ -1066,24 +1068,26 @@ fn delete_scenes(ui: &mut egui::Ui, session: &mut Session, options: &Options, fi
         return;
     }
     ui.label("Tick the scenes to delete. They go to the Deleted folder in Robo-Sim Data.");
-    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-        for file in &own {
-            let used = *file == options.scene;
-            let mut on = ticked.contains(file);
-            let name = if used {
-                format!("{}  (in use)", label(file))
-            } else {
-                label(file)
-            };
-            let item = ui.add_enabled(!used, egui::Checkbox::new(&mut on, name));
-            if item.changed() {
-                ticked.retain(|f| f != file);
-                if on {
-                    ticked.push(file.clone());
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .show(ui, |ui| {
+            for file in &own {
+                let used = *file == options.scene;
+                let mut on = ticked.contains(file);
+                let name = if used {
+                    format!("{}  (in use)", label(file))
+                } else {
+                    label(file)
+                };
+                let item = ui.add_enabled(!used, egui::Checkbox::new(&mut on, name));
+                if item.changed() {
+                    ticked.retain(|f| f != file);
+                    if on {
+                        ticked.push(file.clone());
+                    }
                 }
             }
-        }
-    });
+        });
     ui.horizontal(|ui| {
         if ui.button("Tick all").clicked() {
             let all = own.iter().filter(|f| **f != options.scene);
