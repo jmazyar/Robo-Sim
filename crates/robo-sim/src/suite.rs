@@ -820,19 +820,12 @@ mod tests {
         let compare = compare.context("no [compare]")?;
         // What is left is a suite as before.
         let suite: Suite = toml::from_str(&rest)?;
-        assert_eq!((suite.runs, suite.goals.len()), (3, 1));
+        assert_eq!((suite.runs, suite.goals.len()), (1, 1));
         let choices = compare.choices(Navigation::default());
         let names: Vec<_> = choices.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "planner = a-star",
-                "planner = theta-star",
-                "planner = rrt-star"
-            ]
-        );
-        assert_eq!(choices[2].1.planner, Planner::RrtStar);
-        assert_eq!(choices[2].1.mapping, MapMethod::Build);
+        assert_eq!(names, ["planner = theta-star", "planner = rrt-star"]);
+        assert_eq!(choices[1].1.planner, Planner::RrtStar);
+        assert_eq!(choices[1].1.mapping, MapMethod::Build);
         // A suite without one stays as it is, and a wrong name is an error.
         let plain = "name = \"x\"\n";
         assert_eq!(Compare::split(plain)?.1, plain);

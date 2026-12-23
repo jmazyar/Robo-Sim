@@ -3,12 +3,12 @@
 //! window. `python/robosim_ai.py` does the work.
 
 use crate::files::locked;
-use crate::{Options, Show};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, CHAT_PORT, Chats, Programs};
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
 use crate::text_menu;
+use crate::{Options, Show};
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};

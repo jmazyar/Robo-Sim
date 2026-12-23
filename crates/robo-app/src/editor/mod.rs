@@ -5,12 +5,12 @@ mod fields;
 mod models;
 mod wizard;
 
-use crate::{Options, restart};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, SAMPLES, free_name};
 use crate::session::Session;
 use crate::text_menu;
 use crate::theme::orange;
 use crate::view::{self, Orbit};
+use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui, input::EguiWantsInput};

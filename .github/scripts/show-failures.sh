@@ -8,7 +8,9 @@
 set -uo pipefail
 kind=$1 log=$2
 
+noted=0
 note() { # title, text
+  noted=$((noted + 1))
   local text=${2:0:3500}
   text=${text//'%'/'%25'}
   text=${text//$'\r'/}
@@ -56,9 +58,10 @@ case $kind in
   nextest)
     build_errors
     junit=${3:-}
-    [[ -f "$junit" ]] || exit 0
-    # Each failed test, with what it printed and why it failed.
-    python=$(command -v python3 || command -v python) || exit 0
+    # Each failed test, with what it printed and why it failed. `python`
+    # first: on Windows, `python3` may be a stub that does nothing.
+    python=$(command -v python || command -v python3) || python=""
+    if [[ -f "$junit" && -n "$python" ]]; then
     "$python" - "$junit" > "$log.blocks" << 'EOF'
 import sys
 import xml.etree.ElementTree as ET
@@ -74,6 +77,13 @@ for case in ET.parse(sys.argv[1]).iter("testcase"):
     sys.stdout.write(f"{case.get('classname')} {case.get('name')}\n{text}\x1e")
 EOF
     notes "$log.blocks"
+    fi
+    # Never silent: without notes from the JUnit file, the lines of the log
+    # that name failed tests and why.
+    if (( noted == 0 )); then
+      failed=$(grep -E -A8 "^\s*(FAIL|SIGSEGV|SIGABRT|TIMEOUT)\b|panicked at" "$log" | head -n 80)
+      note "Tests failed" "${failed:-$(tail -n 40 "$log")}"
+    fi
     ;;
   tail)
     note "$3" "$(tail -n 40 "$log")"

@@ -7,12 +7,12 @@
 
 use crate::ai::Choice;
 use crate::files::write_atomic;
-use crate::{Options, Show, library, update, view};
 use crate::panel::Files;
 use crate::programs::Programs;
 use crate::session::Session;
 use crate::text_menu;
 use crate::theme::{green, orange, red};
+use crate::{Options, Show, library, update, view};
 use anyhow::{anyhow, bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;

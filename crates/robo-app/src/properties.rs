@@ -925,11 +925,7 @@ fn sensors(
 
 /// Several sensors of one kind: where each is. Only the robot's file changes
 /// them.
-fn several<'a>(
-    ui: &mut egui::Ui,
-    title: &str,
-    all: impl Iterator<Item = (&'a str, [f64; 3])>,
-) {
+fn several<'a>(ui: &mut egui::Ui, title: &str, all: impl Iterator<Item = (&'a str, [f64; 3])>) {
     section(ui, title, |ui| {
         for (name, [x, y, z]) in all {
             read_only(ui, name, &format!("at [{x}, {y}, {z}]"), SEVERAL);

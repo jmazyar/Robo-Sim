@@ -179,8 +179,8 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// When the points were measured last.
-    pub fn made(&self) -> Option<Instant> {
+    /// When the points last changed.
+    pub fn changed(&self) -> Option<Instant> {
         self.changed
     }
 

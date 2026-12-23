@@ -3,8 +3,8 @@
 
 use super::connect::listen;
 use super::{RealWindow, Try, check, step};
-use crate::files::write_atomic;
 use crate::Options;
+use crate::files::write_atomic;
 use crate::session::Session;
 use crate::text_menu;
 use crate::theme::orange;

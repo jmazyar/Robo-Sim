@@ -620,7 +620,7 @@ pub fn draw_kept(
         Some(real) if show.costmaps => real.costmaps.clone(),
         _ => [None, None],
     };
-    let points = seen.made().filter(|_| !seen.hide_points);
+    let points = seen.changed().filter(|_| !seen.hide_points);
     let mut changed = Vec::new();
     if drawn.grid != grid {
         drawn.grid = grid;

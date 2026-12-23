@@ -452,8 +452,10 @@ fn hover(kind: Kind) -> &'static str {
         Kind::Place => LATER,
         Kind::Wait => "Stand still this long, after what it does now",
         Kind::Say => "Say the words, after what it does now",
-        Kind::Find => "Turn on the spot until the camera sees it, after what it does now. A real \
-                       robot needs a program to find things.",
+        Kind::Find => {
+            "Turn on the spot until the camera sees it, after what it does now. A real robot \
+             needs a program to find things."
+        }
     }
 }
 
@@ -485,7 +487,10 @@ fn number(v: f64) -> String {
 fn with_article(thing: &str) -> String {
     let words = thing.trim();
     let first = words.split(' ').next().unwrap_or_default();
-    if ["a", "an", "the"].iter().any(|a| first.eq_ignore_ascii_case(a)) {
+    if ["a", "an", "the"]
+        .iter()
+        .any(|a| first.eq_ignore_ascii_case(a))
+    {
         return words.to_owned();
     }
     let an = words.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
@@ -967,12 +972,15 @@ impl Picture {
     }
 }
 
+/// The map that a picture shows, where, and when it was made.
+type Shown<'a> = (&'a Arc<Vec<[f64; 2]>>, egui::Rect, Instant);
+
 /// Whether the picture must be made again: the map is another one, or the
 /// room for it changed. A map that grows is drawn again twice a second at
 /// most, and one that was cleared at once. `kept` is the map that the picture
 /// shows, where, and when it was made.
 fn stale(
-    kept: Option<(&Arc<Vec<[f64; 2]>>, egui::Rect, Instant)>,
+    kept: Option<Shown<'_>>,
     map: &Arc<Vec<[f64; 2]>>,
     rect: egui::Rect,
     now: Instant,
