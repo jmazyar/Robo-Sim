@@ -17,6 +17,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 bevy_egui = { version = "0.43", default-features = false, features = ["manage_clipboard", "default_fonts", "render"] }
 clap.workspace = true
+# Tool windows that dock beside the 3D view; built for the egui of bevy_egui.
+egui_dock = { version = "0.21.1", features = ["serde"] }
 # Both come with Bevy already: for the window's icon.
 image = { version = "0.25", default-features = false, features = ["png"] }
 robo-brain.workspace = true

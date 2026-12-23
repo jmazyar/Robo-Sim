@@ -25,6 +25,24 @@ Robots of the library are downloaded when they are first used.
 
 The app runs programs too, with the robot that it shows: open **Program → Tell it what to do…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
 
+## Robo-Sim's own Python
+
+The app runs programs, the AI and listening with Python. If this computer has no Python, or you would rather not install packages into it, let Robo-Sim set up its own:
+
+1. Open **Program → Python setup…** and choose **Set up Robo-Sim's Python**. It downloads [uv](https://github.com/astral-sh/uv), a small tool that installs Python, checks the download, and makes a Python 3.12 of Robo-Sim's own. The lines below the button show how it goes; the app keeps working meanwhile.
+2. Tick the extras you need and choose **Install**:
+   - **AI services:** `anthropic` and `openai`, for programs written by an AI, AI missions and Finder.
+   - **YOLO:** `ultralytics`, for `robosim.Yolo`.
+   - **Hugging Face models:** `transformers`, `torch` and `pillow`, for `robosim.HuggingFace`. These are large: over 1 GB.
+   - **Voice:** `sounddevice` and `faster-whisper`, for listening.
+
+   **Update** brings the installed extras up to date.
+3. **Use** chooses which Python the app runs: Robo-Sim's own, or this computer's. Robo-Sim's own is used once it is set up, unless you choose otherwise. The chat-app settings that AI settings copies name the Python chosen here.
+
+Everything lives in `Robo-Sim Data/python`: uv, the downloaded Python, its packages and uv's downloads. Nothing is installed anywhere else. **Remove** deletes that folder, and the app then uses this computer's Python again. You can also delete the folder yourself while the app is closed.
+
+**Program → Terminal…** runs commands in the data folder with the chosen Python first on the `PATH`, and with Robo-Sim's modules, so `python -m robosim_ai --providers` works there. With Robo-Sim's own Python, `pip install …` runs as `uv pip install` into it, and the Terminal shows the command it ran. **Stop** ends a command, and the line below sends an answer, such as `y`, to a command that asks.
+
 ## Examples to start from
 
 In the app, **Start from an example…** in the Program window fills in one of these, ready to run and change. Each also runs on its own, beside `robosim.py`: `python patrol.py` in a simulation, or `python patrol.py --real ADDRESS` on the real robot.

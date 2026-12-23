@@ -2,7 +2,7 @@
 //! in the data folder.
 
 use crate::Show;
-use crate::library::{Angles, Graphics, Theme, label};
+use crate::library::{Angles, Graphics, Theme, WhichPython, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
 use crate::theme::set_theme;
@@ -29,6 +29,8 @@ const ADDRESSES: &str = "The address used last for each robot. Change it on the 
 const FORGET: &str = "The address is no longer kept. The app then searches the local network, \
                       or asks for it again.";
 const AI: &str = "Which AI writes programs, answers about runs and drives, and its key.";
+const PYTHON: &str = "Which Python runs programs, the AI and listening: Robo-Sim's own, which \
+                      it can set up in its data folder, or this computer's.";
 const RECENT: &str = "The robots and scenes used last, which the welcome window offers.";
 const WELCOME: &str = "The window with the first steps. It shows at the next start, and closing \
                        it there turns this off again. Help > Welcome shows it at any time.";
@@ -115,6 +117,18 @@ pub fn window(
                 ui.label(format!("Chosen: {}", settings.ai.label()));
                 if ui.button("AI settings…").on_hover_text(AI).clicked() {
                     show.ai = true;
+                }
+            });
+
+            heading(ui, "Python");
+            ui.horizontal(|ui| {
+                let chosen = match settings.python {
+                    WhichPython::Own => "Robo-Sim's own",
+                    WhichPython::Computer => "this computer's",
+                };
+                ui.label(format!("Chosen: {chosen}"));
+                if ui.button("Python setup…").on_hover_text(PYTHON).clicked() {
+                    show.python = true;
                 }
             });
 

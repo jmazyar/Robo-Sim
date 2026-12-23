@@ -47,7 +47,7 @@ fn asset_name() -> Option<&'static str> {
 }
 
 /// A command that shows no console window on Windows.
-fn command(program: &str) -> Command {
+pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]

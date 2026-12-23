@@ -41,6 +41,7 @@ import argparse
 import base64
 import colorsys
 import inspect
+import io
 import json
 import math
 import os
@@ -66,6 +67,7 @@ __all__ = [
     "Names",
     "Colors",
     "Yolo",
+    "HuggingFace",
     "main",
     "find",
     "RoboSimError",
@@ -388,6 +390,58 @@ class Yolo:
         return found
 
 
+class HuggingFace:
+    """Recognizes things with a model from the Hugging Face Hub, downloaded
+    the first time and then run on this computer, without the internet:
+    `pip install transformers torch pillow`. Made for real cameras.
+
+    model     the model's name on the Hub. Two kinds work:
+              - ones that know a fixed list of things, such as
+                "facebook/detr-resnet-50" (80 everyday things)
+              - ones that find what you name in words, such as
+                "google/owlv2-base-patch16-ensemble" or
+                "IDEA-Research/grounding-dino-tiny": give `things`
+    things    for the second kind: what to look for, such as
+              ["red crate", "pallet", "person"]
+    smallest_score  less sure detections are left out
+    """
+
+    def __init__(self, model="facebook/detr-resnet-50", things=None, smallest_score=0.3):
+        try:
+            from transformers import pipeline
+        except ImportError as e:
+            raise RoboSimError(
+                "HuggingFace needs transformers: pip install transformers torch pillow"
+            ) from e
+        self._pipe = pipeline(model=model)
+        self._named = self._pipe.task == "zero-shot-object-detection"
+        if self._pipe.task not in ("object-detection", "zero-shot-object-detection"):
+            task = self._pipe.task
+            raise RoboSimError(f"{model} does not find things in pictures: it is for {task}")
+        self.things = list(things or [])
+        if self._named and not self.things:
+            raise RoboSimError(f"{model} finds what you name: give things=[...], such as ['crate']")
+        self.smallest_score = smallest_score
+
+    def __call__(self, picture):
+        try:
+            from PIL import Image
+        except ImportError as e:
+            raise RoboSimError("HuggingFace needs Pillow: pip install pillow") from e
+        image = Image.open(io.BytesIO(picture.png())).convert("RGB")
+        if self._named:
+            answers = self._pipe(image, candidate_labels=self.things)
+        else:
+            answers = self._pipe(image)
+        found = []
+        for answer in answers:
+            if answer["score"] >= self.smallest_score:
+                b = answer["box"]
+                box = (b["xmin"], b["ymin"], b["xmax"], b["ymax"])
+                found.append(Thing(answer["label"], box, answer["score"]))
+        return found
+
+
 class Robot:
     """The robot of a simulation or a connection. Commands take effect with
     the next step."""
@@ -505,7 +559,8 @@ class Robot:
         """The things that the camera sees now, the nearest first.
 
         detector  what recognizes things in a Picture: robosim.Names(),
-                  robosim.Colors(...), robosim.Yolo(), robosim_ai.Finder(...),
+                  robosim.Colors(...), robosim.Yolo(), robosim.HuggingFace(),
+                  robosim_ai.Finder(...),
                   or a function of your own that returns Things, or tuples of
                   a name, a box and a score. In a simulation, Names() is used
                   when none is given. A real robot needs one.
