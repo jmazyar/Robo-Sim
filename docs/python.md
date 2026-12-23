@@ -6,12 +6,16 @@
 pip install "git+https://github.com/jmazyar/Robo-Sim#subdirectory=python"
 ```
 
-Or copy `robosim.py` beside your program. Tell it where the app is, with `program=` or the environment variable `ROBO_SIM`, unless it is in the same folder or in `PATH`.
+Or copy `robosim.py` beside your program. It finds the app by itself in the folder of `robosim.py`, the folder above it, or the folder you run the program from: `robo-sim` on Linux, `robo-sim-windows-x64.exe` (or `-arm64.exe`) on Windows, `Robo-Sim.app` on macOS, also in Applications. It finds `robo-serve` from the robot tools the same way, and both in `PATH`. Anywhere else, tell it where the app is, either way:
+
+- with `program=`, as below, or
+- with the environment variable `ROBO_SIM`, such as `export ROBO_SIM=~/Apps/robo-sim` (on Windows, `set ROBO_SIM=C:\Apps\robo-sim-windows-x64.exe`).
 
 ```python
 import robosim
 
-with robosim.Simulation("turtlebot3_burger", "warehouse", program="robo-sim.exe") as sim:
+app = "C:/Apps/robo-sim-windows-x64.exe"  # or "/Applications/Robo-Sim.app", or "~/Apps/robo-sim"
+with robosim.Simulation("turtlebot3_burger", "warehouse", program=app) as sim:
     sim.robot.navigate_to(-6, -6)
     while sim.step() and not sim.robot.reached:
         print(sim.robot.position, sim.robot.lidar().nearest())

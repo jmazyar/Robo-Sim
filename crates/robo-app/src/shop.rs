@@ -1,12 +1,14 @@
 //! The window with the robot library, and the exchange of files with other
 //! simulators.
 
+use crate::browse::{self, Browser};
 use crate::editor::{Editor, is_model};
 use crate::importer::Importer;
 use crate::library::id;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, blue, green, orange, red, use_robot};
+use crate::programs::Programs;
 use crate::session::Session;
-use crate::{Options, restart, update};
+use crate::{Options, Show, restart, update};
 use bevy::prelude::*;
 use bevy::window::FileDragAndDrop;
 use bevy_egui::{EguiContexts, egui};
@@ -17,6 +19,7 @@ use robo_models::export::{Format, export};
 use robo_models::import::world;
 use robo_models::library::{self, Entry, Kind};
 use robo_msgs::{RobotConfig, RobotKind, Support};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -56,6 +59,8 @@ pub struct Shop {
     /// The robots got from the library whose robot file is not the library's
     /// any more. None until it is looked at.
     changed: Option<Vec<&'static str>>,
+    /// The file browser beside the import field, while it shows.
+    browser: Option<Browser>,
 }
 
 impl Shop {
@@ -74,6 +79,7 @@ impl Shop {
             made: None,
             told: None,
             changed: None,
+            browser: None,
         })
     }
 
@@ -149,10 +155,73 @@ fn kind_of(kind: &RobotKind) -> &'static str {
     }
 }
 
+/// The files that can be imported as a robot or a scene.
+const IMPORTS: [&str; 6] = ["urdf", "xacro", "sdf", "world", "xml", "mjcf"];
+
+/// How much of a dropped file is read to tell what it is, in bytes.
+const SNIFF: usize = 1024;
+
+/// The start of a file, as text: at most `bytes` of it.
+pub(crate) fn head(path: &Path, bytes: usize) -> String {
+    let mut start = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(bytes as u64).read_to_end(&mut start);
+    }
+    String::from_utf8_lossy(&start).into_owned()
+}
+
+/// The extension of a file, in lower case.
+fn extension(path: &Path) -> String {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    ext.unwrap_or_default()
+}
+
 /// Whether a file is a ROS map: a .yaml file that names its picture.
 pub(crate) fn is_map(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "yaml" || e == "yml")
-        && std::fs::read_to_string(path).is_ok_and(|t| t.contains("image:"))
+    matches!(extension(path).as_str(), "yaml" | "yml") && head(path, SNIFF).contains("image:")
+}
+
+/// What a dropped file is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dropped {
+    Model,
+    Program,
+    Map,
+    Robot,
+    Scene,
+    /// Nothing that the app can use.
+    Other,
+}
+
+/// What a dropped file is, from its name and `head`, the start of it.
+fn what_is(path: &Path, head: &str) -> Dropped {
+    if is_model(path) {
+        return Dropped::Model;
+    }
+    match extension(path).as_str() {
+        "py" => Dropped::Program,
+        "yaml" | "yml" if head.contains("image:") => Dropped::Map,
+        "urdf" | "xacro" => Dropped::Robot,
+        "world" => Dropped::Scene,
+        "sdf" | "xml" | "mjcf" if head.contains("<world") => Dropped::Scene,
+        "sdf" | "xml" | "mjcf" => Dropped::Robot,
+        _ => Dropped::Other,
+    }
+}
+
+const CAN_USE: &str = "Drop a robot (URDF, xacro, SDF or MJCF), a scene (a Gazebo world or \
+                       MJCF), a 3D model (STL, OBJ or DAE), a ROS map (its .yaml file) or a \
+                       Python program (.py).";
+
+/// Why a dropped file cannot be used, and what can.
+fn cannot_use(path: &Path) -> String {
+    match extension(path).as_str() {
+        "yaml" | "yml" => {
+            format!("This .yaml file is not a ROS map: it names no picture. {CAN_USE}")
+        }
+        "" => format!("Robo-Sim cannot use this file. {CAN_USE}"),
+        ext => format!("Robo-Sim cannot use .{ext} files. {CAN_USE}"),
+    }
 }
 
 /// Makes a scene from a ROS map, and uses it.
@@ -171,10 +240,12 @@ pub(crate) fn import_map(
 
 const MODEL_REAL: &str = "Disconnect the real robot first, to add a 3D model to the scene.";
 
-/// A 3D model that is dropped on the window goes into the scene, in the scene
-/// editor. A robot or scene file that is dropped can be imported. A map from ROS
-/// (its .yaml file) becomes a scene. The import wizard takes any other file
-/// while it is open.
+/// A 3D model that is dropped on the window opens the wizard that adds it to
+/// the scene, and a Python program opens in the Program window. A robot or
+/// scene file that is dropped can be imported. A map from ROS (its .yaml
+/// file) becomes a scene. The import wizard takes those files while it is
+/// open. Other files get a message that says what can be dropped.
+#[allow(clippy::too_many_arguments)] // one for each kind of file
 pub fn drop_file(
     mut shop: ResMut<Shop>,
     mut dropped: MessageReader<FileDragAndDrop>,
@@ -183,11 +254,17 @@ pub fn drop_file(
     mut files: ResMut<Files>,
     importer: Res<Importer>,
     mut editor: ResMut<Editor>,
+    mut programs: ResMut<Programs>,
+    mut show: ResMut<Show>,
 ) {
     for event in dropped.read() {
-        if let FileDragAndDrop::DroppedFile { path_buf, .. } = event {
-            // A 3D model goes into the scene, in the scene editor.
-            if is_model(path_buf) {
+        let FileDragAndDrop::DroppedFile { path_buf, .. } = event else {
+            continue;
+        };
+        let what = what_is(path_buf, &head(path_buf, SNIFF));
+        match what {
+            // A 3D model goes into the scene, through its wizard.
+            Dropped::Model => {
                 if !editor.open && !session.is_real() {
                     editor.add_model(&mut session, &mut options);
                 }
@@ -196,26 +273,33 @@ pub fn drop_file(
                 } else if session.is_real() {
                     session.error = Some(MODEL_REAL.into());
                 }
-                continue;
             }
-            if importer.open {
-                shop.file = path_buf.display().to_string();
-                continue;
+            Dropped::Program => {
+                programs.open_file(path_buf, files.0.folder());
+                show.program = true;
             }
-            if is_map(path_buf) {
+            Dropped::Other => session.error = Some(cannot_use(path_buf)),
+            _ if importer.open => shop.file = path_buf.display().to_string(),
+            Dropped::Map => {
                 if let Err(e) = import_map(path_buf, &mut session, &mut options, &mut files) {
                     session.error = Some(format!("No scene was made: {e:#}"));
                 }
-                continue;
             }
-            shop.file = path_buf.display().to_string();
-            let world = path_buf.extension().is_some_and(|e| e == "world")
-                || std::fs::read_to_string(path_buf).is_ok_and(|t| t.contains("<world"));
-            if world {
-                shop.kind = None;
+            Dropped::Robot | Dropped::Scene => {
+                shop.file = path_buf.display().to_string();
+                take_kind(&mut shop, what);
+                shop.open = true;
             }
-            shop.open = true;
         }
+    }
+}
+
+/// Fits what the Import field takes the file as to what it is.
+fn take_kind(shop: &mut Shop, what: Dropped) {
+    match what {
+        Dropped::Scene => shop.kind = None,
+        Dropped::Robot if shop.kind.is_none() => shop.kind = Some(Kind::Arm),
+        _ => {}
     }
 }
 
@@ -289,7 +373,7 @@ pub fn window(
                 let color = if shop.failed { red() } else { orange() };
                 ui.colored_label(color, &shop.message);
             }
-            import(ui, &mut shop, &files, &mut importer);
+            import(ui, &mut shop, &mut files, &mut importer);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Search");
@@ -414,7 +498,9 @@ fn list(
     }
 }
 
-fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files, importer: &mut Importer) {
+const BROWSE: &str = "Find the file in the folders of this computer";
+
+fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &mut Files, importer: &mut Importer) {
     egui::CollapsingHeader::new("Import a robot or a scene")
         .default_open(!shop.file.is_empty())
         .show(ui, |ui| {
@@ -424,9 +510,19 @@ fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files, importer: &mut Impo
                     importer.open = true;
                 }
             });
-            ui.label("Drop a file on this window, or enter its path. Robots: URDF, xacro, SDF or MJCF. Scenes: Gazebo worlds (SDF) or MJCF.");
+            ui.label("Drop a file on this window, choose Browse…, or enter its path. Robots: URDF, xacro, SDF or MJCF. Scenes: Gazebo worlds (SDF) or MJCF.");
             ui.weak("A 3D model for the scene, such as a CAD part or a machine (STL, OBJ or DAE): use Scene > Add a 3D model…, or drop it on the window.");
-            ui.add(egui::TextEdit::singleline(&mut shop.file).desired_width(f32::INFINITY));
+            let mut browse = false;
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 70.0;
+                let field = egui::TextEdit::singleline(&mut shop.file).desired_width(width);
+                ui.add(field);
+                browse = ui.button("Browse…").on_hover_text(BROWSE).clicked();
+            });
+            if browse {
+                toggle_browser(shop, files);
+            }
+            choose_file(ui, shop, files);
             ui.horizontal(|ui| {
                 ui.label("It is a");
                 egui::ComboBox::from_id_salt("kind")
@@ -464,6 +560,45 @@ fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &Files, importer: &mut Impo
         });
 }
 
+/// Shows the file browser beside the import field, or hides it.
+fn toggle_browser(shop: &mut Shop, files: &Files) {
+    if shop.browser.take().is_some() {
+        return;
+    }
+    let typed = PathBuf::from(shop.file.trim().trim_matches('"'));
+    let data = files.0.folder();
+    let from = browse::start(typed.parent(), &files.1.recent_folders, data);
+    let mut browser = Browser::new("Choose a robot or a scene", &IMPORTS, from, data);
+    if typed.is_file() {
+        browser.select(&typed);
+    }
+    shop.browser = Some(browser);
+}
+
+/// The file browser beside the import field: the file chosen goes into the
+/// field.
+fn choose_file(ui: &mut egui::Ui, shop: &mut Shop, files: &mut Files) {
+    let Some(browser) = &mut shop.browser else {
+        return;
+    };
+    let before = browser.selected().map(Path::to_owned);
+    let picked = browser.show(ui, &files.1.recent_folders);
+    let after = browser.selected().map(Path::to_owned);
+    if after != before
+        && let Some(file) = &after
+    {
+        shop.file = file.display().to_string();
+        take_kind(shop, what_is(file, &head(file, SNIFF)));
+    }
+    if let Some(file) = picked {
+        if let Some(folder) = file.parent() {
+            browse::remember(&mut files.1.recent_folders, folder.to_owned());
+            files.0.save_settings(&files.1);
+        }
+        shop.browser = None;
+    }
+}
+
 fn name(kind: Option<Kind>) -> &'static str {
     match kind {
         Some(Kind::Arm) => "robot arm",
@@ -471,5 +606,48 @@ fn name(kind: Option<Kind>) -> &'static str {
         Some(Kind::Mobile) => "robot on wheels",
         Some(Kind::Drone) => "drone",
         None => "scene",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_files_are_told_apart_by_name_and_start() {
+        let what = |name: &str, head: &str| what_is(Path::new(name), head);
+        assert_eq!(what("part.STL", ""), Dropped::Model);
+        assert_eq!(what("go.py", ""), Dropped::Program);
+        let map = "image: map.pgm\nresolution: 0.05";
+        assert_eq!(what("map.yaml", map), Dropped::Map);
+        assert_eq!(what("config.yaml", "speed: 2"), Dropped::Other);
+        assert_eq!(what("arm.urdf", ""), Dropped::Robot);
+        assert_eq!(what("cafe.world", ""), Dropped::Scene);
+        let (world, model) = ("<sdf><world name='cafe'>", "<sdf><model name='bot'>");
+        assert_eq!(what("cafe.sdf", world), Dropped::Scene);
+        assert_eq!(what("model.sdf", model), Dropped::Robot);
+        assert_eq!(what("photo.png", ""), Dropped::Other);
+        assert_eq!(what("README", ""), Dropped::Other);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_used_says_what_can() {
+        let png = cannot_use(Path::new("photo.PNG"));
+        assert!(png.starts_with("Robo-Sim cannot use .png files."));
+        assert!(png.contains("a 3D model"));
+        let yaml = cannot_use(Path::new("a.yaml"));
+        assert!(yaml.starts_with("This .yaml file is not a ROS map"));
+        let plain = cannot_use(Path::new("README"));
+        assert!(plain.starts_with("Robo-Sim cannot use this file."));
+    }
+
+    #[test]
+    fn only_the_start_of_a_file_is_read() {
+        let file = std::env::temp_dir().join(format!("robo-sim-head-{}.txt", std::process::id()));
+        std::fs::write(&file, "x".repeat(5000)).unwrap();
+        let start = head(&file, SNIFF);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(start.len(), SNIFF);
+        assert_eq!(head(Path::new("robo-sim-no-such-file"), SNIFF), "");
     }
 }

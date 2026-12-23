@@ -42,6 +42,9 @@ const SLAM_RUNNING: &str = "Check that the SLAM package runs on the robot, and t
 const SLAM_PLACE: &str = "If its services are elsewhere, such as in a namespace, put their place under [topics] as slam_services.";
 const WAY_GOAL: &str = "Choose a goal further from walls: the robot keeps room for its own size.";
 const WAY_GAP: &str = "Gaps narrower than the robot are closed for it. A wall on the map that is not really there closes them too: start the map again, or drive by hand.";
+const KEEP_OUT: &str = "Choose a goal outside the zone, or change the zone in the scene editor.";
+const FAR: &str = "Choose a closer goal, or start the robot nearer to it: its map reaches 40 m \
+                   from where it began.";
 const LOST: &str = "Turn it a little where it stands, or put it at the start of the scene, and choose it on the Drive page.";
 
 /// What to try now, if anything.
@@ -92,6 +95,12 @@ fn for_message(text: &str) -> &'static [&'static str] {
         &[SLAM_RUNNING, SLAM_PLACE]
     } else if has("cannot tell where it stands") {
         &[LOST]
+    } else if has("too close to an obstacle") {
+        &[WAY_GOAL]
+    } else if has("zone to keep out of") {
+        &[KEEP_OUT]
+    } else if has("too far away") {
+        &[FAR]
     } else if has("No way") {
         &[WAY_GOAL, WAY_GAP]
     } else {

@@ -43,6 +43,10 @@ pub struct Settings {
     pub theme: Theme,
     /// The robots and scenes used last, the newest first.
     pub recent: Vec<(PathBuf, PathBuf)>,
+    /// The folders that files were chosen from lately, the newest first.
+    pub recent_folders: Vec<PathBuf>,
+    /// The AI that writes programs, answers about runs and drives.
+    pub ai: crate::ai::Choice,
 }
 
 /// The colours of the panels and menus.
@@ -75,6 +79,8 @@ impl Default for Settings {
             graphics: Graphics::Light,
             theme: Theme::Dark,
             recent: Vec::new(),
+            recent_folders: Vec::new(),
+            ai: crate::ai::Choice::default(),
         }
     }
 }

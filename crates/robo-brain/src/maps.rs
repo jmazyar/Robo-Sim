@@ -119,7 +119,7 @@ impl GridMap {
         })?;
 
         let place = Isometry2::translation(origin[0], origin[1]);
-        Ok(Self::from_cells([w, h], resolution, place, |col, row| {
+        Self::from_cells([w, h], resolution, place, |col, row| {
             // The image's first row is the top of the map.
             let v = f64::from(pixels[(h - 1 - row) * w + col]) / 255.0;
             let darkness = if negate { v } else { 1.0 - v };
@@ -130,7 +130,7 @@ impl GridMap {
             } else {
                 None
             }
-        }))
+        })
     }
 
     /// A robot's own map, as ROS sends it. `place` moves it into the frame
@@ -144,7 +144,7 @@ impl GridMap {
         );
         let [x, y, _] = info.origin.position;
         let corner = place * Isometry2::new(Vector2::new(x, y), info.origin.yaw());
-        Ok(Self::from_cells(
+        Self::from_cells(
             [w, h],
             f64::from(info.resolution),
             corner,
@@ -153,19 +153,20 @@ impl GridMap {
                 v if (0..=GRID_FREE).contains(&v) => Some(false),
                 _ => None,
             },
-        ))
+        )
     }
 
     /// A map from a grid of `size` cells of `resolution` metres. `corner` is
     /// where the corner of cell (0, 0) is, with x along the rows. `wall`
     /// tells for a column and a row, counted from that corner, whether the
-    /// cell is a wall, free, or unknown (None).
+    /// cell is a wall, free, or unknown (None). Fails if walls or free space
+    /// lie outside the 80 m x 80 m that maps cover.
     fn from_cells(
         [w, h]: [usize; 2],
         resolution: f64,
         corner: Isometry2<f64>,
         wall: impl Fn(usize, usize) -> Option<bool>,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let size = Vector2::new(w as f64, h as f64) * resolution;
         let middle = corner * nalgebra::Point2::from(size / 2.0);
         let mut map = GridMap::around([middle.x, middle.y]);
@@ -182,11 +183,14 @@ impl GridMap {
         // Several points per grid cell when they are larger than the cells,
         // and more when turned, so that walls keep no gaps.
         let parts = (resolution / CELL).ceil().max(1.0) as usize + usize::from(turned);
+        // Known cells that do not fit on the map.
+        let mut lost = 0;
         for row in 0..h {
             for col in 0..w {
                 let Some(is_wall) = wall(col, row) else {
                     continue;
                 };
+                let mut outside = false;
                 for i in 0..parts {
                     for j in 0..parts {
                         let local = nalgebra::Point2::new(
@@ -195,6 +199,7 @@ impl GridMap {
                         );
                         let p = corner * local;
                         let Some(c) = map.cell([p.x, p.y]) else {
+                            outside = true;
                             continue;
                         };
                         if is_wall {
@@ -204,13 +209,22 @@ impl GridMap {
                         }
                     }
                 }
+                lost += usize::from(outside);
             }
         }
+        let side = N as f64 * CELL;
+        ensure!(
+            lost == 0,
+            "the map is {:.0} m x {:.0} m, but maps here reach only {side:.0} m x {side:.0} m \
+             around their middle: {lost} of its cells would be lost",
+            size.x,
+            size.y
+        );
         // The walls of a map are where they are.
         for (_, hits) in map.walls.values_mut() {
             *hits = WALL_HITS;
         }
-        map
+        Ok(map)
     }
 
     fn mark_wall(&mut self, c: Cell, at: Vector2<f64>) {
@@ -450,20 +464,23 @@ fn read_pgm(bytes: &[u8]) -> anyhow::Result<(usize, usize, Vec<u8>)> {
     }
     let [w, h, max] = [numbers[0], numbers[1], numbers[2]];
     ensure!(max > 0 && max < 256, "only 8-bit PGM images are supported");
-    let scale = |v: usize| (v * 255 / max) as u8;
+    let count = w.checked_mul(h).context("the PGM image is too large")?;
+    // Pixels above the image's own maximum count as white.
+    let scale = |v: usize| (v.min(max) * 255 / max) as u8;
     let pixels: Vec<u8> = if binary {
-        let data = bytes
-            .get(at + 1..at + 1 + w * h)
+        let data = (at + 1)
+            .checked_add(count)
+            .and_then(|end| bytes.get(at + 1..end))
             .context("the PGM image is cut off")?;
         data.iter().map(|v| scale(usize::from(*v))).collect()
     } else {
         std::str::from_utf8(&bytes[at..])?
             .split_whitespace()
-            .take(w * h)
+            .take(count)
             .map(|v| v.parse().map(scale))
             .collect::<Result<_, _>>()?
     };
-    ensure!(pixels.len() == w * h, "the PGM image is cut off");
+    ensure!(pixels.len() == count, "the PGM image is cut off");
     Ok((w, h, pixels))
 }
 
@@ -653,5 +670,26 @@ mod tests {
         let mut broken = grid();
         broken.data.pop();
         assert!(GridMap::from_grid(&broken, Isometry2::identity()).is_err());
+    }
+
+    #[test]
+    fn a_map_larger_than_maps_reach_is_an_error() {
+        // 100 m x 10 m of walls, in cells of 1 m.
+        let mut big = grid();
+        big.info.resolution = 1.0;
+        (big.info.width, big.info.height) = (100, 10);
+        big.data = vec![100; 1000];
+        let Err(e) = GridMap::from_grid(&big, Isometry2::identity()) else {
+            panic!("no error");
+        };
+        assert!(e.to_string().contains("80 m"), "{e}");
+    }
+
+    #[test]
+    fn broken_pgm_images_are_errors_and_bright_pixels_are_white() {
+        assert!(read_pgm(b"P5\n99999999999 99999999999\n255\n").is_err());
+        assert!(read_pgm(b"P5\n4 4\n255\nab").is_err());
+        let (_, _, pixels) = read_pgm(b"P2\n2 1\n100\n50 200\n").unwrap();
+        assert_eq!(pixels, [127, 255]);
     }
 }

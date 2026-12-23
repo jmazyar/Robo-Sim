@@ -276,6 +276,279 @@ class Test(unittest.TestCase):
         self.assertLessEqual(width, 2576)
         self.assertAlmostEqual(width / height, 4 / 3, delta=0.01)
 
+    def test_ai_services(self):
+        import robosim_ai
+
+        fields = {
+            "label", "base_url", "key_env", "model", "vision_model", "local", "keys_url", "note",
+        }
+        self.assertIn("claude", robosim_ai.PROVIDERS)
+        self.assertEqual(robosim_ai.PROVIDERS["claude"]["model"], robosim_ai.MODEL)
+        for name, entry in robosim_ai.PROVIDERS.items():
+            self.assertEqual(set(entry), fields, name)
+            self.assertTrue(entry["label"] and entry["note"], name)
+            self.assertIsInstance(entry["local"], bool, name)
+        # What the app reads, without keys or a signed-in profile.
+        with tempfile.TemporaryDirectory() as folder:
+            env = {k: v for k, v in os.environ.items() if not k.endswith(("_KEY", "_TOKEN"))}
+            env.update(PYTHONPATH="python", ANTHROPIC_CONFIG_DIR=folder)
+            env.pop("ANTHROPIC_FEDERATION_RULE_ID", None)
+            command = [sys.executable, "-m", "robosim_ai", "--providers"]
+            done = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(len(done.stdout.strip().splitlines()), 1)
+            listed = {p["name"]: p for p in json.loads(done.stdout)}
+            self.assertEqual(list(listed), list(robosim_ai.PROVIDERS))
+            for entry in listed.values():
+                self.assertEqual(set(entry), fields | {"name", "has_key"})
+            self.assertFalse(listed["claude"]["has_key"])
+            self.assertFalse(listed["deepseek"]["has_key"])
+            self.assertTrue(listed["ollama"]["has_key"])
+            # After `ant auth login`, Claude needs no key.
+            (Path(folder) / "credentials").mkdir()
+            (Path(folder) / "credentials" / "default.json").write_text("{}")
+            env["DEEPSEEK_API_KEY"] = "test"
+            done = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+            listed = {p["name"]: p for p in json.loads(done.stdout)}
+            self.assertTrue(listed["claude"]["has_key"])
+            self.assertTrue(listed["deepseek"]["has_key"])
+
+    def test_ai_needs_a_key(self):
+        import robosim_ai
+
+        saved = os.environ.pop("DEEPSEEK_API_KEY", None)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "DEEPSEEK_API_KEY.*platform.deepseek"):
+                robosim_ai._ask("rules", "hello", provider="deepseek")
+            with self.assertRaisesRegex(ValueError, "base-url"):
+                robosim_ai._ask("rules", "hello", provider="custom")
+            with self.assertRaisesRegex(ValueError, "deepseek"):
+                robosim_ai.write_program("drive", provider="nobody")
+        finally:
+            if saved is not None:
+                os.environ["DEEPSEEK_API_KEY"] = saved
+
+    def test_ai_asks_openai_like_services(self):
+        import types
+
+        import robosim_ai
+
+        asked = []
+
+        class BadRequest(Exception):
+            status_code = 400
+
+        class Completions:
+            def create(self, **request):
+                asked.append(request)
+                if "response_format" in request and request["model"] == "no-json":
+                    raise BadRequest("response_format is not supported")
+                content = '{"things": [{"name": "crate", "box": [10, 20, 30, 40], "sure": 0.8}]}'
+                message = types.SimpleNamespace(content=f"Sure: {content}")
+                return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+        class OpenAI:
+            def __init__(self, base_url, api_key):
+                asked.append({"base_url": base_url, "api_key": api_key})
+                self.chat = types.SimpleNamespace(completions=Completions())
+                model = types.SimpleNamespace(id="loaded-model")
+                self.models = types.SimpleNamespace(list=lambda: [model])
+
+        fake = types.ModuleType("openai")
+        fake.OpenAI = OpenAI
+        saved = sys.modules.get("openai")
+        sys.modules["openai"] = fake
+        os.environ["GEMINI_API_KEY"] = "secret"
+        try:
+            robosim_ai._ask("rules", "hello", provider="gemini", json_mode=True)
+            gemini = robosim_ai.PROVIDERS["gemini"]
+            self.assertEqual(asked[0], {"base_url": gemini["base_url"], "api_key": "secret"})
+            self.assertEqual(asked[1]["model"], gemini["model"])
+            self.assertEqual(asked[1]["response_format"], {"type": "json_object"})
+            self.assertEqual(asked[1]["messages"][0], {"role": "system", "content": "rules"})
+            # Without JSON mode, it asks again plainly.
+            asked.clear()
+            robosim_ai._ask("rules", "hi", provider="ollama", model="no-json", json_mode=True)
+            self.assertEqual(asked[0]["api_key"], "none")
+            self.assertNotIn("response_format", asked[-1])
+            # LM Studio answers with the model it has loaded.
+            asked.clear()
+            robosim_ai._ask(None, "hi", provider="lmstudio")
+            self.assertEqual(asked[1]["model"], "loaded-model")
+            self.assertEqual(asked[1]["messages"], [{"role": "user", "content": "hi"}])
+            # The camera picture goes along as an image_url.
+            picture = types.SimpleNamespace(width=64, height=48, png=lambda: b"\x89PNG")
+            asked.clear()
+            found = robosim_ai.Finder("crate", provider="gemini")(picture)
+            self.assertEqual([(t.name, t.box, t.score) for t in found],
+                             [("crate", (10.0, 20.0, 30.0, 40.0), 0.8)])
+            parts = asked[1]["messages"][0]["content"]
+            self.assertEqual(parts[1]["type"], "image_url")
+            self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+            self.assertEqual(asked[1]["model"], gemini["vision_model"])
+            with self.assertRaisesRegex(ValueError, "pictures"):
+                robosim_ai.Finder("crate", provider="groq")
+        finally:
+            del os.environ["GEMINI_API_KEY"]
+            if saved is None:
+                del sys.modules["openai"]
+            else:
+                sys.modules["openai"] = saved
+
+    def test_ai_analyzes_a_run(self):
+        import robosim_ai
+
+        with tempfile.TemporaryDirectory() as folder:
+            rows = ["time,speed"] + [f"{i / 10},{i % 7}" for i in range(1000)]
+            (Path(folder) / "run.csv").write_text("\n".join(rows) + "\n")
+            (Path(folder) / "program.py").write_text("print('hello')\n")
+            prompt = robosim_ai._analysis_prompt(folder, "Why so slow?")
+            self.assertIn("1000 rows, 2 columns", prompt)
+            self.assertIn("time: 0, 99.9, 49.95, 99.9", prompt)
+            self.assertIn("speed: 0, 6, 2.99", prompt)
+            self.assertIn("200 of the 1000 rows", prompt)
+            self.assertIn("99.9,", prompt)  # the last row is kept
+            self.assertLess(prompt.count("\n"), 260)
+            self.assertIn("print('hello')", prompt)
+            self.assertIn("Why so slow?", prompt)
+            asked = []
+            saved = robosim_ai._ask
+
+            def ask(system, content, *rest, **options):
+                asked.append((system, content, rest))
+                return "## What the robot did\nIt drove."
+
+            robosim_ai._ask = ask
+            try:
+                answer = robosim_ai.analyze_run(folder, provider="deepseek")
+            finally:
+                robosim_ai._ask = saved
+            self.assertEqual(answer, "## What the robot did\nIt drove.\n")
+            self.assertIn("oscillation", asked[0][0])
+            self.assertIn("speed: 0, 6", asked[0][1])
+            self.assertEqual(asked[0][2][0], "deepseek")
+        with self.assertRaisesRegex(ValueError, "run.csv"):
+            with tempfile.TemporaryDirectory() as empty:
+                robosim_ai._analysis_prompt(empty)
+
+    def test_ai_pilot(self):
+        import robosim_ai
+
+        class FakeRobot:
+            name, position, heading, speed = "amr", (1.0, 2.0, 0.0), 0.5, (0, 0, 0, 0)
+            status, reason, real, ranges, touching = "idle", None, False, [], False
+            places = {"Kitchen": (3.0, 1.0, 0.0, None)}
+
+            def __init__(self):
+                self.done = []
+
+            def lidar(self):
+                n = 360
+                data = {"time": 0, "ranges": [2.0] * n, "start": -math.pi, "step": 2 * math.pi / n}
+                return robosim.Scan(data)
+
+            def see(self):
+                raise robosim.RoboSimError("no camera")
+
+            def drive(self, forward=0.0, left=0.0, up=0.0, turn=0.0):
+                self.done.append(("drive", forward, left, turn))
+
+            def stop(self):
+                self.done.append(("stop",))
+
+            def go_to(self, place):
+                self.done.append(("go_to", place))
+
+            def navigate_to(self, x, y):
+                self.done.append(("navigate_to", x, y))
+
+            def say(self, text):
+                self.done.append(("say", text))
+
+        class FakeSim:
+            time_limit = None
+
+            def __init__(self):
+                self.time, self.robot = 0.0, FakeRobot()
+
+            def step(self, seconds=0.05):
+                self.time += seconds
+                return True
+
+        answers = iter([
+            "I think I should go.",
+            '{"do": "drive", "forward": 9, "left": -9, "turn": 0.2, "seconds": 2, "why": "go"}',
+            'Here: {"do": "go_to", "place": "Kitchen", "why": "the task"}',
+            '{"do": "go_to", "x": "1", "y": 2}',
+            '{"do": "fly"}',
+            '{"do": "say", "text": "Hello"}',
+            '{"do": "done", "why": "in the kitchen"}',
+        ])
+        prompts, said = [], []
+
+        def ask(system, prompt):
+            self.assertIn('"do": "drive"', system)
+            prompts.append(prompt)
+            return next(answers)
+
+        sim = FakeSim()
+        pilot = robosim_ai.Pilot(sim, "go to the kitchen", ask=ask, say=said.append)
+        self.assertEqual((pilot.max_speed, pilot.max_turn), (1.2, 1.5))  # amr.toml
+        self.assertTrue(pilot.run())
+        self.assertEqual(
+            sim.robot.done,
+            [
+                ("drive", 1.2, -1.2, 0.2),
+                ("stop",),
+                ("go_to", "Kitchen"),
+                ("navigate_to", 1.0, 2.0),
+                ("say", "Hello"),
+                ("stop",),
+            ],
+        )
+        self.assertIn("Kitchen", prompts[0])
+        self.assertIn('"ahead": 2.0', prompts[0])
+        self.assertIn("not understood", prompts[1])
+        self.assertTrue(any("drive forward 1.20 m/s" in line for line in said))
+        self.assertTrue(any(line.endswith("go to Kitchen: the task") for line in said))
+        # Three bad answers in a row end it.
+        sim = FakeSim()
+        pilot = robosim_ai.Pilot(sim, "x", ask=lambda s, p: "no", say=said.append)
+        self.assertFalse(pilot.run())
+        self.assertAlmostEqual(sim.time, 2.0)
+        # And so does the time.
+        sim = FakeSim()
+        stop = lambda s, p: '{"do": "stop"}'  # noqa: E731
+        self.assertFalse(robosim_ai.pilot(sim, "x", seconds=5, ask=stop, say=said.append))
+        self.assertAlmostEqual(sim.time, 5.0)
+
+    def test_ai_pull_progress(self):
+        import robosim_ai
+
+        lines = [b'{"status": "pulling manifest"}\n']
+        for done in range(0, 1001, 5):
+            event = {"status": "pulling a1", "digest": "sha256:a1", "total": 1000}
+            lines.append((json.dumps({**event, "completed": done}) + "\n").encode())
+        lines.append(b'{"status": "pulling b2", "digest": "sha256:b2", "total": 1000, '
+                     b'"completed": 1000}\n')
+        lines += [b"\n", b'{"status": "verifying sha256 digest"}\n', b'{"status": "success"}\n']
+        said = []
+        self.assertTrue(robosim_ai._pull_progress(lines, "qwen2.5-coder:7b", said.append))
+        self.assertEqual(said[0], "Downloading qwen2.5-coder:7b: 0%")
+        self.assertEqual(said[-1], "Done: qwen2.5-coder:7b")
+        percents = [int(s.rsplit(" ", 1)[1][:-1]) for s in said[:-1]]
+        self.assertEqual(percents[-1], 100)
+        self.assertTrue(all(b - a >= 2 for a, b in zip(percents, percents[1:])))
+        with self.assertRaisesRegex(RuntimeError, "file does not exist"):
+            robosim_ai._pull_progress([b'{"error": "file does not exist"}'], "m", said.append)
+        with self.assertRaisesRegex(RuntimeError, "stopped"):
+            robosim_ai._pull_progress([b'{"status": "pulling"}'], "m", said.append)
+        # Without Ollama, it says how to get it.
+        closed = socket.create_server(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        with self.assertRaisesRegex(RuntimeError, "ollama.com"):
+            robosim_ai.pull("m", f"http://127.0.0.1:{port}/v1")
+
     def test_finds_a_crate(self):
         with robosim.Simulation("amr", "warehouse") as sim:
             crate = robosim.find(sim, "the crate")
@@ -415,6 +688,390 @@ class Test(unittest.TestCase):
         finally:
             robot.terminate()
             robot.wait()
+
+
+    def test_mcp_server_for_chat_apps(self):
+        import io
+
+        import robosim_mcp
+
+        class Robot:
+            name, real, tool, touching, joints = "amr", False, None, False, {}
+            position, heading, status, reason = (1.0, 2.0, 0.0), 0.5, "idle", None
+            speed, ranges, places = (0.0, 0.0, 0.0, 0.0), [], {"Dock": (3, 4, 0, None)}
+            asked = []
+
+            def drive(self, **speed):
+                self.asked.append(("drive", speed))
+
+            def stop(self):
+                self.asked.append(("stop",))
+
+        class Sim:
+            robot, time, stepped = Robot(), 0.0, 0.0
+
+            def step(self, seconds=0.05):
+                self.stepped += seconds
+                return True
+
+            def close(self):
+                pass
+
+        sim = Sim()
+        server = robosim_mcp.Server(connect=lambda: sim)
+
+        def ask(method, ident=1, **params):
+            line = json.dumps({"jsonrpc": "2.0", "id": ident, "method": method, "params": params})
+            return json.loads(server.handle_line(line))
+
+        def call(name, **arguments):
+            return ask("tools/call", name=name, arguments=arguments)["result"]
+
+        answer = ask("initialize", protocolVersion="2025-06-18", capabilities={})
+        self.assertEqual(answer["result"]["protocolVersion"], "2025-06-18")
+        initialized = '{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+        self.assertIsNone(server.handle_line(initialized))
+        self.assertEqual(ask("ping")["result"]["resultType"], "complete")
+        self.assertEqual(ask("nothing/such")["error"]["code"], -32601)
+        tools = ask("tools/list")["result"]["tools"]
+        self.assertIn("run_python", [t["name"] for t in tools])
+        for tool in tools:
+            self.assertTrue(tool["name"] and tool["description"])
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+        state = json.loads(call("robot_state")["content"][0]["text"])
+        self.assertEqual((state["name"], state["position"]), ("amr", [1.0, 2.0, 0.0]))
+        # Long drives are cut to 30 seconds, and end with a stop.
+        result = call("drive", forward=0.3, seconds=100)
+        self.assertFalse(result["isError"])
+        self.assertAlmostEqual(sim.stepped, 30.0)
+        self.assertEqual(Robot.asked[0], ("drive", {"forward": 0.3, "left": 0, "up": 0, "turn": 0}))
+        self.assertEqual(Robot.asked[-1], ("stop",))
+        result = call("run_python", code="print(robot.name, sim.time)")
+        self.assertFalse(result["isError"])
+        self.assertIn("amr 0.0", result["content"][0]["text"])
+        result = call("run_python", code="print('before')\n1 / 0")
+        self.assertTrue(result["isError"])
+        self.assertIn("before", result["content"][0]["text"])
+        self.assertIn("ZeroDivisionError", result["content"][0]["text"])
+        self.assertTrue(call("fly_to_the_moon")["isError"])
+        # Without the app, the chat is told how to turn it on.
+        server = robosim_mcp.Server(app="127.0.0.1:1")
+        self.assertIn("Let AI chats use Robo-Sim", call("robot_state")["content"][0]["text"])
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(io.StringIO()):
+            robosim_mcp.main(["--setup", "vscode"])
+        config = json.loads(printed.getvalue())["servers"]["robo-sim"]
+        self.assertEqual((config["type"], config["command"]), ("stdio", sys.executable))
+        self.assertTrue(config["args"][0].endswith("robosim_mcp.py"))
+        # A real robot, straight: its settings on one line, and tools that say so.
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            robosim_mcp.main(["--setup", "cursor", "--json", "--real", "tcp/10.0.0.2:7447",
+                              "--robot", "unitree_go2"])
+        self.assertEqual(len(printed.getvalue().splitlines()), 1)
+        config = json.loads(printed.getvalue())["mcpServers"]["robo-sim"]
+        self.assertEqual(config["args"][1:], ["--real", "tcp/10.0.0.2:7447", "--robot",
+                                              "unitree_go2"])
+        server = robosim_mcp.Server(connect=lambda: sim, real="", robot="unitree_go2")
+        drive = next(t for t in server.tools() if t["name"] == "drive")
+        self.assertIn("REAL ROBOT", drive["description"])
+
+    def test_finds_the_app_by_its_download_names(self):
+        saved = sys.platform
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            try:
+                sys.platform = "win32"
+                self.assertIsNone(robosim._app_in(folder))
+                (folder / "robo-sim-windows-arm64.exe").write_text("")
+                self.assertEqual(robosim._app_in(folder).name, "robo-sim-windows-arm64.exe")
+                sys.platform = "darwin"
+                inside = folder / "Robo-Sim.app" / "Contents" / "MacOS"
+                inside.mkdir(parents=True)
+                (inside / "robo-sim").write_text("")
+                self.assertEqual(robosim._app_in(folder), inside / "robo-sim")
+                sys.platform = "linux"
+                self.assertIsNone(robosim._app_in(folder))
+                (folder / "robo-sim").write_text("")
+                self.assertEqual(robosim._app_in(folder), folder / "robo-sim")
+            finally:
+                sys.platform = saved
+            # The app's bundle, given as it is, runs the program inside it.
+            command = robosim._command(str(folder / "Robo-Sim.app"), None)
+            self.assertEqual(command, [str(inside / "robo-sim"), "--serve"])
+            # A path that is not there says so, with the path.
+            missing = str(folder / "robo-sim.exe")
+            with self.assertRaisesRegex(robosim.RoboSimError, "not found at .*robo-sim.exe"):
+                robosim.Simulation(program=missing)
+
+    def test_a_program_that_quit_says_so(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name, who in (("robo-serve", "robo-serve"), ("robo-sim", "Robo-Sim app")):
+                quits = Path(folder) / name
+                quits.write_text("#!/usr/bin/env python3\n")
+                quits.chmod(0o755)
+                # Not a BrokenPipeError from closing: what really happened.
+                with self.assertRaisesRegex(robosim.RoboSimError, f"{who} has quit"):
+                    robosim.Simulation(program=str(quits), answer_timeout=5)
+
+    def test_things_in_a_picture(self):
+        import types
+
+        picture = types.SimpleNamespace(width=100, height=50, depth=None, direction=lambda u: u)
+
+        def detector(_picture):
+            return [("red crate", (10, 10, 20, 20), 0.9), robosim.Thing("person", (40, 0, 60, 50))]
+
+        found = robosim._things_in(picture, detector)
+        self.assertEqual([t.name for t in found], ["red crate", "person"])
+        self.assertEqual(found[1].direction, 50)
+        self.assertEqual([t.name for t in robosim._things_in(picture, detector, "CRATE")],
+                         ["red crate"])
+
+    def test_examples_wait_for_a_real_robots_position(self):
+        import io
+        import types
+
+        import map_room
+        import wander
+
+        class Sim:
+            time = 0.0
+
+            def step(self, seconds=0.05):
+                self.time += seconds
+                return True
+
+        scan = types.SimpleNamespace(nearest=lambda *_: 5.0)
+        sim = Sim()
+        sim.robot = types.SimpleNamespace(
+            position=None, estimate=None, heading=None, touching=False, lidar=lambda: scan,
+            drive=lambda **_: None, stop=lambda: None, say=print,
+        )
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertFalse(map_room.task(sim, seconds=1))
+            self.assertTrue(wander.task(sim, seconds=6))
+        self.assertIn("No position from the robot yet", printed.getvalue())
+        self.assertIn("No position yet", printed.getvalue())
+
+    def test_ai_custom_service_keeps_other_keys(self):
+        import types
+
+        import robosim_ai
+
+        keys = []
+
+        class OpenAI:
+            def __init__(self, base_url, api_key):
+                keys.append(api_key)
+
+        self.assertEqual(robosim_ai.PROVIDERS["custom"]["key_env"], "ROBO_SIM_AI_KEY")
+        fake = types.ModuleType("openai")
+        fake.OpenAI = OpenAI
+        saved_module = sys.modules.get("openai")
+        saved = {k: os.environ.pop(k, None) for k in ("OPENAI_API_KEY", "ROBO_SIM_AI_KEY")}
+        sys.modules["openai"] = fake
+        os.environ["OPENAI_API_KEY"] = "openai-secret"
+        try:
+            # An OpenAI key never goes to another company's server.
+            robosim_ai._openai_client("custom", "https://elsewhere.example/v1")
+            self.assertEqual(keys[-1], "none")
+            os.environ["ROBO_SIM_AI_KEY"] = "mine"
+            robosim_ai._openai_client("custom", "https://elsewhere.example/v1")
+            self.assertEqual(keys[-1], "mine")
+            # Only to OpenAI's own address, when it has no key of its own.
+            del os.environ["ROBO_SIM_AI_KEY"]
+            robosim_ai._openai_client("custom", "https://api.openai.com/v1")
+            self.assertEqual(keys[-1], "openai-secret")
+        finally:
+            for name, value in saved.items():
+                os.environ.pop(name, None)
+                if value is not None:
+                    os.environ[name] = value
+            if saved_module is None:
+                del sys.modules["openai"]
+            else:
+                sys.modules["openai"] = saved_module
+
+    def test_ai_gives_other_services_a_summary_of_robosim(self):
+        import robosim_ai
+
+        prompts = []
+
+        def ask(system, prompt, provider, *_):
+            prompts.append((provider, system, prompt))
+            return "```python\nprint(1)\n```"
+
+        saved = robosim_ai._ask
+        robosim_ai._ask = ask
+        try:
+            robosim_ai.write_program("drive", provider="claude")
+            robosim_ai.write_program("drive", provider="ollama")
+        finally:
+            robosim_ai._ask = saved
+        source = Path(robosim.__file__).read_text(encoding="utf-8")
+        (_, claude_rules, claude), (_, rules, other) = prompts
+        # Claude reads all of robosim.py, as before.
+        self.assertIn(source, claude)
+        self.assertIn("source follows", claude_rules)
+        self.assertIn("API follows", rules)
+        self.assertLess(len(other), len(claude) / 2)
+        summary = robosim_ai._api_summary(source)
+        compile(summary, "summary.py", "exec")
+        self.assertIn(summary, other)
+        for line in ("def navigate_to(self, x, y, z=0.0, heading=None):",
+                     "def step(self, seconds=0.05):", "class Simulation(_Program):",
+                     "def find(sim, name, detector=None, places=True):"):
+            self.assertIn(line, summary)
+        self.assertNotIn("def _read_lines", summary)
+        self.assertNotIn("self._ask(", summary)
+
+    def test_mcp_progress_and_stopping_slow_code(self):
+        import io
+
+        import robosim_mcp
+
+        class Robot:
+            name, real, tool, touching, joints = "amr", False, None, False, {}
+            position, heading, status, reason = (0.0, 0.0, 0.0), 0.0, "moving", None
+            speed, ranges, places = (0.0, 0.0, 0.0, 0.0), [], {}
+
+            def navigate_to(self, x, y, z=0.0, heading=None):
+                pass
+
+            def stop(self):
+                pass
+
+        class Sim:
+            robot, time, closed = Robot(), 0.0, False
+
+            def step(self, seconds=0.05):
+                self.time += seconds
+                return True
+
+            def close(self):
+                self.closed = True
+
+        sim = Sim()
+        server = robosim_mcp.Server(connect=lambda: sim)
+        sent = []
+        server.notify = sent.append
+        saved = robosim_mcp._PROGRESS_EVERY
+        robosim_mcp._PROGRESS_EVERY = 0.0
+
+        def call(name, meta=None, **arguments):
+            params = {"name": name, "arguments": arguments}
+            if meta is not None:
+                params["_meta"] = meta
+            message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+            return server.handle(message)["result"]
+
+        try:
+            call("step", seconds=2)
+            self.assertEqual(sent, [])
+            call("step", {"progressToken": "p1"}, seconds=2)
+            done = [m["params"]["progress"] for m in sent]
+            self.assertEqual(done, [0.5, 1.0, 1.5, 2.0])
+            self.assertEqual({m["method"] for m in sent}, {"notifications/progress"})
+            self.assertEqual({m["params"]["progressToken"] for m in sent}, {"p1"})
+            self.assertEqual(sent[-1]["params"]["total"], 2.0)
+            # go_to waits less than a minute unless asked.
+            sent.clear()
+            result = json.loads(call("go_to", {"progressToken": 7}, x=1, y=2)["content"][0]["text"])
+            self.assertEqual((result["result"], result["waited_seconds"]), ("timeout", 40.0))
+            self.assertTrue(sent)
+            # Slow code is stopped, and the connection begins afresh, as the
+            # code may have been stopped between a request and its answer.
+            sent.clear()
+            result = call("run_python", {"progressToken": "p2"},
+                          code="import time\nwhile True:\n    time.sleep(0.01)", seconds=1)
+            self.assertTrue(result["isError"])
+            self.assertIn("longer than 1 seconds", result["content"][0]["text"])
+            self.assertTrue(sim.closed)
+            self.assertIsNone(server.sim)
+        finally:
+            robosim_mcp._PROGRESS_EVERY = saved
+        # serve: answers and progress go out on stdout, one line each.
+        lines = [
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "step", "arguments": {"seconds": 1},
+                        "_meta": {"progressToken": "s"}}},
+        ]
+        stdin = io.StringIO("".join(json.dumps(line) + "\n" for line in lines))
+        stdout = io.StringIO()
+        server = robosim_mcp.Server(connect=lambda: Sim())
+        robosim_mcp._PROGRESS_EVERY = 0.0
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                robosim_mcp.serve(server, stdin, stdout)
+        finally:
+            robosim_mcp._PROGRESS_EVERY = saved
+        out = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(out[0]["id"], 1)
+        self.assertEqual(out[-1]["id"], 2)
+        self.assertEqual(out[1]["method"], "notifications/progress")
+
+    def test_mcp_uses_the_ai_chosen_in_the_app(self):
+        import robosim_mcp
+
+        with tempfile.TemporaryDirectory() as folder:
+            modules = Path(folder) / "programs" / "modules"
+            modules.mkdir(parents=True)
+            settings = Path(folder) / "settings.toml"
+            settings.write_text(
+                'theme = "dark"\n\n[ai]\nprovider = "gemini"\nlabel = "Gemini (Google)"\n'
+                'local = false\nmodel = "gemini-x"\nbase_url = "http://not-for-gemini"\n'
+            )
+            (Path(folder) / "ai-keys.toml").write_text('GEMINI_API_KEY = "k\\"1"\n')
+            choice = robosim_mcp.ai_choice(modules, {})
+            self.assertEqual(choice, ({"provider": "gemini", "model": "gemini-x"},
+                                      {"GEMINI_API_KEY": 'k"1'}))
+            # Without tomllib, as before Python 3.11.
+            saved = sys.modules.get("tomllib")
+            sys.modules["tomllib"] = None
+            try:
+                self.assertEqual(robosim_mcp.ai_choice(modules, {}), choice)
+            finally:
+                if saved is None:
+                    del sys.modules["tomllib"]
+                else:
+                    sys.modules["tomllib"] = saved
+            # The environment comes first, and the app's model is not for others.
+            options, _ = robosim_mcp.ai_choice(modules, {"ROBO_SIM_AI_PROVIDER": "ollama"})
+            self.assertEqual(options, {"provider": "ollama"})
+            settings.write_text('[ai]\nprovider = "ollama"\nbase_url = "http://pc:11434/v1"\n')
+            options, _ = robosim_mcp.ai_choice(modules, {"ROBO_SIM_AI_MODEL": "m"})
+            self.assertEqual(options, {"provider": "ollama", "base_url": "http://pc:11434/v1",
+                                       "model": "m"})
+            # Elsewhere, such as the source's python folder: Claude.
+            self.assertEqual(robosim_mcp.ai_choice(Path(folder), {}), ({"provider": "claude"}, {}))
+
+        # The saved keys are there while the program is written, and only then.
+        import robosim_ai
+
+        seen = []
+        saved_choice, saved_write = robosim_mcp.ai_choice, robosim_ai.write_program
+        robosim_mcp.ai_choice = lambda: ({"provider": "gemini"}, {"ROBO_SIM_TEST_KEY": "k"})
+        robosim_ai.write_program = lambda *a, **o: seen.append(
+            (o, os.environ.get("ROBO_SIM_TEST_KEY"))) or "print(1)\n"
+        try:
+            server = robosim_mcp.Server(connect=lambda: None)
+            result = server.call_tool("write_program", {"task": "drive", "robot": "amr"})
+        finally:
+            robosim_mcp.ai_choice, robosim_ai.write_program = saved_choice, saved_write
+        self.assertFalse(result["isError"])
+        self.assertEqual(seen, [({"provider": "gemini"}, "k")])
+        self.assertNotIn("ROBO_SIM_TEST_KEY", os.environ)
+
+    def test_example_fetch_on_its_own(self):
+        env = dict(os.environ, PYTHONPATH="python")
+        done = subprocess.run([sys.executable, "examples/fetch.py"], env=env,
+                              capture_output=True, text=True, timeout=300)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("The crate is at", done.stdout)
 
 
 if __name__ == "__main__":

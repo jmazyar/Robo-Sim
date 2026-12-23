@@ -24,7 +24,7 @@ use robo_msgs::{
 use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
 use scene::{FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
 use skin::Skin;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
 
@@ -41,6 +41,8 @@ pub struct Simulation {
     /// Of the robot.
     radius: f32,
     colors: robots::Colors,
+    /// The same, to look up quickly.
+    palette: HashMap<ColliderHandle, [f32; 3]>,
     /// The robot's 3D model, when it differs from the shape used for physics.
     skin: Option<Skin>,
     /// The scene's entries in `colors` come first.
@@ -100,6 +102,7 @@ impl Simulation {
             robot,
             walkers,
             radius: suite::radius(cfg),
+            palette: colors.iter().copied().collect(),
             colors,
             skin,
             scenery,

@@ -9,12 +9,13 @@ description = "Run robots in Robo-Sim from Python"
 requires-python = ">=3.8"
 
 [project.optional-dependencies]
-# Programs from plain language, and Finder: robosim_ai
-ai = ["anthropic"]
+# Programs from plain language, and Finder: robosim_ai. Claude needs
+# anthropic; every other AI service needs openai.
+ai = ["anthropic", "openai"]
 # Everyday things in real camera pictures: robosim.Yolo
 yolo = ["ultralytics"]
 # Listening offline, for robot.listen and robosim_voice
 voice = ["sounddevice", "faster-whisper"]
 
 [tool.setuptools]
-py-modules = ["robosim", "robosim_ai", "robosim_voice"]
+py-modules = ["robosim", "robosim_ai", "robosim_mcp", "robosim_voice"]

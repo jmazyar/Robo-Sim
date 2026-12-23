@@ -2,11 +2,13 @@
 //! AI from a task in plain language. A program talks to the app as it would
 //! to `robo-serve`, through `python/robosim.py`, which the app carries.
 
+use crate::ai::Choice;
+use crate::browse::{self, Browser};
 use crate::code;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, red};
 use crate::session::Session;
 use crate::{Options, Show};
-use anyhow::{bail, ensure};
+use anyhow::{Context as _, bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -15,9 +17,10 @@ use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The Python module that programs use, and the one that writes programs.
@@ -25,6 +28,7 @@ const ROBOSIM: &str = include_str!("../../../python/robosim.py");
 const ROBOSIM_AI: &str = include_str!("../../../python/robosim_ai.py");
 /// The one that listens and speaks.
 const ROBOSIM_VOICE: &str = include_str!("../../../python/robosim_voice.py");
+const ROBOSIM_MCP: &str = include_str!("../../../python/robosim_mcp.py");
 /// Programs to start from.
 const EXAMPLES: [Example; 7] = [
     Example {
@@ -134,9 +138,6 @@ const MOST_SENT: usize = 40;
 
 const ABOUT: &str = "A Python program drives the robot here, as it would drive the real \
                      one. Python has to be installed.";
-const AI: &str = "An AI writes the program from what you tell it: Claude, after `pip install \
-                  anthropic` and `ant auth login` (or ANTHROPIC_API_KEY). Read the program \
-                  before it drives a real robot.";
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
 const REAL: &str = "Programs run in the simulation. Disconnect the real robot first.";
@@ -149,6 +150,8 @@ has = lambda m: importlib.util.find_spec(m) is not None
 print("Python " + platform.python_version() + ": works")
 ai = "installed" if has("anthropic") else "missing: pip install anthropic"
 print("Claude (anthropic): " + ai)
+ai = "installed" if has("openai") else "missing: pip install openai"
+print("Other AI services and local models (openai): " + ai)
 signed = False
 if shutil.which("ant"):
     try:
@@ -176,9 +179,17 @@ except Exception as e:
 const GO_TO_ERROR: &str = "Puts the cursor at the start of that line.";
 const COMMANDS: &str = "The robot's commands, with what each does. A click puts one into \
                         the program, where the cursor is.";
-const FIX: &str = "Sends the program and its error to the AI, which writes it again with the \
-                   mistake fixed: Claude, after `pip install anthropic` and `ant auth login`. \
-                   Read the changes before it drives a real robot.";
+const PILOT: &str = "The AI drives the robot itself, live, in the simulation: it looks at what \
+                     the robot senses and sends it commands until the task is done. Stop ends \
+                     it at once. It asks the AI many times, so it costs more than a program.";
+const AI_SETTINGS: &str = "Which AI writes, fixes and drives: a service, or a model on this \
+                           computer";
+const FILE: &str = "The program's file. A path that is not whole starts in the data folder.";
+const OPEN: &str = "Choose a Python program to open. Changes to the one shown that are not \
+                    saved are kept in programs/unsaved.py.";
+const SAVE: &str = "Saves the program in the file named on the left";
+const SAVE_AS: &str = "Choose a folder and a name to save the program under";
+const CLEAR: &str = "Clears what the program printed. The program and its error mark stay.";
 const RECORD: &str = "Choose Record, then send the robot as usual: clicks in the view, \
                       places, the drive pad, the arm picture and the gripper. Each goal \
                       becomes a line of the program. An arm's tool comes back pointing down.";
@@ -190,6 +201,8 @@ pub struct Programs {
     task: String,
     /// The program's text.
     code: String,
+    /// The text as last opened, saved or written by the AI, to notice edits.
+    saved: String,
     /// Its file, in the data folder unless the path is a whole one.
     file: String,
     /// What Python printed, the newest last.
@@ -202,6 +215,9 @@ pub struct Programs {
     /// The program that ran last stopped with an error, in this line if known.
     failed: bool,
     error_line: Option<usize>,
+    /// The file browser of Open… or Save as…, while it shows, and whether it
+    /// saves.
+    browser: Option<(Browser, bool)>,
 }
 
 struct Job {
@@ -209,6 +225,8 @@ struct Job {
     /// The file that the AI writes. None for a program that runs.
     writes: Option<PathBuf>,
     link: Option<Link>,
+    /// The AI drives, live.
+    pilot: bool,
 }
 
 /// What the window shows of the session.
@@ -220,6 +238,11 @@ struct Now {
     recorded: Option<usize>,
     robot: String,
     scene: String,
+    /// The AI that is chosen.
+    ai: Choice,
+    /// The data folder, and the folders that files were chosen in lately.
+    data: PathBuf,
+    recent: Vec<PathBuf>,
 }
 
 /// What was chosen in the window.
@@ -227,14 +250,19 @@ enum Todo {
     Write,
     Run,
     Stop,
-    Open,
+    /// Opens this file.
+    Open(PathBuf),
     Save,
+    /// Saves the program in this file.
+    SaveAs(PathBuf),
     Example(usize),
     Record,
     Recorded,
     Forget,
     Check,
     Fix,
+    Pilot,
+    AiSettings,
 }
 
 impl Programs {
@@ -256,6 +284,11 @@ impl Programs {
         say(&self.output, line.into());
     }
 
+    /// The program shown and what Python printed, for the AI to read.
+    pub fn shown(&self) -> (&str, Vec<String>) {
+        (&self.code, locked(&self.output).iter().cloned().collect())
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, now: &Now) -> Option<Todo> {
         let mut todo = None;
         let busy = self.job.is_some();
@@ -272,8 +305,15 @@ impl Programs {
             "It drives the {robot} in the {scene} scene, as the view shows."
         ));
         ui.add_space(4.0);
-        let title = RichText::new("Tell it what to do").strong();
-        ui.label(title).on_hover_text(AI);
+        let ai = ai_text(&now.ai);
+        ui.horizontal(|ui| {
+            let title = RichText::new("Tell it what to do").strong();
+            ui.label(title).on_hover_text(&ai);
+            let choose = ui.small_button(format!("AI: {}", now.ai.label()));
+            if choose.on_hover_text(AI_SETTINGS).clicked() {
+                todo = Some(Todo::AiSettings);
+            }
+        });
         let task = egui::TextEdit::multiline(&mut self.task)
             .hint_text("find the crate and stop in front of it")
             .desired_rows(2)
@@ -282,8 +322,14 @@ impl Programs {
         ui.horizontal(|ui| {
             let can = !busy && !self.task.trim().is_empty();
             let write = ui.add_enabled(can, egui::Button::new("Write the program"));
-            if write.on_hover_text(AI).clicked() {
+            if write.on_hover_text(&ai).clicked() {
                 todo = Some(Todo::Write);
+            }
+            let drive = ui.add_enabled(can && !real, egui::Button::new("Let the AI drive"));
+            let hover = if real { REAL } else { PILOT };
+            let drive = drive.on_hover_text(hover).on_disabled_hover_text(hover);
+            if drive.clicked() {
+                todo = Some(Todo::Pilot);
             }
             if self.writes() {
                 ui.spinner();
@@ -312,19 +358,43 @@ impl Programs {
             }
         });
         ui.separator();
+        let mut browse = None;
         ui.horizontal(|ui| {
             ui.label("File");
             let field = egui::TextEdit::singleline(&mut self.file)
                 .hint_text("programs/name.py")
-                .desired_width(230.0);
-            ui.add(field);
-            if ui.button("Open").clicked() {
-                todo = Some(Todo::Open);
+                .desired_width(180.0);
+            ui.add(field).on_hover_text(FILE);
+            if ui.button("Open…").on_hover_text(OPEN).clicked() {
+                browse = Some(false);
             }
-            if ui.button("Save").clicked() {
+            if ui.button("Save").on_hover_text(SAVE).clicked() {
                 todo = Some(Todo::Save);
             }
+            if ui.button("Save as…").on_hover_text(SAVE_AS).clicked() {
+                browse = Some(true);
+            }
         });
+        if let Some(saving) = browse {
+            self.browse(now, saving);
+        }
+        let mut close = false;
+        if let Some((browser, saving)) = &mut self.browser {
+            let picked = browser.show(ui, &now.recent);
+            close = ui.button("Cancel").clicked();
+            if let Some(file) = picked {
+                let chosen = if *saving {
+                    Todo::SaveAs(file)
+                } else {
+                    Todo::Open(file)
+                };
+                todo = Some(chosen);
+                close = true;
+            }
+        }
+        if close {
+            self.browser = None;
+        }
         ui.menu_button("Start from an example…", |ui| {
             for (i, example) in EXAMPLES.iter().enumerate() {
                 let label = format!("{}  ({})", example.title, example.suits.label());
@@ -346,6 +416,8 @@ impl Programs {
             ui.fonts_mut(|f| f.layout_job(job))
         };
         let id = egui::Id::new("program code");
+        // The AI's program replaces it soon.
+        let writing = self.writes();
         let jump = self.jump.take();
         if let Some(n) = jump {
             let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -361,6 +433,7 @@ impl Programs {
             .show(ui, |ui| {
                 let code = egui::TextEdit::multiline(&mut self.code)
                     .id(id)
+                    .interactive(!writing)
                     .code_editor()
                     .lock_focus(true)
                     .desired_rows(14)
@@ -422,7 +495,7 @@ impl Programs {
                 }
                 if self.failed {
                     let fix = ui.button("Ask the AI to fix it");
-                    if fix.on_hover_text(FIX).clicked() {
+                    if fix.on_hover_text(fix_text(&now.ai)).clicked() {
                         todo = Some(Todo::Fix);
                     }
                 }
@@ -431,9 +504,15 @@ impl Programs {
                 }
             }
         });
-        let output = locked(&self.output);
+        let mut output = locked(&self.output);
         if !output.is_empty() {
             ui.separator();
+            ui.horizontal(|ui| {
+                ui.weak("What Python printed");
+                if ui.small_button("Clear").on_hover_text(CLEAR).clicked() {
+                    output.clear();
+                }
+            });
             egui::ScrollArea::vertical()
                 .id_salt("printed")
                 .max_height(160.0)
@@ -447,19 +526,37 @@ impl Programs {
         todo
     }
 
-    fn act(&mut self, todo: Todo, folder: &Path, session: &mut Session, options: &Options) {
+    fn act(
+        &mut self,
+        todo: Todo,
+        folder: &Path,
+        session: &mut Session,
+        options: &Options,
+        ai: &Choice,
+    ) {
         let done = match todo {
-            Todo::Write => self.write(folder, options),
+            Todo::Write => self.write(folder, options, ai),
             Todo::Run => self.run(folder, session, options),
+            Todo::Pilot => self.pilot(folder, session, options, ai),
+            // The window opens the AI settings.
+            Todo::AiSettings => Ok(()),
             Todo::Stop => {
                 self.stop(session);
                 Ok(())
             }
-            Todo::Open => self.open(folder),
+            Todo::Open(file) => {
+                self.open_file(&file, folder);
+                Ok(())
+            }
             Todo::Save => self.save(folder).map(|_| ()),
+            Todo::SaveAs(file) => {
+                self.file = shown_path(&file, folder);
+                self.save(folder).map(|_| ())
+            }
             Todo::Example(i) => {
                 let example = &EXAMPLES[i];
-                self.code = example.text.to_owned();
+                self.keep_unsaved(folder);
+                self.shows(example.text.to_owned());
                 self.file = format!("programs/{}", example.file);
                 Ok(())
             }
@@ -469,7 +566,8 @@ impl Programs {
             }
             Todo::Recorded => {
                 let goals = session.recording.take().unwrap_or_default();
-                self.code = recorded(&goals, session, options);
+                self.keep_unsaved(folder);
+                self.shows(recorded(&goals, session, options));
                 self.file = "programs/recorded.py".to_owned();
                 self.say("The program is made, in place of the one shown. Read it, then Run.");
                 Ok(())
@@ -479,7 +577,7 @@ impl Programs {
                 Ok(())
             }
             Todo::Check => self.check(folder),
-            Todo::Fix => self.fix(folder, options),
+            Todo::Fix => self.fix(folder, options, ai),
         };
         if let Err(e) = done {
             self.say(format!("{e:#}"));
@@ -500,6 +598,7 @@ impl Programs {
             .collect();
         let thing = thing.trim();
         ensure!(!thing.is_empty(), "Say what to find, such as crate.");
+        self.keep_unsaved(folder);
         self.code = format!(
             "\"\"\"Finds a {thing} and stops in front of it.\"\"\"\n\nimport robosim\n\n\n\
              def task(sim):\n    return robosim.find(sim, {thing:?}) is not None\n\n\n\
@@ -511,10 +610,16 @@ impl Programs {
     }
 
     /// Has the AI write a program for `task`, in the Program window.
-    pub fn ask(&mut self, task: &str, folder: &Path, options: &Options) -> anyhow::Result<()> {
+    pub fn ask(
+        &mut self,
+        task: &str,
+        folder: &Path,
+        options: &Options,
+        ai: &Choice,
+    ) -> anyhow::Result<()> {
         ensure!(!self.busy(), "A program runs already: stop it first.");
         self.task = task.trim().to_owned();
-        self.write(folder, options)
+        self.write(folder, options, ai)
     }
 
     /// Says what this computer has for programs, in the window.
@@ -529,7 +634,7 @@ impl Programs {
     }
 
     /// Has the AI fix the program, from what Python printed when it stopped.
-    fn fix(&mut self, folder: &Path, options: &Options) -> anyhow::Result<()> {
+    fn fix(&mut self, folder: &Path, options: &Options, ai: &Choice) -> anyhow::Result<()> {
         ensure!(!self.busy(), "Stop the program first.");
         let file = self.save(folder)?;
         install(folder)?;
@@ -547,7 +652,7 @@ impl Programs {
         let robot = options.robot.display().to_string();
         let scene = options.scene.display().to_string();
         let (program, error) = (file.display().to_string(), error.display().to_string());
-        let args = [
+        let mut args = vec![
             "-m",
             "robosim_ai",
             task,
@@ -562,27 +667,32 @@ impl Programs {
             "-o",
             program.as_str(),
         ];
+        let choice = ai.args();
+        args.extend(choice.iter().map(String::as_str));
         let child = self.start(folder, &args, None)?;
         self.job = Some(Job {
             child,
             writes: Some(file),
             link: None,
+            pilot: false,
         });
         (self.failed, self.error_line) = (false, None);
-        self.say("The AI fixes the program. That takes a minute or so.");
+        let name = ai.label();
+        self.say(format!("{name} fixes the program. That takes a minute or so."));
         Ok(())
     }
 
     /// Has the AI write a program for the task.
-    fn write(&mut self, folder: &Path, options: &Options) -> anyhow::Result<()> {
+    fn write(&mut self, folder: &Path, options: &Options, ai: &Choice) -> anyhow::Result<()> {
         install(folder)?;
+        self.keep_unsaved(folder);
         std::fs::create_dir_all(folder.join("programs"))?;
         let name = format!("programs/{}", file_name(&self.task));
         let file = folder.join(&name);
         let robot = options.robot.display().to_string();
         let scene = options.scene.display().to_string();
         let output = file.display().to_string();
-        let args = [
+        let mut args = vec![
             "-m",
             "robosim_ai",
             self.task.trim(),
@@ -593,15 +703,43 @@ impl Programs {
             "-o",
             output.as_str(),
         ];
+        let choice = ai.args();
+        args.extend(choice.iter().map(String::as_str));
         let child = self.start(folder, &args, None)?;
         self.file = name;
         self.job = Some(Job {
             child,
             writes: Some(file),
             link: None,
+            pilot: false,
         });
         (self.failed, self.error_line) = (false, None);
-        self.say("The AI writes the program. That takes a minute or so.");
+        let name = ai.label();
+        self.say(format!("{name} writes the program. That takes a minute or so."));
+        Ok(())
+    }
+
+    /// Has the AI drive the robot in the view for the task, live, as a
+    /// program does.
+    fn pilot(
+        &mut self,
+        folder: &Path,
+        session: &mut Session,
+        options: &Options,
+        ai: &Choice,
+    ) -> anyhow::Result<()> {
+        let task = self.task.trim().to_owned();
+        ensure!(!task.is_empty(), "Say what the robot is to do, above.");
+        // Its speed limits come from the robot file.
+        let robot = options.robot.display().to_string();
+        let scene = options.scene.display().to_string();
+        let mut args = vec!["-m", "robosim_ai", "--pilot", task.as_str()];
+        args.extend(["--robot", robot.as_str(), "--scene", scene.as_str()]);
+        let choice = ai.args();
+        args.extend(choice.iter().map(String::as_str));
+        self.launch(folder, session, options, &args, true)?;
+        let name = ai.label();
+        self.say(format!("{name} drives the robot. Stop ends it at once."));
         Ok(())
     }
 
@@ -614,20 +752,36 @@ impl Programs {
     ) -> anyhow::Result<()> {
         ensure!(!session.is_real(), REAL);
         let file = self.save(folder)?;
+        let path = file.display().to_string();
+        self.launch(folder, session, options, &[path.as_str()], false)?;
+        self.say(format!("Runs {}", self.file));
+        Ok(())
+    }
+
+    /// Starts Python with `args` as a program that drives the robot in the
+    /// view.
+    fn launch(
+        &mut self,
+        folder: &Path,
+        session: &mut Session,
+        options: &Options,
+        args: &[&str],
+        pilot: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(!session.is_real(), REAL);
         install(folder)?;
         let guest = Guest::new(session.cfg.clone(), options.scene()?)?;
         let link = Link::new(guest)?;
-        let path = file.display().to_string();
-        let child = self.start(folder, &[path.as_str()], Some(link.port()?))?;
+        let child = self.start(folder, args, Some(link.port()?))?;
         session.paused = false;
         session.from_program = Default::default();
         self.job = Some(Job {
             child,
             writes: None,
             link: Some(link),
+            pilot,
         });
         (self.failed, self.error_line) = (false, None);
-        self.say(format!("Runs {}", self.file));
         Ok(())
     }
 
@@ -642,13 +796,79 @@ impl Programs {
         }
     }
 
+    /// Shows the file browser that opens a program, or the one that saves
+    /// it, in the program's folder or in programs. Hides it if it shows.
+    fn browse(&mut self, now: &Now, saving: bool) {
+        if self.browser.take().is_some_and(|(_, s)| s == saving) {
+            return;
+        }
+        let file = now.data.join(self.file.trim());
+        let named = !self.file.trim().is_empty();
+        let programs = now.data.join("programs");
+        let here = file.parent().filter(|f| named && f.is_dir());
+        let folder = here.map(Path::to_owned);
+        let folder = folder.or_else(|| programs.is_dir().then_some(programs));
+        let folder = folder.unwrap_or_else(|| now.data.clone());
+        let title = if saving {
+            "Save the program as"
+        } else {
+            "Open a Python program"
+        };
+        let mut browser = Browser::new(title, &["py"], folder, &now.data);
+        if saving {
+            let name = file.file_name().filter(|_| named);
+            let name = name.map_or("program.py".into(), |n| n.to_string_lossy());
+            browser = browser.saving(&name);
+        } else if file.is_file() {
+            browser.select(&file);
+        }
+        self.browser = Some((browser, saving));
+    }
+
+    /// Opens the program in `file`, and keeps changes to the one shown that
+    /// are not saved.
+    pub fn open_file(&mut self, file: &Path, folder: &Path) {
+        self.file = shown_path(file, folder);
+        if let Err(e) = self.open(folder) {
+            self.say(format!("{e:#}"));
+        }
+    }
+
     fn open(&mut self, folder: &Path) -> anyhow::Result<()> {
         let file = folder.join(self.file.trim());
         match std::fs::read_to_string(&file) {
-            Ok(code) => self.code = code,
+            Ok(code) => {
+                self.keep_unsaved(folder);
+                self.shows(code);
+            }
             Err(e) => bail!("cannot open {}: {e}", file.display()),
         }
         Ok(())
+    }
+
+    /// Shows `code` as the program, as it is in its file.
+    fn shows(&mut self, code: String) {
+        self.saved.clone_from(&code);
+        self.code = code;
+    }
+
+    /// Keeps changes to the program shown that are not saved, before another
+    /// program takes its place.
+    fn keep_unsaved(&mut self, folder: &Path) {
+        if self.code == self.saved || self.code.trim().is_empty() {
+            return;
+        }
+        let file = folder.join("programs").join("unsaved.py");
+        let kept = std::fs::create_dir_all(folder.join("programs"))
+            .and_then(|()| std::fs::write(&file, &self.code));
+        match kept {
+            Ok(()) => self.say(format!(
+                "Your changes that were not saved are kept in {}.",
+                file.display()
+            )),
+            Err(e) => self.say(format!("Your changes could not be kept: {e}")),
+        }
+        self.saved.clone_from(&self.code);
     }
 
     /// Saves the program, and returns its file.
@@ -663,6 +883,7 @@ impl Programs {
         if let Err(e) = std::fs::write(&file, &self.code) {
             bail!("cannot save {}: {e}", file.display());
         }
+        self.saved.clone_from(&self.code);
         self.say(format!("Saved {}", file.display()));
         Ok(file)
     }
@@ -692,11 +913,18 @@ struct Link {
     guest: Guest,
     /// The simulated time at which to answer the program's step.
     until: Option<f64>,
+    /// The program closed its connection.
+    closed: Arc<AtomicBool>,
 }
 
 impl Link {
     fn new(guest: Guest) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        Self::at(guest, 0)
+    }
+
+    /// Listens on `port`, or on any free one for 0.
+    fn at(guest: Guest, port: u16) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
@@ -704,6 +932,7 @@ impl Link {
             lines: Arc::default(),
             guest,
             until: None,
+            closed: Arc::default(),
         })
     }
 
@@ -717,11 +946,14 @@ impl Link {
             return;
         };
         let lines = Arc::clone(&self.lines);
+        let closed = Arc::clone(&self.closed);
         if let (Ok(()), Ok(reader)) = (stream.set_nonblocking(false), stream.try_clone()) {
+            closed.store(false, Ordering::Relaxed);
             std::thread::spawn(move || {
                 for line in BufReader::new(reader).lines().map_while(Result::ok) {
                     locked(&lines).push_back(line);
                 }
+                closed.store(true, Ordering::Relaxed);
             });
             self.stream = Some(stream);
         }
@@ -773,6 +1005,116 @@ impl Link {
     }
 }
 
+/// Where AI chat apps reach the app, through `python/robosim_mcp.py`.
+pub const CHAT_PORT: u16 = 47447;
+/// The answer to a second chat app, while one is connected.
+const CHAT_BUSY: &str = "{\"ok\": false, \"error\": \"Another AI chat uses Robo-Sim now. \
+                         Disconnect it in AI settings.\"}";
+const CHATS_REAL: &str = "A real robot is connected, so AI chats no longer drive here. Run \
+                          robosim_mcp.py --real for it: see docs/chat-apps.md.";
+
+/// AI chat apps, such as Cursor, VS Code and Windsurf, that see and drive the
+/// robot in the view, one at a time.
+#[derive(Resource, Default)]
+pub struct Chats {
+    link: Option<Link>,
+    /// What went wrong, or what was done.
+    pub said: String,
+}
+
+impl Chats {
+    /// Whether chat apps are welcome.
+    pub fn listens(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// Whether a chat app is connected now.
+    pub fn connected(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.stream.is_some())
+    }
+
+    /// Welcomes chat apps on [`CHAT_PORT`].
+    pub fn listen(
+        &mut self,
+        session: &Session,
+        options: &Options,
+        folder: &Path,
+    ) -> anyhow::Result<()> {
+        ensure!(!session.is_real(), CHATS_REAL);
+        install(folder)?;
+        let guest = Guest::new(session.cfg.clone(), options.scene()?)?;
+        let link = Link::at(guest, CHAT_PORT);
+        let taken = || format!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
+        self.link = Some(link.with_context(taken)?);
+        self.said.clear();
+        Ok(())
+    }
+
+    /// Turns chat apps away.
+    pub fn close(&mut self, session: &mut Session) {
+        if self.connected() {
+            session.stop();
+        }
+        self.link = None;
+    }
+
+    /// Ends the chat app's connection. It connects again when it next uses a
+    /// tool.
+    pub fn disconnect(&mut self) {
+        let stream = self.link.as_ref().and_then(|link| link.stream.as_ref());
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Answers the AI chat app, while no program drives the robot.
+pub fn serve_chats(
+    mut chats: ResMut<Chats>,
+    programs: Res<Programs>,
+    mut session: ResMut<Session>,
+    options: Res<Options>,
+) {
+    let chats = &mut *chats;
+    if chats.link.is_some() && session.is_real() {
+        chats.close(&mut session);
+        chats.said = CHATS_REAL.to_owned();
+        return;
+    }
+    let Some(link) = &mut chats.link else {
+        return;
+    };
+    // A chat app that left: the robot stops, and the next one is welcome.
+    if link.stream.is_some() && link.closed.load(Ordering::Relaxed) {
+        link.stream = None;
+        link.until = None;
+        locked(&link.lines).clear();
+        session.stop();
+    }
+    if link.stream.is_none() {
+        link.accept();
+        if link.stream.is_none() {
+            return;
+        }
+        // Each chat starts afresh, with the robot and scene shown now.
+        let cfg = session.cfg.clone();
+        match options.scene().and_then(|scene| Guest::new(cfg, scene)) {
+            Ok(guest) => link.guest = guest,
+            Err(e) => chats.said = format!("{e:#}"),
+        }
+        session.paused = false;
+    }
+    while let Ok((mut other, _)) = link.listener.accept() {
+        let _ = other.set_nonblocking(false);
+        let _ = writeln!(other, "{CHAT_BUSY}");
+    }
+    let program = programs.job.as_ref().is_some_and(|job| job.link.is_some());
+    if !program {
+        link.serve(&mut session);
+        link.plot(&mut session);
+    }
+}
+
 /// Answers the running program, and notices when Python is done.
 pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     let programs = &mut *programs;
@@ -786,17 +1128,23 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     let Ok(Some(status)) = job.child.try_wait() else {
         return;
     };
-    let writes = job.writes.take();
+    let (writes, pilot) = (job.writes.take(), job.pilot);
+    // A program that ended, also with an error, leaves the robot standing.
+    if job.link.is_some() {
+        session.stop();
+    }
     programs.job = None;
     let said = match writes {
         Some(file) if status.success() => match std::fs::read_to_string(&file) {
             Ok(code) => {
-                programs.code = code;
+                programs.shows(code);
                 "The program is written. Read it, then choose Run."
             }
             Err(_) => "The AI wrote no program.",
         },
         Some(_) => "No program was written: see why above.",
+        None if pilot && status.success() => "The AI has stopped driving.",
+        None if pilot => "The AI stopped driving with an error: see above.",
         None if status.success() => "The program has ended.",
         None => {
             let file = Path::new(&programs.file).file_name().unwrap_or_default();
@@ -815,7 +1163,7 @@ pub fn window(
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
     options: Res<Options>,
-    files: Res<Files>,
+    mut files: ResMut<Files>,
 ) -> Result {
     if !show.program {
         return Ok(());
@@ -829,6 +1177,9 @@ pub fn window(
         recorded: session.recording.as_ref().map(Vec::len),
         robot: session.cfg.name.clone(),
         scene: session.scene_name.clone(),
+        ai: files.1.ai.clone(),
+        data: files.0.folder().to_owned(),
+        recent: files.1.recent_folders.clone(),
     };
     egui::Window::new("Program")
         .open(&mut open)
@@ -838,8 +1189,21 @@ pub fn window(
             todo = programs.ui(ui, &now);
         });
     show.program = open;
-    if let Some(todo) = todo {
-        programs.act(todo, files.0.folder(), &mut session, &options);
+    match todo {
+        Some(Todo::AiSettings) => show.ai = true,
+        Some(todo) => {
+            let chosen = match &todo {
+                Todo::Open(file) | Todo::SaveAs(file) => file.parent().map(Path::to_owned),
+                _ => None,
+            };
+            let folder = files.0.folder();
+            programs.act(todo, folder, &mut session, &options, &files.1.ai);
+            if let Some(chosen) = chosen {
+                browse::remember(&mut files.1.recent_folders, chosen);
+                files.0.save_settings(&files.1);
+            }
+        }
+        None => {}
     }
     Ok(())
 }
@@ -916,6 +1280,23 @@ fn number(v: f64) -> String {
     }
 }
 
+/// What the AI does when it writes, and what it needs.
+fn ai_text(ai: &Choice) -> String {
+    let setup = ai.setup();
+    format!(
+        "An AI writes the program from what you tell it: {setup}. Read the program before \
+         it drives a real robot."
+    )
+}
+
+fn fix_text(ai: &Choice) -> String {
+    let setup = ai.setup();
+    format!(
+        "Sends the program and its error to the AI, which writes it again with the mistake \
+         fixed: {setup}. Read the changes before it drives a real robot."
+    )
+}
+
 /// Puts the Python modules where programs find them, in the data folder.
 pub(crate) fn install(folder: &Path) -> std::io::Result<()> {
     let modules = folder.join("programs").join("modules");
@@ -924,6 +1305,7 @@ pub(crate) fn install(folder: &Path) -> std::io::Result<()> {
         ("robosim.py", ROBOSIM),
         ("robosim_ai.py", ROBOSIM_AI),
         ("robosim_voice.py", ROBOSIM_VOICE),
+        ("robosim_mcp.py", ROBOSIM_MCP),
     ];
     for (name, text) in files {
         let file = modules.join(name);
@@ -932,6 +1314,32 @@ pub(crate) fn install(folder: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The whole path of the Python that works here, or its plain name if none
+/// answers.
+pub(crate) fn python_path() -> String {
+    for name in PYTHONS {
+        let mut command = Command::new(name);
+        command
+            .args(["-c", "import sys; print(sys.executable)"])
+            .stdin(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // No console window.
+            command.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = command.output()
+            && out.status.success()
+        {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !path.is_empty() {
+                return path;
+            }
+        }
+    }
+    PYTHONS[0].to_owned()
 }
 
 /// Starts Python with `args`, in `folder`, where it finds `robosim`. With
@@ -950,6 +1358,11 @@ pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io:
             .stderr(Stdio::piped());
         if let Some(port) = app {
             command.env("ROBO_SIM_APP", format!("127.0.0.1:{port}"));
+        }
+        // The AI's keys from its settings, but not when it only lists the
+        // services, which says whether a key is in the environment.
+        if args.get(1) == Some(&"robosim_ai") && !args.contains(&"--providers") {
+            crate::ai::give_keys(&mut command, folder);
         }
         #[cfg(windows)]
         {
@@ -987,6 +1400,12 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A file name from the task's first words, such as find_the_crate.py.
+/// How the File field shows a file: in the data folder `data`, from there.
+fn shown_path(file: &Path, data: &Path) -> String {
+    let inside = file.strip_prefix(data).unwrap_or(file);
+    inside.display().to_string()
+}
+
 fn file_name(task: &str) -> String {
     let name: String = (task.to_lowercase().chars())
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
@@ -1008,6 +1427,16 @@ mod tests {
         assert_eq!(number(10.0), "10");
         assert_eq!(number(-0.0001), "0");
         assert_eq!(number(0.1234), "0.123");
+    }
+
+    #[test]
+    fn files_in_the_data_folder_show_from_there() {
+        let data = PathBuf::from("data");
+        let inside = data.join("programs").join("go.py");
+        let want = Path::new("programs").join("go.py");
+        assert_eq!(shown_path(&inside, &data), want.display().to_string());
+        let outside = PathBuf::from("elsewhere").join("go.py");
+        assert_eq!(shown_path(&outside, &data), outside.display().to_string());
     }
 
     #[test]

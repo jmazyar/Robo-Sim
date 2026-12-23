@@ -1,0 +1,290 @@
+//! The window that leads to the real robot, page by page: to see what it
+//! senses, or to take a mission from the simulation to it.
+
+mod connect;
+mod drive;
+mod inspect;
+mod rehearse;
+mod senses;
+mod widgets;
+
+pub(crate) use connect::{ZENOH_HINTS, prepare};
+pub(crate) use inspect::topic_of;
+pub(crate) use widgets::{PictureView, check, step};
+
+use crate::Options;
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT, green};
+use crate::session::Session;
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use egui::RichText;
+use robo_sim::Faults;
+use robo_sim::suite::{Expect, Pass, Report, Suite, Vary};
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+
+use connect::{choose_robot, connect};
+use drive::drive;
+use inspect::{inspect, ready};
+use rehearse::rehearse;
+use senses::readings;
+
+const RUNS: u64 = 20;
+
+struct Testing {
+    suite: Suite,
+    finished: Arc<AtomicU64>,
+    done: Mutex<Receiver<anyhow::Result<Report>>>,
+}
+
+/// A movement to try, and where the robot was before it.
+#[derive(Clone, Copy, PartialEq)]
+enum Try {
+    Forward,
+    Back,
+    Left,
+    Right,
+}
+
+/// What the window leads to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    /// Connect, and see what the robot senses.
+    Watch,
+    /// Test the mission, connect, and let the robot do it.
+    Drive,
+}
+
+#[derive(Resource)]
+pub struct RealWindow {
+    pub open: bool,
+    purpose: Purpose,
+    /// The page that the window shows, from 0.
+    page: usize,
+    testing: Option<Testing>,
+    tested: Option<(Suite, anyhow::Result<Report>)>,
+    /// The movement, and where it began: x, y and heading.
+    tried: Option<(Try, [f64; 3])>,
+    /// The last try and how far it went: metres or rad in the direction asked.
+    result: Option<(Try, f64)>,
+    /// The camera's picture as the window shows it.
+    camera: PictureView,
+    /// The sensors window is to be opened.
+    pub show_sensors: bool,
+    /// MoveIt's planning group, as it is being typed.
+    group: Option<String>,
+    /// The name to save the robot's map under, on the robot.
+    map_name: String,
+    /// Tests move the loose things in the scene.
+    shift: bool,
+    /// Tests pick the robot up once and put it down elsewhere.
+    carry: bool,
+}
+
+impl RealWindow {
+    pub fn new(open: bool) -> Self {
+        Self {
+            open,
+            purpose: Purpose::Drive,
+            page: 0,
+            testing: None,
+            tested: None,
+            tried: None,
+            result: None,
+            camera: PictureView::default(),
+            show_sensors: false,
+            group: None,
+            map_name: "map".into(),
+            shift: false,
+            carry: false,
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.testing.is_some()
+    }
+
+    /// Opens the window at its Connect page, to see what the robot senses.
+    pub fn connect_to(&mut self) {
+        self.show(Purpose::Watch);
+        self.page = 1;
+    }
+
+    /// Opens the window, at the first page if it led somewhere else before.
+    pub fn show(&mut self, purpose: Purpose) {
+        if self.purpose != purpose {
+            self.page = 0;
+        }
+        self.purpose = purpose;
+        self.open = true;
+    }
+
+    /// Runs the mission many times in the background.
+    fn test(&mut self, session: &Session, options: &Options) {
+        let arm = session.is_arm();
+        let suite = Suite {
+            name: "Your mission".into(),
+            robot: options.robot.clone(),
+            scene: options.scene.clone(),
+            runs: RUNS,
+            goals: session.mission.clone(),
+            vary: Vary {
+                start: if arm { 0.0 } else { 0.2 },
+                heading: if arm { 0.0 } else { 0.2 },
+                people: !arm,
+                shift: if self.shift && !arm { 0.5 } else { 0.0 },
+                carry: if self.carry && !arm { 2.0 } else { 0.0 },
+                ..Vary::default()
+            },
+            // About what real sensors do.
+            faults: if arm {
+                Faults::default()
+            } else {
+                Faults {
+                    laser_noise: 0.01,
+                    lost_rays: 0.02,
+                    lost_messages: 0.02,
+                    delay: 0.05,
+                    drift: 0.01,
+                    ..Faults::default()
+                }
+            },
+            pass: Pass {
+                max_time: 120.0 + 180.0 * session.mission.len() as f64,
+                ..Pass::default()
+            },
+            // It keeps out of where it must not go.
+            expect: (session.zones.iter())
+                .filter(|z| z.keep_out && !arm)
+                .map(|z| Expect {
+                    thing: "robot".into(),
+                    ends_in: None,
+                    never_in: Some(z.name.clone()),
+                })
+                .collect(),
+        };
+        let finished = Arc::new(AtomicU64::new(0));
+        let (send, done) = channel();
+        let (job, count) = (suite.clone(), finished.clone());
+        // The window needs some of the processor too.
+        let workers = std::thread::available_parallelism().map_or(1, usize::from) / 2;
+        std::thread::spawn(move || {
+            let _ = send.send(job.run_all(1, workers, &count));
+        });
+        self.tested = None;
+        self.testing = Some(Testing {
+            suite,
+            finished,
+            done: Mutex::new(done),
+        });
+    }
+
+    fn collect(&mut self) {
+        let Some(testing) = &self.testing else {
+            return;
+        };
+        let result = match testing.done.lock().map(|d| d.try_recv()) {
+            Ok(Ok(result)) => result,
+            Ok(Err(TryRecvError::Empty)) => return,
+            _ => Err(anyhow::anyhow!("The test stopped unexpectedly.")),
+        };
+        self.tested = self.testing.take().map(|t| (t.suite, result));
+    }
+}
+
+pub fn window(
+    mut contexts: EguiContexts,
+    mut this: ResMut<RealWindow>,
+    mut session: ResMut<Session>,
+    mut options: ResMut<Options>,
+    mut files: ResMut<Files>,
+) -> Result {
+    this.collect();
+    if !this.open {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let real = session.real_robot();
+    let live = real.is_some_and(|r| r.silence.is_some_and(|s| s < 1.0));
+    let driving = real.is_some_and(|r| r.driving);
+    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    let (title, pages) = match this.purpose {
+        Purpose::Watch => (
+            "Connect to a real robot",
+            ["The robot", "Connect", "Check", "What it senses"],
+        ),
+        Purpose::Drive => (
+            "From the simulation to the real robot",
+            ["Test", "Connect", "Check", "Drive"],
+        ),
+    };
+    let first = match this.purpose {
+        Purpose::Watch => session.is_real(),
+        Purpose::Drive => passed,
+    };
+    let last = match this.purpose {
+        Purpose::Watch => live,
+        Purpose::Drive => driving,
+    };
+    let done = [first, session.is_real(), ready(&session), last];
+    let mut open = true;
+    egui::Window::new(title)
+        .id(egui::Id::new("real robot"))
+        .open(&mut open)
+        .resizable(false)
+        .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
+        .default_width(430.0)
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            // Every page, with a tick when it is done. A click goes there.
+            ui.horizontal_wrapped(|ui| {
+                for (i, name) in pages.iter().enumerate() {
+                    let mut text = RichText::new(format!("{} {name}", i + 1));
+                    if done[i] {
+                        text = RichText::new(format!("✔ {} {name}", i + 1)).color(green());
+                    }
+                    if ui.selectable_label(this.page == i, text).clicked() {
+                        this.page = i;
+                    }
+                }
+            });
+            ui.separator();
+            let room = ctx.viewport_rect().height() - 160.0 - MENU_HEIGHT - STATUS_HEIGHT;
+            egui::ScrollArea::vertical()
+                .max_height(room)
+                .show(ui, |ui| match (this.purpose, this.page) {
+                    (Purpose::Watch, 0) => choose_robot(ui, &mut session, &mut options, &files),
+                    (Purpose::Drive, 0) => rehearse(ui, &mut this, &mut session, &mut options),
+                    (_, 1) => connect(ui, &mut this, &mut session, &mut options, &mut files),
+                    (_, 2) => inspect(ui, &mut session, &mut options, &mut files),
+                    (Purpose::Watch, _) => readings(ui, &session, &mut this),
+                    (Purpose::Drive, _) => {
+                        let ready = ready(&session);
+                        drive(ui, &mut this, &mut session, &mut options, ready);
+                    }
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(this.page > 0, egui::Button::new("Back"))
+                    .clicked()
+                {
+                    this.page -= 1;
+                }
+                if let Some(next) = pages.get(this.page + 1)
+                    && ui.button(format!("Next: {next}")).clicked()
+                {
+                    this.page += 1;
+                }
+                if this.purpose == Purpose::Watch
+                    && this.page + 1 == pages.len()
+                    && ui.button("Give it a mission…").clicked()
+                {
+                    this.show(Purpose::Drive);
+                }
+            });
+        });
+    this.open = open;
+    Ok(())
+}

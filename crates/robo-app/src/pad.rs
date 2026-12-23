@@ -8,52 +8,15 @@ use crate::session::Session;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, Pos2, Sense, Shape, Stroke, Vec2};
-use robo_msgs::{Drive, RobotKind, Twist};
+use robo_msgs::Twist;
 use std::f32::consts::PI;
 
-/// How fast a robot may go ahead, turn, go sideways, and climb, in m/s and
-/// rad/s. Sideways and climbing are 0 for robots that cannot.
-pub struct Limits {
-    pub ahead: f64,
-    pub turn: f64,
-    pub aside: f64,
-    pub climb: f64,
-}
-
-/// None for arms, which do not drive.
-pub fn limits(kind: &RobotKind) -> Option<Limits> {
-    let limits = match kind {
-        RobotKind::Mobile(m) => {
-            let omni = m.drive == Drive::Omni;
-            Limits {
-                ahead: m.max_speed,
-                turn: m.max_turn,
-                aside: if omni { m.max_speed } else { 0.0 },
-                climb: 0.0,
-            }
-        }
-        RobotKind::Legged(l) => Limits {
-            ahead: l.max_speed,
-            turn: l.max_turn,
-            aside: l.max_sideways,
-            climb: 0.0,
-        },
-        RobotKind::Drone(d) => Limits {
-            ahead: d.max_speed,
-            turn: 1.0,
-            aside: d.max_speed,
-            climb: d.max_climb,
-        },
-        RobotKind::Arm(_) => return None,
-    };
-    Some(limits)
-}
+/// How fast a robot may be driven by hand: the same limits as for programs
+/// and for a real robot. None for arms, which do not drive.
+pub use robo_msgs::limits::{Limits, of as limits};
 
 const ABOUT: &str = "Hold an arrow to drive. The same keys: arrows or W A S D, Q and E \
                      sideways. Space stops.";
-const NO_SIDEWAYS: &str = "This robot's file says that it does not walk sideways: its \
-                           sideways speed is 0. Many legged robots can. Set Sideways speed in \
-                           Robot properties, and the arrows for it appear here.";
 
 /// What the pad remembers between frames.
 pub struct Pad {
@@ -109,10 +72,6 @@ pub fn pad(
     };
     let ctx = contexts.ctx_mut()?;
     let mut held = Held::default();
-    // A legged robot whose file has no sideways speed, maybe from before it
-    // had one.
-    let could_aside = matches!(session.cfg.kind, RobotKind::Legged(_)) && limits.aside <= 0.0;
-    let mut properties = false;
     let corner = ctx.content_rect().right_bottom() - Vec2::new(12.0, STATUS_HEIGHT + 12.0);
     let mut open = true;
     egui::Window::new("Drive")
@@ -124,14 +83,7 @@ pub fn pad(
             held = buttons(ui, &limits);
             let speed = egui::Slider::new(&mut pad.speed, 0.1..=1.0).text("speed");
             ui.add(speed.show_value(false)).on_hover_text(ABOUT);
-            if could_aside {
-                let sideways = ui.small_button("Walk sideways…");
-                properties = sideways.on_hover_text(NO_SIDEWAYS).clicked();
-            }
         });
-    if properties {
-        show.properties = true;
-    }
     show.pad = open;
     if held.stop {
         session.stop();

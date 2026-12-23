@@ -46,7 +46,8 @@ struct Held {
 
 pub struct ArmBody {
     skeleton: Skeleton,
-    joints: Vec<String>,
+    /// For each joint of the skeleton, its place among the chain's joints.
+    slots: Vec<Option<usize>>,
     /// Of the links.
     names: Vec<String>,
     parts: Vec<Part>,
@@ -120,9 +121,12 @@ impl ArmBody {
             .map(|p| next.iter().any(|&(_, c)| group[c] == group[p.link]))
             .collect();
 
+        let slots = (skeleton.names())
+            .map(|name| chain.limits.iter().position(|l| l.name == name))
+            .collect();
         let mut body = Self {
             skeleton,
-            joints: chain.limits.iter().map(|l| l.name.clone()).collect(),
+            slots,
             names: robot.links.iter().map(|l| l.name.clone()).collect(),
             mounted: vec![false; parts.len()],
             parts,
@@ -173,13 +177,8 @@ impl ArmBody {
 
     /// Where every link is, for the joints of the arm's chain.
     fn links(&self, q: &[f64]) -> Vec<Pose> {
-        let value = |name: &str| {
-            self.joints
-                .iter()
-                .position(|j| j == name)
-                .map_or(0.0, |i| q[i])
-        };
-        self.skeleton.poses(value).iter().map(pose).collect()
+        let value = |i: usize| self.slots[i].map_or(0.0, |j| q[j]);
+        self.skeleton.poses_by(value).iter().map(pose).collect()
     }
 
     /// Where every part is.

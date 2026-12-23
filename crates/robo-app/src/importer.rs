@@ -2,12 +2,13 @@
 //! robots drew, and a robot made from what a ROS 2 robot tells about itself.
 
 use crate::Options;
+use crate::browse::{self, Browser};
 use crate::editor::Editor;
 use crate::library::{id, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, green, orange, red};
 use crate::real::RealWindow;
 use crate::session::Session;
-use crate::shop::{Made, Shop, import_map, is_map};
+use crate::shop::{Made, Shop, head, import_map, is_map};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -26,7 +27,7 @@ enum Source {
     Map,
     /// A ROS 2 robot, over the network.
     Network,
-    /// A 3D model for the scene, which the scene editor adds.
+    /// A 3D model for the scene, which the "Add a 3D model" wizard adds.
     Model,
 }
 
@@ -37,8 +38,11 @@ pub struct Importer {
     page: usize,
     source: Source,
     kind: Kind,
-    /// Files that fit, from the folders where downloads usually land.
-    found: Option<Vec<PathBuf>>,
+    /// The file browser of the second page, with the source it shows files
+    /// for.
+    browser: Option<(Source, Browser)>,
+    /// The file chosen last, and whether it looks like what was asked for.
+    checked: Option<(PathBuf, bool)>,
     address: String,
     namespace: String,
     /// It listens to a robot, and goes on when the robot has answered.
@@ -52,7 +56,8 @@ impl Default for Importer {
             page: 0,
             source: Source::Robot,
             kind: Kind::Mobile,
-            found: None,
+            browser: None,
+            checked: None,
             address: String::new(),
             namespace: String::new(),
             waiting: false,
@@ -64,6 +69,13 @@ impl Importer {
     /// Opens the wizard where it listens to a ROS 2 robot.
     pub fn read_robot(&mut self) {
         self.source = Source::Network;
+        self.page = 1;
+        self.open = true;
+    }
+
+    /// Opens the wizard where it finds a map that a ROS robot drew.
+    pub fn find_map(&mut self) {
+        self.source = Source::Map;
         self.page = 1;
         self.open = true;
     }
@@ -114,7 +126,7 @@ pub fn window(
             let page = this.page;
             match page {
                 0 => source(ui, &mut this, &mut editor, &mut session, &mut options),
-                1 => find(ui, &mut this, &mut shop),
+                1 => find(ui, &mut this, &mut shop, &mut files),
                 2 => check(
                     ui,
                     &mut this,
@@ -164,7 +176,7 @@ fn source(
         (
             Source::Model,
             "A 3D model for the scene (CAD part, machine)",
-            "An STL, OBJ or DAE file, or a part from a CAD program saved as STL. The scene editor adds it: Scene > Add a 3D model…, or drop the file on the window.",
+            "An STL, OBJ or DAE file, or a part from a CAD program saved as STL. A wizard finds the file, checks its size and places it in the scene.",
         ),
     ];
     for (source, title, text) in choices {
@@ -175,7 +187,7 @@ fn source(
     ui.separator();
     if this.source == Source::Model {
         let real = session.is_real();
-        let button = ui.add_enabled(!real, egui::Button::new("Open the scene editor"));
+        let button = ui.add_enabled(!real, egui::Button::new("Next: Choose the file"));
         let button = button.on_disabled_hover_text("Disconnect the real robot first.");
         if button.clicked() {
             editor.add_model(session, options);
@@ -184,58 +196,108 @@ fn source(
         return;
     }
     if ui.button("Next: Find it").clicked() {
-        this.found = None;
         this.page = 1;
     }
 }
 
 // --------------------------------------------------------------- 2: find it
 
-fn find(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
-    if this.source == Source::Network {
+fn find(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, files: &mut Files) {
+    let source = this.source;
+    if source == Source::Network {
         return listen(ui, this, shop);
     }
-    ui.label("Enter the file's path, or drop the file on this window.");
+    ui.label("Choose the file below, or drop it on this window.");
     egui::CollapsingHeader::new("Where to find it").show(ui, |ui| {
-        for tip in tips(this.source) {
+        for tip in tips(source) {
             ui.label(format!("• {tip}"));
         }
     });
-    ui.add(egui::TextEdit::singleline(&mut shop.file).desired_width(f32::INFINITY));
-    let file = shop.file.trim().trim_matches('"').to_owned();
-    let exists = Path::new(&file).is_file();
-    if !file.is_empty() && !exists {
-        ui.colored_label(orange(), "There is no file with this path.");
+    let typed = PathBuf::from(shop.file.trim().trim_matches('"'));
+    let typed = typed.is_file().then_some(typed);
+    if this.browser.as_ref().is_none_or(|(s, _)| *s != source) {
+        let last = this.browser.take().map(|(_, b)| b.folder().to_owned());
+        let here = typed.as_deref().and_then(Path::parent);
+        let last = here.map(Path::to_owned).or(last);
+        let data = files.0.folder();
+        let from = browse::start(last.as_deref(), &files.1.recent_folders, data);
+        let browser = Browser::new(title(source), extensions(source), from, data);
+        this.browser = Some((source, browser));
+    }
+    let Some((_, browser)) = &mut this.browser else {
+        return;
+    };
+    // A file dropped on the window, or chosen before, shows chosen.
+    if let Some(file) = &typed
+        && browser.selected() != Some(file.as_path())
+    {
+        browser.select(file);
+    }
+    let before = browser.selected().map(Path::to_owned);
+    let picked = browser.show(ui, &files.1.recent_folders);
+    let chosen = browser.selected().map(Path::to_owned);
+    if chosen != before {
+        let shown = chosen.as_ref().map(|f| f.display().to_string());
+        shop.file = shown.unwrap_or_default();
+    }
+    if let Some(file) = &chosen
+        && !looks_right(&mut this.checked, source, file)
+    {
+        let what = what(source);
+        let text = format!("This file does not look like {what}. You can still try it.");
+        ui.colored_label(orange(), text);
     }
     let next = egui::Button::new("Next: Check");
-    if ui.add_enabled(exists, next).clicked() {
+    let next = ui.add_enabled(chosen.is_some(), next).clicked();
+    if (next || picked.is_some())
+        && let Some(folder) = chosen.as_deref().and_then(Path::parent)
+    {
+        browse::remember(&mut files.1.recent_folders, folder.to_owned());
+        files.0.save_settings(&files.1);
         this.page = 2;
     }
-    ui.separator();
-    let look = "Look in Downloads, Desktop and Documents";
-    if this.found.is_none() && ui.button(look).clicked() {
-        this.found = Some(look_around(this.source));
+}
+
+/// The title of the file browser for files from `source`.
+fn title(source: Source) -> &'static str {
+    match source {
+        Source::Robot => "Choose the robot's file",
+        Source::Scene => "Choose the scene's file",
+        Source::Map => "Choose the map's .yaml file",
+        Source::Network | Source::Model => "Choose the file",
     }
-    let mut chosen = None;
-    if let Some(found) = &this.found {
-        if found.is_empty() {
-            ui.weak("Nothing that fits was found there.");
+}
+
+/// The kinds of files that can come from `source`.
+fn extensions(source: Source) -> &'static [&'static str] {
+    match source {
+        Source::Robot => &["urdf", "xacro", "sdf", "xml", "mjcf"],
+        Source::Scene => &["world", "sdf", "xml", "mjcf"],
+        Source::Map => &["yaml", "yml"],
+        Source::Network | Source::Model => &[],
+    }
+}
+
+/// What comes from `source`, for people.
+fn what(source: Source) -> &'static str {
+    match source {
+        Source::Robot => "a robot",
+        Source::Scene => "a Gazebo world or a MuJoCo scene",
+        Source::Map => "a ROS map: it names no picture",
+        Source::Network | Source::Model => "what was asked for",
+    }
+}
+
+/// Whether `file` looks like it comes from `source`. It is read once, and
+/// the answer is kept in `checked`.
+fn looks_right(checked: &mut Option<(PathBuf, bool)>, source: Source, file: &Path) -> bool {
+    match checked {
+        Some((known, fine)) if known == file => *fine,
+        _ => {
+            let fine = fits(source, file);
+            *checked = Some((file.to_owned(), fine));
+            fine
         }
-        egui::ScrollArea::vertical()
-            .max_height(240.0)
-            .show(ui, |ui| {
-                for path in found {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    let button = ui.selectable_label(false, &*name);
-                    if button.on_hover_text(path.display().to_string()).clicked() {
-                        chosen = Some(path.display().to_string());
-                    }
-                }
-            });
-    }
-    if let Some(file) = chosen {
-        shop.file = file;
-        this.page = 2;
     }
 }
 
@@ -307,52 +369,23 @@ fn listen(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
     }
 }
 
-/// Files of the right kind in the folders where downloads usually land.
-fn look_around(source: Source) -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME");
-    let home = home.or_else(|| std::env::var_os("USERPROFILE"));
-    let Some(home) = home.map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let folders = ["Downloads", "Desktop", "Documents"];
-    let mut todo: Vec<(PathBuf, u32)> = folders.iter().map(|f| (home.join(f), 0)).collect();
-    let (mut found, mut seen) = (Vec::new(), 0);
-    while let Some((folder, depth)) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            let path = entry.path();
-            if path.is_dir() {
-                let hidden = entry.file_name().to_string_lossy().starts_with('.');
-                if depth < 4 && !hidden {
-                    todo.push((path, depth + 1));
-                }
-            } else if fits(source, &path) {
-                found.push(path);
-            }
-        }
-        // Enough to choose from, and quick.
-        if seen > 20_000 || found.len() >= 200 {
-            break;
-        }
-    }
-    found.sort();
-    found
-}
+/// How much of a file is read to tell what it holds, in bytes.
+const LOOK: usize = 64 * 1024;
 
-/// Whether a file can be imported from `source`.
+/// Whether a file can be imported from `source`. Only its start is read.
 fn fits(source: Source, path: &Path) -> bool {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
-    let inside = |w: &str| std::fs::read_to_string(path).is_ok_and(|t| t.contains(w));
+    let text = || head(path, LOOK);
     match (source, ext.as_deref().unwrap_or_default()) {
         (Source::Robot, "urdf" | "xacro") => true,
-        (Source::Robot, "sdf") => !inside("<world"),
-        (Source::Robot, "xml") => inside("<robot") || inside("<mujoco"),
+        (Source::Robot, "sdf") => !text().contains("<world"),
+        (Source::Robot, "xml" | "mjcf") => {
+            let text = text();
+            text.contains("<robot") || text.contains("<mujoco")
+        }
         (Source::Scene, "world") => true,
-        (Source::Scene, "sdf") => inside("<world"),
-        (Source::Scene, "xml") => inside("<mujoco"),
+        (Source::Scene, "sdf") => text().contains("<world"),
+        (Source::Scene, "xml" | "mjcf") => text().contains("<mujoco"),
         (Source::Map, _) => is_map(path),
         _ => false,
     }

@@ -81,18 +81,17 @@ impl Chain {
                 None => None,
                 Some(slides) => {
                     let endless = j.joint_type == JointType::Continuous;
+                    let (lower, upper) = (j.limit.lower, j.limit.upper);
+                    ensure!(
+                        endless || (lower.is_finite() && upper.is_finite() && lower <= upper),
+                        "joint '{}' has the limits lower = {lower} and upper = {upper}: lower \
+                         must not be above upper",
+                        j.name
+                    );
                     limits.push(JointLimit {
                         name: j.name.clone(),
-                        min: if endless {
-                            f64::NEG_INFINITY
-                        } else {
-                            j.limit.lower
-                        },
-                        max: if endless {
-                            f64::INFINITY
-                        } else {
-                            j.limit.upper
-                        },
+                        min: if endless { f64::NEG_INFINITY } else { lower },
+                        max: if endless { f64::INFINITY } else { upper },
                         speed: if j.limit.velocity > 0.0 {
                             j.limit.velocity
                         } else {
@@ -339,17 +338,23 @@ impl Skeleton {
 
     /// The pose of every link, in the order of the URDF.
     pub fn poses(&self, value: impl Fn(&str) -> f64) -> Vec<Isometry3<f64>> {
+        self.poses_by(|i| value(&self.steps[i].name))
+    }
+
+    /// The same, with the value of each joint by its place in `names`, which
+    /// is quicker.
+    pub fn poses_by(&self, value: impl Fn(usize) -> f64) -> Vec<Isometry3<f64>> {
         let mut out = vec![Isometry3::identity(); self.links];
-        for s in &self.steps {
+        for (i, s) in self.steps.iter().enumerate() {
             let motion = match &s.drive {
                 None => Isometry3::identity(),
                 Some(d) if d.slides => Isometry3::from_parts(
-                    (d.axis.into_inner() * value(&s.name)).into(),
+                    (d.axis.into_inner() * value(i)).into(),
                     Default::default(),
                 ),
                 Some(d) => Isometry3::from_parts(
                     Default::default(),
-                    UnitQuaternion::from_axis_angle(&d.axis, value(&s.name)),
+                    UnitQuaternion::from_axis_angle(&d.axis, value(i)),
                 ),
             };
             out[s.child] = out[s.parent] * s.origin * motion;
@@ -357,10 +362,42 @@ impl Skeleton {
         out
     }
 
+    /// The names of the joints, in the order that `poses_by` counts them.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.steps.iter().map(|s| s.name.as_str())
+    }
+
     /// Parent and child link of every joint, and whether it moves.
     pub fn joints(&self) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
         self.steps
             .iter()
             .map(|s| (s.parent, s.child, s.drive.is_some()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An arm of one joint, whose limits are `lower` and `upper`.
+    fn arm(lower: &str, upper: &str) -> anyhow::Result<Chain> {
+        let urdf = format!(
+            "<robot name=\"one\">\
+             <link name=\"base\"/><link name=\"tool\"/>\
+             <joint name=\"turn\" type=\"revolute\">\
+             <parent link=\"base\"/><child link=\"tool\"/><axis xyz=\"0 0 1\"/>\
+             <limit lower=\"{lower}\" upper=\"{upper}\" effort=\"1\" velocity=\"1\"/>\
+             </joint></robot>"
+        );
+        Chain::from_robot(&urdf_rs::read_from_string(&urdf)?, "tool")
+    }
+
+    #[test]
+    fn a_joint_whose_limits_are_the_wrong_way_round_is_an_error() {
+        assert!(arm("-1", "1").is_ok());
+        let Err(wrong) = arm("1", "-1") else {
+            panic!("no error");
+        };
+        assert!(wrong.to_string().contains("joint 'turn'"), "{wrong}");
     }
 }

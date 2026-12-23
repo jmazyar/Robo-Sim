@@ -24,10 +24,45 @@ const FREE: i8 = -90;
 
 /// How much longer the current path may be than the best one.
 const KEEP: f64 = 1.2;
+/// The cost of a cell in an area to keep out of, for a robot that is in
+/// there already and must leave.
+const LEAVING: u8 = 40;
 /// How many hits are enough to know exactly where a wall is.
 pub(crate) const WALL_HITS: u32 = 30;
 
 pub(crate) type Cell = (usize, usize);
+
+/// Why `GridMap::plan` found no way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoWay {
+    /// The goal or the robot is off the map.
+    Far,
+    /// The goal is in a zone to keep out of.
+    KeptOut,
+    /// The goal is in an obstacle or a zone to keep out of, or too close to
+    /// one for the robot's size.
+    TooClose,
+    /// Every way is closed.
+    Closed,
+}
+
+impl NoWay {
+    /// For people, if more can be said than that there is no way.
+    pub fn says(self) -> Option<&'static str> {
+        match self {
+            NoWay::Far => Some(
+                "The goal is too far away: the robot's map reaches only 40 m from its \
+                 middle, where the robot began.",
+            ),
+            NoWay::KeptOut => Some("The goal is in a zone to keep out of."),
+            NoWay::TooClose => Some(
+                "The goal is too close to an obstacle or a zone to keep out of, for the \
+                 robot's size.",
+            ),
+            NoWay::Closed => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct GridMap {
@@ -212,8 +247,10 @@ impl GridMap {
         self.occupied_cells().map(|c| self.center(c))
     }
 
-    /// Finds a path that keeps `radius` away from every known wall. Unknown
-    /// space counts as free: the robot looks while it drives and plans again.
+    /// Finds a path that keeps `radius` away from every known wall, and out of
+    /// the areas in `keep_out`: x and y of the centre, the length along x, and
+    /// the width along y. Unknown space counts as free: the robot looks while
+    /// it drives and plans again.
     ///
     /// Keeps to `current`, the path it is on, unless that is blocked or another
     /// one is clearly better. Otherwise it could change its mind in front of an
@@ -224,11 +261,20 @@ impl GridMap {
         to: [f64; 2],
         radius: f64,
         current: &[[f64; 2]],
-    ) -> Option<Vec<[f64; 2]>> {
-        let (start, goal) = (self.cell(from)?, self.cell(to)?);
-        let cost = self.cost_map(radius, start);
+        keep_out: &[[f64; 4]],
+    ) -> Result<Vec<[f64; 2]>, NoWay> {
+        let (Some(start), Some(goal)) = (self.cell(from), self.cell(to)) else {
+            return Err(NoWay::Far);
+        };
+        let inside = |[x, y, l, w]: [f64; 4]| {
+            (to[0] - x).abs() <= l / 2.0 && (to[1] - y).abs() <= w / 2.0
+        };
+        if keep_out.iter().any(|a| inside(*a)) {
+            return Err(NoWay::KeptOut);
+        }
+        let cost = self.cost_map(radius, start, keep_out);
         if cost[goal.1 * N + goal.0] == u8::MAX {
-            return None;
+            return Err(NoWay::TooClose);
         }
 
         let h = |(x, y): Cell| {
@@ -250,7 +296,7 @@ impl GridMap {
                     .length(current, from, to, &cost)
                     .is_some_and(|l| f64::from(l) < KEEP * f64::from(g))
                 {
-                    return Some(current.to_vec());
+                    return Ok(current.to_vec());
                 }
                 let mut path = vec![to];
                 let mut at = parent[i];
@@ -259,7 +305,7 @@ impl GridMap {
                     at = parent[at as usize];
                 }
                 path.reverse();
-                return Some(path);
+                return Ok(path);
             }
             for (dx, dy, len) in [
                 (1, 0, 10),
@@ -288,7 +334,7 @@ impl GridMap {
                 }
             }
         }
-        None
+        Err(NoWay::Closed)
     }
 
     /// How long a path is, in the units of `plan`. None if it is not usable.
@@ -309,8 +355,23 @@ impl GridMap {
         Some(sum)
     }
 
+    /// The cells that an area touches: x and y of its centre, its length along
+    /// x, and its width along y.
+    fn area(&self, [x, y, l, w]: [f64; 4]) -> impl Iterator<Item = Cell> {
+        let span = |middle: f64, size: f64, origin: f64| {
+            let low = ((middle - size / 2.0 - origin) / CELL).floor().max(0.0);
+            let high = ((middle + size / 2.0 - origin) / CELL).floor();
+            let high = high.min(N as f64 - 1.0);
+            // Empty when the area is off the map.
+            low as usize..(high + 1.0).max(low) as usize
+        };
+        let xs = span(x, l, self.origin[0]);
+        let ys = span(y, w, self.origin[1]);
+        ys.flat_map(move |y| xs.clone().map(move |x| (x, y)))
+    }
+
     /// 255 is forbidden; lower values make cells close to walls less attractive.
-    fn cost_map(&self, radius: f64, start: Cell) -> Vec<u8> {
+    fn cost_map(&self, radius: f64, start: Cell, keep_out: &[[f64; 4]]) -> Vec<u8> {
         // `at` is where the wall is within its cell.
         let stamp = |comfort: f64, top: f64, at: [f64; 2]| {
             let reach = ((radius + comfort) / CELL).ceil() as i32;
@@ -363,6 +424,18 @@ impl GridMap {
                 apply(*c, &people);
             }
         }
+        // Areas to keep out of are walls, unless the robot is in one already:
+        // then it may cross it on its way out, though not for free.
+        for &area in keep_out {
+            let leaving = self.area(area).any(|c| c == start);
+            for cell in self.area(area) {
+                if leaving {
+                    apply(cell, &[(0, 0, LEAVING)]);
+                } else {
+                    apply(cell, &walls[4]);
+                }
+            }
+        }
         // A robot that is already too close to a wall must be able to leave.
         let r = (radius / CELL).ceil() as i32;
         for y in (start.1 as i32 - r).max(0)..(start.1 as i32 + r + 1).min(N as i32) {
@@ -392,7 +465,7 @@ mod tests {
     fn plans_around_a_wall_with_clearance() {
         let mut map = GridMap::around([0.0, 0.0]);
         wall(&mut map, 2.0, -20..20);
-        let path = map.plan([0.0, 0.0], [4.0, 0.0], 0.3, &[]).unwrap();
+        let path = map.plan([0.0, 0.0], [4.0, 0.0], 0.3, &[], &[]).unwrap();
         assert!(path.iter().any(|p| p[1].abs() > 2.2));
         for p in &path {
             for w in map.occupied() {
@@ -405,8 +478,30 @@ mod tests {
     fn says_so_when_there_is_no_way() {
         let mut map = GridMap::around([0.0, 0.0]);
         wall(&mut map, 2.0, -400..400);
-        assert!(map.plan([0.0, 0.0], [4.0, 0.0], 0.3, &[]).is_none());
-        assert!(map.plan([0.0, 0.0], [400.0, 0.0], 0.3, &[]).is_none());
+        let plan = |to| map.plan([0.0, 0.0], to, 0.3, &[], &[]).err();
+        assert_eq!(plan([4.0, 0.0]), Some(NoWay::Closed));
+        assert_eq!(plan([400.0, 0.0]), Some(NoWay::Far));
+        // On the wall itself.
+        assert_eq!(plan([2.0, 0.0]), Some(NoWay::TooClose));
+    }
+
+    #[test]
+    fn keeps_out_of_areas_and_says_so_for_a_goal_in_one() {
+        let map = GridMap::around([0.0, 0.0]);
+        let zone = [[0.0, 0.0, 2.0, 2.0]];
+        let path = map.plan([-4.0, 0.0], [4.0, 0.0], 0.3, &[], &zone).unwrap();
+        // Around it, with room for the robot.
+        assert!(path.iter().all(|p| p[0].abs() > 1.2 || p[1].abs() > 1.2));
+        let into = map.plan([-4.0, 0.0], [0.5, 0.0], 0.3, &[], &zone);
+        assert_eq!(into.err(), Some(NoWay::KeptOut));
+    }
+
+    #[test]
+    fn a_robot_inside_an_area_to_keep_out_of_can_leave_it() {
+        let map = GridMap::around([0.0, 0.0]);
+        let zone = [[0.0, 0.0, 4.0, 4.0]];
+        let path = map.plan([0.0, 0.0], [5.0, 0.0], 0.3, &[], &zone).unwrap();
+        assert!(path.iter().any(|p| p[0] > 2.5));
     }
 
     #[test]

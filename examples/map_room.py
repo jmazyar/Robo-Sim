@@ -26,7 +26,15 @@ def task(sim, seconds=SECONDS):
     if robot.lidar() is None:
         print("This robot has no laser scanner to draw the map with.")
         return False
-    # Remember where it started, as its own program sees it.
+    # Remember where it started, as its own program sees it. A real robot
+    # says where it is a moment after it was connected.
+    for _ in range(30):
+        if robot.estimate or robot.position is not None:
+            break
+        sim.step(0.1)
+    else:
+        print("No position from the robot yet: check its odometry topic.")
+        return False
     (x, y, _), heading = robot.estimate or (robot.position, robot.heading)
     print(f"Starting at x {x:.1f}, y {y:.1f}")
     turn = 1.0

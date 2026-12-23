@@ -3,7 +3,7 @@
 
 use super::Editor;
 use super::fields::number;
-use anyhow::{bail, ensure};
+use anyhow::{Context as _, bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
@@ -12,9 +12,9 @@ use robo_sim::scene::{MeshItem, Surface};
 use std::path::{Component, Path, PathBuf};
 
 /// The files that can be read.
-const READ: [&str; 3] = ["stl", "obj", "dae"];
+pub(super) const READ: [&str; 3] = ["stl", "obj", "dae"];
 /// The files of CAD programs, which have to be saved as one of those first.
-const CAD: [&str; 7] = ["step", "stp", "iges", "igs", "sldprt", "f3d", "fcstd"];
+pub(super) const CAD: [&str; 7] = ["step", "stp", "iges", "igs", "sldprt", "f3d", "fcstd"];
 
 const FORMATS: &str = "STL, OBJ or DAE files. From a CAD program, such as SolidWorks, Fusion, \
                        Onshape, Inventor, or FreeCAD, save or export the part or assembly as \
@@ -24,13 +24,14 @@ const FORMATS: &str = "STL, OBJ or DAE files. From a CAD program, such as SolidW
 const XYZ: &str = "x, y and height, in metres";
 const UP: &str = "Tick this if it lies on its side: many OBJ and DAE files, and some CAD \
                   programs, such as SolidWorks, have y up, not z.";
-const UNITS_HINT: &str = "STL files do not say their units. Choose the one it was drawn in, so \
-                          that its size is right.";
-const ON_ITS_SIDE: &str = "If it lies on its side, open it in the list below and tick \
-                           \"Its up is y\".";
+pub(super) const UNITS_HINT: &str = "STL files do not say their units. Choose the one it was \
+                                     drawn in, so that its size is right.";
+pub(super) const ON_ITS_SIDE: &str = "If the side view shows it lying on its side, choose the \
+                                      other way up.";
+const BROWSE: &str = "Choose a model's file step by step: find it, check its size, and place it.";
 
 /// How CAD programs save a part or an assembly as STL.
-const EXPORT: [(&str, &str); 5] = [
+pub(super) const EXPORT: [(&str, &str); 5] = [
     ("SolidWorks", "File > Save As, and choose STL"),
     (
         "Fusion",
@@ -42,7 +43,7 @@ const EXPORT: [(&str, &str); 5] = [
 ];
 
 /// Units that models are drawn in, and how long one is in metres.
-const UNITS: [(f32, &str); 4] = [
+pub(super) const UNITS: [(f32, &str); 4] = [
     (1.0, "metres"),
     (0.01, "centimetres"),
     (0.001, "millimetres"),
@@ -56,9 +57,22 @@ pub fn is_model(file: &Path) -> bool {
     READ.contains(&ext.as_str()) || CAD.contains(&ext.as_str())
 }
 
-fn extension(file: &Path) -> String {
+pub(super) fn extension(file: &Path) -> String {
     let ext = (file.extension()).map(|e| e.to_string_lossy().to_lowercase());
     ext.unwrap_or_default()
+}
+
+/// The units a model was most likely drawn in, as metres per unit, from
+/// its largest side as its file has it. Up to 10 it is metres. Larger, it
+/// is the first of millimetres, centimetres and inches that makes it
+/// between 2 cm and 30 m, as CAD programs draw parts in millimetres.
+pub(super) fn guess_scale(largest: f32) -> f32 {
+    if largest <= 10.0 {
+        return 1.0;
+    }
+    let fits = |scale: &f32| (0.02..=30.0).contains(&(largest * scale));
+    let units = [0.001_f32, 0.01, 0.0254];
+    units.into_iter().find(fits).unwrap_or(0.001)
 }
 
 /// The lowest and the highest corner of a box around a model, as its file
@@ -91,14 +105,17 @@ fn stand(m: &mut MeshItem, (low, high): ([f32; 3], [f32; 3]), at: Vec2) {
 }
 
 /// Adds the model in `file` to the scene, with its middle at `at` and its
-/// bottom on the floor. It is copied into `folder`. Models larger than 10
-/// units are taken to be in millimetres, as CAD programs draw parts.
-fn import(
+/// bottom on the floor, in metres per unit `scale`, and with y up if
+/// `y_up`. It is copied into `folder`, under a free name if another file of
+/// its name is there.
+pub(super) fn import(
     editor: &mut Editor,
     scene: &mut Scene,
     file: &Path,
     folder: &Path,
     at: Vec2,
+    scale: f32,
+    y_up: bool,
 ) -> anyhow::Result<String> {
     let ext = extension(file);
     if CAD.contains(&ext.as_str()) {
@@ -113,65 +130,162 @@ fn import(
     let Some(name) = file.file_name() else {
         bail!("the file has no name");
     };
-    let copy = folder.join(name);
-    if std::path::absolute(file)? != std::path::absolute(&copy)?
-        && let Err(e) = std::fs::copy(file, &copy)
-    {
-        bail!("cannot copy {}: {e}", file.display());
-    }
-    let missing = match ext.as_str() {
-        "obj" => copy_colors(file, folder)?,
-        _ => Vec::new(),
+    // The files copied now, taken away again if it cannot be added.
+    let mut made = Vec::new();
+    let name = name.to_string_lossy();
+    let (copy, missing) = match copy_model(file, &name, folder, &mut made) {
+        Ok(copied) => copied,
+        Err(e) => {
+            take_away(&made);
+            return Err(e);
+        }
     };
     let mut model = MeshItem {
         file: copy,
         pos: [0.0; 3],
         yaw: 0.0,
-        scale: 1.0,
+        scale,
         surface: Surface::Plain,
         color: None,
-        y_up: false,
+        y_up,
     };
     let Some(found) = bounds(editor, &model) else {
+        take_away(&made);
         bail!("the file has no shape that can be read");
     };
-    let (low, high) = found;
-    let largest = (0..3).map(|i| high[i] - low[i]).fold(0.0, f32::max);
-    if largest > 10.0 {
-        model.scale = 0.001;
-    }
-    stand(&mut model, found, at);
-    scene.meshes.push(model);
-    let name = name.to_string_lossy();
-    let mut done = format!("Added {name}. Check its units and which way is up, below.");
+    let copied = model.file.file_name().unwrap_or_default();
+    let name = copied.to_string_lossy();
+    let mut done = format!("Added {name}. Its settings are below. Undo or Remove takes it away.");
     if !missing.is_empty() {
         let files = missing.join(", ");
         done += &format!(" It stays grey: its colours, {files}, are not next to it.");
     }
+    stand(&mut model, found, at);
+    scene.meshes.push(model);
     Ok(done)
 }
 
+/// Copies the model in `file` into `folder` as `name`, with an OBJ file's
+/// colours. Returns its copy, and the colour files that are missing.
+fn copy_model(
+    file: &Path,
+    name: &str,
+    folder: &Path,
+    made: &mut Vec<PathBuf>,
+) -> anyhow::Result<(PathBuf, Vec<String>)> {
+    let read = std::fs::read(file);
+    let bytes = read.with_context(|| format!("cannot read {}", file.display()))?;
+    let (bytes, missing) = if extension(file) == "obj" {
+        let (renamed, missing) = copy_colors(file, &bytes, folder, made)?;
+        (renamed.map_or(bytes, String::into_bytes), missing)
+    } else {
+        (bytes, Vec::new())
+    };
+    let used = put(&bytes, name, folder, made)?;
+    Ok((folder.join(used), missing))
+}
+
 /// Copies the .mtl files that an OBJ file takes its colours from into
-/// `folder`, next to its copy. Returns those that are missing.
-fn copy_colors(file: &Path, folder: &Path) -> anyhow::Result<Vec<String>> {
-    let bytes = std::fs::read(file)?;
-    let text = String::from_utf8_lossy(&bytes);
+/// `folder`, next to its copy. Returns the OBJ file's text if a colour file
+/// got another name there, and the colour files that are missing.
+fn copy_colors(
+    file: &Path,
+    obj: &[u8],
+    folder: &Path,
+    made: &mut Vec<PathBuf>,
+) -> anyhow::Result<(Option<String>, Vec<String>)> {
+    let text = String::from_utf8_lossy(obj);
     let from = file.parent().unwrap_or(Path::new("."));
-    let mut missing = Vec::new();
+    let (mut missing, mut renamed) = (Vec::new(), Vec::new());
     for name in color_files(&text) {
-        let (source, copy) = (from.join(name), folder.join(name));
+        let source = from.join(name);
         if !source.is_file() {
             missing.push(name.to_owned());
-        } else if std::path::absolute(&source)? != std::path::absolute(&copy)? {
+            continue;
+        }
+        let read = std::fs::read(&source);
+        let bytes = read.with_context(|| format!("cannot copy {}", source.display()))?;
+        let used = put(&bytes, name, folder, made)?;
+        if used != name {
+            renamed.push((name.to_owned(), used));
+        }
+    }
+    let text = (!renamed.is_empty()).then(|| rename_colors(&text, &renamed));
+    Ok((text, missing))
+}
+
+/// Writes `bytes` into `folder` as `name`. When another file of that name
+/// is there, it takes a free one, such as part-2.stl. A file there with the
+/// same bytes is used as it is. Returns the name used, and adds a file it
+/// writes to `made`.
+fn put(
+    bytes: &[u8],
+    name: &str,
+    folder: &Path,
+    made: &mut Vec<PathBuf>,
+) -> anyhow::Result<String> {
+    let mut n = 1;
+    loop {
+        let free = numbered(name, n);
+        let copy = folder.join(&free);
+        if !copy.exists() {
             if let Some(inside) = copy.parent() {
                 std::fs::create_dir_all(inside)?;
             }
-            if let Err(e) = std::fs::copy(&source, &copy) {
-                bail!("cannot copy {}: {e}", source.display());
+            let written = std::fs::write(&copy, bytes);
+            written.with_context(|| format!("cannot copy {name}"))?;
+            made.push(copy);
+            return Ok(free);
+        }
+        if same(&copy, bytes) {
+            return Ok(free);
+        }
+        n += 1;
+    }
+}
+
+/// Whether the file holds these bytes.
+fn same(file: &Path, bytes: &[u8]) -> bool {
+    let size = std::fs::metadata(file).map(|m| m.len());
+    size.is_ok_and(|s| s == bytes.len() as u64) && std::fs::read(file).is_ok_and(|b| b == bytes)
+}
+
+/// The name with a number before its extension, from 2 on: part-2.stl.
+fn numbered(name: &str, n: usize) -> String {
+    if n == 1 {
+        return name.to_owned();
+    }
+    let start = name.rfind('/').map_or(0, |i| i + 1);
+    match name[start..].rfind('.') {
+        Some(dot) if dot > 0 => {
+            let at = start + dot;
+            format!("{}-{n}{}", &name[..at], &name[at..])
+        }
+        _ => format!("{name}-{n}"),
+    }
+}
+
+/// An OBJ file's text, with its colour files under their new names.
+fn rename_colors(obj: &str, renamed: &[(String, String)]) -> String {
+    let mut text = String::with_capacity(obj.len());
+    for line in obj.split_inclusive('\n') {
+        let name = line.trim().strip_prefix("mtllib ").map(str::trim);
+        match renamed.iter().find(|r| Some(r.0.as_str()) == name) {
+            Some((_, new)) => {
+                let end = &line[line.trim_end().len()..];
+                text += &format!("mtllib {new}{end}");
             }
+            None => text += line,
         }
     }
-    Ok(missing)
+    text
+}
+
+/// Deletes the files that an import copied, when it failed.
+fn take_away(made: &[PathBuf]) {
+    for file in made {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// The .mtl files that an OBJ file names for its colours. Only those
@@ -193,62 +307,28 @@ fn is_inside(name: &str) -> bool {
 
 /// The scene's 3D models, each with where it stands, and adding more.
 /// Returns whether a value is still changing.
-pub fn models(
-    ui: &mut egui::Ui,
-    scene: &mut Scene,
-    editor: &mut Editor,
-    folder: &Path,
-    at: Vec2,
-) -> bool {
+pub fn models(ui: &mut egui::Ui, scene: &mut Scene, editor: &mut Editor) -> bool {
     let mut busy = false;
-    let mut add = editor.dropped.take();
-    // Scene > Add a 3D model brought the user here.
-    let find = std::mem::take(&mut editor.find_models);
-    let title = RichText::new("3D models").strong();
-    ui.label(title).on_hover_text(FORMATS);
+    // The wizard has just added one: its settings show.
+    let newest = std::mem::take(&mut editor.show_new);
     ui.horizontal(|ui| {
-        let field = egui::TextEdit::singleline(&mut editor.model_file)
-            .hint_text("the model's file")
-            .desired_width(180.0);
-        let field = ui.add(field).on_hover_text(FORMATS);
-        if find {
-            field.request_focus();
-            field.scroll_to_me(Some(egui::Align::Center));
-        }
-        let path = editor.model_file.trim().trim_matches('"').to_owned();
-        let button = ui.add_enabled(!path.is_empty(), egui::Button::new("Add"));
-        if button.clicked() {
-            add = Some(PathBuf::from(path));
+        let title = RichText::new("3D models").strong();
+        ui.label(title).on_hover_text(FORMATS);
+        if ui.button("Browse…").on_hover_text(BROWSE).clicked() {
+            editor.open_wizard();
         }
     });
     ui.weak("Or drop the file on the window. CAD files: save them as STL first.");
-    egui::CollapsingHeader::new("From a CAD program")
-        .open(find.then_some(true))
-        .show(ui, |ui| {
-            ui.label("Save the part or assembly as STL, then add that file:");
-            for (program, how) in EXPORT {
-                ui.label(format!("• {program}: {how}."));
-            }
-            ui.weak(UNITS_HINT);
-            ui.weak(ON_ITS_SIDE);
-        });
-    if let Some(file) = add {
-        editor.message = match import(editor, scene, &file, folder, at) {
-            Ok(done) => {
-                editor.model_file.clear();
-                done
-            }
-            Err(e) => format!("The model was not added: {e:#}"),
-        };
-    }
     let mut gone = None;
     for i in 0..scene.meshes.len() {
         let m = scene.meshes[i].clone();
         let name = m.file.file_name().unwrap_or_default().to_string_lossy();
         let found = bounds(editor, &m);
+        let last = newest && i + 1 == scene.meshes.len();
         let m = &mut scene.meshes[i];
         egui::CollapsingHeader::new(name.as_ref())
             .id_salt(("model", i))
+            .open(last.then_some(true))
             .show(ui, |ui| {
                 let (changing, again) = model(ui, m, found, i);
                 busy |= changing;
@@ -342,9 +422,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn small_models_are_taken_to_be_in_metres() {
+        assert_eq!(guess_scale(0.4), 1.0);
+        assert_eq!(guess_scale(10.0), 1.0);
+    }
+
+    #[test]
+    fn large_models_are_taken_to_be_in_millimetres() {
+        assert_eq!(guess_scale(50.0), 0.001);
+        assert_eq!(guess_scale(2500.0), 0.001);
+    }
+
+    #[test]
+    fn a_model_too_small_in_millimetres_is_taken_to_be_in_centimetres() {
+        assert_eq!(guess_scale(15.0), 0.01);
+    }
+
+    #[test]
+    fn a_model_too_large_for_any_unit_stays_in_millimetres() {
+        assert_eq!(guess_scale(1_000_000.0), 0.001);
+    }
+
+    #[test]
     fn obj_files_name_the_files_of_their_colours() {
         let obj = "# a part\nmtllib part.mtl\nv 0 0 0\n  mtllib colours/more.mtl \nmtllib\n";
         assert_eq!(color_files(obj), ["part.mtl", "colours/more.mtl"]);
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_number_before_its_extension() {
+        assert_eq!(numbered("part.stl", 1), "part.stl");
+        assert_eq!(numbered("part.stl", 2), "part-2.stl");
+        assert_eq!(numbered("colours/more.mtl", 3), "colours/more-3.mtl");
+        assert_eq!(numbered("a.b/part", 2), "a.b/part-2");
+        assert_eq!(numbered(".hidden", 2), ".hidden-2");
+    }
+
+    #[test]
+    fn renamed_colour_files_are_named_in_the_obj_file() {
+        let obj = "mtllib part.mtl\r\nv 0 0 0\n  mtllib other.mtl\n";
+        let renamed = [("part.mtl".to_owned(), "part-2.mtl".to_owned())];
+        let want = "mtllib part-2.mtl\r\nv 0 0 0\n  mtllib other.mtl\n";
+        assert_eq!(rename_colors(obj, &renamed), want);
+    }
+
+    #[test]
+    fn a_model_never_replaces_another_of_the_same_name() {
+        let at = std::env::temp_dir().join(format!("robo-sim-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        let mut made = Vec::new();
+        let first = put(b"one", "part.stl", &at, &mut made).unwrap();
+        let other = put(b"two", "part.stl", &at, &mut made).unwrap();
+        let again = put(b"one", "part.stl", &at, &mut made).unwrap();
+        let both = put(b"two", "part.stl", &at, &mut made).unwrap();
+        let kept = std::fs::read(at.join("part.stl")).unwrap();
+        take_away(&made);
+        let left = std::fs::read_dir(&at).unwrap().count();
+        let _ = std::fs::remove_dir_all(&at);
+        let want = ["part.stl", "part-2.stl", "part.stl", "part-2.stl"];
+        assert_eq!([first, other, again, both], want);
+        assert_eq!(kept, b"one");
+        assert_eq!(made.len(), 2);
+        assert_eq!(left, 0);
     }
 
     #[test]

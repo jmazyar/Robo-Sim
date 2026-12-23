@@ -199,7 +199,9 @@ impl Model {
         let (mut low, mut high) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for l in &self.links {
             for s in shapes(l) {
-                let pose = at[l.name.as_str()] * s.pose;
+                let link = (at.get(l.name.as_str()))
+                    .with_context(|| format!("link '{}' is not joined to the others", l.name))?;
+                let pose = link * s.pose;
                 let [x, y, z] = match &s.geometry {
                     Geometry::Box(size) => size.map(|s| s / 2.0),
                     Geometry::Cylinder { radius, length } => [*radius, *radius, length / 2.0],
@@ -268,6 +270,12 @@ impl Model {
         }
         ensure!(
             self.links.len() - self.joints.len() == 1,
+            "the links do not form a single tree"
+        );
+        // Such as a joint that hangs a link on itself: then some links cannot
+        // be reached from the root.
+        ensure!(
+            self.poses(&BTreeMap::new())?.len() == self.links.len(),
             "the links do not form a single tree"
         );
 

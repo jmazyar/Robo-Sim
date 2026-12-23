@@ -37,8 +37,12 @@ def task(sim, seconds=SECONDS):
             print("Ouch!")
             break
         if round(sim.time * 10) % 50 == 0:
-            x, y, _ = robot.position
-            print(f"{sim.time:5.1f} s  x {x:6.2f}  y {y:6.2f}")
+            if robot.position is None:
+                # A real robot says where it is with its odometry.
+                print(f"{sim.time:5.1f} s  No position yet: check the robot's odometry topic")
+            else:
+                x, y, _ = robot.position
+                print(f"{sim.time:5.1f} s  x {x:6.2f}  y {y:6.2f}")
     robot.stop()
     sim.step()
     return True

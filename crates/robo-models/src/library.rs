@@ -249,6 +249,8 @@ fn draft(model: &Model, name: &str, kind: Kind) -> anyhow::Result<String> {
 struct Package {
     download: PathBuf,
     new: PathBuf,
+    /// The robot that was there before, while it is replaced.
+    old: PathBuf,
     done: PathBuf,
 }
 
@@ -257,9 +259,16 @@ impl Package {
         let package = Self {
             download: robots.join(format!(".{id}.download")),
             new: robots.join(format!(".{id}.new")),
+            old: robots.join(format!(".{id}.old")),
             done: robots.join(id),
         };
         package.clean();
+        // Left from a replacement that stopped halfway: the robot that was
+        // there comes back, if it went away.
+        if package.old.exists() && !package.done.exists() {
+            let _ = fs::rename(&package.old, &package.done);
+        }
+        let _ = fs::remove_dir_all(&package.old);
         fs::create_dir_all(&package.new)
             .with_context(|| format!("cannot write to {}", robots.display()))?;
         Ok(package)
@@ -270,11 +279,26 @@ impl Package {
         let _ = fs::remove_dir_all(&self.new);
     }
 
+    /// Puts the new robot in its place. The one that was there is only
+    /// deleted once the new one is in: a file in it that is still open, as
+    /// can happen on Windows, cannot leave half a robot.
     fn finish(self) -> anyhow::Result<PathBuf> {
-        if self.done.exists() {
-            fs::remove_dir_all(&self.done)?;
+        let replaced = self.done.exists();
+        if replaced {
+            fs::rename(&self.done, &self.old).with_context(|| {
+                let done = self.done.display();
+                format!("cannot replace {done}. Is a file in it open in another program?")
+            })?;
         }
-        fs::rename(&self.new, &self.done)?;
+        if let Err(e) = fs::rename(&self.new, &self.done) {
+            if replaced {
+                let _ = fs::rename(&self.old, &self.done);
+            }
+            let done = self.done.display();
+            return Err(e).with_context(|| format!("cannot write {done}"));
+        }
+        // Best effort: what is left is removed next time.
+        let _ = fs::remove_dir_all(&self.old);
         Ok(self.done.join("robot.toml"))
     }
 }

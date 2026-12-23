@@ -1,0 +1,717 @@
+//! The Check page: whether the robot sends what the app needs, and its
+//! topics to choose from.
+
+use super::connect::{listen, troubleshoot};
+use super::{check, step};
+use crate::Options;
+use crate::panel::{Files, orange};
+use crate::session::{RealRobot, Session};
+use bevy_egui::egui;
+use egui::RichText;
+use robo_link::Offer;
+use robo_msgs::{RobotConfig, RobotKind, Topics};
+
+/// Something that the robot must send.
+struct Need {
+    name: &'static str,
+    rate: f64,
+    /// The slowest rate that the brain can work with.
+    enough: f64,
+    key: &'static str,
+    topic: String,
+    kind: &'static str,
+}
+
+fn needs(cfg: &RobotConfig, rates: [f64; 4]) -> Vec<Need> {
+    let t = &cfg.topics;
+    let need = |i: usize, name, enough, key, topic: &String, kind| Need {
+        name,
+        rate: rates[i],
+        enough,
+        key,
+        topic: topic.clone(),
+        kind,
+    };
+    if matches!(cfg.kind, RobotKind::Arm(_)) {
+        return vec![need(
+            2,
+            "Joint angles",
+            4.0,
+            "joint_states",
+            &t.joint_states,
+            "JointState",
+        )];
+    }
+    let mut all = vec![need(0, "Position", 4.0, "odom", &t.odom, "Odometry")];
+    if cfg.lidar().is_some() {
+        all.push(need(1, "Laser scanner", 3.0, "scan", &t.scan, "LaserScan"));
+    }
+    if cfg.imu().is_some() {
+        all.push(need(3, "IMU", 10.0, "imu", &t.imu, "Imu"));
+    }
+    all
+}
+
+/// Whether everything that the brain needs arrives often enough.
+pub(super) fn ready(session: &Session) -> bool {
+    let Some(real) = session.real_robot() else {
+        return false;
+    };
+    let needs = needs(&session.cfg, real.rates);
+    real.silence.is_some_and(|s| s < 1.0) && needs.iter().all(|n| n.rate >= n.enough)
+}
+
+/// Looks at what the robot sends.
+pub(super) fn inspect(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) {
+    let real = session.real_robot().cloned();
+    let Some(real) = real else {
+        step(ui, 3, "Check what the robot sends", false);
+        ui.weak("After connecting.");
+        return;
+    };
+    let needs = needs(&session.cfg, real.rates);
+    let ready = ready(session);
+    step(ui, 3, "Check what the robot sends", ready);
+    let mut change = Vec::new();
+    for n in &needs {
+        if n.rate >= n.enough {
+            check(
+                ui,
+                Some(true),
+                format!("{}: {:.0} per second", n.name, n.rate),
+            );
+            continue;
+        }
+        if n.rate > 0.0 {
+            let text = format!(
+                "{}: only {:.1} per second. At least {:.0} are needed.",
+                n.name, n.rate, n.enough
+            );
+            check(ui, Some(false), text);
+            continue;
+        }
+        check(ui, None, format!("{}: waiting for '{}'", n.name, n.topic));
+        for offer in real.offers.iter().filter(|o| !o.listens) {
+            if offer.kind.ends_with(n.kind) && offer.topic != n.topic {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("The robot has '{}' instead.", offer.topic));
+                    if ui.small_button("Use it").clicked() {
+                        change.push((n.key, format!("{:?}", offer.topic)));
+                    }
+                });
+            }
+        }
+    }
+    if let Some(topic) = own_position(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "The robot knows where it is on its own map ('{topic}'). That is better than its odometry."
+            ));
+            if ui.small_button("Use it").clicked() {
+                change.push(("pose", format!("{topic:?}")));
+            }
+        });
+    }
+    if let Some(topic) = own_map(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "The robot has a map of its own ('{topic}'). With it, the app shows the robot's map and plans on it."
+            ));
+            if ui.small_button("Use it").clicked() {
+                change.push(("map", format!("{topic:?}")));
+            }
+        });
+    }
+    if let Some((key, value, text)) = wrong_command(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(orange(), text);
+            if ui.small_button("Use it").clicked() {
+                change.push((key, value));
+            }
+        });
+    }
+    for (key, what, topic) in new_sensors(&session.cfg, &real) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "The robot has {what} ('{topic}'), which the app can show."
+            ));
+            if ui.small_button("Use it").clicked() {
+                change.push((key, format!("{topic:?}")));
+            }
+        });
+    }
+    // Only ROS 2 robots say which topics they have.
+    if !real.offers.is_empty() {
+        change.extend(topics(ui, &session.cfg, &real));
+    }
+    if let Some(n) = sees_itself(session) {
+        check(
+            ui,
+            Some(false),
+            format!(
+                "The laser hits the robot itself at {n} points, so it would not move. Check the size and the scanner's position and min_range in the robot file."
+            ),
+        );
+    }
+    if let Some(text) = laser_moved(session) {
+        ui.colored_label(orange(), text);
+    }
+    if let Some(status) = &real.status {
+        ui.colored_label(orange(), status);
+    }
+    if ready {
+        ui.weak(if session.is_arm() {
+            "The arm on the screen must stand exactly like the real one."
+        } else {
+            "The red laser points must match what is really around the robot: walls in front must be in front."
+        });
+    } else if real.silence.is_none() {
+        troubleshoot(ui, session.cfg.connection, &real);
+    }
+    if !change.is_empty() {
+        let mut changed = Ok(());
+        for (key, value) in &change {
+            changed = changed.and_then(|()| change_topic(options, key, value));
+        }
+        match changed {
+            Ok(()) => {
+                listen(session, options);
+                files.0.refresh();
+            }
+            Err(e) => session.error = Some(format!("{e:#}")),
+        }
+    }
+}
+
+/// The settings under `[topics]` that the app uses with this robot.
+fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
+    let mut all = match &cfg.kind {
+        RobotKind::Arm(arm) if arm.gripper.is_some() => {
+            vec!["joint_states", "joint_trajectory", "gripper"]
+        }
+        RobotKind::Arm(_) => vec!["joint_states", "joint_trajectory"],
+        _ if cfg.lidar().is_some() => vec!["odom", "scan", "cmd_vel", "goal", "pose", "map"],
+        _ => vec!["odom", "cmd_vel", "goal", "pose", "map"],
+    };
+    if cfg.imu().is_some() {
+        all.push("imu");
+    }
+    all.extend(["camera", "depth", "cloud", "thermal", "audio", "speech"]);
+    let ranges = cfg.ranges().len().min(RANGE_KEYS.len());
+    all.extend(&RANGE_KEYS[..ranges]);
+    if !matches!(cfg.kind, RobotKind::Arm(_)) {
+        all.extend(["costmap", "local_costmap", "plan"]);
+    }
+    all
+}
+
+/// Settings under `[topics]` that may be left empty.
+const OPTIONAL: [&str; 11] = [
+    "pose",
+    "map",
+    "camera",
+    "depth",
+    "cloud",
+    "thermal",
+    "audio",
+    "speech",
+    "costmap",
+    "local_costmap",
+    "plan",
+];
+
+/// The settings for the topics of the robot's range sensors, in their order
+/// in the robot file. They are kept together, as `ranges = [...]`.
+const RANGE_KEYS: [&str; 8] = [
+    "range_0", "range_1", "range_2", "range_3", "range_4", "range_5", "range_6", "range_7",
+];
+const RANGE_NAMES: [&str; 8] = [
+    "Range sensor 1",
+    "Range sensor 2",
+    "Range sensor 3",
+    "Range sensor 4",
+    "Range sensor 5",
+    "Range sensor 6",
+    "Range sensor 7",
+    "Range sensor 8",
+];
+
+/// Which range sensor a setting such as "range_0" is for.
+fn range_index(key: &str) -> Option<usize> {
+    RANGE_KEYS.iter().position(|k| *k == key)
+}
+
+/// Nav2's usual names for its costmaps: the setting, what it is, and how
+/// the topic ends.
+const COSTMAPS: [(&str, &str, &str); 2] = [
+    ("costmap", "a global costmap", "global_costmap/costmap"),
+    ("local_costmap", "a local costmap", "local_costmap/costmap"),
+];
+
+/// For a setting under `[topics]`: its name in the list, the message types
+/// that fit, and whether the robot sends it, rather than receives it.
+fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
+    match key {
+        "joint_states" => ("Joint angles", &["/JointState"], true),
+        "joint_trajectory" => ("Arm commands", &["/JointTrajectory"], false),
+        "gripper" => ("Gripper commands", &["/JointTrajectory"], false),
+        "odom" => ("Position", &["/Odometry"], true),
+        "scan" => ("Laser scanner", &["/LaserScan"], true),
+        "cmd_vel" => ("Commands", &["/Twist", "/TwistStamped"], false),
+        "goal" => ("Goals, such as from RViz", &["/PoseStamped"], true),
+        "pose" => ("Place on its map", &["/PoseWithCovarianceStamped"], true),
+        "map" => ("Its own map", &["/OccupancyGrid"], true),
+        "camera" => ("Camera", &["/Image", "/CompressedImage"], true),
+        "depth" => ("Depth camera", &["/Image"], true),
+        "cloud" => ("3D points", &["/PointCloud2"], true),
+        "costmap" => ("Costmap", &["/OccupancyGrid"], true),
+        "local_costmap" => ("Local costmap", &["/OccupancyGrid"], true),
+        "plan" => ("Planned path", &["/Path"], true),
+        "imu" => ("IMU", &["/Imu"], true),
+        "thermal" => ("Thermal camera", &["/Image", "/CompressedImage"], true),
+        "audio" => ("Microphone", &["/AudioData"], true),
+        "speech" => ("Speaker", &["/SoundRequest"], false),
+        _ => match range_index(key) {
+            Some(i) => (RANGE_NAMES[i], &["/Range"], true),
+            None => ("", &[], false),
+        },
+    }
+}
+
+/// What a setting under `[topics]` is for, in plain words.
+fn explain(key: &str) -> &'static str {
+    match key {
+        "joint_states" => "Joint angles: where each joint of the arm is now.",
+        "joint_trajectory" => "Arm commands: the moves this app sends to the arm.",
+        "gripper" => "Gripper commands: this app opens and closes the gripper with these.",
+        "odom" => "Position: where the robot thinks it is, from counting its wheel turns.",
+        "scan" => "Laser scanner: the distances that the robot measures all around.",
+        "cmd_vel" => "Commands: the speeds this app sends.",
+        "goal" => "Goals: places that another program, such as RViz, asks the robot to go to.",
+        "pose" => "Where the robot's own software, such as AMCL, finds it on its map. Optional.",
+        "map" => "The robot's own map, such as from its SLAM. Optional.",
+        "camera" => "A camera, to watch in the app. Optional.",
+        "depth" => "A depth camera, which measures how far each pixel is. Optional.",
+        "cloud" => "Points in 3D, from a 3D lidar or a depth camera. Optional.",
+        "costmap" => "Nav2's map of where the robot must not go. Optional.",
+        "local_costmap" => "The same, near the robot. Optional.",
+        "plan" => "The path that the robot's own navigation plans. Optional.",
+        "imu" => "IMU: how the robot turns and speeds up.",
+        "thermal" => "A thermal camera, which sees warmth. Optional.",
+        "audio" | "speech" => VOICE_HELP,
+        _ => "A range sensor: one distance, to the nearest thing ahead of it. Optional.",
+    }
+}
+
+const VOICE_HELP: &str = "The robot's microphone and speaker, for talking to it. Optional.";
+/// What to run on the robot for its microphone and speaker: audio_common's
+/// audio_capture, as 16-bit sound, and sound_play, which speaks with festival.
+const VOICE_COMMANDS: [(&str, &str); 3] = [
+    (
+        "Install",
+        "sudo apt install ros-$ROS_DISTRO-audio-common festival",
+    ),
+    (
+        "Microphone, on 'audio'",
+        "ros2 run audio_capture audio_capture_node --ros-args -p format:=wave \
+         -p sample_rate:=16000 -p channels:=1",
+    ),
+    (
+        "Speaker, on 'robotsound'",
+        "ros2 run sound_play soundplay_node.py",
+    ),
+];
+
+/// The commands that give the robot a microphone and a speaker, to copy.
+fn voice(ui: &mut egui::Ui) {
+    egui::CollapsingHeader::new("Microphone and speaker").show(ui, |ui| {
+        ui.label(VOICE_HELP);
+        ui.weak("Run these on the robot, then choose 'audio' and 'robotsound' above.");
+        for (what, command) in VOICE_COMMANDS {
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(command.into());
+                }
+                ui.label(what);
+                let shown = RichText::new(command).small().monospace();
+                ui.add(egui::Label::new(shown).truncate())
+                    .on_hover_text(command);
+            });
+        }
+    });
+}
+
+/// The topic that a setting under `[topics]` names now.
+pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
+    match key {
+        "odom" => &t.odom,
+        "scan" => &t.scan,
+        "joint_states" => &t.joint_states,
+        "cmd_vel" => &t.cmd_vel,
+        "joint_trajectory" => &t.joint_trajectory,
+        "gripper" => &t.gripper,
+        "goal" => &t.goal,
+        "pose" => &t.pose,
+        "map" => &t.map,
+        "camera" => &t.camera,
+        "depth" => &t.depth,
+        "cloud" => &t.cloud,
+        "costmap" => &t.costmap,
+        "local_costmap" => &t.local_costmap,
+        "plan" => &t.plan,
+        "imu" => &t.imu,
+        "thermal" => &t.thermal,
+        "audio" => &t.audio,
+        "speech" => &t.speech,
+        _ => match range_index(key) {
+            Some(i) => t.ranges.get(i).map_or("", String::as_str),
+            None => "",
+        },
+    }
+}
+
+/// The robot's topics of one of these types, each once.
+fn fitting<'a>(real: &'a RealRobot, kinds: &[&str], sends: bool) -> Vec<&'a Offer> {
+    let mut fit: Vec<&Offer> = (real.offers.iter())
+        .filter(|o| o.listens != sends && kinds.iter().any(|k| o.kind.ends_with(k)))
+        .collect();
+    fit.dedup_by(|a, b| a.topic == b.topic);
+    fit
+}
+
+/// Every topic that the app uses, to choose from the robot's own. Returns
+/// the settings to change.
+fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'static str, String)> {
+    let mut change = Vec::new();
+    egui::CollapsingHeader::new("Topics").show(ui, |ui| {
+        egui::Grid::new("topics").num_columns(3).show(ui, |ui| {
+            for key in roles(cfg) {
+                let (name, kinds, sends) = role(key);
+                let optional = OPTIONAL.contains(&key) || range_index(key).is_some();
+                let now = topic_of(&cfg.topics, key);
+                let fit = fitting(real, kinds, sends);
+                ui.label(name).on_hover_text(explain(key));
+                let shown = if now.is_empty() { "not used" } else { now };
+                egui::ComboBox::from_id_salt(key)
+                    .width(200.0)
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        if optional && ui.selectable_label(now.is_empty(), "not used").clicked() {
+                            change.push((key, "\"\"".to_owned()));
+                        }
+                        for o in &fit {
+                            let chosen = o.topic == now;
+                            let item = ui.selectable_label(chosen, &o.topic);
+                            if item.on_hover_text(&o.kind).clicked() && !chosen {
+                                change.push((key, format!("{:?}", o.topic)));
+                                // Commands with or without a time stamp, as the robot takes them.
+                                if key == "cmd_vel" {
+                                    let stamped = o.kind.ends_with("/TwistStamped");
+                                    change.push(("cmd_vel_stamped", stamped.to_string()));
+                                }
+                            }
+                        }
+                        if fit.is_empty() {
+                            ui.weak("The robot has no topic of this kind.");
+                        }
+                    });
+                if !now.is_empty() && !fit.iter().any(|o| o.topic == now) {
+                    ui.colored_label(orange(), "not on the robot");
+                }
+                ui.end_row();
+            }
+        });
+        voice(ui);
+    });
+    change
+}
+
+fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(&options.robot)?;
+    let text = match range_index(key) {
+        // One topic in the list of all the range sensors' topics.
+        Some(i) => {
+            let mut ranges = RobotConfig::parse(&text)?.topics.ranges;
+            ranges.resize(ranges.len().max(i + 1), String::new());
+            ranges[i] = value.trim_matches('"').to_owned();
+            Topics::change(&text, "ranges", &format!("{ranges:?}"))?
+        }
+        None => Topics::change(&text, key, value)?,
+    };
+    std::fs::write(&options.robot, text)?;
+    Ok(())
+}
+
+/// A topic where the robot's own navigation says where it is, such as AMCL's,
+/// if the robot file does not use one yet.
+fn own_position<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
+    if !cfg.topics.pose.is_empty() || matches!(cfg.kind, RobotKind::Arm(_)) {
+        return None;
+    }
+    (real.offers.iter())
+        .filter(|o| !o.listens && o.kind.ends_with("/PoseWithCovarianceStamped"))
+        .map(|o| o.topic.as_str())
+        .find(|t| !t.contains("initialpose"))
+}
+
+/// A topic with the robot's own map, such as from slam_toolbox or Nav2's
+/// map_server, if the robot file does not use one yet. Only together with the
+/// robot's place on that map: without it, the map cannot be lined up.
+fn own_map<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
+    if !cfg.topics.map.is_empty() || cfg.topics.pose.is_empty() {
+        return None;
+    }
+    let maps: Vec<&str> = (real.offers.iter())
+        .filter(|o| !o.listens && o.kind.ends_with("/OccupancyGrid"))
+        .map(|o| o.topic.as_str())
+        // Nav2's costmaps are grids too, but of where not to drive.
+        .filter(|t| !t.contains("costmap"))
+        .collect();
+    maps.iter()
+        .find(|t| t.trim_matches('/') == "map")
+        .or(maps.first())
+        .copied()
+}
+
+/// A camera of the robot, if the robot file uses none yet. Compressed
+/// pictures if it has them, because they need far less of the network.
+fn own_camera<'a>(cfg: &RobotConfig, real: &'a RealRobot) -> Option<&'a str> {
+    if !cfg.topics.camera.is_empty() {
+        return None;
+    }
+    let small = fitting(real, &["/CompressedImage"], true);
+    let raw = fitting(real, &["/Image"], true);
+    // Depth pictures are less telling to look at.
+    let picked = (small.iter())
+        .filter(|o| o.topic.ends_with("/compressed"))
+        .chain(raw.iter())
+        .find(|o| !o.topic.contains("depth") && !o.topic.contains("thermal"))
+        .copied();
+    picked.map(|o| o.topic.as_str())
+}
+
+/// Cameras and 3D sensors of the robot that the robot file does not use yet:
+/// the setting, what it is, and the topic.
+fn new_sensors<'a>(
+    cfg: &RobotConfig,
+    real: &'a RealRobot,
+) -> Vec<(&'static str, &'static str, &'a str)> {
+    let mut out = Vec::new();
+    if let Some(topic) = own_camera(cfg, real) {
+        out.push(("camera", "a camera", topic));
+    }
+    let pictures = fitting(real, &["/Image"], true);
+    if cfg.topics.depth.is_empty()
+        && let Some(o) = pictures.into_iter().find(|o| o.topic.contains("depth"))
+    {
+        out.push(("depth", "a depth camera", o.topic.as_str()));
+    }
+    let thermal = fitting(real, &["/Image", "/CompressedImage"], true);
+    let warm = |o: &&Offer| o.topic.contains("thermal");
+    if cfg.topics.thermal.is_empty()
+        && let Some(o) = thermal.into_iter().find(warm)
+    {
+        out.push(("thermal", "a thermal camera", o.topic.as_str()));
+    }
+    let clouds = fitting(real, &["/PointCloud2"], true);
+    if cfg.topics.cloud.is_empty()
+        && let Some(o) = clouds.into_iter().next()
+    {
+        out.push(("cloud", "3D points", o.topic.as_str()));
+    }
+    let grids = fitting(real, &["/OccupancyGrid"], true);
+    for (key, what, end) in COSTMAPS {
+        if topic_of(&cfg.topics, key).is_empty()
+            && let Some(o) = grids.iter().copied().find(|o| o.topic.ends_with(end))
+        {
+            out.push((key, what, o.topic.as_str()));
+        }
+    }
+    let paths = fitting(real, &["/Path"], true);
+    let plan = |o: &&Offer| o.topic.trim_matches('/') == "plan";
+    if cfg.topics.plan.is_empty()
+        && let Some(o) = paths.into_iter().find(plan)
+    {
+        out.push(("plan", "a planned path", o.topic.as_str()));
+    }
+    out
+}
+
+/// Whether the robot's tf puts its laser scanner somewhere else than the
+/// robot file does.
+fn laser_moved(session: &Session) -> Option<String> {
+    let lidar = session.cfg.lidar()?;
+    let scan = session.scan.as_ref()?;
+    let ([x, y, _], _) = session.frame(&scan.header.frame_id)?;
+    let [fx, fy, _] = lidar.position;
+    if (x - fx).hypot(y - fy) < 0.05 {
+        return None;
+    }
+    Some(format!(
+        "The robot's tf puts the laser scanner at x {x:.2} m, y {y:.2} m, but the robot file at x {fx:.2} m, y {fy:.2} m. Change the lidar's position in the robot file, so that the map lines up."
+    ))
+}
+
+/// Whether the robot listens for commands somewhere else, or in another form.
+fn wrong_command(cfg: &RobotConfig, real: &RealRobot) -> Option<(&'static str, String, String)> {
+    let (key, topic) = match cfg.kind {
+        RobotKind::Arm(_) => ("joint_trajectory", &cfg.topics.joint_trajectory),
+        _ => ("cmd_vel", &cfg.topics.cmd_vel),
+    };
+    let kinds: &[&str] = match cfg.kind {
+        RobotKind::Arm(_) => &["/JointTrajectory"],
+        _ => &["/Twist", "/TwistStamped"],
+    };
+    let listening: Vec<_> = (real.offers.iter())
+        .filter(|o| o.listens && kinds.iter().any(|k| o.kind.ends_with(k)))
+        .collect();
+    let here: Vec<_> = listening.iter().filter(|o| o.topic == *topic).collect();
+    if here.is_empty() {
+        let other = listening.first()?;
+        let text = format!(
+            "The robot takes commands on '{}', not on '{topic}'.",
+            other.topic
+        );
+        return Some((key, format!("{:?}", other.topic), text));
+    }
+    if key != "cmd_vel" {
+        return None;
+    }
+    let stamped = cfg.topics.cmd_vel_stamped;
+    let fits = |o: &&&robo_link::Offer| o.kind.ends_with("/TwistStamped") == stamped;
+    (!here.iter().any(fits)).then(|| {
+        let text = if stamped {
+            "The robot takes commands without a time stamp."
+        } else {
+            "The robot takes commands with a time stamp."
+        };
+        ("cmd_vel_stamped", (!stamped).to_string(), text.to_owned())
+    })
+}
+
+/// How many laser points lie inside the robot's own outline.
+fn sees_itself(session: &Session) -> Option<usize> {
+    let half = match &session.cfg.kind {
+        RobotKind::Mobile(m) => [m.size[0] / 2.0, m.size[1] / 2.0],
+        RobotKind::Legged(l) => [l.size[0] / 2.0, l.size[1] / 2.0],
+        _ => return None,
+    };
+    let at = session.cfg.lidar()?.position;
+    let inside = (session.scan.as_ref()?.hits())
+        .filter(|[x, y]| (x + at[0]).abs() < half[0] && (y + at[1]).abs() < half[1])
+        .count();
+    (inside > 0).then_some(inside)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_right_command_topic() {
+        let text = include_str!("../../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        let offer = |topic: &str, kind: &str| RealRobot {
+            offers: vec![Offer {
+                topic: topic.into(),
+                kind: format!("geometry_msgs/msg/{kind}"),
+                listens: true,
+            }],
+            ..Default::default()
+        };
+        assert!(wrong_command(&cfg, &offer("cmd_vel", "Twist")).is_none());
+        let (key, value, _) = wrong_command(&cfg, &offer("cmd_vel", "TwistStamped")).unwrap();
+        assert_eq!((key, value.as_str()), ("cmd_vel_stamped", "true"));
+        let (key, value, _) = wrong_command(&cfg, &offer("base/cmd_vel", "Twist")).unwrap();
+        assert_eq!((key, value.as_str()), ("cmd_vel", "\"base/cmd_vel\""));
+        assert!(wrong_command(&cfg, &RealRobot::default()).is_none());
+    }
+
+    #[test]
+    fn offers_the_robots_own_map_and_not_its_costmaps() {
+        let text = include_str!("../../../../robots/amr.toml");
+        let mut cfg = RobotConfig::parse(text).unwrap();
+        let real = RealRobot {
+            offers: ["global_costmap/costmap", "map", "local_costmap/costmap"]
+                .map(|topic| Offer {
+                    topic: topic.into(),
+                    kind: "nav_msgs/msg/OccupancyGrid".into(),
+                    listens: false,
+                })
+                .into(),
+            ..Default::default()
+        };
+        // Not before the robot says where it is on the map.
+        assert_eq!(own_map(&cfg, &real), None);
+        cfg.topics.pose = "amcl_pose".into();
+        assert_eq!(own_map(&cfg, &real), Some("map"));
+        cfg.topics.map = "map".into();
+        assert_eq!(own_map(&cfg, &real), None);
+    }
+
+    #[test]
+    fn lists_the_robots_topics_by_what_they_are_for() {
+        let text = include_str!("../../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        let offer = |topic: &str, kind: &str, listens| Offer {
+            topic: topic.into(),
+            kind: format!("geometry_msgs/msg/{kind}"),
+            listens,
+        };
+        let real = RealRobot {
+            offers: vec![
+                offer("amcl_pose", "PoseWithCovarianceStamped", false),
+                offer("base/cmd_vel", "TwistStamped", true),
+                offer("cmd_vel", "Twist", true),
+                offer("cmd_vel", "TwistStamped", true),
+                offer("goal_pose", "PoseStamped", false),
+            ],
+            ..Default::default()
+        };
+        let fit = |key| {
+            let (_, kinds, sends) = role(key);
+            fitting(&real, kinds, sends)
+                .into_iter()
+                .map(|o| o.topic.as_str())
+                .collect::<Vec<_>>()
+        };
+        // Each topic once, and only of the right kind and direction.
+        assert_eq!(fit("cmd_vel"), ["base/cmd_vel", "cmd_vel"]);
+        assert_eq!(fit("goal"), ["goal_pose"]);
+        assert_eq!(fit("pose"), ["amcl_pose"]);
+        assert!(fit("map").is_empty());
+        for key in roles(&cfg) {
+            assert!(!role(key).0.is_empty(), "{key}");
+        }
+        assert_eq!(topic_of(&cfg.topics, "cmd_vel"), "cmd_vel");
+    }
+
+    #[test]
+    fn offers_cameras_and_3d_points() {
+        let text = include_str!("../../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        let offer = |topic: &str, kind: &str| Offer {
+            topic: topic.into(),
+            kind: format!("sensor_msgs/msg/{kind}"),
+            listens: false,
+        };
+        let real = RealRobot {
+            offers: vec![
+                offer("camera/color/image_raw", "Image"),
+                offer("camera/depth/image_rect_raw", "Image"),
+                offer("lidar/points", "PointCloud2"),
+            ],
+            ..Default::default()
+        };
+        let found = new_sensors(&cfg, &real);
+        let keys: Vec<&str> = found.iter().map(|f| f.0).collect();
+        assert_eq!(keys, ["camera", "depth", "cloud"]);
+        assert_eq!(found[0].2, "camera/color/image_raw");
+        assert_eq!(found[1].2, "camera/depth/image_rect_raw");
+    }
+}

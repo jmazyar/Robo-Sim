@@ -256,6 +256,20 @@ class Thing:
             self.position = picture.place(u, v, self.distance)
 
 
+def _things_in(picture, detector, name=None):
+    """What `detector` recognizes in `picture`, located, the nearest first;
+    only things whose name contains `name`, if given."""
+    found = []
+    for thing in detector(picture):
+        if not isinstance(thing, Thing):
+            thing = Thing(*thing)
+        if name is None or str(name).lower() in thing.name.lower():
+            thing._locate(picture)
+            found.append(thing)
+    found.sort(key=lambda t: (t.distance is None, t.distance or 0.0))
+    return found
+
+
 class Names:
     """Recognizes the scene's things by their names, in a simulation: what
     a trained detector does on the real robot. Things smaller than `smallest`
@@ -500,16 +514,7 @@ class Robot:
         detector = detector or self._sim._names
         if detector is None:
             raise RoboSimError("a real robot's camera needs a detector, such as robosim.Yolo()")
-        picture = self.camera()
-        found = []
-        for thing in detector(picture):
-            if not isinstance(thing, Thing):
-                thing = Thing(*thing)
-            if name is None or name.lower() in thing.name.lower():
-                thing._locate(picture)
-                found.append(thing)
-        found.sort(key=lambda t: (t.distance is None, t.distance or 0.0))
-        return found
+        return _things_in(self.camera(), detector, name)
 
     @property
     def places(self):
@@ -807,6 +812,8 @@ class _Program:
         self._process = None
         self._socket = None
         self._input = None
+        # Who answers, for messages.
+        self._other = "Robo-Sim"
         # The app's simulation ran before the program: its time counts from
         # the program's start.
         self._zero = 0.0
@@ -815,19 +822,25 @@ class _Program:
             # Started from the app: it runs the robot that it shows.
             host, _, port = app.rpartition(":")
             self._socket = socket.create_connection((host, int(port)))
+            self._other = f"the Robo-Sim app at {app}"
             self._input = self._socket.makefile("w", encoding="utf-8")
             self._output = self._socket.makefile("r", encoding="utf-8")
         else:
             command = _command(program, data)
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            self._process = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                creationflags=flags,
-            )
+            serve = Path(command[0]).name.startswith("robo-serve")
+            self._other = "robo-serve" if serve else "the Robo-Sim app"
+            try:
+                self._process = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    creationflags=flags,
+                )
+            except OSError as e:
+                raise RoboSimError(f"{command[0]} could not be started: {e}") from e
             self._input = self._process.stdin
             self._output = self._process.stdout
         # Read on a thread of its own, so that waiting can end.
@@ -876,8 +889,12 @@ class _Program:
     def close(self):
         if self._input is None:
             return
-        self._input.close()
-        self._input = None
+        stream, self._input = self._input, None
+        try:
+            stream.close()
+        except OSError:
+            # It has quit already, and what was left to send is lost.
+            pass
         if self._process is not None:
             try:
                 self._process.wait(timeout=5)
@@ -920,7 +937,7 @@ class _Program:
             self._input.write(json.dumps({"do": what, **values}) + "\n")
             self._input.flush()
         except OSError as e:
-            raise RoboSimError("robo-serve has quit") from e
+            raise RoboSimError(f"{self._other} has quit") from e
         wait = None
         if self.answer_timeout is not None:
             # A step on the real robot takes its time.
@@ -932,10 +949,10 @@ class _Program:
                 self._process.kill()
             self.close()
             raise RoboSimError(
-                f"robo-serve did not answer within {wait:g} seconds, so it was ended"
+                f"{self._other} did not answer within {wait:g} seconds, so it was ended"
             ) from None
         if not line:
-            raise RoboSimError("robo-serve has quit")
+            raise RoboSimError(f"{self._other} has quit")
         answer = json.loads(line)
         if not answer["ok"]:
             raise RoboSimError(answer["error"])
@@ -1212,21 +1229,56 @@ def _read_lines(stream, lines):
     lines.put("")
 
 
+def _app_in(folder):
+    """The Robo-Sim app in a folder, by the names that its downloads have:
+    robo-sim, robo-sim-windows-x64.exe, or Robo-Sim.app on macOS."""
+    if sys.platform == "win32":
+        names = ["robo-sim.exe"] + sorted(p.name for p in folder.glob("robo-sim-windows-*.exe"))
+    else:
+        names = ["robo-sim"]
+    found = [folder / n for n in names if (folder / n).is_file()]
+    if sys.platform == "darwin":
+        found += sorted(folder.glob("*.app/Contents/MacOS/robo-sim"))
+    return found[0] if found else None
+
+
+def _program_path(program):
+    """The path of `program`, as given: a file, an app bundle on macOS, or a
+    name in PATH."""
+    path = Path(program).expanduser()
+    if path.suffix == ".app" and path.is_dir():
+        path = path / "Contents" / "MacOS" / "robo-sim"
+    if path.is_file():
+        return path
+    found = shutil.which(str(program))
+    if found:
+        return Path(found)
+    raise RoboSimError(
+        f"Robo-Sim was not found at {program}. Give the path of the Robo-Sim app or "
+        "robo-serve, such as robo-sim-windows-x64.exe or Robo-Sim.app."
+    )
+
+
 def _command(program, data):
     here = Path(__file__).resolve().parent
     program = program or os.environ.get("ROBO_SIM")
     if program is None:
         exe = ".exe" if sys.platform == "win32" else ""
         folders = [here, here.parent, Path.cwd(), here.parent / "target/release"]
-        for name in ("robo-serve", "robo-sim"):
-            found = [f / (name + exe) for f in folders if (f / (name + exe)).is_file()]
-            program = str(found[0]) if found else shutil.which(name)
-            if program:
-                break
-        else:
+        serve = [f / ("robo-serve" + exe) for f in folders if (f / ("robo-serve" + exe)).is_file()]
+        program = serve[0] if serve else shutil.which("robo-serve")
+        if not program:
+            apps = [_app_in(f) for f in folders]
+            if sys.platform == "darwin":
+                apps.append(_app_in(Path("/Applications")))
+            program = next((a for a in apps if a), None) or shutil.which("robo-sim")
+        if not program:
             raise RoboSimError(
-                "Robo-Sim was not found. Pass its path as `program`, or set ROBO_SIM."
+                "Robo-Sim was not found. Put this file in the folder of the Robo-Sim app, "
+                "pass the app's path as `program`, or set ROBO_SIM to it."
             )
+    else:
+        program = _program_path(program)
     program = Path(program)
     command = [str(program)]
     if not program.name.startswith("robo-serve"):

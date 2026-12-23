@@ -950,19 +950,31 @@ impl RobotConfig {
     }
 
     /// Changes one value of `table` in the text of a robot file, and nothing
-    /// else in it. `value` is TOML: names need quotes.
+    /// else in it, also when the old value spans lines or is a table of its
+    /// own, `[table.key]`. `value` is TOML: names need quotes.
     pub fn change(text: &str, table: &str, key: &str, value: &str) -> anyhow::Result<String> {
+        let text = cut(text, table, key, false);
         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
         let line = format!("{key} = {value}");
         let head = format!("[{table}]");
         match lines.iter().position(|l| header(l) == head) {
             Some(head) => {
-                let rest = &lines[head + 1..];
-                let end = rest.iter().position(|l| l.trim_start().starts_with('['));
-                let end = head + 1 + end.unwrap_or(rest.len());
-                let is_it = |l: &String| l.split('=').next().is_some_and(|k| k.trim() == key);
-                match (head + 1..end).find(|i| is_it(&lines[*i])) {
-                    Some(i) => lines[i] = line,
+                // The value's lines, if it is there: up to where its brackets
+                // close.
+                let mut found = None;
+                let mut i = head + 1;
+                while i < lines.len() && !lines[i].trim_start().starts_with('[') {
+                    let next = span(&lines, i);
+                    if found.is_none() && is_key(&lines[i], key) {
+                        found = Some(i..next);
+                    }
+                    i = next;
+                }
+                match found {
+                    Some(old) => {
+                        lines[old.start] = line;
+                        lines.drain(old.start + 1..old.end);
+                    }
                     None => lines.insert(head + 1, line),
                 }
             }
@@ -977,32 +989,7 @@ impl RobotConfig {
     /// value spans lines or is a table of its own, `[table.key]`. Nothing else
     /// changes.
     pub fn remove(text: &str, table: &str, key: &str) -> anyhow::Result<String> {
-        let mut out: Vec<&str> = Vec::new();
-        let (head, own) = (format!("[{table}]"), format!("[{table}.{key}"));
-        let (mut inside, mut skipping, mut open) = (false, false, 0i32);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if open > 0 {
-                open += depth(line);
-                continue;
-            }
-            if trimmed.starts_with('[') {
-                inside = header(line) == head;
-                // `[table.key]` and `[table.key.more]`, but not `[table.keys]`.
-                let rest = header(line).strip_prefix(&own);
-                skipping = rest.is_some_and(|r| r.starts_with(']') || r.starts_with('.'));
-            }
-            if skipping {
-                continue;
-            }
-            let is_it = line.split('=').next().is_some_and(|k| k.trim() == key);
-            if inside && line.contains('=') && is_it {
-                open = depth(line);
-                continue;
-            }
-            out.push(line);
-        }
-        let text = out.join("\n") + "\n";
+        let text = cut(text, table, key, true);
         RobotConfig::parse(&text)?;
         Ok(text)
     }
@@ -1026,46 +1013,131 @@ impl RobotConfig {
     /// Reads a robot file's text. Paths in it stay as they are.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(text)?;
-        cfg.validate()?;
         // A depth camera that serves as a scanner is the robot's scanner.
-        let (lidar, camera) = match &mut cfg.kind {
-            RobotKind::Mobile(m) => (&mut m.lidar, &m.camera),
-            RobotKind::Drone(d) => (&mut d.lidar, &d.camera),
-            RobotKind::Legged(l) => (&mut l.lidar, &l.camera),
-            RobotKind::Arm(_) => return Ok(cfg),
+        let sensors = match &mut cfg.kind {
+            RobotKind::Mobile(m) => Some((&mut m.lidar, &m.camera)),
+            RobotKind::Drone(d) => Some((&mut d.lidar, &d.camera)),
+            RobotKind::Legged(l) => Some((&mut l.lidar, &l.camera)),
+            RobotKind::Arm(_) => None,
         };
-        if lidar.is_none()
+        if let Some((lidar, camera)) = sensors
+            && lidar.is_none()
             && let Some(camera) = camera.as_ref().filter(|c| c.scan)
         {
             *lidar = Some(Lidar::from_camera(camera));
         }
+        // After that, so that the scanner it makes is checked too.
+        cfg.validate()?;
         Ok(cfg)
     }
 
+    /// Every message names the value as it is written in the file, such as
+    /// `type.mobile.max_speed`, and says what it is and what it must be.
     fn validate(&self) -> anyhow::Result<()> {
-        let positive = |what: &str, v: f64| {
-            anyhow::ensure!(v.is_finite() && v > 0.0, "{what} must be greater than 0");
+        use anyhow::ensure;
+        let section = match &self.kind {
+            RobotKind::Mobile(_) => "type.mobile",
+            RobotKind::Drone(_) => "type.drone",
+            RobotKind::Legged(_) => "type.legged",
+            RobotKind::Arm(_) => "type.arm",
+        };
+        let positive = |key: &str, v: f64| {
+            ensure!(
+                v.is_finite() && v > 0.0,
+                "{section}.{key} is {v}; it must be more than 0"
+            );
             Ok(())
         };
-        let lidar = |l: &Option<Lidar>| {
+        let size = |v: [f64; 3]| {
+            ensure!(
+                v.iter().all(|s| s.is_finite() && *s > 0.0),
+                "{section}.size is {v:?}; each of its numbers must be more than 0"
+            );
+            Ok(())
+        };
+        let lidar = |l: &Option<Lidar>| -> anyhow::Result<()> {
             let Some(l) = l else { return Ok(()) };
-            anyhow::ensure!(l.rays >= 8, "lidar.rays must be at least 8");
-            anyhow::ensure!(l.noise >= 0.0, "lidar.noise must not be negative");
-            let fov = l.fov > 0.0 && l.fov <= 360.0;
-            anyhow::ensure!(fov, "lidar.fov must be greater than 0 and at most 360");
-            positive("lidar.range", l.range - l.min_range.max(0.0))
+            let at = format!("{section}.lidar");
+            ensure!(
+                l.rays >= 8,
+                "{at}.rays is {}; it must be at least 8",
+                l.rays
+            );
+            ensure!(
+                l.noise >= 0.0,
+                "{at}.noise is {}; it must not be below 0",
+                l.noise
+            );
+            ensure!(
+                l.fov > 0.0 && l.fov <= 360.0,
+                "{at}.fov is {}; it must be more than 0 and at most 360",
+                l.fov
+            );
+            let nearest = l.min_range.max(0.0);
+            ensure!(
+                l.range.is_finite() && l.range > nearest,
+                "{at}.range is {}; it must be more than min_range ({nearest})",
+                l.range
+            );
+            Ok(())
+        };
+        let camera = |key: &str, c: Option<&Camera>| -> anyhow::Result<()> {
+            let Some(c) = c else { return Ok(()) };
+            let at = format!("{section}.{key}");
+            ensure!(
+                c.fov > 0.0 && c.fov < 180.0,
+                "{at}.fov is {}; it must be more than 0 and less than 180",
+                c.fov
+            );
+            ensure!(
+                c.size[0] >= 1 && c.size[1] >= 1,
+                "{at}.size is {:?}; each of its numbers must be at least 1",
+                c.size
+            );
+            ensure!(
+                c.range.is_finite() && c.range > 0.0,
+                "{at}.range is {}; it must be more than 0",
+                c.range
+            );
+            // As a scanner, it measures from 0.2 m on.
+            ensure!(
+                !c.scan || c.range > 0.2,
+                "{at}.range is {}; with scan = true it must be more than 0.2",
+                c.range
+            );
+            Ok(())
+        };
+        let ranges = |all: &[RangeSensor]| -> anyhow::Result<()> {
+            for (i, r) in all.iter().enumerate() {
+                let at = format!("{section}.ranges, sensor {}", i + 1);
+                let (fov, near, far) = r.reach();
+                ensure!(
+                    fov > 0.0 && fov < 180.0,
+                    "{at}: fov is {fov}; it must be more than 0 and less than 180"
+                );
+                ensure!(
+                    near >= 0.0,
+                    "{at}: min_range is {near}; it must not be below 0"
+                );
+                ensure!(
+                    far.is_finite() && far > near,
+                    "{at}: range is {far}; it must be more than min_range ({near})"
+                );
+            }
+            Ok(())
         };
         match &self.kind {
             RobotKind::Mobile(m) => {
-                for s in m.size {
-                    positive("size", s)?;
-                }
+                size(m.size)?;
                 positive("mass", m.mass)?;
                 positive("wheel_radius", m.wheel_radius)?;
                 positive("track", m.track)?;
                 positive("max_speed", m.max_speed)?;
                 positive("max_accel", m.max_accel)?;
                 positive("max_turn", m.max_turn)?;
+                camera("camera", m.camera.as_ref())?;
+                camera("thermal", m.thermal.as_ref())?;
+                ranges(&m.ranges)?;
                 lidar(&m.lidar)
             }
             RobotKind::Drone(d) => {
@@ -1076,25 +1148,43 @@ impl RobotConfig {
                 positive("max_speed", d.max_speed)?;
                 positive("max_climb", d.max_climb)?;
                 positive("max_accel", d.max_accel)?;
-                anyhow::ensure!(
-                    d.max_thrust > 1.3 * d.mass * 9.81,
-                    "max_thrust must be at least 1.3 times the weight, or it cannot fly safely"
+                positive("cruise_height", d.cruise_height)?;
+                let weight = d.mass * 9.81;
+                ensure!(
+                    d.max_thrust > 1.3 * weight,
+                    "{section}.max_thrust is {}; it must be more than 1.3 times the weight \
+                     ({:.1} N), or the drone cannot fly safely",
+                    d.max_thrust,
+                    1.3 * weight
                 );
+                camera("camera", d.camera.as_ref())?;
+                camera("thermal", d.thermal.as_ref())?;
+                ranges(&d.ranges)?;
                 lidar(&d.lidar)
             }
             RobotKind::Legged(l) => {
-                for s in l.size {
-                    positive("size", s)?;
-                }
+                size(l.size)?;
                 positive("mass", l.mass)?;
                 positive("max_speed", l.max_speed)?;
                 positive("max_accel", l.max_accel)?;
                 positive("max_turn", l.max_turn)?;
+                ensure!(
+                    l.max_sideways.is_finite() && l.max_sideways >= 0.0,
+                    "{section}.max_sideways is {}; it must not be below 0",
+                    l.max_sideways
+                );
+                camera("camera", l.camera.as_ref())?;
+                camera("thermal", l.thermal.as_ref())?;
+                ranges(&l.ranges)?;
                 lidar(&l.lidar)
             }
             RobotKind::Arm(a) => {
-                anyhow::ensure!(a.speed > 0.0 && a.speed <= 1.0, "speed must be in (0, 1]");
-                Ok(())
+                ensure!(
+                    a.speed > 0.0 && a.speed <= 1.0,
+                    "{section}.speed is {}; it must be more than 0 and at most 1",
+                    a.speed
+                );
+                camera("camera", a.camera.as_ref())
             }
         }
     }
@@ -1110,6 +1200,7 @@ impl RobotConfig {
             RobotKind::Legged(l) => {
                 l.max_speed *= f;
                 l.max_turn *= f;
+                l.max_sideways *= f;
             }
             RobotKind::Drone(d) => {
                 d.max_speed *= f;
@@ -1145,6 +1236,56 @@ pub enum ObstacleShape {
         vertices: Vec<[f32; 3]>,
         triangles: Vec<[u32; 3]>,
     },
+}
+
+/// Takes the table `[table.key]` out of a robot file's text, with the tables
+/// inside it, and if `value`, also `key = ...` in `[table]`. Nothing else
+/// changes.
+fn cut(text: &str, table: &str, key: &str, value: bool) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let (head, own) = (format!("[{table}]"), format!("[{table}.{key}"));
+    let (mut inside, mut skipping) = (false, false);
+    // Brackets still open from a value that spans lines, and whether that
+    // value goes.
+    let (mut open, mut dropping) = (0i32, false);
+    for line in text.lines() {
+        if open > 0 {
+            open += depth(line);
+            if !dropping {
+                out.push(line);
+            }
+            continue;
+        }
+        if line.trim().starts_with('[') {
+            inside = header(line) == head;
+            // `[table.key]` and `[table.key.more]`, but not `[table.keys]`.
+            let rest = header(line).strip_prefix(&own);
+            skipping = rest.is_some_and(|r| r.starts_with(']') || r.starts_with('.'));
+        }
+        open = depth(line);
+        dropping = skipping || (value && inside && is_key(line, key));
+        if !dropping {
+            out.push(line);
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+/// Whether a line sets `key`.
+fn is_key(line: &str, key: &str) -> bool {
+    line.contains('=') && line.split('=').next().is_some_and(|k| k.trim() == key)
+}
+
+/// Where the value that starts on line `i` ends: after the line where its
+/// brackets close.
+fn span(lines: &[String], i: usize) -> usize {
+    let mut open = depth(&lines[i]);
+    let mut next = i + 1;
+    while open > 0 && next < lines.len() {
+        open += depth(&lines[next]);
+        next += 1;
+    }
+    next
 }
 
 /// A line as a table's header, such as `[type.mobile]`: without the note
@@ -1223,6 +1364,72 @@ mod tests {
                      min_range = 0.1\nrange = 8.0\n";
         let blind = RobotConfig::remove(table, "type.legged", "lidar")?;
         assert!(!blind.contains("rays") && RobotConfig::parse(&blind)?.lidar().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn values_that_span_lines_or_tables_can_be_changed() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let ranges = "ranges = [\n  { kind = \"infrared\", position = [0.3, 0.0, 0.2] },\n  \
+                      { kind = \"ultrasonic\", position = [-0.3, 0.0, 0.2], yaw = 180.0 },\n]";
+        let two = amr.replace("[type.mobile]", &format!("[type.mobile]\n{ranges}"));
+        assert_eq!(RobotConfig::parse(&two)?.ranges().len(), 2);
+        let one = "[{ kind = \"infrared\", position = [0.3, 0.0, 0.2] }]";
+        let changed = RobotConfig::change(&two, "type.mobile", "ranges", one)?;
+        assert_eq!(RobotConfig::parse(&changed)?.ranges().len(), 1);
+        assert!(!changed.contains("ultrasonic"));
+        // The scanner as a table of its own.
+        let table = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+                     max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.0\n\
+                     [type.legged.lidar]\nposition = [0.0, 0.0, 0.4]\nrays = 360\n\
+                     min_range = 0.1\nrange = 8.0\n";
+        let lidar = "{ position = [0.0, 0.0, 0.5], rays = 180, min_range = 0.1, range = 9.0 }";
+        let changed = RobotConfig::change(table, "type.legged", "lidar", lidar)?;
+        let cfg = RobotConfig::parse(&changed)?;
+        assert_eq!(cfg.lidar().map(|l| l.rays), Some(180));
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_values_are_named_with_their_section() {
+        let amr = include_str!("../../../robots/amr.toml");
+        let error = |key: &str, value: &str| {
+            let text = RobotConfig::change(amr, "type.mobile", key, value);
+            text.err().map(|e| e.to_string()).unwrap_or_default()
+        };
+        assert_eq!(
+            error("max_speed", "-1.0"),
+            "type.mobile.max_speed is -1; it must be more than 0"
+        );
+        let flat = "{ position = [0.3, 0.0, 0.3], fov = 0.0 }";
+        assert!(error("camera", flat).contains("camera.fov"));
+        let wide = "[{ kind = \"infrared\", position = [0.3, 0.0, 0.2], fov = 200.0 }]";
+        assert!(error("ranges", wide).contains("sensor 1: fov is 200"));
+        // A camera that scans becomes the scanner, which must reach past 0.2 m.
+        let blind = RobotConfig::remove(amr, "type.mobile", "lidar").unwrap();
+        let near = "{ position = [0.3, 0.0, 0.3], range = 0.1, scan = true }";
+        let scans = RobotConfig::change(&blind, "type.mobile", "camera", near);
+        assert!(scans.is_err());
+    }
+
+    #[test]
+    fn a_drone_needs_a_cruise_height() {
+        let drone = include_str!("../../../robots/quadcopter.toml");
+        assert!(RobotConfig::parse(drone).is_ok());
+        let low = RobotConfig::change(drone, "type.drone", "cruise_height", "0.0");
+        assert!(low.is_err());
+    }
+
+    #[test]
+    fn slowing_down_also_slows_walking_sideways() -> anyhow::Result<()> {
+        let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+                    max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.0\nmax_sideways = 0.6\n";
+        let mut cfg = RobotConfig::parse(text)?;
+        cfg.slow_down(0.5);
+        let RobotKind::Legged(l) = &cfg.kind else {
+            anyhow::bail!("not legged");
+        };
+        assert_eq!((l.max_speed, l.max_sideways), (0.5, 0.3));
         Ok(())
     }
 

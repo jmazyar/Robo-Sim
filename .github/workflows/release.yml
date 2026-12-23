@@ -201,6 +201,8 @@ jobs:
 
   build:
     needs: plan
+    # A hung build ends here, not after GitHub's six hours.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -257,7 +259,10 @@ jobs:
           tools="$RUNNER_TEMP/robo-tools"
           mkdir -p "$tools"
           cp target/${{ matrix.target }}/release/{robo-brain-node,robo-sim-node,robo-run,robo-test,robo-serve,robo-check} "$tools"
-          cp -r robots scenes suites examples python/robosim.py "$tools"
+          cp -r robots scenes suites examples "$tools"
+          # As in the repository, so that `PYTHONPATH=python python3 examples/...` works.
+          mkdir -p "$tools/python"
+          cp python/*.py "$tools/python"
           tar -czf "dist/robo-tools-${{ matrix.name }}.tar.gz" -C "$RUNNER_TEMP" robo-tools
 
       - name: Package macOS app

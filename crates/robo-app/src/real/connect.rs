@@ -1,0 +1,268 @@
+//! Choosing the robot, what to start on it, and connecting to it.
+
+use super::{RealWindow, step};
+use crate::panel::{Files, orange};
+use crate::session::{RealRobot, Session};
+use crate::{Options, restart};
+use bevy_egui::egui;
+use egui::RichText;
+use robo_link::Address;
+use robo_msgs::Connection;
+
+pub(super) fn choose_robot(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &Files,
+) {
+    step(ui, 1, "Choose the robot", session.is_real());
+    let name = crate::library::label(&options.robot);
+    if session.is_real() {
+        ui.label(format!("Connected to it as {name}."));
+        return;
+    }
+    let text = "Choose the kind of robot it is. That tells the app how to talk to it, and what it can sense.";
+    ui.label(text);
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("robot to connect")
+        .selected_text(name)
+        .width(300.0)
+        .show_ui(ui, |ui| {
+            for file in &files.0.robots {
+                let text = crate::library::label(file);
+                if ui.selectable_label(*file == options.robot, text).clicked() {
+                    chosen = Some(file.clone());
+                }
+            }
+        });
+    if let Some(file) = chosen {
+        crate::panel::use_robot(file, session, options, &files.0);
+        options.look = session.arm.is_none();
+    }
+    let more = "Not in the list? File > Get robots… has many more, and Robot > Read from a real robot… makes one from what a ROS 2 robot tells about itself.";
+    ui.weak(more);
+}
+
+/// The Zenoh bridge for ROS 2, to start on the robot.
+const BRIDGE: &str = "docker run --rm --net host -e ROS_DISTRO=jazzy -e ROS_DOMAIN_ID=0 eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447";
+
+const ROS2_STEPS: &[&str] = &[
+    "Put the robot and this computer in the same network. With the robot's address, ping must answer.",
+    "On the robot, start its ROS 2 driver as usual. There, ros2 topic list shows its topics.",
+    "On the robot, start the Zenoh bridge with this command. Change jazzy to the robot's ROS version, such as humble, and 0 to its ROS_DOMAIN_ID if it has another one.",
+    "Enter the robot's address below, or leave it empty to search the local network. If its topics begin with a name, such as /robot1/odom, enter robot1 as the namespace.",
+];
+
+const UNITREE_STEPS: &[&str] = &[
+    "Let the robot stand in its normal walking mode.",
+    "Connect a computer to the robot's network, with the cable or by Wi-Fi.",
+    "On that computer, start the Zenoh bridge with this command. Unitree's robots use ROS 2 Foxy or Humble messages, and ROS_DOMAIN_ID 0.",
+    "Enter that computer's address below.",
+];
+
+const MAVLINK_STEPS: &[&str] = &[
+    "Let PX4 send MAVLink to this computer, by the telemetry radio or the network.",
+    "Enter where to wait for it, such as udpin:0.0.0.0:14540. With udpout:192.168.1.20:14540, the app calls the drone instead.",
+    "Keep the remote control at hand: the pilot always wins.",
+];
+
+const UR_STEPS: &[&str] = &[
+    "Switch the robot on and release the brakes.",
+    "On the pendant, select Remote Control.",
+    "Enter the address that the pendant shows under Settings > System > Network.",
+];
+
+const JSON_STEPS: &[&str] = &[
+    "Start the adapter program for your robot. The guide links to an example, which shows the messages.",
+    "Enter the address and port where it waits, such as 192.168.1.20:9000.",
+];
+
+/// What to do on the robot's side, step by step, and a command to copy.
+fn instructions(connection: Connection) -> (&'static [&'static str], Option<&'static str>) {
+    match connection {
+        Connection::Ros2 => (ROS2_STEPS, Some(BRIDGE)),
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => {
+            (UNITREE_STEPS, Some(BRIDGE))
+        }
+        Connection::Mavlink => (MAVLINK_STEPS, None),
+        Connection::Ur => (UR_STEPS, None),
+        Connection::Json => (JSON_STEPS, None),
+    }
+}
+
+/// The steps on the robot's side, numbered, with the command to copy after
+/// the step that mentions it.
+pub(crate) fn prepare(ui: &mut egui::Ui, connection: Connection) {
+    let (steps, command) = instructions(connection);
+    for (i, text) in steps.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}.", i + 1)).strong());
+            ui.label(*text);
+        });
+        if let Some(command) = command
+            && text.contains("this command")
+        {
+            ui.horizontal(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(command.into());
+                }
+                let shown = RichText::new(command).small().monospace();
+                ui.add(egui::Label::new(shown).truncate())
+                    .on_hover_text(command);
+            });
+        }
+    }
+}
+
+pub(crate) const ZENOH_HINTS: &[&str] = &[
+    "Is the bridge running on the robot? It prints the addresses where it can be reached.",
+    "Can this computer reach the robot? Ping it with its address. A firewall must let TCP port 7447 through.",
+    "On WSL, in a virtual machine or in Docker, searching the local network does not work: enter the robot's address.",
+    "The bridge must use the robot's ROS_DOMAIN_ID and ROS version.",
+    "Topics that begin with a name, such as /robot1/odom, need robot1 as the namespace on the Connect page.",
+];
+
+const MAVLINK_HINTS: &[&str] = &[
+    "Is the drone on, and does its radio or network reach this computer?",
+    "PX4 sends to UDP port 14540 for programs and 14550 for ground stations. Wait on the one it sends to.",
+    "Only one program can wait on a port: close QGroundControl, or let it forward MAVLink.",
+];
+
+const UR_HINTS: &[&str] = &[
+    "Is Remote Control selected on the pendant?",
+    "Can this computer reach the robot? Ping it with the address that the pendant shows.",
+];
+
+const JSON_HINTS: &[&str] = &[
+    "Is the adapter program running, and does it print that it waits?",
+    "Can this computer reach it? A firewall must let its port through.",
+];
+
+/// What to check when nothing arrives from the robot.
+pub(super) fn troubleshoot(ui: &mut egui::Ui, connection: Connection, real: &RealRobot) {
+    let hints = match connection {
+        Connection::Mavlink => MAVLINK_HINTS,
+        Connection::Ur => UR_HINTS,
+        Connection::Json => JSON_HINTS,
+        // ROS 2 and Unitree, through the Zenoh bridge.
+        _ => ZENOH_HINTS,
+    };
+    egui::CollapsingHeader::new("Nothing arrives? Check these")
+        .default_open(true)
+        .show(ui, |ui| {
+            if !real.offers.is_empty() {
+                let text = "The robot was found, but nothing arrives on the topics in its file. Choose its own topics under Topics, above.";
+                ui.colored_label(orange(), text);
+            }
+            for hint in hints {
+                ui.label(format!("• {hint}"));
+            }
+        });
+}
+
+const NAMESPACE_HELP: &str = "Leave empty unless the robot's topics start with a name, like \
+                              /robot1/odom: then robot1.";
+
+pub(super) fn connect(
+    ui: &mut egui::Ui,
+    this: &mut RealWindow,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+) {
+    step(ui, 2, "Connect", session.is_real());
+    if session.is_real() {
+        ui.horizontal(|ui| {
+            ui.label(if session.is_practice() {
+                "Connected to a virtual robot."
+            } else {
+                "Connected."
+            });
+            if ui.button("Disconnect").clicked() {
+                restart(session, options);
+            }
+        });
+        return;
+    }
+    let connection = session.cfg.connection;
+    prepare(ui, connection);
+    let settings = &mut files.1;
+    let robot = crate::library::id(&options.robot);
+    let address = settings.addresses.entry(robot).or_default();
+    let zenoh = !matches!(
+        connection,
+        Connection::Mavlink | Connection::Ur | Connection::Json
+    );
+    let mut changed = false;
+    egui::Grid::new("real").show(ui, |ui| {
+        ui.label("Address");
+        let field = egui::TextEdit::singleline(address).hint_text(connection.example());
+        changed |= ui.add_sized([300.0, 20.0], field).lost_focus();
+        ui.end_row();
+        if zenoh {
+            ui.label("Namespace").on_hover_text(NAMESPACE_HELP);
+            let field = egui::TextEdit::singleline(&mut settings.namespace).hint_text("none");
+            let response = ui.add_sized([300.0, 20.0], field);
+            changed |= response.on_hover_text(NAMESPACE_HELP).lost_focus();
+            ui.end_row();
+        }
+    });
+    let address = address.trim().to_owned();
+    if changed {
+        settings.addresses.retain(|_, a| !a.trim().is_empty());
+        files.0.save_settings(&files.1);
+    }
+    ui.horizontal(|ui| {
+        let simple = !address.is_empty() || zenoh;
+        if ui
+            .add_enabled(simple, egui::Button::new("Connect"))
+            .on_disabled_hover_text("Enter the robot's address first.")
+            .clicked()
+        {
+            options.address = Address {
+                connect: (!address.is_empty()).then_some(address),
+                listen: None,
+                namespace: files.1.namespace.clone(),
+            };
+            listen(session, options);
+            this.result = None;
+        }
+        if ui
+            .button("Practise with a virtual robot")
+            .on_hover_text("Everything is the same, but the robot is simulated.")
+            .clicked()
+        {
+            let scene = options.scene();
+            match scene.and_then(|s| Session::practise(&options.robot, &s)) {
+                Ok(new) => {
+                    take_over(session, new, options);
+                    // The virtual robot lives in exactly this scene.
+                    options.real_scene = true;
+                }
+                Err(e) => session.error = Some(format!("{e:#}")),
+            }
+            this.result = None;
+        }
+    });
+    ui.weak("The app only listens at first. Nothing moves yet.");
+}
+
+fn take_over(session: &mut Session, new: Session, options: &mut Options) {
+    options.replay = None;
+    options.real_ok = false;
+    session.replace(new);
+}
+
+pub(super) fn listen(session: &mut Session, options: &mut Options) {
+    // Two connections at once would both wait on the same port.
+    if session.is_real() {
+        restart(session, options);
+    }
+    let new = options
+        .scene()
+        .and_then(|s| Session::listen(&options.robot, &s, &options.address, options.at_start));
+    match new {
+        Ok(new) => take_over(session, new, options),
+        Err(e) => session.error = Some(format!("{e:#}")),
+    }
+}

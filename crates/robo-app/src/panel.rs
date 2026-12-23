@@ -185,7 +185,7 @@ pub fn panel(
                     egui::CollapsingHeader::new(RichText::new("Map").strong())
                         .open(open)
                         .show(ui, |ui| {
-                            map_tools(ui, &mut session, &mut options, &mut files);
+                            map_tools(ui, &mut session, &mut options, &mut files, &mut importer);
                         });
                 }
                 ui.separator();
@@ -556,6 +556,8 @@ fn tip(ui: &mut egui::Ui, enabled: bool, text: &str, hover: &str) -> bool {
 }
 
 const VOICE: &str = "Speak to the robot, and what to install for it";
+const AI_SETTINGS: &str = "Which AI writes programs, answers about runs and drives: a service on \
+                           the internet, or a model on this computer";
 const GET_ROBOTS: &str = "Robots from many makers, ready to use";
 const IMPORT: &str = "Step by step: a robot or scene file, a ROS map, or a robot on the network. \
                       A 3D model for the scene: Add a 3D model…";
@@ -589,7 +591,7 @@ fn export_tip(format: Format) -> &'static str {
 }
 
 impl Menus<'_> {
-    /// The entry that opens the scene editor at its 3D models.
+    /// The entry that opens the wizard that adds a 3D model to the scene.
     fn add_model(&mut self, ui: &mut egui::Ui) {
         let real = self.session.is_real();
         let item = ui.add_enabled(!real, egui::Button::new("Add a 3D model…"));
@@ -627,6 +629,7 @@ impl Menus<'_> {
                             .clicked()
                         {
                             use_robot(file, self.session, self.options, &self.files.0);
+                            remember(self.files, self.options);
                             ui.close();
                         }
                     }
@@ -639,10 +642,8 @@ impl Menus<'_> {
                                 .selectable_label(file == self.options.scene, label(&file))
                                 .clicked()
                             {
-                                self.options.scene = file;
-                                self.options.replay = None;
-                                self.session.mission.clear();
-                                restart(self.session, self.options);
+                                let robot = self.options.robot.clone();
+                                use_pair(robot, file, self.session, self.options, self.files);
                                 ui.close();
                             }
                         }
@@ -778,6 +779,9 @@ impl Menus<'_> {
             }
             if tip(ui, true, "Voice…", VOICE) {
                 self.voice.open = true;
+            }
+            if tip(ui, true, "AI settings…", AI_SETTINGS) {
+                self.show.ai = true;
             }
         });
         ui.menu_button("View", |ui| {
@@ -1238,8 +1242,17 @@ fn edit_bar(
 /// Ends the name of a scene that is made from a map.
 pub const FROM_MAP: &str = " from its map";
 
+const LOAD_MAP: &str = "A map that a ROS robot drew, such as one from slam_toolbox: choose its \
+                        .yaml file. It becomes a scene with walls where the map is occupied.";
+
 /// Saves the map, and makes a scene of it.
-fn map_tools(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
+fn map_tools(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+    importer: &mut Importer,
+) {
     ui.label("Drive the robot around with Ctrl+clicks or the arrow keys. The map grows from what its laser scanner sees.");
     if let Some(real) = session.real_robot() {
         let topic = &session.cfg.topics.map;
@@ -1286,7 +1299,13 @@ fn map_tools(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, fi
     if file.exists() {
         ui.weak(format!("Saved map: {}", file.display()));
     }
-    ui.weak("A map from ROS, such as one from slam_toolbox, can be dropped on the window as its .yaml file.");
+    ui.horizontal_wrapped(|ui| {
+        let load = ui.button("Load a ROS map…");
+        if load.on_hover_text(LOAD_MAP).clicked() {
+            importer.find_map();
+        }
+        ui.weak("or drop its .yaml file on the window.");
+    });
 }
 
 /// Makes a scene from the map that the robot drew now, or else from the saved
@@ -1357,7 +1376,7 @@ pub fn scene_from_map(
 /// The name, file name and scene file for a new scene. A number is added to
 /// the name when a scene or a map of that name is there already, so that
 /// neither is written over.
-fn free_name(base: &str, scenes: &Path, maps: &Path) -> (String, String, PathBuf) {
+pub(crate) fn free_name(base: &str, scenes: &Path, maps: &Path) -> (String, String, PathBuf) {
     let mut name = base.to_owned();
     let mut n = 1;
     loop {
