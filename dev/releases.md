@@ -28,7 +28,7 @@ If a build fails, nothing is tagged or released. The Build/Release workflow does
 
 A tag whose release is already published is refused, and so is an existing tag on a different commit, so choose a new tag. So are version numbers that Cargo refuses, such as `v1.02`. These are checked before anything is built.
 
-The release page text comes from [release-notes.sh](../.github/scripts/release-notes.sh): a short introduction, a downloads table with sizes, and getting-started steps. GitHub's generated "What's Changed" list and "Full Changelog" link are left out. Edit that script to change the wording. To preview it, run it with a tag, the repository, and a folder of files: `.github/scripts/release-notes.sh v1.0.0 jmazyar/Robo-Sim dist`.
+The release page text comes from [release-notes.sh](../.github/scripts/release-notes.sh): a short introduction, what's new, a downloads table with sizes, and getting-started steps. What's new is written by hand in [CHANGES.md](../CHANGES.md), never taken from commit messages: the page shows the section named like the tag, such as `## v0.0.6`, or else `## Unreleased`. After a release, rename its **Unreleased** section to the version, and start a new one for the next. GitHub's generated "What's Changed" list and "Full Changelog" link are left out. Edit that script to change the wording. To preview it, run it with a tag, the repository, and a folder of files: `.github/scripts/release-notes.sh v1.0.0 jmazyar/Robo-Sim dist`.
 
 ## Platform downloads
 

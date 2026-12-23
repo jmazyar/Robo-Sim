@@ -21,6 +21,25 @@ row() {
 
 cat <<EOF
 Robo-Sim simulates wheeled and walking robots, drones, and robot arms, and drives real ones with the same control program. The app is a single file with no installer.
+EOF
+
+# What's new: written by hand in CHANGES.md, never taken from commits. The
+# section named like the tag, or else "Unreleased", without its heading.
+changes="$(dirname "$0")/../../CHANGES.md"
+section() {
+  [[ -f "$changes" ]] || return 0
+  awk -v want="## $1" '
+    /^## / { inside = ($0 == want); next }
+    inside { print }
+  ' "$changes" | sed -e '/./,$!d' | sed -e ':a' -e '/^\n*$/{$d;N;ba' -e '}'
+}
+new=$(section "$tag")
+[[ -n "$new" ]] || new=$(section Unreleased)
+if [[ -n "$new" ]]; then
+  printf '\n## What'"'"'s new\n\n%s\n' "$new"
+fi
+
+cat <<EOF
 
 ## Downloads
 
