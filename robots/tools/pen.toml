@@ -1,0 +1,7 @@
+# A pen. While it is on and its tip is within reach of a surface, it draws a
+# thin line there.
+kind = "pen"
+offset = [0.0, 0.0, 0.12]   # the tip
+mass = 0.1                  # kg
+reach = 0.005               # metres
+width = 0.002               # of the line, in metres

@@ -1,0 +1,6 @@
+# A welding torch. Like the pen, but it leaves a wide, orange seam.
+kind = "torch"
+offset = [0.0, 0.0, 0.20]   # where the wire ends
+mass = 1.5                  # kg
+reach = 0.015               # metres
+width = 0.006               # of the seam, in metres

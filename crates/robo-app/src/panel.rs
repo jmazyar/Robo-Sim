@@ -84,6 +84,7 @@ pub fn panel(
         session.angles = files.1.angles;
     }
     let ctx = contexts.ctx_mut()?;
+    close_menus_on_view(ctx);
     // Space stops the robot. It must not also press the button that has the
     // focus, which may be the one that starts it.
     let focused = ctx.memory(|m| m.focused());
@@ -124,7 +125,7 @@ pub fn panel(
     egui::Panel::bottom("status bar")
         .exact_size(STATUS_HEIGHT)
         .show(&mut root, |ui| status_bar(ui, &session, files.1.angles));
-    edit_bar(ctx, &mut session, &mut options, &mut editor, &show);
+    click_hint(ctx, &show);
     egui::Panel::left("panel")
         .exact_size(PANEL_WIDTH)
         .resizable(false)
@@ -140,19 +141,10 @@ pub fn panel(
                 ui.separator();
                 controls(ui, &mut session, &options, editor.open);
                 if !editor.open {
-                    goal(ui, &mut session, &mut options, files.1.angles);
+                    goal(ui, &mut session, &mut options, &mut show);
                     if session.can_move() {
                         voice::panel_ui(ui, &mut voice, &session);
                     }
-                }
-                if !editor.open && !session.is_arm() && session.cfg.lidar().is_some() {
-                    ui.separator();
-                    let open = std::mem::take(&mut show.open_map).then_some(true);
-                    egui::CollapsingHeader::new(RichText::new("Map").strong())
-                        .open(open)
-                        .show(ui, |ui| {
-                            map_tools(ui, &mut session, &mut options, &mut files, &mut importer);
-                        });
                 }
                 ui.separator();
                 status(ui, &session, files.1.angles);
@@ -264,8 +256,8 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
         ),
         (
             "Fly a drone",
-            "A quadcopter on a course with gates. Click the Places on the left to fly it from \
-             gate to gate.",
+            "A quadcopter on a course with gates. Click its Places, under Places, steps and \
+             map on the left, to fly it from gate to gate.",
             Start::Try("quadcopter", "drone_course"),
         ),
         (
@@ -536,8 +528,9 @@ const MAPS: &str = "Drive around so the robot maps the place, then keep the map 
 const PROGRAM: &str = "Give it a mission in plain words, or write or record a Python program";
 const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
 const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
-const RESET_LAYOUT: &str = "Programs, graphs and the terminal go below the 3D view again, and the \
-                            other windows float";
+const RESET_LAYOUT: &str = "Programs, navigation, graphs and the terminal go below the 3D view \
+                            again, and the other windows float";
+const NAVIGATION: &str = "Places to send it to, its steps, patrols, and the map that it draws";
 
 /// What each export is for.
 fn export_tip(format: Format) -> &'static str {
@@ -569,6 +562,7 @@ impl Menus<'_> {
         let show = &mut *self.show;
         let windows = [
             (&mut show.program, "Program"),
+            (&mut show.navigation, "Navigation"),
             (&mut show.missions, "AI missions"),
             (&mut self.graphs.open, "Graphs"),
             (&mut show.terminal, "Terminal"),
@@ -699,12 +693,8 @@ impl Menus<'_> {
                 self.options.place_robot = !self.options.place_robot;
                 ui.close();
             }
-            let arm = self.session.is_arm();
-            if tip(ui, !arm, "Drive pad", PAD) {
-                self.show.pad = true;
-            }
-            if tip(ui, arm, "Move the arm…", ARM) {
-                self.show.arm = true;
+            if tip(ui, true, "Navigation…", NAVIGATION) {
+                self.show.navigation = true;
             }
             if tip(ui, true, "Sensors…", "See what its sensors sense now") {
                 self.show.sensors = true;
@@ -735,6 +725,7 @@ impl Menus<'_> {
                 self.show.map = true;
                 self.show.laser = true;
                 self.show.open_map = true;
+                self.show.navigation = true;
             }
             ui.separator();
             let paused = self.session.paused;
@@ -799,6 +790,12 @@ impl Menus<'_> {
                 .on_hover_text("Areas a real robot's own planner avoids, and the way it plans");
             ui.checkbox(&mut self.show.grid, "Floor grid")
                 .on_hover_text("Lines every metre");
+            ui.separator();
+            let arm = self.session.is_arm();
+            let pad = egui::Checkbox::new(&mut self.show.pad, "Drive pad");
+            ui.add_enabled(!arm, pad).on_hover_text(PAD);
+            let moves = egui::Checkbox::new(&mut self.show.arm, "Move the arm");
+            ui.add_enabled(arm, moves).on_hover_text(ARM);
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;
@@ -1095,16 +1092,13 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
     }
 }
 
-/// Headings show in the chosen unit.
-fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, angles: Angles) {
+/// Where to send the robot, and the keys and clicks that do.
+fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &mut Show) {
     if !session.can_move() {
         return;
     }
     if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
-        ui.weak(format!(
-            "Or {SEND} in the view: the tool goes there at the height set here."
-        ));
         let [x, y, z] = &mut options.tool;
         ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
         ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
@@ -1129,7 +1123,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, angles:
                 session.then(Goal::Line { line });
             }
         });
-        let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.gripper.is_some());
+        let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.has_tool());
         if gripper {
             ui.horizontal(|ui| {
                 ui.label("Gripper");
@@ -1143,174 +1137,111 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, angles:
             .response
             .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
-        places(ui, session);
-        program(ui, session, angles);
-    } else {
-        ui.label(format!("{SEND} on the floor to send the robot there."))
-            .on_hover_text(FACING);
-        ui.weak(BY_HAND);
-        if matches!(session.cfg.kind, RobotKind::Drone(_)) {
-            ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"))
-                .on_hover_text("How high it flies for clicks on the floor");
-        }
-        places(ui, session);
-        mission(ui, session, angles);
-    }
-}
-
-/// The scene's places. A click sends the robot there; "then" after what it
-/// does now.
-fn places(ui: &mut egui::Ui, session: &mut Session) {
-    if session.places.is_empty() {
-        return;
+    } else if matches!(session.cfg.kind, RobotKind::Drone(_)) {
+        ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"))
+            .on_hover_text("How high it flies for clicks on the floor");
     }
     ui.add_space(4.0);
-    ui.label(RichText::new("Places").strong())
-        .on_hover_text(PLACES);
-    let mut chosen = None;
-    ui.horizontal_wrapped(|ui| {
-        for place in &session.places {
-            let go = ui.button(place.name.as_str()).on_hover_text("Go there now");
-            if go.clicked() {
-                chosen = Some((place.goal(), false));
+    let limits = crate::pad::limits(&session.cfg.kind);
+    let sideways = limits.is_some_and(|l| l.aside > 0.0);
+    let keys = sending_keys(session.is_arm(), sideways, session.is_real());
+    egui::Grid::new("sending")
+        .num_columns(2)
+        .spacing([12.0, 3.0])
+        .show(ui, |ui| {
+            for (key, what) in keys {
+                ui.label(RichText::new(key).monospace().strong());
+                ui.label(what);
+                ui.end_row();
             }
-            let then = ui.small_button("then").on_hover_text(LATER);
-            if then.clicked() {
-                chosen = Some((place.goal(), true));
-            }
-            ui.add_space(6.0);
-        }
-    });
-    match chosen {
-        Some((goal, true)) => session.then(goal),
-        Some((goal, false)) => session.go_to(goal),
-        None => {}
+        });
+    let full = egui::vec2(ui.available_width(), 0.0);
+    let button = egui::Button::new("Places, steps and map…").min_size(full);
+    if ui.add(button).on_hover_text(NAVIGATION).clicked() {
+        show.navigation = true;
     }
 }
 
-const PLACES: &str = "Scene > Edit scene adds them, with Marks > Place. Programs go to them \
-                      by name too.";
-const LATER: &str = "Go there after what it does now";
+/// The keys and clicks that send and drive the robot, for the panel: what to
+/// press, and what it does. Help > Keyboard shortcuts lists them all.
+fn sending_keys(arm: bool, sideways: bool, real: bool) -> Vec<(&'static str, &'static str)> {
+    let mut keys = if arm {
+        vec![
+            (SEND, "Move the tool there, at the height above"),
+            (ADD_STOP, "Add that as the next step"),
+        ]
+    } else {
+        vec![
+            (SEND, "Go there"),
+            (ADD_STOP, "Add a stop"),
+            (AIM, "Go there, facing the way dragged"),
+            ("Arrows, W A S D", "Drive by hand"),
+        ]
+    };
+    if sideways && !arm {
+        keys.push(("Q, E", "Step sideways"));
+    }
+    keys.push(("Space", "Stop"));
+    if !real {
+        keys.push(("P", "Pause or continue"));
+        keys.push(("R", "Start again"));
+    }
+    keys.push(("Drag", "Turn the view"));
+    keys.push(("Shift+drag", "Move the view"));
+    keys
+}
 
-const FACING: &str = "With Shift too, it adds a stop. Drag on instead of letting go, to choose the way it faces there.";
-const PUT: &str = "Click where the robot is to stand, and drag the way it is to face. It knows where it was put. Hold Shift as you let go to keep that from it, as when somebody carries a real robot away: can it find itself?";
-const BY_HAND: &str = "Or drive it with the arrow keys or W A S D, and Q and E to step \
-     sideways if it can. A robot with a laser scanner draws a map as it goes: see Map below.";
+const PUT: &str = "Click where it is to stand, and drag the way it is to face. Hold Shift as \
+                   you let go to keep that from it: can it find itself?";
 
 /// How long the hint on sending the robot stays, after a plain click.
 const HINT_TIME: Duration = Duration::from_secs(3);
 
-/// The button for the scene editor, above the view, and a hint after a click
-/// on the floor that sent nothing.
-fn edit_bar(
-    ctx: &egui::Context,
-    session: &mut Session,
-    options: &mut Options,
-    editor: &mut Editor,
-    show: &Show,
-) {
-    let hint = show.click_hint.filter(|at| at.elapsed() < HINT_TIME);
+const CLICK_HINT: &str = "on the floor sends the robot there. A drag turns the view.";
+
+/// After a click on the floor that sent nothing, a hint in the corner of the
+/// 3D view on how to send the robot. It lets the mouse through.
+fn click_hint(ctx: &egui::Context, show: &Show) {
+    let Some(at) = show.click_hint.filter(|at| at.elapsed() < HINT_TIME) else {
+        return;
+    };
     // In the corner of the 3D view, wherever it is docked.
     let view = crate::dock::view_rect(ctx);
     let corner = view.map_or(egui::pos2(PANEL_WIDTH, MENU_HEIGHT), |view| view.min);
-    egui::Area::new("modes".into())
+    egui::Area::new("click hint".into())
         .fixed_pos(corner + egui::vec2(12.0, 10.0))
+        .interactable(false)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    let button = egui::Button::selectable(editor.open, "Edit scene");
-                    let response = ui
-                        .add_enabled(!editor.open && !session.is_real(), button)
-                        .on_hover_text("Add, move and change the things in the scene.");
-                    let response = if editor.open {
-                        response.on_disabled_hover_text("The scene editor is open.")
-                    } else {
-                        response.on_disabled_hover_text("Disconnect the real robot first.")
-                    };
-                    if response.clicked() {
-                        editor.start(session, options);
-                    }
-                });
-                if let Some(at) = hint {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(format!(
-                            "{SEND} on the floor sends the robot there. A drag turns the view."
-                        ));
-                    });
-                    ctx.request_repaint_after(HINT_TIME.saturating_sub(at.elapsed()));
-                }
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(format!("{SEND} {CLICK_HINT}"));
             });
         });
+    ctx.request_repaint_after(HINT_TIME.saturating_sub(at.elapsed()));
+}
+
+/// Closes an open menu, or any other popup, as soon as the 3D view is
+/// pressed. egui closes them only on a click, a press and release that
+/// hardly moves, but a press in the view mostly starts a drag that turns it.
+/// While a popup is open, the view ignores the mouse, so the press neither
+/// sends the robot nor turns the view.
+fn close_menus_on_view(ctx: &egui::Context) {
+    let pressed = ctx.input(|i| i.pointer.any_pressed());
+    if !pressed || !egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let at = ctx.input(|i| i.pointer.interact_pos());
+    let view = crate::dock::view_rect(ctx);
+    let in_view = at.zip(view).is_some_and(|(at, view)| view.contains(at));
+    // Not on a window or a popup over the view.
+    let layer = at.and_then(|at| ctx.layer_id_at(at));
+    let bare = layer.is_none_or(|layer| layer.order == egui::Order::Background);
+    if in_view && bare {
+        egui::Popup::close_all(ctx);
+    }
 }
 
 /// Ends the name of a scene that is made from a map.
 pub const FROM_MAP: &str = " from its map";
-
-const LOAD_MAP: &str = "A map that a ROS robot drew, such as one from slam_toolbox: choose its \
-                        .yaml file. It becomes a scene with walls where the map is occupied.";
-
-/// Saves the map, and makes a scene of it.
-fn map_tools(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    options: &mut Options,
-    files: &mut Files,
-    importer: &mut Importer,
-) {
-    ui.label("Drive the robot around with Ctrl+clicks or the arrow keys. The map grows from what its laser scanner sees.");
-    if let Some(real) = session.real_robot() {
-        let topic = &session.cfg.topics.map;
-        match real.robot_map {
-            Some(true) => {
-                ui.label(format!(
-                    "This is the robot's own map, from '{topic}'. It changes when the robot's map does."
-                ));
-            }
-            Some(false) => {
-                let text = "The robot's map has arrived. It is shown once the robot says where it is on it.";
-                ui.colored_label(orange(), text);
-            }
-            None if !topic.is_empty() => {
-                ui.weak(format!("Waiting for the robot's own map, on '{topic}'."));
-            }
-            None => {}
-        }
-    }
-    let file = options.map_file();
-    ui.horizontal_wrapped(|ui| {
-        let drawn = !session.view.map.is_empty();
-        let hint = "In the format of ROS, so that the real robot can start from it and find where it stands";
-        if ui
-            .add_enabled(drawn, egui::Button::new("Save map"))
-            .on_hover_text(hint)
-            .clicked()
-        {
-            session.save_map(file.clone());
-        }
-        let hint = "A new scene with the walls of the saved map, to practise in the real place";
-        let can = drawn || file.exists();
-        if ui
-            .add_enabled(can, egui::Button::new("Make a scene from it"))
-            .on_hover_text(hint)
-            .clicked()
-        {
-            make_scene(session, options, files);
-        }
-        if !session.is_real() && ui.button("Start again").on_hover_text("R").clicked() {
-            restart(session, options);
-        }
-    });
-    if file.exists() {
-        ui.weak(format!("Saved map: {}", file.display()));
-    }
-    ui.horizontal_wrapped(|ui| {
-        let load = ui.button("Load a ROS map…");
-        if load.on_hover_text(LOAD_MAP).clicked() {
-            importer.find_map();
-        }
-        ui.weak("or drop its .yaml file on the window.");
-    });
-}
 
 /// Makes a scene from the map that the robot drew now, or else from the saved
 /// one, and simulates it. Says why when it cannot, and returns whether it did.
@@ -1392,79 +1323,6 @@ pub(crate) fn free_name(base: &str, scenes: &Path, maps: &Path) -> (String, Stri
         n += 1;
         name = format!("{base} {n}");
     }
-}
-
-/// The steps it was told last, to do them again.
-fn mission(ui: &mut egui::Ui, session: &mut Session, angles: Angles) {
-    if session.mission.len() < 2 {
-        return;
-    }
-    let arm = session.is_arm();
-    let text: Vec<String> = (session.mission.iter())
-        .map(|g| step_text(g, arm, angles))
-        .collect();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Mission: {} steps", text.len()))
-            .on_hover_text(text.join(" → "));
-        if ui.small_button("Run again").clicked() {
-            session.run_mission();
-        }
-        if ui.small_button("Clear").clicked() {
-            session.stop();
-            session.mission.clear();
-        }
-    });
-}
-
-fn step_text(goal: &Goal, arm: bool, angles: Angles) -> String {
-    match goal {
-        Goal::At([x, y, z]) if arm => format!("Go to {x:.2} {y:.2} {z:.2}"),
-        Goal::Line { line: [x, y, z] } => format!("Straight to {x:.2} {y:.2} {z:.2}"),
-        Goal::At([x, y, _]) => format!("{x:.1} {y:.1}"),
-        Goal::Facing {
-            at: [x, y, _],
-            heading,
-        } => format!("{x:.1} {y:.1}, facing {}", angles.text(*heading)),
-        Goal::Hand(Hand::Close) => "Close the gripper".into(),
-        Goal::Hand(Hand::Open) => "Open the gripper".into(),
-    }
-}
-
-/// An arm's steps, like the lines of a robot program. Each can be removed.
-fn program(ui: &mut egui::Ui, session: &mut Session, angles: Angles) {
-    if session.mission.is_empty() {
-        return;
-    }
-    ui.add_space(4.0);
-    ui.label(RichText::new("Program").strong());
-    let mut remove = None;
-    egui::Grid::new("program").show(ui, |ui| {
-        for (i, goal) in session.mission.iter().enumerate() {
-            ui.label(format!("{}", i + 1));
-            ui.label(step_text(goal, true, angles));
-            if ui
-                .small_button("✖")
-                .on_hover_text("Remove this step")
-                .clicked()
-            {
-                remove = Some(i);
-            }
-            ui.end_row();
-        }
-    });
-    if let Some(i) = remove {
-        session.stop();
-        session.mission.remove(i);
-    }
-    ui.horizontal(|ui| {
-        if ui.button("Run it").clicked() {
-            session.run_mission();
-        }
-        if ui.button("Clear").clicked() {
-            session.stop();
-            session.mission.clear();
-        }
-    });
 }
 
 fn state_text(session: &Session) -> (&'static str, Color32) {
@@ -1729,4 +1587,33 @@ fn version() -> String {
 fn tidy(v: f64, places: i32) -> f64 {
     let scale = 10f64.powi(places);
     (v * scale).round() / scale + 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(keys: &[(&str, &str)], key: &str) -> bool {
+        keys.iter().any(|(k, _)| *k == key)
+    }
+
+    #[test]
+    fn the_panel_lists_the_real_keys() {
+        let wheels = sending_keys(false, true, false);
+        let keys = ["Arrows, W A S D", "Q, E", "Space", "P", "R"];
+        for key in [SEND, ADD_STOP, AIM].into_iter().chain(keys) {
+            assert!(has(&wheels, key), "{key} is missing");
+        }
+        // Pausing and starting again are for the simulation.
+        let connected = sending_keys(false, false, true);
+        for key in ["P", "R", "Q, E"] {
+            assert!(!has(&connected, key), "{key} does nothing here");
+        }
+        // An arm's tool goes where it is sent, and keys do not drive it.
+        let arm = sending_keys(true, true, false);
+        assert!(has(&arm, SEND) && has(&arm, ADD_STOP));
+        for key in [AIM, "Arrows, W A S D", "Q, E"] {
+            assert!(!has(&arm, key), "{key} is not for arms");
+        }
+    }
 }

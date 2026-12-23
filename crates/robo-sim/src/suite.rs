@@ -6,10 +6,15 @@ use crate::scene::{BoxItem, Scene, Surface, Zone};
 use crate::{Carry, Faults, Noise, Runner, STEPS_PER_SECOND, Simulation};
 use anyhow::{Context, ensure};
 use robo_brain::{State, kinematics::Chain};
-use robo_msgs::{Pose, RobotConfig, RobotKind, Step};
+use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Navigation, Planner};
+use robo_msgs::{Pose, RobotConfig, RobotKind, Step, ToolName};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Its idea of where it is must be this close to where it really is, in
+/// metres, or it counts as lost.
+const LOST: f64 = 0.5;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,8 +26,9 @@ pub struct Suite {
     #[serde(default = "runs")]
     pub runs: u64,
     /// Where to go, one after the other: x, y, z in metres. For an arm, where
-    /// to move the tool, from the arm's base, or "close" and "open" for its
-    /// gripper.
+    /// to move the tool, from the arm's base, "close" and "open" for its
+    /// gripper, which are "on" and "off" for other tools, or `{ tool =
+    /// "suction" }` to fit another tool.
     pub goals: Vec<Goal>,
     #[serde(default)]
     pub vary: Vary,
@@ -104,12 +110,20 @@ pub enum Goal {
         heading: f64,
     },
     Hand(Hand),
+    /// Fits an arm with another of its tools, written `{ tool = "suction" }`.
+    Tool {
+        tool: ToolName,
+    },
 }
 
+/// For a gripper, and the same for every other tool: "close" or "on" turns it
+/// on, "open" or "off" turns it off.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Hand {
+    #[serde(alias = "on")]
     Close,
+    #[serde(alias = "off")]
     Open,
 }
 
@@ -120,13 +134,14 @@ impl Goal {
             Goal::Line { line } => Step::Line(Pose::at(*line)),
             Goal::Facing { at, heading } => Step::Go(facing(*at, *heading)),
             Goal::Hand(h) => Step::Grip(matches!(h, Hand::Close)),
+            Goal::Tool { tool } => Step::UseTool(*tool),
         }
     }
 
     pub fn point(&self) -> Option<[f64; 3]> {
         match self {
             Goal::At(p) | Goal::Line { line: p } | Goal::Facing { at: p, .. } => Some(*p),
-            Goal::Hand(_) => None,
+            Goal::Hand(_) | Goal::Tool { .. } => None,
         }
     }
 }
@@ -206,6 +221,9 @@ pub struct Outcome {
     /// The largest distance between a goal and where the robot really was when
     /// it reported to have arrived, in metres.
     pub error: f64,
+    /// How often its idea of where it is went more than `LOST` away from
+    /// where it really was.
+    pub lost: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -218,7 +236,92 @@ pub struct Report {
     pub longest_time: f64,
     pub average_distance: f64,
     pub largest_error: f64,
+    /// Over all runs: how often the robot touched something, and how often
+    /// it was lost.
+    pub bumps: u32,
+    pub lost: u32,
     pub runs: Vec<Outcome>,
+    /// How the choices of `[compare]` did, if the suite file has one.
+    pub compare: Vec<Comparison>,
+}
+
+/// How one choice of `[compare]` did.
+#[derive(Clone, Debug, Serialize)]
+pub struct Comparison {
+    /// Such as "planner = theta-star".
+    pub choice: String,
+    pub report: Report,
+}
+
+/// `[compare]` in a suite file: ways of navigation to try one after the
+/// other, such as `planner = ["a-star", "theta-star"]`. The suite's runs are
+/// repeated for each choice, with the same seeds, and everything else as the
+/// robot's file says. Each list is tried on its own, not every combination.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Compare {
+    pub mapping: Vec<MapMethod>,
+    pub localization: Vec<Localization>,
+    pub planner: Vec<Planner>,
+    pub driving: Vec<DriveMethod>,
+    pub arm_planner: Vec<ArmPlanner>,
+}
+
+impl Compare {
+    /// The `[compare]` table of a suite file, if it has one.
+    pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read suite file {}", path.display()))?;
+        let (compare, _) =
+            Self::split(&text).with_context(|| format!("in suite file {}", path.display()))?;
+        Ok(compare)
+    }
+
+    /// The `[compare]` table of a suite file's text, if it has one, and the
+    /// text without it.
+    fn split(text: &str) -> anyhow::Result<(Option<Self>, String)> {
+        // A suite that cannot be read says itself what is wrong.
+        let Ok(mut table) = toml::from_str::<toml::Table>(text) else {
+            return Ok((None, text.to_owned()));
+        };
+        let Some(compare) = table.remove("compare") else {
+            return Ok((None, text.to_owned()));
+        };
+        let compare: Self = toml::from_str(&toml::to_string(&compare)?).context("in [compare]")?;
+        Ok((Some(compare), toml::to_string(&table)?))
+    }
+
+    /// Every choice: what it is called, such as "planner = theta-star", and
+    /// `base` with it.
+    pub fn choices(&self, base: Navigation) -> Vec<(String, Navigation)> {
+        let mut out = Vec::new();
+        for &m in &self.mapping {
+            let mut nav = base;
+            nav.mapping = m;
+            out.push((format!("mapping = {}", m.name()), nav));
+        }
+        for &l in &self.localization {
+            let mut nav = base;
+            nav.localization = l;
+            out.push((format!("localization = {}", l.name()), nav));
+        }
+        for &p in &self.planner {
+            let mut nav = base;
+            nav.planner = p;
+            out.push((format!("planner = {}", p.name()), nav));
+        }
+        for &d in &self.driving {
+            let mut nav = base;
+            nav.driving = d;
+            out.push((format!("driving = {}", d.name()), nav));
+        }
+        for &a in &self.arm_planner {
+            let mut nav = base;
+            nav.arm_planner = a;
+            out.push((format!("arm_planner = {}", a.name()), nav));
+        }
+        out
+    }
 }
 
 /// One run, ready to start.
@@ -231,6 +334,9 @@ impl Suite {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read suite file {}", path.display()))?;
+        // `[compare]` is for `Compare::load`.
+        let (_, text) =
+            Compare::split(&text).with_context(|| format!("in suite file {}", path.display()))?;
         let mut suite: Self =
             toml::from_str(&text).with_context(|| format!("in suite file {}", path.display()))?;
         let folder = path.parent().unwrap_or(Path::new("."));
@@ -440,6 +546,7 @@ impl Suite {
                     pitch: 0.0,
                     surface: Surface::Plain,
                     mass: None,
+                    metal: false,
                     color: Some([0.80, 0.66, 0.25]),
                     name: None,
                     walk_to: None,
@@ -453,7 +560,7 @@ impl Suite {
 
     pub fn run(&self, robot: &RobotConfig, scene: &Scene, seed: u64) -> anyhow::Result<Outcome> {
         let mut run = self.prepare(robot, scene, seed)?.runner;
-        let chain = match &robot.kind {
+        let mut chain = match &robot.kind {
             RobotKind::Arm(a) => Some(Chain::of(a)?),
             _ => None,
         };
@@ -466,6 +573,7 @@ impl Suite {
             collisions: 0,
             distance: 0.0,
             error: 0.0,
+            lost: 0,
         };
         let expect = (self.expect.iter())
             .map(|e| e.zone(scene).map(|(zone, never)| (e, zone, never)))
@@ -476,6 +584,7 @@ impl Suite {
         }
         let mut joints = None;
         let mut touching = false;
+        let mut lost = false;
         let mut at = run.sim.truth().pose.position;
         'goals: for (i, goal) in self.goals.iter().enumerate() {
             loop {
@@ -501,6 +610,10 @@ impl Suite {
                 let now = run.sim.truth().pose.position;
                 out.distance += distance(now, at);
                 at = now;
+                let off = |p: Pose| (p.position[0] - now[0]).hypot(p.position[1] - now[1]);
+                let wrong = run.brain.pose().is_some_and(|p| off(p) > LOST);
+                out.lost += u32::from(wrong && !lost);
+                lost = wrong;
                 if out.collisions > self.pass.max_collisions {
                     out.problem = Some("touched something".into());
                     break 'goals;
@@ -512,6 +625,12 @@ impl Suite {
                 if run.brain.state() == State::Reached {
                     break;
                 }
+            }
+            // Goals are for the tool point of the tool fitted now.
+            if let (Some(chain), RobotKind::Arm(a)) = (&mut chain, &robot.kind)
+                && let Some(tool) = run.brain.tool().and_then(|f| a.tool(f.name.as_str()))
+            {
+                chain.set_tool(&tool);
             }
             let Some(goal) = goal.point() else {
                 continue;
@@ -557,6 +676,42 @@ impl Suite {
     ) -> anyhow::Result<Report> {
         let robot = RobotConfig::load(&self.robot)?;
         let scene = Scene::load(&self.scene)?;
+        self.run_seeds(&robot, &scene, first, workers, finished)
+    }
+
+    /// Runs the suite again for every choice of `compare`, with the same
+    /// seeds as `run_all`. Counts in `finished`.
+    pub fn compare(
+        &self,
+        compare: &Compare,
+        first: u64,
+        workers: usize,
+        finished: &AtomicU64,
+    ) -> anyhow::Result<Vec<Comparison>> {
+        let robot = RobotConfig::load(&self.robot)?;
+        let scene = Scene::load(&self.scene)?;
+        let mut out = Vec::new();
+        for (choice, navigation) in compare.choices(robot.navigation) {
+            let robot = RobotConfig {
+                navigation,
+                ..robot.clone()
+            };
+            let report = self.run_seeds(&robot, &scene, first, workers, finished)?;
+            out.push(Comparison { choice, report });
+        }
+        Ok(out)
+    }
+
+    /// Runs the seeds from `first` on, several at once, with this robot and
+    /// scene.
+    fn run_seeds(
+        &self,
+        robot: &RobotConfig,
+        scene: &Scene,
+        first: u64,
+        workers: usize,
+        finished: &AtomicU64,
+    ) -> anyhow::Result<Report> {
         let next = AtomicU64::new(0);
         let work = || {
             let mut done = Vec::new();
@@ -565,7 +720,7 @@ impl Suite {
                 if i >= self.runs {
                     return done;
                 }
-                done.push(self.run(&robot, &scene, first + i));
+                done.push(self.run(robot, scene, first + i));
                 finished.fetch_add(1, Ordering::Relaxed);
             }
         };
@@ -596,7 +751,10 @@ impl Suite {
             longest_time: good.iter().map(|r| r.time).fold(0.0, f64::max),
             average_distance: average(|r| r.distance),
             largest_error: good.iter().map(|r| r.error).fold(0.0, f64::max),
+            bumps: runs.iter().map(|r| r.collisions).sum(),
+            lost: runs.iter().map(|r| r.lost).sum(),
             runs,
+            compare: Vec::new(),
         }
     }
 }
@@ -618,4 +776,33 @@ pub(crate) fn radius(robot: &RobotConfig) -> f32 {
         RobotKind::Arm(_) => 0.5,
     };
     r as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_lists_each_choice_on_its_own() -> anyhow::Result<()> {
+        let text = include_str!("../../../suites/compare-planners.toml");
+        let (compare, rest) = Compare::split(text)?;
+        let compare = compare.context("no [compare]")?;
+        // What is left is a suite as before.
+        let suite: Suite = toml::from_str(&rest)?;
+        assert_eq!((suite.runs, suite.goals.len()), (3, 1));
+        let choices = compare.choices(Navigation::default());
+        let names: Vec<_> = choices.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["planner = a-star", "planner = theta-star", "planner = rrt-star"]
+        );
+        assert_eq!(choices[2].1.planner, Planner::RrtStar);
+        assert_eq!(choices[2].1.mapping, MapMethod::Build);
+        // A suite without one stays as it is, and a wrong name is an error.
+        let plain = "name = \"x\"\n";
+        assert_eq!(Compare::split(plain)?.1, plain);
+        let wrong = format!("{plain}[compare]\nplanner = [\"b-star\"]\n");
+        assert!(Compare::split(&wrong).is_err());
+        Ok(())
+    }
 }

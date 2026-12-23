@@ -64,6 +64,7 @@ __all__ = [
     "Picture",
     "Heat",
     "Thing",
+    "Sensor",
     "Names",
     "Colors",
     "Yolo",
@@ -119,9 +120,12 @@ class Picture:
             self.depth = [m / 1000.0 for m in millimetres]
         #: How wide the camera sees, in degrees, as the robot file says.
         self.fov = data["fov"]
+        #: The camera's name, which tells several apart.
+        self.name = data.get("name")
         #: Whether it comes from a real camera.
         self.real = real
-        self._mount = (tuple(data["position"]), math.radians(data["tilt"]))
+        tilt, yaw = math.radians(data["tilt"]), math.radians(data.get("yaw", 0.0))
+        self._mount = (tuple(data["position"]), tilt, yaw)
         # Where the robot thought it was when it looked.
         self._pose = pose
         self._focal = self.width / 2 / math.tan(math.radians(self.fov) / 2)
@@ -139,9 +143,10 @@ class Picture:
         return self.depth[v * self.width + u] or None
 
     def direction(self, u):
-        """The direction of a column of pixels from straight ahead, in
-        radians: left is positive."""
-        return math.atan2(self.width / 2 - u - 0.5, self._focal)
+        """The direction of a column of pixels from the robot's straight
+        ahead, in radians: left is positive. A camera that looks back sees
+        around pi."""
+        return math.atan2(self.width / 2 - u - 0.5, self._focal) + self._mount[2]
 
     def place(self, u, v, distance=None):
         """Where the spot that a pixel shows is: x, y, z where the robot
@@ -152,10 +157,12 @@ class Picture:
             return None
         left = (self.width / 2 - u - 0.5) * distance / self._focal
         up = (self.height / 2 - v - 0.5) * distance / self._focal
-        (cx, cy, cz), tilt = self._mount
-        ahead = cx + distance * math.cos(tilt) + up * math.sin(tilt)
+        (cx, cy, cz), tilt, yaw = self._mount
+        # In the camera's own direction, then turned the way it looks.
+        out = distance * math.cos(tilt) + up * math.sin(tilt)
         rise = cz - distance * math.sin(tilt) + up * math.cos(tilt)
-        side = cy + left
+        ahead = cx + math.cos(yaw) * out - math.sin(yaw) * left
+        side = cy + math.sin(yaw) * out + math.cos(yaw) * left
         (x, y, z), heading = self._pose
         c, s = math.cos(heading), math.sin(heading)
         return (x + c * ahead - s * side, y + s * ahead + c * side, z + rise)
@@ -216,6 +223,21 @@ class Heat(Picture):
         return i % self.width, i // self.width, self.celsius[i]
 
 
+class Sensor:
+    """One of the robot's sensors, as `robot.sensors` lists them."""
+
+    def __init__(self, kind, name, connected):
+        #: camera, thermal, lidar, lidar_3d or range.
+        self.kind = kind
+        #: Tells several of a kind apart, such as "front" and "rear".
+        self.name = name
+        #: Whether it sends anything. Those that are not connected do not.
+        self.connected = connected
+
+    def __repr__(self):
+        return f"Sensor({self.kind!r}, {self.name!r}, connected={self.connected})"
+
+
 class Thing:
     """Something that a detector recognized in a picture."""
 
@@ -256,6 +278,18 @@ class Thing:
         if near:
             self.distance = near[len(near) // 2]
             self.position = picture.place(u, v, self.distance)
+
+
+def _with_name(name):
+    """What a request needs to name a sensor: nothing for the first one."""
+    return {} if name is None else {"name": name}
+
+
+def _distance(reading):
+    """A range sensor's distance: inf for nothing within reach, nan if not
+    measured."""
+    r = reading["range"]
+    return math.nan if r is None else math.inf if r < 0 else r
 
 
 def _things_in(picture, detector, name=None):
@@ -499,6 +533,23 @@ class Robot:
         return t and tuple(t)
 
     @property
+    def tool_name(self):
+        """The name of the tool on an arm, such as "gripper" or "suction".
+        None for other robots."""
+        return self._sim._state.get("tool_name")
+
+    @property
+    def tool_is_on(self):
+        """Whether an arm's tool is on: a gripper closed, a suction cup
+        sucking, a pen drawing."""
+        return bool(self._sim._state.get("tool_on"))
+
+    @property
+    def tools(self):
+        """The names of the tools that an arm can use, for `use_tool`."""
+        return list(self._sim._state.get("tools") or [])
+
+    @property
     def imu(self):
         """What its IMU measured: turn rates (rad/s) and accelerations (m/s²,
         with gravity), each x, y, z in its own frame. None without an IMU."""
@@ -524,38 +575,69 @@ class Robot:
         """Whether it touched something during the last step."""
         return self._sim._state["touching"]
 
-    def lidar(self):
-        """The latest laser scan, or None without a scanner."""
-        s = self._sim._state["scan"]
+    @property
+    def sensors(self):
+        """Its cameras, thermal cameras, 2D and 3D lidars and range sensors:
+        a Sensor each, with its kind, its name, and whether it is connected.
+        A robot may have several of a kind; their names tell them apart."""
+        listed = self._sim._state.get("sensors") or []
+        return [Sensor(s["kind"], s["name"], s["connected"]) for s in listed]
+
+    def _sensor(self, kind, name):
+        """Raises RoboSimError unless it has a connected `kind` called `name`."""
+        found = [s for s in self.sensors if s.kind == kind]
+        if not any(s.name == name for s in found):
+            names = ", ".join(s.name for s in found) or "none"
+            raise RoboSimError(f"the robot has no {kind} called {name!r}; its {kind}s: {names}")
+        if not any(s.name == name and s.connected for s in found):
+            raise RoboSimError(f"the {kind} {name!r} is not connected")
+
+    def lidar(self, name=None):
+        """The latest scan of the laser scanner called `name`, or of the
+        first one without a name. None without a scanner, or before its
+        first scan."""
+        if name is None:
+            s = self._sim._state["scan"]
+        else:
+            self._sensor("lidar", name)
+            s = (self._sim._state.get("scans") or {}).get(name)
         return Scan(s) if s else None
 
     @property
     def ranges(self):
         """What its range sensors measure, in the order of its file's ranges,
         in metres. inf: nothing within reach. nan: not measured."""
-        return [
-            math.nan if r["range"] is None else math.inf if r["range"] < 0 else r["range"]
-            for r in self._sim._state.get("ranges", [])
-        ]
+        return [_distance(r) for r in self._sim._state.get("ranges", [])]
 
-    def camera(self):
-        """What the camera sees now. A simulated robot without a camera in its
-        file gets one at its front. A real robot's pictures come from the
-        topic `camera` in [topics] of its file, and how far each pixel is
-        from `depth`."""
-        self._sim._ask("look")
+    def range(self, name=None):
+        """What the range sensor called `name` measures, or the first one
+        without a name, in metres. inf: nothing within reach. nan: not
+        measured. None without range sensors."""
+        readings = self._sim._state.get("ranges") or []
+        if name is not None:
+            self._sensor("range", name)
+            readings = [r for r in readings if r.get("name") == name]
+        return _distance(readings[0]) if readings else None
+
+    def camera(self, name=None):
+        """What the camera called `name` sees now, or the first one without a
+        name. A simulated robot without a camera in its file gets one at its
+        front. A real robot's pictures come from the topic `camera` in
+        [topics] of its file, and how far each pixel is from `depth`."""
+        self._sim._ask("look", **_with_name(name))
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
         return Picture(self._sim._state["picture"], pose, self.real)
 
-    def thermal(self):
-        """What the thermal camera feels now. A simulated robot without one in
-        its file gets one in the place of its camera. A real robot's pictures
-        come from the topic `thermal` in [topics] of its file."""
-        self._sim._ask("feel")
+    def thermal(self, name=None):
+        """What the thermal camera called `name` feels now, or the first one
+        without a name. A simulated robot without one in its file gets one in
+        the place of its camera. A real robot's pictures come from the topic
+        `thermal` in [topics] of its file."""
+        self._sim._ask("feel", **_with_name(name))
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
         return Heat(self._sim._state["thermal"], pose, self.real)
 
-    def see(self, detector=None, name=None):
+    def see(self, detector=None, name=None, camera=None):
         """The things that the camera sees now, the nearest first.
 
         detector  what recognizes things in a Picture: robosim.Names(),
@@ -565,11 +647,12 @@ class Robot:
                   a name, a box and a score. In a simulation, Names() is used
                   when none is given. A real robot needs one.
         name      only things whose name contains this
+        camera    the name of the camera to look with; the first without one
         """
         detector = detector or self._sim._names
         if detector is None:
             raise RoboSimError("a real robot's camera needs a detector, such as robosim.Yolo()")
-        return _things_in(self.camera(), detector, name)
+        return _things_in(self.camera(camera), detector, name)
 
     @property
     def places(self):
@@ -631,6 +714,29 @@ class Robot:
         """Closes an arm's gripper, or opens it with close=False. It takes what
         is at the tool point. Wait until `reached`."""
         self._sim._ask("grip", close=close)
+
+    def use_tool(self, name):
+        """Fits an arm with another of its tools, such as "suction", "magnet"
+        or "pen": see `tools`. Wait until `reached`. In a simulation it
+        changes at once. A real arm changes only if its robot file has
+        changer = "manual": then this asks you to change the tool by hand, and
+        to press Enter once it is on."""
+        values = {"name": name}
+        if self.real and self._sim._state.get("changer") == "manual":
+            input(f"Fit the {name} on the arm by hand, then press Enter: ")
+            values["fitted"] = True
+        self._sim._ask("use_tool", **values)
+
+    def tool_on(self):
+        """Turns an arm's tool on: a gripper closes, a suction cup sucks, a
+        magnet holds, a pen or welding torch draws, a screwdriver turns. A
+        tool that takes things takes what is at the tool point. Wait until
+        `reached`."""
+        self._sim._ask("tool_on")
+
+    def tool_off(self):
+        """Turns an arm's tool off: it lets go of what it holds."""
+        self._sim._ask("tool_off")
 
     def move_joints(self, positions, seconds=2.0):
         """Moves joints to these angles, by name. Does not avoid obstacles, so

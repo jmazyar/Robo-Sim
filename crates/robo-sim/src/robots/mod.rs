@@ -7,18 +7,21 @@ mod legged;
 mod mobile;
 
 pub(crate) use arm::ArmSim;
+pub use arm::{Stroke, ToolView};
 pub(crate) use drone::DroneSim;
 pub(crate) use legged::LeggedSim;
 pub(crate) use mobile::MobileSim;
 
 use anyhow::bail;
 use rapier3d::prelude::*;
-use robo_msgs::{Command, Lidar, RangeSensor, Twist};
+use robo_msgs::{Command, RangeSensor, Twist};
 
 /// Marks the robot's own colliders, which its laser scanner does not see.
 pub(crate) const ROBOT: u128 = 1;
 /// Marks what a gripper holds.
 pub(crate) const HELD: u128 = 2;
+/// Marks things made of metal, which a magnet takes.
+pub(crate) const METAL: u128 = 3;
 
 /// Like real drivers, robots stop when no command came for this long.
 const COMMAND_TIMEOUT: f64 = 0.5;
@@ -44,6 +47,7 @@ impl Robot {
             (Robot::Drone(r), Command::Velocity(t)) => r.cmd = Some((finite(t)?, now)),
             (Robot::Arm(r), Command::Trajectory(t)) => r.follow(t, now)?,
             (Robot::Arm(r), Command::Gripper(close)) => r.grip(*close)?,
+            (Robot::Arm(r), Command::UseTool(name)) => r.use_tool(*name)?,
             _ => bail!("this robot does not understand that kind of command"),
         }
         Ok(())
@@ -90,15 +94,6 @@ impl Robot {
             Robot::Drone(r) => &r.cfg.ranges,
             Robot::Legged(r) => &r.cfg.ranges,
             Robot::Arm(_) => &[],
-        }
-    }
-
-    pub fn lidar(&self) -> Option<&Lidar> {
-        match self {
-            Robot::Mobile(r) => r.cfg.lidar.as_ref(),
-            Robot::Drone(r) => r.cfg.lidar.as_ref(),
-            Robot::Legged(r) => r.cfg.lidar.as_ref(),
-            Robot::Arm(_) => None,
         }
     }
 }

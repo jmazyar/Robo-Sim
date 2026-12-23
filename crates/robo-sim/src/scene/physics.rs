@@ -3,7 +3,7 @@
 
 use super::people::{Walker, person};
 use super::{MeshItem, Scene, Surface};
-use crate::robots::Colors;
+use crate::robots::{Colors, METAL};
 use anyhow::ensure;
 use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
@@ -138,7 +138,7 @@ impl Scene {
                 (b.yaw.to_radians(), b.pitch.to_radians()),
                 SharedShape::cuboid(s[0], s[1], s[2]),
                 b.mass,
-                (b.color, b.surface, b.name.clone()),
+                (b.color, b.surface, b.name.clone(), b.metal),
                 b.walk_to,
                 (b.speed, b.walked),
             )
@@ -150,14 +150,14 @@ impl Scene {
                 (0.0, 0.0),
                 shape,
                 c.mass,
-                (c.color, c.surface, c.name.clone()),
+                (c.color, c.surface, c.name.clone(), c.metal),
                 c.walk_to,
                 (c.speed, c.walked),
             )
         });
         for part in boxes.chain(cylinders) {
             let (pos, (yaw, pitch), shape, mass, look, walk_to, (speed, walked)) = part;
-            let (color, surface, name) = look;
+            let (color, surface, name, metal) = look;
             let pos = Vector::from(pos);
             let radius = shape.compute_local_bounding_sphere().radius;
             let radius = radius.min(
@@ -177,7 +177,8 @@ impl Scene {
                 body.translation(pos).rotation(turn.to_scaled_axis()),
                 ColliderBuilder::new(shape)
                     .mass(mass.unwrap_or(1.0))
-                    .friction(0.6),
+                    .friction(0.6)
+                    .user_data(if metal { METAL } else { 0 }),
             );
             colors.push((collider, color.unwrap_or(surface.color())));
             if surface != Surface::Plain {

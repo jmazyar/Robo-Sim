@@ -38,6 +38,9 @@ pub struct Settings {
     pub check_for_updates: bool,
     /// Of the real robots, by the names of their files.
     pub addresses: BTreeMap<String, String>,
+    /// The addresses that each robot was connected to lately, the newest
+    /// first, by the names of their files.
+    pub recent_addresses: BTreeMap<String, Vec<String>>,
     pub namespace: String,
     /// The first-start tips were shown and closed.
     pub welcomed: bool,
@@ -156,6 +159,7 @@ impl Default for Settings {
         Self {
             check_for_updates: true,
             addresses: BTreeMap::new(),
+            recent_addresses: BTreeMap::new(),
             namespace: String::new(),
             welcomed: false,
             graphics: Graphics::Light,
@@ -166,6 +170,23 @@ impl Default for Settings {
             angles: Angles::Degrees,
             python: WhichPython::Own,
         }
+    }
+}
+
+/// How many recent addresses each robot keeps.
+const RECENT_ADDRESSES: usize = 5;
+
+impl Settings {
+    /// Keeps `address` as the robot's newest, once.
+    pub fn remember_address(&mut self, robot: &str, address: &str) {
+        let address = address.trim();
+        if address.is_empty() {
+            return;
+        }
+        let list = self.recent_addresses.entry(robot.to_owned()).or_default();
+        list.retain(|a| a != address);
+        list.insert(0, address.to_owned());
+        list.truncate(RECENT_ADDRESSES);
     }
 }
 
@@ -305,4 +326,38 @@ pub fn id(path: &Path) -> String {
 
 pub fn label(path: &Path) -> String {
     id(path).replace('_', " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_still_load() {
+        let old = r#"
+check_for_updates = false
+namespace = "robot1"
+
+[addresses]
+amr = "tcp/192.168.1.20:7447"
+"#;
+        let settings: Settings = toml::from_str(old).unwrap();
+        assert!(!settings.check_for_updates);
+        assert_eq!(settings.addresses["amr"], "tcp/192.168.1.20:7447");
+        assert!(settings.recent_addresses.is_empty());
+    }
+
+    #[test]
+    fn recent_addresses_are_kept_newest_first() {
+        let mut settings = Settings::default();
+        assert!(settings.recent_addresses.is_empty());
+        for address in ["a:1", "b:2", "a:1", " ", "c:3", "d:4", "e:5", "f:6"] {
+            settings.remember_address("amr", address);
+        }
+        let kept = &settings.recent_addresses["amr"];
+        assert_eq!(kept, &["f:6", "e:5", "d:4", "c:3", "a:1"]);
+        let text = toml::to_string(&settings).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.recent_addresses, settings.recent_addresses);
+    }
 }

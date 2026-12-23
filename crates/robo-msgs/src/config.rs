@@ -1,6 +1,7 @@
 //! The robot description file (`robots/*.toml`). The brain and the simulator
 //! read the same file, so they cannot disagree about the robot.
 
+use crate::{Changer, Tool};
 use anyhow::Context;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -25,6 +26,9 @@ pub struct RobotConfig {
     pub topics: Topics,
     #[serde(default)]
     pub roles: Roles,
+    /// How the brain maps, finds itself, plans and drives: `[navigation]`.
+    #[serde(default)]
+    pub navigation: Navigation,
     #[serde(rename = "type")]
     pub kind: RobotKind,
 }
@@ -95,6 +99,20 @@ impl Connection {
             Connection::Mavlink => "udpin:0.0.0.0:14540",
             Connection::Ur => "192.168.1.20",
             Connection::Json => "192.168.1.20:9000",
+        }
+    }
+
+    /// The port of `example`, where the robot's side usually waits. None
+    /// for Universal Robots, whose ports are fixed.
+    pub fn port(self) -> Option<u16> {
+        match self {
+            Connection::Ros2
+            | Connection::Unitree
+            | Connection::UnitreeG1
+            | Connection::UnitreeH1 => Some(7447),
+            Connection::Mavlink => Some(14540),
+            Connection::Ur => None,
+            Connection::Json => Some(9000),
         }
     }
 }
@@ -305,6 +323,239 @@ pub enum Motion {
     /// The robot's own MoveIt plans and moves the arm, through its
     /// `move_action`. This app works out the joint values of each goal.
     MoveIt,
+}
+
+/// How the brain maps, finds itself, plans and drives: `[navigation]` in a
+/// robot file, such as `planner = "theta-star"`. What is not given is what
+/// the brain always did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Navigation {
+    pub mapping: MapMethod,
+    pub localization: Localization,
+    pub planner: Planner,
+    pub driving: DriveMethod,
+    pub arm_planner: ArmPlanner,
+}
+
+impl Navigation {
+    /// Refuses what only the simulation can do: the scene's true map, and
+    /// the robot's true position.
+    pub fn check_real(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.mapping != MapMethod::Known,
+            "navigation.mapping is \"known\", the scene's true map, which only the simulation \
+             has. For a real robot, choose \"build\" or \"saved\"."
+        );
+        anyhow::ensure!(
+            self.localization != Localization::Perfect,
+            "navigation.localization is \"perfect\", the true position, which only the \
+             simulation knows. For a real robot, choose \"scan-matching\" or \"particles\"."
+        );
+        Ok(())
+    }
+}
+
+/// Where the robot's map comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MapMethod {
+    /// It draws its own map with the laser scanner while it drives.
+    #[default]
+    Build,
+    /// A map it was given, such as one saved before. It never changes it,
+    /// and only finds itself on it.
+    Saved,
+    /// The scene's true map. Only in the simulation.
+    Known,
+    /// No map: only what it sees now.
+    #[serde(rename = "none")]
+    NoMap,
+}
+
+impl MapMethod {
+    pub const ALL: [Self; 4] = [Self::Build, Self::Saved, Self::Known, Self::NoMap];
+
+    /// As it is written in a robot file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Saved => "saved",
+            Self::Known => "known",
+            Self::NoMap => "none",
+        }
+    }
+
+    /// What it does, for people.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Build => "Draws its own map with the laser scanner while it drives.",
+            Self::Saved => "Uses a map it was given and never changes it.",
+            Self::Known => "Knows the scene's true map. Only in the simulation.",
+            Self::NoMap => "Keeps no map: only what it sees now.",
+        }
+    }
+
+    /// Whether it works only in the simulation.
+    pub fn simulation_only(self) -> bool {
+        self == Self::Known
+    }
+}
+
+/// How the robot finds out where it is on its map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Localization {
+    /// Odometry, corrected by laying every scan over the map.
+    #[default]
+    ScanMatching,
+    /// Odometry alone, which drifts more and more.
+    Odometry,
+    /// Many guesses at once, as AMCL does: a particle filter.
+    Particles,
+    /// The true position. Only in the simulation.
+    Perfect,
+}
+
+impl Localization {
+    pub const ALL: [Self; 4] = [
+        Self::ScanMatching,
+        Self::Odometry,
+        Self::Particles,
+        Self::Perfect,
+    ];
+
+    /// As it is written in a robot file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ScanMatching => "scan-matching",
+            Self::Odometry => "odometry",
+            Self::Particles => "particles",
+            Self::Perfect => "perfect",
+        }
+    }
+
+    /// What it does, for people.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::ScanMatching => "Corrects odometry by laying every scan over the map.",
+            Self::Odometry => "Trusts odometry alone, which drifts more and more.",
+            Self::Particles => "Keeps many guesses and drops those the scans contradict, as AMCL.",
+            Self::Perfect => "Knows its true position. Only in the simulation.",
+        }
+    }
+
+    /// Whether it works only in the simulation.
+    pub fn simulation_only(self) -> bool {
+        self == Self::Perfect
+    }
+}
+
+/// How the way to a goal is found on the map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Planner {
+    /// The shortest way from cell to cell, searching towards the goal first.
+    #[default]
+    AStar,
+    /// The same way as A*, searching evenly in every direction.
+    Dijkstra,
+    /// Like A*, but in straight lines wherever nothing is in between.
+    ThetaStar,
+    /// Random points in free space, joined into a tree that keeps improving.
+    RrtStar,
+}
+
+impl Planner {
+    pub const ALL: [Self; 4] = [Self::AStar, Self::Dijkstra, Self::ThetaStar, Self::RrtStar];
+
+    /// As it is written in a robot file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AStar => "a-star",
+            Self::Dijkstra => "dijkstra",
+            Self::ThetaStar => "theta-star",
+            Self::RrtStar => "rrt-star",
+        }
+    }
+
+    /// What it does, for people.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::AStar => "The shortest way from cell to cell, searching towards the goal.",
+            Self::Dijkstra => "The same way as A*, but searches evenly in every direction.",
+            Self::ThetaStar => "Like A*, in straight lines where nothing is in between.",
+            Self::RrtStar => "Grows a tree of random points in free space, and improves it.",
+        }
+    }
+}
+
+/// How the robot follows its path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriveMethod {
+    /// Aims at a point a little ahead on the path, and brakes for what it sees.
+    #[default]
+    Follow,
+    /// The dynamic window approach: tries the speeds it can reach in a moment
+    /// and picks the best.
+    Dwa,
+}
+
+impl DriveMethod {
+    pub const ALL: [Self; 2] = [Self::Follow, Self::Dwa];
+
+    /// As it is written in a robot file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Follow => "follow",
+            Self::Dwa => "dwa",
+        }
+    }
+
+    /// What it does, for people.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Follow => "Aims at a point a little ahead on the path.",
+            Self::Dwa => "Tries the speeds it can reach now, and picks the best way ahead.",
+        }
+    }
+}
+
+/// How an arm finds a way for its joints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ArmPlanner {
+    /// Two random trees, from the start and from the goal, grow until they
+    /// meet.
+    #[default]
+    RrtConnect,
+    /// Every joint straight to its goal at once, if nothing is in the way.
+    Straight,
+    /// One random tree that keeps improving its ways.
+    RrtStar,
+}
+
+impl ArmPlanner {
+    pub const ALL: [Self; 3] = [Self::RrtConnect, Self::Straight, Self::RrtStar];
+
+    /// As it is written in a robot file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RrtConnect => "rrt-connect",
+            Self::Straight => "straight",
+            Self::RrtStar => "rrt-star",
+        }
+    }
+
+    /// What it does, for people.
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::RrtConnect => "Random trees grow from the start and the goal until they meet.",
+            Self::Straight => "Moves every joint straight to its goal, if nothing is in the way.",
+            Self::RrtStar => "One random tree that keeps improving its ways.",
+        }
+    }
 }
 
 impl Driving {
@@ -552,7 +803,17 @@ pub struct Arm {
     pub home: Vec<f64>,
     /// Fraction of the URDF's joint speed limits to use.
     pub speed: f64,
+    /// Makes the first tool "gripper", instead of the bare flange.
     pub gripper: Option<Gripper>,
+    /// More tools, `[[type.arm.tool]]`. Read all tools with `tools()`.
+    #[serde(default, rename = "tool")]
+    pub listed_tools: Vec<Tool>,
+    /// The tool fitted at start-up, by name. None: the first.
+    #[serde(default)]
+    pub start_tool: Option<String>,
+    /// How a real arm gets another tool. None: it cannot.
+    #[serde(default)]
+    pub changer: Option<Changer>,
     /// The arm's planning group in MoveIt, for `motion = "moveit"`.
     #[serde(default = "moveit_group")]
     pub moveit_group: String,
@@ -605,6 +866,16 @@ pub struct Lidar {
     /// around.
     #[serde(default = "Lidar::all_around")]
     pub fov: f64,
+    /// To tell several apart, such as "front". One alone may go without: it
+    /// is then called "lidar".
+    #[serde(default)]
+    pub name: String,
+    /// Whether it sends anything. Not connected, the robot is as without it.
+    #[serde(default = "connected")]
+    pub connected: bool,
+    /// Its topic on a real robot, instead of the one that [topics] gives it.
+    #[serde(default)]
+    pub topic: String,
 }
 
 /// The most rays a 2D laser scanner may have.
@@ -630,6 +901,9 @@ impl Lidar {
             noise: 0.01,
             spinning: false,
             fov: camera.fov,
+            name: camera.name.clone(),
+            connected: camera.connected,
+            topic: String::new(),
         }
     }
 }
@@ -653,6 +927,13 @@ pub struct RangeSensor {
     pub fov: Option<f64>,
     pub min_range: Option<f64>,
     pub range: Option<f64>,
+    /// To tell them apart. Without: "range1", "range2" and so on, in the
+    /// file's order. Each one's topic is in `ranges` of [topics].
+    #[serde(default)]
+    pub name: String,
+    /// Whether it sends anything. Not connected, the robot is as without it.
+    #[serde(default = "connected")]
+    pub connected: bool,
 }
 
 impl RangeSensor {
@@ -734,6 +1015,9 @@ pub struct Camera {
     /// How far it looks down, in degrees.
     #[serde(default)]
     pub tilt: f64,
+    /// Which way it looks, in degrees: 0 ahead, 90 to the left, 180 back.
+    #[serde(default)]
+    pub yaw: f64,
     /// How wide it sees, in degrees.
     #[serde(default = "Camera::default_fov")]
     pub fov: f64,
@@ -748,6 +1032,17 @@ pub struct Camera {
     /// robot then avoids obstacles and draws maps with it.
     #[serde(default)]
     pub scan: bool,
+    /// To tell several apart, such as "front". One alone may go without: it
+    /// is then called "camera", or "thermal" for a thermal camera.
+    #[serde(default)]
+    pub name: String,
+    /// Whether it sends anything. Not connected, the robot is as without it.
+    #[serde(default = "connected")]
+    pub connected: bool,
+    /// The topic of its pictures on a real robot, instead of the one that
+    /// [topics] gives it.
+    #[serde(default)]
+    pub topic: String,
 }
 
 impl Camera {
@@ -769,10 +1064,14 @@ impl Camera {
         Self {
             position,
             tilt,
+            yaw: 0.0,
             fov: Self::default_fov(),
             size: Self::default_size(),
             range: Self::default_range(),
             scan: false,
+            name: "camera".into(),
+            connected: true,
+            topic: String::new(),
         }
     }
 }
@@ -803,6 +1102,17 @@ pub struct Lidar3d {
     /// soon.
     #[serde(default = "Lidar3d::default_min_range")]
     pub min_range: f64,
+    /// To tell several apart, such as "top". One alone may go without: it is
+    /// then called "lidar_3d".
+    #[serde(default)]
+    pub name: String,
+    /// Whether it sends anything. Not connected, the robot is as without it.
+    #[serde(default = "connected")]
+    pub connected: bool,
+    /// The topic of its points on a real robot, instead of the one that
+    /// [topics] gives it.
+    #[serde(default)]
+    pub topic: String,
 }
 
 impl Lidar3d {
@@ -841,7 +1151,220 @@ impl Lidar3d {
             range: Self::default_range(),
             noise: Self::default_noise(),
             min_range: Self::default_min_range(),
+            name: "lidar_3d".into(),
+            connected: true,
+            topic: String::new(),
         }
+    }
+}
+
+fn connected() -> bool {
+    true
+}
+
+/// Reads one table, or a list of them, as a list: so that robot files can
+/// have one sensor of a kind, as they always could, or several.
+fn one_or_many<'de, D, T>(from: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+    use serde::de::{MapAccess, SeqAccess, Visitor};
+
+    struct Many<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Many<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a table, or a list of tables")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Vec<T>, A::Error> {
+            Ok(vec![T::deserialize(MapAccessDeserializer::new(map))?])
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Vec<T>, A::Error> {
+            Vec::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+
+    from.deserialize_any(Many(std::marker::PhantomData))
+}
+
+/// What every sensor of a robot file has.
+pub trait Sensor {
+    /// Unique among the robot's sensors of its kind.
+    fn name(&self) -> &str;
+    /// Whether it sends anything.
+    fn connected(&self) -> bool;
+    /// Its topic on a real robot, if its table gives one.
+    fn own_topic(&self) -> &str;
+    fn name_mut(&mut self) -> &mut String;
+}
+
+macro_rules! sensor {
+    ($($kind:ty),*) => {$(
+        impl Sensor for $kind {
+            fn name(&self) -> &str {
+                &self.name
+            }
+
+            fn connected(&self) -> bool {
+                self.connected
+            }
+
+            fn own_topic(&self) -> &str {
+                &self.topic
+            }
+
+            fn name_mut(&mut self) -> &mut String {
+                &mut self.name
+            }
+        }
+    )*};
+}
+
+sensor!(Lidar, Camera, Lidar3d);
+
+impl Sensor for RangeSensor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn connected(&self) -> bool {
+        self.connected
+    }
+
+    fn own_topic(&self) -> &str {
+        ""
+    }
+
+    fn name_mut(&mut self) -> &mut String {
+        &mut self.name
+    }
+}
+
+/// The first of `all` that is connected: the one that a robot with only one
+/// of the kind would have.
+pub fn first_connected<T: Sensor>(all: &[T]) -> Option<&T> {
+    all.iter().find(|s| s.connected())
+}
+
+/// The kinds of sensors that a robot can have several of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorKind {
+    Camera,
+    Thermal,
+    Lidar,
+    Lidar3d,
+    Range,
+}
+
+impl SensorKind {
+    pub const ALL: [SensorKind; 5] = [
+        Self::Camera,
+        Self::Thermal,
+        Self::Lidar,
+        Self::Lidar3d,
+        Self::Range,
+    ];
+
+    /// As robot files and programs call it, and the name of one alone of
+    /// its kind.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Thermal => "thermal",
+            Self::Lidar => "lidar",
+            Self::Lidar3d => "lidar_3d",
+            Self::Range => "range",
+        }
+    }
+}
+
+/// One sensor of a robot, as a list of all of them tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SensorInfo {
+    pub kind: SensorKind,
+    pub name: String,
+    pub connected: bool,
+    /// Where a real robot sends what it measures. Empty: not used.
+    pub topic: String,
+}
+
+/// The topic of the sensor called `name`: its own if its table gives one,
+/// `usual` for the first of its kind, and `usual` in a namespace of its name
+/// for the others, as ROS names the topics of a driver started there.
+fn topic_of(usual: &str, first: bool, name: &str, own: &str) -> String {
+    let usual = usual.trim().trim_start_matches('/');
+    match own.trim() {
+        "" if usual.is_empty() => String::new(),
+        "" if first => usual.into(),
+        "" => format!("{name}/{usual}"),
+        own => own.into(),
+    }
+}
+
+/// Lists sensors of one kind, with their topics.
+fn listed<T: Sensor>(kind: SensorKind, all: &[T], usual: &str, out: &mut Vec<SensorInfo>) {
+    for (i, s) in all.iter().enumerate() {
+        out.push(SensorInfo {
+            kind,
+            name: s.name().into(),
+            connected: s.connected(),
+            topic: topic_of(usual, i == 0, s.name(), s.own_topic()),
+        });
+    }
+}
+
+/// One sensor alone of its kind is called after the kind, unless its file
+/// names it. Range sensors are numbered.
+fn name_sensors<T: Sensor>(all: &mut [T], kind: SensorKind) {
+    let alone = all.len() == 1;
+    for (i, s) in all.iter_mut().enumerate() {
+        let name = s.name_mut();
+        if !name.trim().is_empty() {
+            continue;
+        }
+        if kind == SensorKind::Range {
+            *name = format!("range{}", i + 1);
+        } else if alone {
+            *name = kind.key().into();
+        }
+    }
+}
+
+/// With several sensors of a kind, each needs a name of its own, which can
+/// also be part of a ROS topic.
+fn check_names<T: Sensor>(at: &str, all: &[T]) -> anyhow::Result<()> {
+    for (i, s) in all.iter().enumerate() {
+        let name = s.name();
+        anyhow::ensure!(
+            !name.trim().is_empty(),
+            "{at}: sensor {} has no name; with several of a kind, each needs one, such as \
+             name = \"front\"",
+            i + 1
+        );
+        anyhow::ensure!(
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "{at}: the name \"{name}\" may only have letters, digits and _"
+        );
+        anyhow::ensure!(
+            !all[..i].iter().any(|other| other.name() == name),
+            "{at}: two are called \"{name}\"; each needs a name of its own"
+        );
+    }
+    Ok(())
+}
+
+/// Where a sensor's values are in its file: `type.mobile.lidar`, and with
+/// several, also which one: `type.mobile.lidar["front"]`.
+fn sensor_at<T: Sensor>(table: &str, all: &[T], s: &T) -> String {
+    match all.len() {
+        1 => table.into(),
+        _ => format!("{table}[{:?}]", s.name()),
     }
 }
 
@@ -874,53 +1397,128 @@ impl RobotConfig {
         }
     }
 
-    /// The robot's thermal camera, if it has one.
+    /// The robot's thermal cameras, in the file's order, connected or not.
+    pub fn thermals(&self) -> &[Camera] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.thermals,
+            RobotKind::Drone(d) => &d.thermals,
+            RobotKind::Legged(l) => &l.thermals,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's first connected thermal camera, if it has one.
     pub fn thermal(&self) -> Option<&Camera> {
+        first_connected(self.thermals())
+    }
+
+    /// The robot's 2D laser scanners, in the file's order, connected or not.
+    pub fn lidars(&self) -> &[Lidar] {
         match &self.kind {
-            RobotKind::Mobile(m) => m.thermal.as_ref(),
-            RobotKind::Drone(d) => d.thermal.as_ref(),
-            RobotKind::Legged(l) => l.thermal.as_ref(),
-            RobotKind::Arm(_) => None,
+            RobotKind::Mobile(m) => &m.lidars,
+            RobotKind::Drone(d) => &d.lidars,
+            RobotKind::Legged(l) => &l.lidars,
+            RobotKind::Arm(_) => &[],
         }
     }
 
+    /// The robot's first connected 2D laser scanner, if it has one: the one
+    /// that the brain maps, finds itself and avoids obstacles with.
     pub fn lidar(&self) -> Option<&Lidar> {
+        first_connected(self.lidars())
+    }
+
+    /// The robot's cameras, in the file's order, connected or not.
+    pub fn cameras(&self) -> &[Camera] {
         match &self.kind {
-            RobotKind::Mobile(m) => m.lidar.as_ref(),
-            RobotKind::Drone(d) => d.lidar.as_ref(),
-            RobotKind::Legged(l) => l.lidar.as_ref(),
-            RobotKind::Arm(_) => None,
+            RobotKind::Mobile(m) => &m.cameras,
+            RobotKind::Drone(d) => &d.cameras,
+            RobotKind::Legged(l) => &l.cameras,
+            RobotKind::Arm(a) => &a.cameras,
         }
     }
 
-    /// The robot's camera, and whether its file has one. Without one, it is
-    /// at the front and looks a little down.
+    /// The robot's first connected camera, and whether its file has one.
+    /// Without one, it is at the front and looks a little down.
     pub fn camera(&self) -> (Camera, bool) {
-        let (own, at, tilt) = match &self.kind {
-            RobotKind::Mobile(m) => (&m.camera, [m.size[0] / 2.0, 0.0, m.size[2]], 10.0),
-            RobotKind::Drone(d) => (&d.camera, [d.arm_length / 2.0, 0.0, -0.05], 20.0),
-            RobotKind::Legged(l) => (&l.camera, [l.size[0] / 2.0, 0.0, l.size[2]], 10.0),
-            RobotKind::Arm(a) => (&a.camera, [-0.6, 0.0, 1.0], 40.0),
+        let (at, tilt) = match &self.kind {
+            RobotKind::Mobile(m) => ([m.size[0] / 2.0, 0.0, m.size[2]], 10.0),
+            RobotKind::Drone(d) => ([d.arm_length / 2.0, 0.0, -0.05], 20.0),
+            RobotKind::Legged(l) => ([l.size[0] / 2.0, 0.0, l.size[2]], 10.0),
+            RobotKind::Arm(_) => ([-0.6, 0.0, 1.0], 40.0),
         };
-        match own {
+        match first_connected(self.cameras()) {
             Some(camera) => (camera.clone(), true),
             None => (Camera::at(at, tilt), false),
         }
     }
 
-    /// The robot's 3D lidar, and whether its file has one. Without one, it is
-    /// on top. Arms have none.
+    /// The robot's 3D lidars, in the file's order, connected or not.
+    pub fn lidars_3d(&self) -> &[Lidar3d] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.lidars_3d,
+            RobotKind::Drone(d) => &d.lidars_3d,
+            RobotKind::Legged(l) => &l.lidars_3d,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's first connected 3D lidar, and whether its file has one.
+    /// Without one, it is on top. Arms have none.
     pub fn lidar_3d(&self) -> Option<(Lidar3d, bool)> {
-        let (own, top) = match &self.kind {
-            RobotKind::Mobile(m) => (&m.lidar_3d, m.size[2] + 0.1),
-            RobotKind::Drone(d) => (&d.lidar_3d, 0.1),
-            RobotKind::Legged(l) => (&l.lidar_3d, l.size[2] + 0.05),
+        let top = match &self.kind {
+            RobotKind::Mobile(m) => m.size[2] + 0.1,
+            RobotKind::Drone(_) => 0.1,
+            RobotKind::Legged(l) => l.size[2] + 0.05,
             RobotKind::Arm(_) => return None,
         };
-        Some(match own {
+        Some(match first_connected(self.lidars_3d()) {
             Some(lidar) => (lidar.clone(), true),
             None => (Lidar3d::at([0.0, 0.0, top]), false),
         })
+    }
+
+    /// Every sensor of the robot file that it can have several of: cameras,
+    /// thermal cameras, 2D lidars, 3D lidars and range sensors, kind by kind,
+    /// each kind in the file's order, with its topic on a real robot.
+    pub fn sensors(&self) -> Vec<SensorInfo> {
+        let t = &self.topics;
+        let mut all = Vec::new();
+        listed(SensorKind::Camera, self.cameras(), &t.camera, &mut all);
+        listed(SensorKind::Thermal, self.thermals(), &t.thermal, &mut all);
+        listed(SensorKind::Lidar, self.lidars(), &t.scan, &mut all);
+        listed(SensorKind::Lidar3d, self.lidars_3d(), &t.cloud, &mut all);
+        for (i, r) in self.ranges().iter().enumerate() {
+            all.push(SensorInfo {
+                kind: SensorKind::Range,
+                name: r.name.clone(),
+                connected: r.connected,
+                topic: t.ranges.get(i).map_or("", String::as_str).trim().into(),
+            });
+        }
+        all
+    }
+
+    /// The names and topics of the connected sensors of a kind, in the file's
+    /// order: the first is the one that a robot with only one would have. A
+    /// file without any of the kind has the topic of [topics], such as
+    /// `camera`, for a sensor that only the real robot has.
+    pub fn sensor_topics(&self, kind: SensorKind) -> Vec<(String, String)> {
+        let all = self.sensors();
+        let usual: &str = match kind {
+            SensorKind::Camera => &self.topics.camera,
+            SensorKind::Thermal => &self.topics.thermal,
+            SensorKind::Lidar => &self.topics.scan,
+            SensorKind::Lidar3d => &self.topics.cloud,
+            SensorKind::Range => "",
+        };
+        if kind != SensorKind::Range && !all.iter().any(|s| s.kind == kind) {
+            return vec![(kind.key().into(), usual.trim().into())];
+        }
+        (all.into_iter())
+            .filter(|s| s.kind == kind && s.connected)
+            .map(|s| (s.name, s.topic))
+            .collect()
     }
 
     /// Who finds out where the robot is. Unless the file says, the robot
@@ -1016,6 +1614,11 @@ impl RobotConfig {
         let folder = path.parent().unwrap_or(Path::new("."));
         if let RobotKind::Arm(arm) = &mut cfg.kind {
             arm.urdf = folder.join(&arm.urdf);
+            for tool in &mut arm.listed_tools {
+                if let Some(model) = &mut tool.model {
+                    *model = folder.join(&*model);
+                }
+            }
         }
         if let Some(model) = cfg.skin_mut().and_then(|s| s.model.as_mut()) {
             *model = folder.join(&*model);
@@ -1026,18 +1629,45 @@ impl RobotConfig {
     /// Reads a robot file's text. Paths in it stay as they are.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut cfg: Self = toml::from_str(text)?;
-        // A depth camera that serves as a scanner is the robot's scanner.
         let sensors = match &mut cfg.kind {
-            RobotKind::Mobile(m) => Some((&mut m.lidar, &m.camera)),
-            RobotKind::Drone(d) => Some((&mut d.lidar, &d.camera)),
-            RobotKind::Legged(l) => Some((&mut l.lidar, &l.camera)),
-            RobotKind::Arm(_) => None,
+            RobotKind::Mobile(m) => Some((
+                &mut m.lidars,
+                &mut m.cameras,
+                &mut m.thermals,
+                &mut m.lidars_3d,
+                &mut m.ranges,
+            )),
+            RobotKind::Drone(d) => Some((
+                &mut d.lidars,
+                &mut d.cameras,
+                &mut d.thermals,
+                &mut d.lidars_3d,
+                &mut d.ranges,
+            )),
+            RobotKind::Legged(l) => Some((
+                &mut l.lidars,
+                &mut l.cameras,
+                &mut l.thermals,
+                &mut l.lidars_3d,
+                &mut l.ranges,
+            )),
+            RobotKind::Arm(a) => {
+                name_sensors(&mut a.cameras, SensorKind::Camera);
+                None
+            }
         };
-        if let Some((lidar, camera)) = sensors
-            && lidar.is_none()
-            && let Some(camera) = camera.as_ref().filter(|c| c.scan)
-        {
-            *lidar = Some(Lidar::from_camera(camera));
+        if let Some((lidars, cameras, thermals, lidars_3d, ranges)) = sensors {
+            name_sensors(cameras, SensorKind::Camera);
+            name_sensors(thermals, SensorKind::Thermal);
+            name_sensors(lidars, SensorKind::Lidar);
+            name_sensors(lidars_3d, SensorKind::Lidar3d);
+            name_sensors(ranges, SensorKind::Range);
+            // A depth camera that serves as a scanner is the robot's scanner.
+            if lidars.is_empty()
+                && let Some(camera) = cameras.iter().find(|c| c.scan)
+            {
+                lidars.push(Lidar::from_camera(camera));
+            }
         }
         // After that, so that the scanner it makes is checked too.
         cfg.validate()?;
@@ -1068,9 +1698,7 @@ impl RobotConfig {
             );
             Ok(())
         };
-        let lidar = |l: &Option<Lidar>| -> anyhow::Result<()> {
-            let Some(l) = l else { return Ok(()) };
-            let at = format!("{section}.lidar");
+        let lidar = |at: &str, l: &Lidar| -> anyhow::Result<()> {
             ensure!(
                 l.rays >= 8,
                 "{at}.rays is {}; it must be at least 8",
@@ -1099,9 +1727,7 @@ impl RobotConfig {
             );
             Ok(())
         };
-        let camera = |key: &str, c: Option<&Camera>| -> anyhow::Result<()> {
-            let Some(c) = c else { return Ok(()) };
-            let at = format!("{section}.{key}");
+        let camera = |at: &str, c: &Camera| -> anyhow::Result<()> {
             ensure!(
                 c.fov > 0.0 && c.fov < 180.0,
                 "{at}.fov is {}; it must be more than 0 and less than 180",
@@ -1117,15 +1743,38 @@ impl RobotConfig {
                 "{at}.range is {}; it must be more than 0",
                 c.range
             );
-            // As a scanner, it measures from 0.2 m on.
+            // As a scanner, it measures from 0.2 m on, straight ahead.
             ensure!(
                 !c.scan || c.range > 0.2,
                 "{at}.range is {}; with scan = true it must be more than 0.2",
                 c.range
             );
+            ensure!(
+                !c.scan || c.yaw == 0.0,
+                "{at}.yaw is {}; with scan = true it must be 0",
+                c.yaw
+            );
+            Ok(())
+        };
+        let lidars = |all: &[Lidar]| -> anyhow::Result<()> {
+            let table = format!("{section}.lidar");
+            check_names(&table, all)?;
+            for l in all {
+                lidar(&sensor_at(&table, all, l), l)?;
+            }
+            Ok(())
+        };
+        let lidars_3d = |all: &[Lidar3d]| check_names(&format!("{section}.lidar_3d"), all);
+        let cameras = |key: &str, all: &[Camera]| -> anyhow::Result<()> {
+            let table = format!("{section}.{key}");
+            check_names(&table, all)?;
+            for c in all {
+                camera(&sensor_at(&table, all, c), c)?;
+            }
             Ok(())
         };
         let ranges = |all: &[RangeSensor]| -> anyhow::Result<()> {
+            check_names(&format!("{section}.ranges"), all)?;
             for (i, r) in all.iter().enumerate() {
                 let at = format!("{section}.ranges, sensor {}", i + 1);
                 let (fov, near, far) = r.reach();
@@ -1153,10 +1802,11 @@ impl RobotConfig {
                 positive("max_speed", m.max_speed)?;
                 positive("max_accel", m.max_accel)?;
                 positive("max_turn", m.max_turn)?;
-                camera("camera", m.camera.as_ref())?;
-                camera("thermal", m.thermal.as_ref())?;
+                cameras("camera", &m.cameras)?;
+                cameras("thermal", &m.thermals)?;
                 ranges(&m.ranges)?;
-                lidar(&m.lidar)
+                lidars_3d(&m.lidars_3d)?;
+                lidars(&m.lidars)
             }
             RobotKind::Drone(d) => {
                 positive("mass", d.mass)?;
@@ -1175,10 +1825,11 @@ impl RobotConfig {
                     d.max_thrust,
                     1.3 * weight
                 );
-                camera("camera", d.camera.as_ref())?;
-                camera("thermal", d.thermal.as_ref())?;
+                cameras("camera", &d.cameras)?;
+                cameras("thermal", &d.thermals)?;
                 ranges(&d.ranges)?;
-                lidar(&d.lidar)
+                lidars_3d(&d.lidars_3d)?;
+                lidars(&d.lidars)
             }
             RobotKind::Legged(l) => {
                 size(l.size)?;
@@ -1191,10 +1842,11 @@ impl RobotConfig {
                     "{section}.max_sideways is {}; it must not be below 0",
                     l.max_sideways
                 );
-                camera("camera", l.camera.as_ref())?;
-                camera("thermal", l.thermal.as_ref())?;
+                cameras("camera", &l.cameras)?;
+                cameras("thermal", &l.thermals)?;
                 ranges(&l.ranges)?;
-                lidar(&l.lidar)
+                lidars_3d(&l.lidars_3d)?;
+                lidars(&l.lidars)
             }
             RobotKind::Arm(a) => {
                 ensure!(
@@ -1202,7 +1854,8 @@ impl RobotConfig {
                     "{section}.speed is {}; it must be more than 0 and at most 1",
                     a.speed
                 );
-                camera("camera", a.camera.as_ref())
+                a.check_tools(section)?;
+                cameras("camera", &a.cameras)
             }
         }
     }
@@ -1276,8 +1929,11 @@ fn cut(text: &str, table: &str, key: &str, value: bool) -> String {
         }
         if line.trim().starts_with('[') {
             inside = header(line) == head;
-            // `[table.key]` and `[table.key.more]`, but not `[table.keys]`.
-            let rest = header(line).strip_prefix(&own);
+            // `[table.key]`, `[[table.key]]` of a list of them, and
+            // `[table.key.more]`, but not `[table.keys]`.
+            let found = header(line);
+            let rest = (found.strip_prefix(&own))
+                .or_else(|| found.strip_prefix('[')?.strip_prefix(&own));
             skipping = rest.is_some_and(|r| r.starts_with(']') || r.starts_with('.'));
         }
         open = depth(line);
@@ -1382,6 +2038,92 @@ mod tests {
                      min_range = 0.1\nrange = 8.0\n";
         let blind = RobotConfig::remove(table, "type.legged", "lidar")?;
         assert!(!blind.contains("rays") && RobotConfig::parse(&blind)?.lidar().is_none());
+        Ok(())
+    }
+
+    /// A name and a topic, as `sensor_topics` gives them.
+    fn named(name: &str, topic: &str) -> (String, String) {
+        (name.into(), topic.into())
+    }
+
+    #[test]
+    fn a_kind_of_sensor_takes_one_table_or_a_list() -> anyhow::Result<()> {
+        // One table, without a name: called after its kind.
+        let amr = include_str!("../../../robots/amr.toml");
+        let one = RobotConfig::parse(amr)?;
+        assert_eq!(one.lidars().len(), 1);
+        assert_eq!(one.lidar().map(|l| l.name.as_str()), Some("lidar"));
+        assert!(one.cameras().is_empty() && !one.camera().1);
+        // A list of tables, each with a name.
+        let two = include_str!("../../../robots/amr_two_cameras.toml");
+        let cfg = RobotConfig::parse(two)?;
+        let cameras: Vec<&str> = cfg.cameras().iter().map(|c| c.name.as_str()).collect();
+        let lidars: Vec<&str> = cfg.lidars().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            (cameras, lidars),
+            (vec!["front", "rear"], vec!["front", "back"])
+        );
+        assert_eq!(cfg.thermal().map(|t| t.name.as_str()), Some("front"));
+        // The first is the one that a robot with only one would have.
+        assert_eq!(cfg.camera().0.name, "front");
+        assert_eq!(cfg.lidar().map(|l| l.name.as_str()), Some("front"));
+        // It keeps the topic of [topics]; the others are in a namespace of
+        // their name, or on their own.
+        assert_eq!(
+            cfg.sensor_topics(SensorKind::Camera),
+            [
+                named("front", "camera/image_raw"),
+                named("rear", "rear/camera/image_raw"),
+            ]
+        );
+        let lidars = cfg.sensor_topics(SensorKind::Lidar);
+        let both = [named("front", "scan"), named("back", "scan_back")];
+        assert_eq!(lidars, both);
+        let all = cfg.sensors();
+        let thermals = all.iter().filter(|s| s.kind == SensorKind::Thermal);
+        assert_eq!(thermals.count(), 1);
+        // A list of tables comes out of the file whole.
+        let blind = RobotConfig::remove(two, "type.mobile", "camera")?;
+        let cfg = RobotConfig::parse(&blind)?;
+        assert!(cfg.cameras().is_empty());
+        assert_eq!((cfg.lidars().len(), cfg.thermals().len()), (2, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn several_of_a_kind_need_names_of_their_own() {
+        let two = include_str!("../../../robots/amr_two_cameras.toml");
+        let error = |text: &str| RobotConfig::parse(text).unwrap_err().to_string();
+        let same = error(&two.replace("name = \"rear\"", "name = \"front\""));
+        assert!(same.contains("two are called \"front\""), "{same}");
+        let unnamed = error(&two.replace("name = \"rear\"\n", ""));
+        assert!(unnamed.contains("type.mobile.camera: sensor 2 has no name"));
+        let spaced = error(&two.replace("name = \"rear\"", "name = \"the rear\""));
+        assert!(spaced.contains("may only have letters"), "{spaced}");
+        // Each one's values are checked, and the message says which one.
+        let flat = error(&two.replace("fov = 90.0", "fov = 0.0"));
+        assert!(flat.contains("type.mobile.camera[\"rear\"].fov"), "{flat}");
+    }
+
+    #[test]
+    fn a_sensor_that_is_not_connected_is_left_out() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let off = amr.replace("noise = 0.01 }", "noise = 0.01, connected = false }");
+        let cfg = RobotConfig::parse(&off)?;
+        assert_eq!(cfg.lidars().len(), 1);
+        assert!(cfg.lidar().is_none());
+        assert!(cfg.sensor_topics(SensorKind::Lidar).is_empty());
+        let listed = &cfg.sensors()[0];
+        assert_eq!((listed.name.as_str(), listed.connected), ("lidar", false));
+        // The next one that is connected takes its place.
+        let two = include_str!("../../../robots/amr_two_cameras.toml");
+        let front = "position = [0.36, 0.0, 0.30]";
+        assert_eq!(two.matches(front).count(), 1);
+        let off = two.replace(front, &format!("{front}\nconnected = false"));
+        let cfg = RobotConfig::parse(&off)?;
+        assert_eq!(cfg.camera().0.name, "rear");
+        let cameras = cfg.sensor_topics(SensorKind::Camera);
+        assert_eq!(cameras, [named("rear", "rear/camera/image_raw")]);
         Ok(())
     }
 
@@ -1508,6 +2250,56 @@ mod tests {
         let amr = include_str!("../../../robots/amr.toml");
         let amr = RobotConfig::change(amr, "roles", "motion", "\"moveit\"")?;
         assert_eq!(RobotConfig::parse(&amr)?.motion(), Motion::App);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_methods_come_from_the_file() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        // Without the table, what the brain always did.
+        let nav = RobotConfig::parse(amr)?.navigation;
+        assert_eq!(nav, Navigation::default());
+        assert_eq!(
+            (nav.mapping, nav.localization, nav.planner),
+            (MapMethod::Build, Localization::ScanMatching, Planner::AStar)
+        );
+        assert_eq!(
+            (nav.driving, nav.arm_planner),
+            (DriveMethod::Follow, ArmPlanner::RrtConnect)
+        );
+        assert!(nav.check_real().is_ok());
+        let theta = RobotConfig::change(amr, "navigation", "planner", "\"theta-star\"")?;
+        let both = RobotConfig::change(&theta, "navigation", "mapping", "\"none\"")?;
+        let nav = RobotConfig::parse(&both)?.navigation;
+        assert_eq!(
+            (nav.planner, nav.mapping),
+            (Planner::ThetaStar, MapMethod::NoMap)
+        );
+        assert_eq!(nav.localization, Localization::ScanMatching);
+        // Every name reads back as itself.
+        for m in Localization::ALL {
+            let text = format!("\"{}\"", m.name());
+            let file = RobotConfig::change(amr, "navigation", "localization", &text)?;
+            assert_eq!(RobotConfig::parse(&file)?.navigation.localization, m);
+        }
+        for p in ArmPlanner::ALL {
+            let text = format!("\"{}\"", p.name());
+            let file = RobotConfig::change(amr, "navigation", "arm_planner", &text)?;
+            assert_eq!(RobotConfig::parse(&file)?.navigation.arm_planner, p);
+        }
+        // Unknown names and keys are errors.
+        let wrong = RobotConfig::change(amr, "navigation", "planner", "\"a_star\"");
+        assert!(wrong.is_err());
+        let typo = RobotConfig::change(amr, "navigation", "planer", "\"a-star\"");
+        assert!(typo.is_err());
+        // Only the simulation knows the true map and position.
+        let known = RobotConfig::change(amr, "navigation", "mapping", "\"known\"")?;
+        let known = RobotConfig::parse(&known)?.navigation;
+        let error = known.check_real().unwrap_err();
+        assert!(error.to_string().contains("only the simulation"));
+        let perfect = RobotConfig::change(amr, "navigation", "localization", "\"perfect\"")?;
+        let perfect = RobotConfig::parse(&perfect)?.navigation;
+        assert!(perfect.check_real().is_err());
         Ok(())
     }
 }

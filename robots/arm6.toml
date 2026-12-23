@@ -13,3 +13,26 @@ speed = 0.5                             # fraction of the URDF's speed limits
 joints = ["finger_left_joint", "finger_right_joint"]
 open = [0.05, 0.05]
 closed = [0.036, 0.036]
+
+# More tools that can be fitted instead, from robots/tools. Their tool points
+# lie past the fingers, which stay on the arm. The gripper above comes first,
+# so the arm starts with it.
+[[type.arm.tool]]
+use = "suction"
+offset = [0.0, 0.0, 0.06]
+
+[[type.arm.tool]]
+use = "magnet"
+offset = [0.0, 0.0, 0.06]
+
+[[type.arm.tool]]
+use = "pen"
+offset = [0.0, 0.0, 0.08]
+
+[[type.arm.tool]]
+use = "torch"
+offset = [0.0, 0.0, 0.10]
+
+[[type.arm.tool]]
+use = "screwdriver"
+offset = [0.0, 0.0, 0.08]

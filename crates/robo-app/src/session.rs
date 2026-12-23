@@ -13,6 +13,7 @@ use robo_msgs::{Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors,
 use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -60,6 +61,11 @@ pub struct RealRobot {
     pub thermal: Option<Result<Arc<Picture>, String>>,
     /// The newest points in 3D, or why they cannot be shown.
     pub cloud: Option<Result<Arc<Cloud>, String>>,
+    /// The same for the other cameras, thermal cameras and 3D lidars, by
+    /// their names: the first of each kind is above.
+    pub pictures: BTreeMap<String, Result<Arc<Picture>, String>>,
+    pub thermals: BTreeMap<String, Result<Arc<Picture>, String>>,
+    pub clouds: BTreeMap<String, Result<Arc<Cloud>, String>>,
     /// Where the robot's parts are, from ROS's tf.
     pub frames: Option<Arc<Frames>>,
     /// Nav2's global and local costmaps, in the scene.
@@ -126,7 +132,12 @@ pub struct Session {
 
 impl Session {
     pub fn simulate(robot: &Path, scene: &Scene) -> anyhow::Result<Self> {
-        let cfg = RobotConfig::load(robot)?;
+        Self::simulate_as(RobotConfig::load(robot)?, scene)
+    }
+
+    /// A simulation of the robot as `cfg` has it, such as with a sensor
+    /// that was ticked off for now.
+    pub fn simulate_as(cfg: RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
         let run = Runner::new(&cfg, scene)?;
         Self::new(cfg, scene, Mode::Simulated { run, due: 0.0 })
     }
@@ -179,6 +190,8 @@ impl Session {
         at_start: bool,
     ) -> anyhow::Result<Self> {
         let cfg = RobotConfig::load(robot)?;
+        // Only the simulation has the scene's true map and position.
+        cfg.navigation.check_real()?;
         Self::real(cfg, scene, address, at_start, None)
     }
 
@@ -524,6 +537,30 @@ impl Session {
         }
     }
 
+    /// Whether goals wait after the current one.
+    pub fn has_later(&self) -> bool {
+        match &self.mode {
+            Mode::Simulated { run, .. } => !run.goals.is_empty(),
+            Mode::Real { about, .. } => !about.later.is_empty(),
+        }
+    }
+
+    /// Forgets the walls that the simulated robot drew, so that it maps the
+    /// place anew from where it stands. It still knows where it is. A real
+    /// robot's map is kept on its own thread, and stays.
+    pub fn clear_map(&mut self) {
+        let Mode::Simulated { run, .. } = &mut self.mode else {
+            return;
+        };
+        let Some(pose) = run.brain.pose() else {
+            return;
+        };
+        let [x, y, _] = pose.position;
+        run.brain.set_map(GridMap::around([x, y]));
+        self.view.map = View::map_of(&*run.brain);
+        self.notice = Some("The map was cleared. It grows again from what the laser sees.".into());
+    }
+
     /// Moves it directly, as long as this is called again and again. `None`
     /// ends it.
     pub fn manual(&mut self, twist: Option<Twist>) {
@@ -768,6 +805,9 @@ impl Session {
                     depth: report.depth,
                     thermal: report.thermal,
                     cloud: report.cloud,
+                    pictures: report.pictures,
+                    thermals: report.thermals,
+                    clouds: report.clouds,
                     frames: report.frames,
                     costmaps: report.costmaps,
                     plan: report.plan,

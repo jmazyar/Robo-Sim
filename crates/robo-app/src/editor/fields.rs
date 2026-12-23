@@ -79,6 +79,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item, angles: Angles) 
                     b.pos[2] = b.size[2] / 2.0;
                 }
                 surface(ui, &mut b.surface);
+                metal(ui, &mut b.metal);
                 busy |= turning | name(ui, &mut b.name);
                 let target = (&mut b.walk_to, &mut b.speed);
                 busy |= motion(ui, b.pos, &mut b.mass, target);
@@ -97,6 +98,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item, angles: Angles) 
                 }
                 person(ui, &mut c.person);
                 surface(ui, &mut c.surface);
+                metal(ui, &mut c.metal);
                 busy |= name(ui, &mut c.name);
                 let target = (&mut c.walk_to, &mut c.speed);
                 busy |= motion(ui, c.pos, &mut c.mass, target);
@@ -170,6 +172,14 @@ fn person(ui: &mut egui::Ui, person: &mut bool) {
                 Its colour is the shirt's. A person who walks swings them.";
     ui.label("Shape").on_hover_text(hint);
     ui.checkbox(person, "A person");
+    ui.end_row();
+}
+
+/// Whether a magnet can take it.
+fn metal(ui: &mut egui::Ui, metal: &mut bool) {
+    ui.label("Metal")
+        .on_hover_text("A magnet on an arm can take it.");
+    ui.checkbox(metal, "");
     ui.end_row();
 }
 

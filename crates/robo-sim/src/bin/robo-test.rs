@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use robo_msgs::say;
-use robo_sim::suite::Suite;
+use robo_sim::suite::{Compare, Suite};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicU64;
@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<ExitCode> {
             suite.runs = runs;
         }
         let clock = Instant::now();
-        let r = suite.run_all(args.seed, workers, &AtomicU64::new(0))?;
+        let mut r = suite.run_all(args.seed, workers, &AtomicU64::new(0))?;
         let simulated: f64 = r.runs.iter().map(|r| r.time).sum();
         say!("{}: {} runs", r.name, r.runs.len());
         say!(
@@ -77,6 +77,23 @@ fn main() -> anyhow::Result<ExitCode> {
             );
         }
         say!("  {}", if r.passed { "PASSED" } else { "FAILED" });
+        if let Some(compare) = Compare::load(file)? {
+            // For comparison only: it does not decide whether the suite passed.
+            r.compare = suite.compare(&compare, args.seed, workers, &AtomicU64::new(0))?;
+            say!("  Compared, {} runs each:", suite.runs);
+            for c in &r.compare {
+                let o = &c.report;
+                say!(
+                    "    {:<26} {:5.1} % succeeded, {:5.1} s, {:5.1} m, {} bumps, lost {} times",
+                    c.choice,
+                    100.0 * o.success_rate,
+                    o.average_time,
+                    o.average_distance,
+                    o.bumps,
+                    o.lost
+                );
+            }
+        }
         reports.push(r);
     }
     if let Some(path) = args.json {

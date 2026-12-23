@@ -1,16 +1,21 @@
-//! The robot's camera, depth camera and 3D points. A simulated robot gets them
-//! from the simulation, also when its file has no such sensors, and a real
-//! robot from its topics.
+//! What the robot's sensors measure, in up to four views side by side: its
+//! cameras, depth, thermal cameras, laser scanners from above, and 3D points
+//! that the mouse turns. A simulated robot gets them from the simulation, also
+//! when its file has no such sensors, and a real robot from its topics.
 
-use crate::Show;
 use crate::real::{PictureView, RealWindow};
 use crate::session::{RealRobot, Session};
 use crate::theme::orange;
+use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::{Color32, RichText};
 use robo_link::{Cloud, Picture};
-use robo_msgs::Pose;
+use robo_msgs::{
+    LaserScan, Pose, RobotConfig, RobotKind, Sensor, SensorInfo, SensorKind, first_connected,
+};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,41 +23,159 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_millis(250);
 /// More points than this are not drawn.
 const MOST_DRAWN: usize = 20_000;
+/// The most views side by side.
+const MOST_TILES: usize = 4;
+/// A window that was not drawn for this long is closed or behind another,
+/// so nothing is measured for it.
+const UNSEEN: Duration = Duration::from_secs(1);
+const SCAN_COLOUR: Color32 = Color32::from_rgb(255, 90, 60);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub enum Sensor {
+/// What a view shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum View {
     #[default]
     Camera,
     Depth,
-    Points,
     Thermal,
+    /// A laser scanner's scan, from above.
+    Scan,
+    /// 3D points, which the mouse turns.
+    Cloud,
 }
 
-/// What the sensors window shows, and the points for the 3D view.
-#[derive(Resource, Default)]
-pub struct Seen {
-    sensor: Sensor,
-    /// The 3D view leaves the points out.
-    pub hide_points: bool,
-    /// What was measured, in the world. z is up.
-    pub points: Vec<[f32; 3]>,
+impl View {
+    const ALL: [View; 5] = [
+        Self::Camera,
+        Self::Depth,
+        Self::Thermal,
+        Self::Scan,
+        Self::Cloud,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Camera => "Camera",
+            Self::Depth => "Depth",
+            Self::Thermal => "Thermal",
+            Self::Scan => "Laser scan",
+            Self::Cloud => "3D points",
+        }
+    }
+
+    /// The kind of sensor that it shows.
+    fn kind(self) -> SensorKind {
+        match self {
+            Self::Camera | Self::Depth => SensorKind::Camera,
+            Self::Thermal => SensorKind::Thermal,
+            Self::Scan => SensorKind::Lidar,
+            Self::Cloud => SensorKind::Lidar3d,
+        }
+    }
+}
+
+/// One view of the Sensors window: what it shows, and of which sensor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Tile {
+    view: View,
+    /// The sensor's name in the robot's file. Empty: the first connected one
+    /// of its kind, or the one that the simulation makes up without any.
+    sensor: String,
+}
+
+impl Tile {
+    fn label(&self) -> String {
+        match self.sensor.as_str() {
+            "" => self.view.name().to_owned(),
+            name => format!("{}: {name}", self.view.name()),
+        }
+    }
+}
+
+/// A point to draw: x ahead, y left and z up from the robot, in metres, and
+/// its colour.
+type Dot = ([f32; 3], Color32);
+
+/// How the 3D points are turned, in radians, and how near they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Orbit {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+}
+
+impl Orbit {
+    /// Seen from behind the robot and a little above.
+    const BEHIND: Self = Self {
+        yaw: 0.0,
+        pitch: 0.6,
+        zoom: 1.0,
+    };
+    /// Seen from above, with ahead up.
+    const ABOVE: Self = Self {
+        yaw: 0.0,
+        pitch: FRAC_PI_2,
+        zoom: 1.0,
+    };
+}
+
+impl Default for Orbit {
+    fn default() -> Self {
+        Self::BEHIND
+    }
+}
+
+/// The simulated camera's picture with its colours and distances, which
+/// simulation it was, and where the robot stood.
+type Looked = (u32, Arc<Picture>, Pose);
+
+/// What one view shows, and how.
+#[derive(Default)]
+struct Shown {
+    /// What it shows, once measured.
+    of: Option<Tile>,
     picture: Option<Arc<Picture>>,
-    /// The simulated camera's picture with its colours and distances, and
-    /// where the robot stood, so that the depth display looks only once.
-    camera: Option<(u32, Arc<Picture>, Pose)>,
+    /// What it measured, in the world, for the 3D view. z is up.
+    points: Arc<Vec<[f32; 3]>>,
+    /// The points to draw, at most MOST_DRAWN, and how far the farthest is.
+    dots: Arc<Vec<Dot>>,
+    reach: f32,
     /// Why there is nothing to show.
     problem: Option<String>,
     texture: PictureView,
-    /// When it was last due to measure, and with which sensor.
-    made: Option<(Instant, Sensor)>,
-    /// When the points last changed.
-    changed: Option<Instant>,
-    /// The simulation when it was measured, and with which sensor: while it
-    /// stays the same, so does what is measured.
-    moment: Option<(Moment, Sensor)>,
+    /// The simulation when it was measured: while it stays the same, so
+    /// does what is measured.
+    moment: Option<Moment>,
     /// Points clicked in the picture, to measure between: where in the
     /// picture, from 0 to 1, and where in front of the camera, in metres.
     marks: Vec<([f32; 2], [f32; 3])>,
+    orbit: Orbit,
+    drawn: Option<Drawn>,
+}
+
+/// Points as drawn last, and for what: they are drawn again only when they,
+/// the turn or the room for them change.
+type Drawn = (Arc<Vec<Dot>>, Orbit, egui::Rect, egui::Shape);
+
+/// What the Sensors window shows, and the points for the 3D view.
+#[derive(Resource, Default)]
+pub struct Seen {
+    /// What each view shows, as chosen. Empty: one camera view.
+    tiles: Vec<Tile>,
+    shown: Vec<Shown>,
+    /// The 3D view leaves the points out.
+    pub hide_points: bool,
+    /// What the first view with points measured, in the world. z is up.
+    pub points: Arc<Vec<[f32; 3]>>,
+    /// So that the depth display looks only once.
+    camera: Option<Looked>,
+    /// When it was last due to measure.
+    made: Option<Instant>,
+    /// When the window was drawn last.
+    looked: Option<Instant>,
+    /// When the points last changed.
+    changed: Option<Instant>,
 }
 
 impl Seen {
@@ -91,12 +214,13 @@ impl Moment {
     }
 }
 
-/// Measures, while the window is open.
+/// Measures what the views show, while the window is open and in sight.
 pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     if !show.sensors {
         if seen.made.is_some() {
+            let tiles = std::mem::take(&mut seen.tiles);
             *seen = Seen {
-                sensor: seen.sensor,
+                tiles,
                 hide_points: seen.hide_points,
                 ..default()
             };
@@ -104,70 +228,221 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
         return;
     }
     let seen = &mut *seen;
-    let due = match seen.made {
-        Some((at, sensor)) => sensor != seen.sensor || at.elapsed() >= EVERY,
-        None => true,
-    };
+    // Behind another window, it measures nothing.
+    if seen.looked.is_none_or(|at| at.elapsed() >= UNSEEN) {
+        return;
+    }
+    if seen.tiles.is_empty() {
+        seen.tiles.push(Tile::default());
+    }
+    seen.shown.resize_with(seen.tiles.len(), Shown::default);
+    let due = seen.made.is_none_or(|at| at.elapsed() >= EVERY);
     let real = session.real_robot().filter(|_| !session.is_practice());
-    if let Some(robot) = real {
-        seen.camera = None;
-        seen.moment = None;
-        from_robot(&session, robot, seen, due);
-        if due {
-            seen.changed = Some(Instant::now());
+    let (mut now, mut measured, mut camera) = (None, false, None);
+    for (tile, shown) in seen.tiles.iter().zip(&mut seen.shown) {
+        let other = shown.of.as_ref() != Some(tile);
+        if other {
+            *shown = Shown {
+                of: Some(tile.clone()),
+                ..default()
+            };
         }
-    } else if due {
-        // Measured again only when something moved, or another sensor is chosen.
-        let moment = Some((Moment::of(&session), seen.sensor));
-        if seen.moment != moment {
-            simulate(&session, seen);
-            seen.moment = moment;
-            seen.changed = Some(Instant::now());
+        if let Some(robot) = real {
+            // Pictures are only passed on; points are placed when due.
+            from_robot(&session, robot, tile, shown, due || other);
+            measured |= due || other;
+        } else if due || other {
+            let moment: &Moment = now.get_or_insert_with(|| Moment::of(&session));
+            if other || shown.moment.as_ref() != Some(moment) {
+                camera = simulate(&session, tile, shown).or(camera);
+                shown.moment = Some(moment.clone());
+                measured = true;
+            }
         }
     }
     if due {
-        seen.made = Some((Instant::now(), seen.sensor));
+        seen.made = Some(Instant::now());
+    }
+    if measured {
+        seen.changed = Some(Instant::now());
+        seen.points = (seen.shown.iter())
+            .find(|s| !s.points.is_empty())
+            .map_or_else(Arc::default, |s| s.points.clone());
+        let first_camera = |t: &Tile| t.view == View::Camera && first(&session.cfg, t);
+        if camera.is_some() || real.is_some() || !seen.tiles.iter().any(first_camera) {
+            seen.camera = camera;
+        }
     }
 }
 
-fn simulate(session: &Session, seen: &mut Seen) {
-    let sim = session.sim();
-    seen.problem = None;
-    seen.camera = None;
-    match seen.sensor {
-        Sensor::Camera | Sensor::Depth => {
-            let look = sim.look(&session.cfg.camera().0);
+/// Measures what `tile` shows in the simulation. For the first camera's own
+/// picture, also gives it with its distances.
+fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked> {
+    let (sim, cfg) = (session.sim(), &session.cfg);
+    shown.problem = None;
+    shown.picture = None;
+    shown.points = Arc::default();
+    shown.dots = Arc::default();
+    match tile.view {
+        View::Camera | View::Depth => {
+            let camera = match pick(cfg.cameras(), &tile.sensor, "camera") {
+                Ok(Some(c)) => c.clone(),
+                Ok(None) => cfg.camera().0,
+                Err(problem) => return none(shown, problem),
+            };
+            let look = sim.look(&camera);
             // The simulated camera also knows how far each pixel is.
-            let camera = Arc::new(Picture {
+            let picture = Arc::new(Picture {
                 width: look.width,
                 height: look.height,
                 rgba: look.rgba,
                 metres: look.depth,
             });
-            seen.picture = Some(match seen.sensor {
-                Sensor::Depth => {
-                    let (w, h) = (camera.width, camera.height);
-                    Arc::new(Picture::from_depth(w, h, &camera.metres))
-                }
-                _ => camera.clone(),
-            });
-            seen.camera = Some((session.generation, camera, sim.truth().pose));
-            seen.points = look.points;
+            shown.points = Arc::new(look.points);
+            if tile.view == View::Depth {
+                let (w, h) = (picture.width, picture.height);
+                shown.picture = Some(Arc::new(Picture::from_depth(w, h, &picture.metres)));
+                return None;
+            }
+            shown.picture = Some(picture.clone());
+            let pose = sim.truth().pose;
+            return first(cfg, tile).then_some((session.generation, picture, pose));
         }
-        Sensor::Points => {
-            seen.picture = None;
-            seen.points = match session.cfg.lidar_3d() {
-                Some((lidar, _)) => sim.sweep(&lidar),
-                None => Vec::new(),
+        View::Thermal => {
+            let thermal = match pick(cfg.thermals(), &tile.sensor, "thermal camera") {
+                Ok(Some(c)) => c.clone(),
+                // One in the place of its camera.
+                Ok(None) => cfg.camera().0,
+                Err(problem) => return none(shown, problem),
             };
+            shown.picture = Some(Arc::new(thermal_picture(&sim.feel(&thermal))));
         }
-        Sensor::Thermal => {
-            let own = session.cfg.thermal().cloned();
-            let heat = sim.feel(&own.unwrap_or_else(|| session.cfg.camera().0));
-            seen.picture = Some(Arc::new(thermal_picture(&heat)));
-            seen.points = Vec::new();
+        View::Scan => scan(session, tile, shown),
+        View::Cloud => {
+            let lidar = match pick(cfg.lidars_3d(), &tile.sensor, "3D lidar") {
+                Ok(Some(l)) => l.clone(),
+                Ok(None) => match cfg.lidar_3d() {
+                    Some((l, _)) => l,
+                    None => return none(shown, NO_LIDAR.to_owned()),
+                },
+                Err(problem) => return none(shown, problem),
+            };
+            shown.points = Arc::new(sim.sweep(&lidar));
+            dots_of(session, shown);
         }
     }
+    None
+}
+
+/// Nothing to show, and why.
+fn none<T>(shown: &mut Shown, problem: String) -> Option<T> {
+    shown.problem = Some(problem);
+    None
+}
+
+/// The sensor that a view is for: the one called `name`, or else the first
+/// connected one. None: the robot's file has none of the kind. `kind`: what
+/// one is called, to tell why there is none.
+fn pick<'a, T: Sensor>(all: &'a [T], name: &str, kind: &str) -> Result<Option<&'a T>, String> {
+    if name.is_empty() {
+        return match first_connected(all) {
+            None if !all.is_empty() => Err(format!("None of its {kind}s is connected.")),
+            one => Ok(one),
+        };
+    }
+    match all.iter().find(|s| s.name() == name) {
+        Some(s) if s.connected() => Ok(Some(s)),
+        Some(_) => Err(format!("The {kind} '{name}' is not connected.")),
+        None => Err(format!("It has no {kind} called '{name}'.")),
+    }
+}
+
+/// As `pick`, only the name.
+fn named<'a, T: Sensor>(all: &'a [T], name: &str, kind: &str) -> Result<Option<&'a str>, String> {
+    pick(all, name, kind).map(|s| s.map(Sensor::name))
+}
+
+/// The name of the sensor that `tile` is for, as `pick` finds it.
+fn picked<'a>(cfg: &'a RobotConfig, tile: &Tile) -> Result<Option<&'a str>, String> {
+    let name = &tile.sensor;
+    match tile.view.kind() {
+        SensorKind::Camera => named(cfg.cameras(), name, "camera"),
+        SensorKind::Thermal => named(cfg.thermals(), name, "thermal camera"),
+        SensorKind::Lidar => named(cfg.lidars(), name, "laser scanner"),
+        SensorKind::Lidar3d => named(cfg.lidars_3d(), name, "3D lidar"),
+        SensorKind::Range => named(cfg.ranges(), name, "range sensor"),
+    }
+}
+
+/// Whether `tile` is for the first connected sensor of its kind: the one
+/// that a robot with only one has.
+fn first(cfg: &RobotConfig, tile: &Tile) -> bool {
+    let name = match tile.view.kind() {
+        SensorKind::Camera => first_connected(cfg.cameras()).map(Sensor::name),
+        SensorKind::Thermal => first_connected(cfg.thermals()).map(Sensor::name),
+        SensorKind::Lidar => first_connected(cfg.lidars()).map(Sensor::name),
+        SensorKind::Lidar3d => first_connected(cfg.lidars_3d()).map(Sensor::name),
+        SensorKind::Range => first_connected(cfg.ranges()).map(Sensor::name),
+    };
+    tile.sensor.is_empty() || name == Some(tile.sensor.as_str())
+}
+
+/// The newest scan of the laser scanner that `tile` is for, as the robot
+/// sees it.
+fn scan(session: &Session, tile: &Tile, shown: &mut Shown) {
+    let cfg = &session.cfg;
+    let (at, scan) = match pick(cfg.lidars(), &tile.sensor, "laser scanner") {
+        Ok(None) => ([0.0; 3], session.seen.scan.as_ref()),
+        Ok(Some(l)) if first(cfg, tile) => (l.position, session.seen.scan.as_ref()),
+        Ok(Some(l)) => (l.position, session.seen.scans.get(&l.name)),
+        Err(problem) => {
+            shown.problem = Some(problem);
+            return;
+        }
+    };
+    match scan {
+        Some(scan) => set_dots(shown, scan_dots(scan, at)),
+        None => shown.problem = Some("Waiting for its first scan.".to_owned()),
+    }
+}
+
+/// The points that a scan hit, from the scanner at `at` on the robot.
+fn scan_dots(scan: &LaserScan, at: [f64; 3]) -> Vec<Dot> {
+    let [x, y, z] = at.map(|v| v as f32);
+    (scan.hits())
+        .map(|[ahead, left]| ([x + ahead as f32, y + left as f32, z], SCAN_COLOUR))
+        .collect()
+}
+
+/// The points to draw of `shown`'s points in the world: as the robot sees
+/// them, coloured by height, at most MOST_DRAWN.
+fn dots_of(session: &Session, shown: &mut Shown) {
+    let Some((base, turn)) = robot_pose(session) else {
+        return;
+    };
+    let back = turn.inverse();
+    let dots = (sample(shown.points.as_slice(), MOST_DRAWN))
+        .map(|p| {
+            let [r, g, b] = tint(p[2]).map(|c| (c * 255.0) as u8);
+            let near = back * (Vec3::from(*p) - base);
+            (near.to_array(), Color32::from_rgb(r, g, b))
+        })
+        .collect();
+    set_dots(shown, dots);
+}
+
+/// Shows `dots`, with the farthest at the edge of the view.
+fn set_dots(shown: &mut Shown, dots: Vec<Dot>) {
+    shown.reach = (dots.iter())
+        .map(|(p, _)| Vec3::from(*p).length())
+        .fold(1.0, f32::max)
+        .min(30.0);
+    shown.dots = Arc::new(dots);
+}
+
+/// At most `most` of `all`, spread evenly.
+fn sample<T>(all: &[T], most: usize) -> impl Iterator<Item = &T> {
+    all.iter().step_by(all.len().div_ceil(most.max(1)).max(1))
 }
 
 /// Warmth in the colours of thermal cameras: black and purple are cold,
@@ -198,41 +473,76 @@ fn thermal_picture(heat: &robo_sim::Heat) -> Picture {
     }
 }
 
-/// The real robot's newest picture and points. The points are placed in
-/// the world only when `due`, because that takes long.
-fn from_robot(session: &Session, robot: &RealRobot, seen: &mut Seen, due: bool) {
-    let topics = &session.cfg.topics;
-    if due {
-        seen.points = match &robot.cloud {
-            Some(Ok(cloud)) => place(session, cloud),
-            _ => Vec::new(),
-        };
+/// What `tile` shows of the real robot: its newest picture, or its points,
+/// which are placed in the world only when `due`, because that takes long.
+fn from_robot(session: &Session, robot: &RealRobot, tile: &Tile, shown: &mut Shown, due: bool) {
+    let cfg = &session.cfg;
+    shown.problem = None;
+    if tile.view == View::Scan {
+        if due {
+            scan(session, tile, shown);
+        }
+        return;
     }
-    seen.picture = None;
-    seen.problem = None;
-    let (topic, arrived) = match seen.sensor {
-        Sensor::Camera => (&topics.camera, robot.picture.as_ref()),
-        Sensor::Depth => (&topics.depth, robot.depth.as_ref()),
-        Sensor::Thermal => (&topics.thermal, robot.thermal.as_ref()),
-        Sensor::Points => {
-            if !topics.cloud.is_empty() {
-                seen.problem = match &robot.cloud {
-                    None => Some(format!("Waiting for points on '{}'.", topics.cloud)),
-                    Some(Err(problem)) => Some(problem.clone()),
-                    Some(Ok(_)) => None,
-                };
-            }
+    // The first of a kind comes as from a robot with only one.
+    let own = match picked(cfg, tile) {
+        Ok(name) => name.filter(|_| !first(cfg, tile)),
+        Err(problem) => {
+            shown.problem = Some(problem);
             return;
         }
     };
-    if topic.is_empty() {
+    let topic = match (tile.view, own) {
+        (View::Depth, Some(_)) => {
+            shown.problem = Some("Only its first camera sends depth.".to_owned());
+            return;
+        }
+        (view, Some(name)) => topic_of(cfg, view.kind(), name),
+        (View::Camera, None) => cfg.topics.camera.clone(),
+        (View::Depth, None) => cfg.topics.depth.clone(),
+        (View::Thermal, None) => cfg.topics.thermal.clone(),
+        (View::Cloud | View::Scan, None) => cfg.topics.cloud.clone(),
+    };
+    if topic.trim().is_empty() {
+        shown.problem = Some(NO_TOPIC.to_owned());
         return;
     }
-    match arrived {
-        None => seen.problem = Some(format!("Waiting for pictures on '{topic}'.")),
-        Some(Err(problem)) => seen.problem = Some(problem.clone()),
-        Some(Ok(picture)) => seen.picture = Some(picture.clone()),
+    if tile.view == View::Cloud {
+        let cloud = match own {
+            Some(name) => robot.clouds.get(name),
+            None => robot.cloud.as_ref(),
+        };
+        match cloud {
+            None => shown.problem = Some(format!("Waiting for points on '{topic}'.")),
+            Some(Err(problem)) => shown.problem = Some(problem.clone()),
+            Some(Ok(cloud)) if due => {
+                shown.points = Arc::new(place(session, cloud));
+                dots_of(session, shown);
+            }
+            Some(Ok(_)) => {}
+        }
+        return;
     }
+    let arrived = match (tile.view, own) {
+        (View::Depth, _) => robot.depth.as_ref(),
+        (View::Thermal, None) => robot.thermal.as_ref(),
+        (View::Thermal, Some(name)) => robot.thermals.get(name),
+        (_, None) => robot.picture.as_ref(),
+        (_, Some(name)) => robot.pictures.get(name),
+    };
+    shown.picture = None;
+    match arrived {
+        None => shown.problem = Some(format!("Waiting for pictures on '{topic}'.")),
+        Some(Err(problem)) => shown.problem = Some(problem.clone()),
+        Some(Ok(picture)) => shown.picture = Some(picture.clone()),
+    }
+}
+
+/// The topic of the sensor of `kind` called `name`, on a real robot.
+fn topic_of(cfg: &RobotConfig, kind: SensorKind, name: &str) -> String {
+    (cfg.sensor_topics(kind).into_iter())
+        .find(|(n, _)| n == name)
+        .map_or_else(String::new, |(_, topic)| topic)
 }
 
 /// A real robot's points in the world. They are measured from the sensor,
@@ -283,35 +593,79 @@ pub fn asked(mut show: ResMut<Show>, mut real: ResMut<RealWindow>) {
 }
 
 /// The inside of the Sensors window, which docks.
-pub fn tab(InMut(ui): InMut<egui::Ui>, session: Res<Session>, mut seen: ResMut<Seen>) {
-    contents(ui, &session, &mut seen);
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
+    mut session: ResMut<Session>,
+    options: Res<Options>,
+    mut show: ResMut<Show>,
+    mut seen: ResMut<Seen>,
+) {
+    seen.looked = Some(Instant::now());
+    // Only a simulation of the robot's own file starts again with a sensor
+    // ticked off.
+    let can_tick = !session.is_real() && options.replay.is_none();
+    match contents(ui, &session, &mut seen, can_tick) {
+        Some(Asked::Move) => show.properties = true,
+        Some(Asked::Connect(kind, name, on)) => connect(&mut session, &options, kind, &name, on),
+        None => {}
+    }
 }
 
-fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
+/// What the window asks for, beyond what it shows.
+enum Asked {
+    /// Robot properties, to move the sensors.
+    Move,
+    /// A sensor ticked on or off.
+    Connect(SensorKind, String, bool),
+}
+
+fn contents(
+    ui: &mut egui::Ui,
+    session: &Session,
+    seen: &mut Seen,
+    can_tick: bool,
+) -> Option<Asked> {
+    let real = session.real_robot().is_some() && !session.is_practice();
+    let sensors = session.cfg.sensors();
+    let mut asked = connected(ui, &sensors, can_tick);
+    if seen.tiles.is_empty() {
+        seen.tiles.push(Tile::default());
+    }
+    seen.shown.resize_with(seen.tiles.len(), Shown::default);
+    let choices = choices(&session.cfg, &sensors, real);
+    let count = seen.tiles.len();
+    let columns = if count == 1 { 1 } else { 2 };
+    let (tiles, shown) = (&mut seen.tiles, &mut seen.shown);
+    let mut gone = None;
+    for start in (0..count).step_by(columns) {
+        ui.columns(columns, |cells| {
+            for (i, ui) in (start..count).zip(cells.iter_mut()) {
+                let one = (&mut tiles[i], &mut shown[i]);
+                if view(ui, session, &choices, i, one, count > 1, real) {
+                    gone = Some(i);
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(i) = gone {
+        seen.tiles.remove(i);
+        seen.shown.remove(i);
+    }
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut seen.sensor, Sensor::Camera, "Camera")
-            .on_hover_text("A picture of what its camera sees");
-        ui.selectable_value(&mut seen.sensor, Sensor::Depth, "Depth")
-            .on_hover_text("How far away everything is: light is near, dark is far");
-        ui.selectable_value(&mut seen.sensor, Sensor::Points, "3D points")
-            .on_hover_text("What a 3D lidar measures, seen from above");
-        ui.selectable_value(&mut seen.sensor, Sensor::Thermal, "Thermal")
-            .on_hover_text("How warm everything is: people are warm");
+        let room = seen.tiles.len() < MOST_TILES;
+        let add = ui.add_enabled(room, egui::Button::new("+ Add a view"));
+        if add.on_hover_text(ADD).clicked() {
+            let next = (choices.iter())
+                .find(|c| !seen.tiles.contains(c))
+                .cloned()
+                .unwrap_or_default();
+            seen.tiles.push(next);
+        }
+        if ui.button("Move it…").on_hover_text(MOVE).clicked() {
+            asked = Some(Asked::Move);
+        }
     });
-    ui.separator();
-    if session.real_robot().is_some() && !session.is_practice() {
-        about_real(ui, session, seen.sensor);
-    } else {
-        about_simulated(ui, session, seen.sensor);
-    }
-    if let Some(problem) = &seen.problem {
-        ui.colored_label(orange(), problem);
-    }
-    if seen.sensor == Sensor::Points {
-        top_view(ui, session, &seen.points);
-    } else if let Some(picture) = seen.picture.clone() {
-        show_picture(ui, seen, &picture, session.cfg.camera().0.fov);
-    }
     let mut shown = !seen.hide_points;
     let count = seen.points.len();
     ui.checkbox(
@@ -319,99 +673,213 @@ fn contents(ui: &mut egui::Ui, session: &Session, seen: &mut Seen) {
         format!("Show the {count} points in the 3D view"),
     );
     seen.hide_points = !shown;
+    asked
 }
 
-const OWN_CAMERA: &str = "What the robot's camera sees.";
-const OWN_THERMAL: &str = "What the robot's thermal camera feels: people are warm.";
-const NO_THERMAL: &str = "The robot's file has no thermal camera, so this is what one in the \
-     place of its camera would feel: people are warm, the rest is as warm as the room.";
+/// The robot's sensors, ticked if they are connected. In a simulation,
+/// ticking one off starts it again without it.
+fn connected(ui: &mut egui::Ui, sensors: &[SensorInfo], can_tick: bool) -> Option<Asked> {
+    if sensors.is_empty() {
+        return None;
+    }
+    let mut asked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Connected:").strong());
+        for s in sensors {
+            let mut on = s.connected;
+            let name = if s.name.starts_with(s.kind.key()) {
+                s.name.clone()
+            } else {
+                format!("{} {}", s.kind.key(), s.name)
+            };
+            let tick = ui.add_enabled(can_tick, egui::Checkbox::new(&mut on, name));
+            let tick = tick.on_hover_text(CONNECT).on_disabled_hover_text(FIXED);
+            if tick.changed() {
+                asked = Some(Asked::Connect(s.kind, s.name.clone(), on));
+            }
+        }
+    });
+    asked
+}
+
+/// What the views can show: each view of each connected sensor. A kind with
+/// one sensor or none, which the simulation makes up, goes by the view's
+/// name alone.
+fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
+    let arm = matches!(cfg.kind, RobotKind::Arm(_));
+    let mut all = Vec::new();
+    for view in View::ALL {
+        let skip = match view {
+            View::Scan => arm || (cfg.lidars().is_empty() && !real),
+            View::Cloud => arm,
+            _ => false,
+        };
+        if skip {
+            continue;
+        }
+        let names: Vec<&str> = (sensors.iter())
+            .filter(|s| s.kind == view.kind() && s.connected)
+            .map(|s| s.name.as_str())
+            .collect();
+        if names.len() < 2 || (real && view == View::Depth) {
+            all.push(Tile {
+                view,
+                sensor: String::new(),
+            });
+            continue;
+        }
+        for name in names {
+            all.push(Tile {
+                view,
+                sensor: name.to_owned(),
+            });
+        }
+    }
+    all
+}
+
+/// One view: what it shows, chosen above it, with × to take it away.
+/// Returns whether it is to go.
+fn view(
+    ui: &mut egui::Ui,
+    session: &Session,
+    choices: &[Tile],
+    i: usize,
+    (tile, shown): (&mut Tile, &mut Shown),
+    removable: bool,
+    real: bool,
+) -> bool {
+    let mut gone = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(("sensor view", i))
+            .selected_text(tile.label())
+            .show_ui(ui, |ui| {
+                for choice in choices {
+                    ui.selectable_value(tile, choice.clone(), choice.label());
+                }
+            });
+        if removable {
+            let take = ui.small_button("×").on_hover_text("Take this view away");
+            gone = take.clicked();
+        }
+    });
+    if let Some(about) = about(&session.cfg, tile.view, real) {
+        ui.weak(about);
+    }
+    if let Some(problem) = &shown.problem {
+        ui.colored_label(orange(), problem);
+    }
+    match tile.view {
+        View::Scan => cloud(ui, shown, false),
+        View::Cloud => cloud(ui, shown, true),
+        View::Camera | View::Depth | View::Thermal => {
+            if let Some(picture) = shown.picture.clone() {
+                let fov = match pick(session.cfg.cameras(), &tile.sensor, "camera") {
+                    Ok(Some(camera)) => camera.fov,
+                    _ => session.cfg.camera().0.fov,
+                };
+                show_picture(ui, shown, &picture, fov);
+            }
+        }
+    }
+    gone
+}
+
 const NO_CAMERA: &str =
     "The robot's file has no camera, so this is what one at its front would see.";
-const DEPTH: &str =
-    "How far away everything is, as depth cameras measure it: light is near, dark is far.";
-const NO_LIDAR: &str =
-    "Arms have no 3D lidar. With Camera or Depth chosen, the 3D view shows the camera's points.";
-const OWN_LIDAR: &str = "What the robot's 3D lidar measures.";
+const NO_THERMAL: &str = "The robot's file has no thermal camera, so this is what one in the \
+     place of its camera would feel: people are warm, the rest is as warm as the room.";
+const DEPTH: &str = "Light is near, dark is far, black is nothing measured.";
+const NO_LIDAR: &str = "Arms have no 3D lidar.";
 const MADE_UP_LIDAR: &str =
     "The robot's file has no 3D lidar, so this is what one on top of it would measure.";
-const COLOURS: &str = "Seen from above: blue is low, red is high.";
-const PLACES: &str =
-    "Positions are x ahead, y left and z up, in metres. Tilt and fov are in degrees.";
-const EDIT: &str = "Robot > Choose sensors… writes the file for you, and Robot > Robot properties… moves a sensor. Or edit the file in any text editor, then load the robot again.";
+const SCAN: &str = "From above: up is ahead.";
+const NO_TOPIC: &str = "No topic is chosen for it yet. Choose it in Robot > Connect to a real \
+                        robot…, on the Check page under Topics, or in the robot's file.";
+const ADD: &str = "Another view beside these, of another sensor or the same one: four at most.";
+const MOVE: &str = "Robot properties moves the sensors and writes their places into the \
+                    robot's file. Robot > Choose sensors… adds and takes them away.";
+const CONNECT: &str = "Untick a sensor to see the robot without it: the simulation starts \
+                       again, and the sensor sends nothing. The robot's file stays as it is; \
+                       to keep it so, write connected = false in the sensor's table.";
+const FIXED: &str = "A real robot's sensors are as its file says: connected = false in a \
+                     sensor's table leaves it out.";
 
-/// What a simulated sensor is, and how to put it somewhere else.
-fn about_simulated(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
-    let (camera, own_camera) = session.cfg.camera();
-    let lidar = session.cfg.lidar_3d();
-    let text = match (sensor, &lidar) {
-        (Sensor::Camera, _) if own_camera => OWN_CAMERA,
-        (Sensor::Camera, _) => NO_CAMERA,
-        (Sensor::Depth, _) => DEPTH,
-        (Sensor::Points, None) => NO_LIDAR,
-        (Sensor::Points, Some((_, true))) => OWN_LIDAR,
-        (Sensor::Points, Some((_, false))) => MADE_UP_LIDAR,
-        (Sensor::Thermal, _) if session.cfg.thermal().is_some() => OWN_THERMAL,
-        (Sensor::Thermal, _) => NO_THERMAL,
-    };
-    ui.label(text);
-    if sensor == Sensor::Depth {
-        let range = camera.range;
-        ui.label(format!("Black is nothing within {range:.0} m."));
+/// What a view of a robot's sensor is, where that needs saying.
+fn about(cfg: &RobotConfig, view: View, real: bool) -> Option<&'static str> {
+    match view {
+        View::Camera if !real && cfg.cameras().is_empty() => Some(NO_CAMERA),
+        View::Thermal if !real && cfg.thermals().is_empty() => Some(NO_THERMAL),
+        View::Cloud if !real && cfg.lidars_3d().is_empty() => Some(MADE_UP_LIDAR),
+        View::Depth => Some(DEPTH),
+        View::Scan => Some(SCAN),
+        View::Camera | View::Thermal | View::Cloud => None,
     }
-    if sensor == Sensor::Points && lidar.is_some() {
-        ui.label(COLOURS);
-    }
-    egui::CollapsingHeader::new("Put it somewhere else").show(ui, |ui| {
-        ui.label("In the robot's file, under its [type…] table:");
-        let [x, y, z] = camera.position;
-        let [w, h] = camera.size;
-        let (tilt, fov, range) = (camera.tilt, camera.fov, camera.range);
-        let mut example = format!(
-            "camera = {{ position = [{x:.2}, {y:.2}, {z:.2}], tilt = {tilt:.1}, fov = {fov:.1}, size = [{w}, {h}], range = {range:.1} }}"
-        );
-        if let Some((lidar, _)) = &lidar {
-            let [x, y, z] = lidar.position;
-            let (channels, rays, range) = (lidar.channels, lidar.rays, lidar.range);
-            let [down, up] = lidar.spread;
-            example += &format!(
-                "\nlidar_3d = {{ position = [{x:.2}, {y:.2}, {z:.2}], channels = {channels}, rays = {rays}, spread = [{down:.1}, {up:.1}], range = {range:.1} }}"
-            );
-        }
-        ui.add(egui::TextEdit::multiline(&mut example.as_str()).code_editor());
-        ui.weak(PLACES);
-        ui.weak(EDIT);
-    });
 }
 
-/// Where a real robot's sensor comes from, or how to choose it.
-fn about_real(ui: &mut egui::Ui, session: &Session, sensor: Sensor) {
-    let topics = &session.cfg.topics;
-    let (topic, key, what) = match sensor {
-        Sensor::Camera => (&topics.camera, "camera", "camera"),
-        Sensor::Depth => (&topics.depth, "depth", "depth camera"),
-        Sensor::Thermal => (&topics.thermal, "thermal", "thermal camera"),
-        Sensor::Points => (&topics.cloud, "cloud", "3D points"),
-    };
-    let kind = match sensor {
-        Sensor::Camera | Sensor::Thermal => "Image or CompressedImage",
-        Sensor::Depth => "Image, such as 16UC1",
-        Sensor::Points => "PointCloud2",
-    };
-    if topic.is_empty() {
-        ui.label(RichText::new(format!("No {what} topic is chosen yet.")).strong());
-        ui.label(format!(
-            "Choose it in Robot > Connect to a real robot…, on the Check page under Topics. Or write {key} = \"/its/topic\" under [topics] in the robot's file. Its type is sensor_msgs/{kind}."
-        ));
-        return;
+/// Starts the simulation again with a sensor ticked on or off. The robot's
+/// file stays as it is.
+fn connect(session: &mut Session, options: &Options, kind: SensorKind, name: &str, on: bool) {
+    let mut cfg = session.cfg.clone();
+    if let Some(connected) = flag(&mut cfg.kind, kind, name) {
+        *connected = on;
     }
-    let text = match sensor {
-        Sensor::Camera | Sensor::Thermal => format!("From '{topic}'."),
-        Sensor::Depth => format!("From '{topic}'. Light is near, dark is far, black is unknown."),
-        Sensor::Points => {
-            format!("From '{topic}', seen from above: blue is low, red is high.")
+    let started = (options.scene()).and_then(|scene| Session::simulate_as(cfg, &scene));
+    match started {
+        Ok(mut new) => {
+            new.set_faults(options.faults);
+            session.replace(new);
+            let with = if on { "with" } else { "without" };
+            let what = kind.key();
+            session.notice = Some(format!(
+                "The simulation started again {with} the {what} '{name}'."
+            ));
         }
+        Err(e) => session.error = Some(format!("{e:#}")),
+    }
+}
+
+/// Whether the sensor of `kind` called `name` is connected, to change.
+fn flag<'a>(robot: &'a mut RobotKind, kind: SensorKind, name: &str) -> Option<&'a mut bool> {
+    macro_rules! find {
+        ($all:expr) => {
+            $all.iter_mut()
+                .find(|s| s.name == name)
+                .map(|s| &mut s.connected)
+        };
+    }
+    let (cameras, thermals, lidars, lidars_3d, ranges) = match robot {
+        RobotKind::Mobile(m) => (
+            &mut m.cameras,
+            &mut m.thermals,
+            &mut m.lidars,
+            &mut m.lidars_3d,
+            &mut m.ranges,
+        ),
+        RobotKind::Drone(d) => (
+            &mut d.cameras,
+            &mut d.thermals,
+            &mut d.lidars,
+            &mut d.lidars_3d,
+            &mut d.ranges,
+        ),
+        RobotKind::Legged(l) => (
+            &mut l.cameras,
+            &mut l.thermals,
+            &mut l.lidars,
+            &mut l.lidars_3d,
+            &mut l.ranges,
+        ),
+        RobotKind::Arm(a) if kind == SensorKind::Camera => return find!(a.cameras),
+        RobotKind::Arm(_) => return None,
     };
-    ui.label(text);
+    match kind {
+        SensorKind::Camera => find!(cameras),
+        SensorKind::Thermal => find!(thermals),
+        SensorKind::Lidar => find!(lidars),
+        SensorKind::Lidar3d => find!(lidars_3d),
+        SensorKind::Range => find!(ranges),
+    }
 }
 
 const POINT_AT: &str =
@@ -421,11 +889,11 @@ const AS_CLICKED: &str =
 
 /// The picture, and the distances in it, where they are known: under the
 /// mouse, and between two clicked points.
-fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>, fov: f64) {
+fn show_picture(ui: &mut egui::Ui, shown: &mut Shown, picture: &Arc<Picture>, fov: f64) {
     let (w, h) = (picture.width, picture.height);
     let measured = picture.metres.len() == w * h && w > 0;
-    let texture = seen.texture.show(ui.ctx(), "sensor", picture);
-    let width = ui.available_width().max(160.0);
+    let texture = shown.texture.show(ui.ctx(), "sensor", picture);
+    let width = ui.available_width().max(80.0);
     let tall = h as f32 / w.max(1) as f32;
     let size = egui::vec2(width, width * tall);
     let image = egui::Image::new(texture)
@@ -452,26 +920,26 @@ fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>, fov:
         if response.clicked()
             && let (spot, Some(point)) = at(pos)
         {
-            if seen.marks.len() >= 2 {
-                seen.marks.clear();
+            if shown.marks.len() >= 2 {
+                shown.marks.clear();
             }
-            seen.marks.push((spot, point));
+            shown.marks.push((spot, point));
         }
     }
     let painter = ui.painter_at(rect);
     let place = |[x, y]: [f32; 2]| rect.min + egui::vec2(x, y) * rect.size();
     let mark = Color32::from_rgb(255, 210, 0);
-    if let [(a, _), (b, _)] = seen.marks[..] {
+    if let [(a, _), (b, _)] = shown.marks[..] {
         painter.line_segment([place(a), place(b)], egui::Stroke::new(2.0, mark));
     }
-    for (spot, _) in &seen.marks {
+    for (spot, _) in &shown.marks {
         painter.circle_filled(place(*spot), 4.0, mark);
     }
     ui.weak(format!("{w} x {h} pixels"));
     if !measured {
         return;
     }
-    match seen.marks[..] {
+    match shown.marks[..] {
         [] => {
             ui.weak(POINT_AT);
         }
@@ -485,7 +953,7 @@ fn show_picture(ui: &mut egui::Ui, seen: &mut Seen, picture: &Arc<Picture>, fov:
                 let text = format!("{between:.2} m between the two points");
                 ui.label(RichText::new(text).strong());
                 if ui.small_button("Clear").clicked() {
-                    seen.marks.clear();
+                    shown.marks.clear();
                 }
             });
             ui.weak(AS_CLICKED);
@@ -502,36 +970,103 @@ fn place_pixel([u, v]: [usize; 2], [w, h]: [usize; 2], fov: f64, metres: f32) ->
     [metres, left * metres, up * metres]
 }
 
-/// The points seen from above, with the robot in the middle facing up.
-fn top_view(ui: &mut egui::Ui, session: &Session, points: &[[f32; 3]]) {
-    let Some(pose) = robot_pose(session) else {
-        return;
+const TURN: &str = "Drag to turn, use the wheel to come nearer, and double-click to see it \
+                    from behind again. Blue is low, red is high.";
+
+/// The points of `shown`, with the robot in the middle: from above with
+/// ahead up, or, when `turnable`, turned by dragging and nearer with the
+/// wheel. They are drawn again only when they, the turn or the room change.
+fn cloud(ui: &mut egui::Ui, shown: &mut Shown, turnable: bool) {
+    let side = ui.available_width().clamp(120.0, 420.0);
+    let sense = if turnable {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::hover()
     };
-    let (base, turn) = pose;
-    let back = turn.inverse();
-    let near: Vec<Vec3> = (points.iter())
-        .map(|p| back * (Vec3::from(*p) - base))
-        .collect();
-    let reach = (near.iter())
-        .map(|p| p.x.hypot(p.y))
-        .fold(1.0, f32::max)
-        .min(30.0);
-    let side = ui.available_width().min(420.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), sense);
+    if turnable {
+        let turn = &mut shown.orbit;
+        let drag = response.drag_delta();
+        turn.yaw -= drag.x * 0.01;
+        turn.pitch = (turn.pitch + drag.y * 0.01).clamp(-FRAC_PI_2, FRAC_PI_2);
+        if response.hovered() {
+            let (rolled, pinch) = ui.input(|i| (wheel(i), i.zoom_delta()));
+            turn.zoom = (turn.zoom * (rolled * 0.002).exp() * pinch).clamp(0.2, 20.0);
+        }
+        if response.double_clicked() {
+            *turn = Orbit::BEHIND;
+        }
+    }
+    let orbit = if turnable { shown.orbit } else { Orbit::ABOVE };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, egui::CornerRadius::same(4), Color32::from_gray(20));
-    let scale = side / 2.0 / reach;
-    let centre = rect.center();
-    let every = points.len().div_ceil(MOST_DRAWN).max(1);
-    for (p, world) in near.iter().zip(points).step_by(every) {
-        // Ahead is up on the screen, and left is left.
-        let at = centre + egui::vec2(-p.y, -p.x) * scale;
-        let [r, g, b] = tint(world[2]).map(|c| (c * 255.0) as u8);
-        let dot = egui::Rect::from_center_size(at, egui::vec2(2.0, 2.0));
-        painter.rect_filled(dot, 0.0, Color32::from_rgb(r, g, b));
+    let same = |(dots, turn, room, _): &Drawn| {
+        Arc::ptr_eq(dots, &shown.dots) && *turn == orbit && *room == rect
+    };
+    if !shown.drawn.as_ref().is_some_and(same) {
+        let shape = mesh(&shown.dots, orbit, shown.reach, rect);
+        shown.drawn = Some((shown.dots.clone(), orbit, rect, shape));
     }
-    painter.circle_filled(centre, 4.0, Color32::WHITE);
-    ui.weak(format!("Up is ahead. The edge is {reach:.1} m away."));
+    if let Some((.., shape)) = &shown.drawn {
+        painter.add(shape.clone());
+    }
+    // The robot, and which way is ahead.
+    let at = |p: [f32; 3]| {
+        let [x, y] = project(p, orbit, shown.reach, side);
+        rect.min + egui::vec2(x, y)
+    };
+    let ahead = [at([0.0; 3]), at([0.5, 0.0, 0.0])];
+    painter.line_segment(ahead, egui::Stroke::new(2.0, Color32::WHITE));
+    painter.circle_filled(at([0.0; 3]), 4.0, Color32::WHITE);
+    if turnable {
+        ui.weak(TURN);
+    } else {
+        let reach = shown.reach;
+        ui.weak(format!("Up is ahead. The edge is {reach:.1} m away."));
+    }
+}
+
+/// The dots as one mesh, turned by `orbit`, in the square `rect`.
+fn mesh(dots: &[Dot], orbit: Orbit, reach: f32, rect: egui::Rect) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let size = egui::vec2(2.0, 2.0);
+    for (p, colour) in dots {
+        let [x, y] = project(*p, orbit, reach, rect.width());
+        let at = rect.min + egui::vec2(x, y);
+        if rect.contains(at) {
+            mesh.add_colored_rect(egui::Rect::from_center_size(at, size), *colour);
+        }
+    }
+    egui::Shape::mesh(mesh)
+}
+
+/// Where a point near the robot, x ahead, y left and z up in metres, shows
+/// in a square view `side` pixels wide, from its top left corner. `reach`
+/// metres fit from the middle to the edge. It is seen from behind the
+/// robot, turned by `orbit`: with no pitch level, with a quarter turn from
+/// above.
+fn project([x, y, z]: [f32; 3], orbit: Orbit, reach: f32, side: f32) -> [f32; 2] {
+    let (sin, cos) = orbit.yaw.sin_cos();
+    let ahead = x * cos + y * sin;
+    let left = y * cos - x * sin;
+    let (sin, cos) = orbit.pitch.sin_cos();
+    let up = z * cos + ahead * sin;
+    let scale = side / 2.0 / reach * orbit.zoom;
+    [side / 2.0 - left * scale, side / 2.0 - up * scale]
+}
+
+/// How far the mouse wheel turned in this frame, in points: away from the
+/// user is more.
+fn wheel(input: &egui::InputState) -> f32 {
+    let points = |event: &egui::Event| match event {
+        egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+            egui::MouseWheelUnit::Point => delta.y,
+            egui::MouseWheelUnit::Line => delta.y * 40.0,
+            egui::MouseWheelUnit::Page => delta.y * 400.0,
+        }),
+        _ => None,
+    };
+    input.events.iter().filter_map(points).sum()
 }
 
 /// Where the robot is and how it is turned, in the world.
@@ -543,4 +1078,60 @@ fn robot_pose(session: &Session) -> Option<(Vec3, Quat)> {
     };
     let turn = Quat::from_array(pose.orientation.map(|v| v as f32));
     Some((Vec3::from(pose.position.map(|v| v as f32)), turn))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_shows_the_first_camera_unless_told_otherwise() {
+        let usual: Tile = serde_json::from_str("{}").unwrap();
+        assert_eq!(usual, Tile::default());
+        assert_eq!(usual.view, View::Camera);
+        assert!(usual.sensor.is_empty());
+        let text = r#"{ "view": "cloud", "sensor": "rear" }"#;
+        let rear: Tile = serde_json::from_str(text).unwrap();
+        assert_eq!(rear.view, View::Cloud);
+        assert_eq!(rear.sensor, "rear");
+        assert_eq!(rear.label(), "3D points: rear");
+    }
+
+    fn near([x, y]: [f32; 2], [u, v]: [f32; 2]) -> bool {
+        (x - u).abs() < 1e-3 && (y - v).abs() < 1e-3
+    }
+
+    #[test]
+    fn points_show_where_they_are() {
+        // From above, 1 m ahead is half-way up from the middle when 2 m fit.
+        let at = project([1.0, 0.0, 0.0], Orbit::ABOVE, 2.0, 200.0);
+        assert!(near(at, [100.0, 50.0]), "{at:?}");
+        // Left is left, from behind too.
+        let at = project([0.0, 1.0, 0.0], Orbit::BEHIND, 2.0, 200.0);
+        assert!(near(at, [50.0, 100.0]), "{at:?}");
+        // Level from behind, up is up, and twice as near is twice as far out.
+        let level = Orbit {
+            pitch: 0.0,
+            zoom: 2.0,
+            ..Orbit::BEHIND
+        };
+        let at = project([5.0, 0.0, 1.0], level, 2.0, 200.0);
+        assert!(near(at, [100.0, 0.0]), "{at:?}");
+        // Turned a quarter to the left, what is ahead is on the right.
+        let turned = Orbit {
+            yaw: FRAC_PI_2,
+            ..Orbit::ABOVE
+        };
+        let at = project([1.0, 0.0, 0.0], turned, 2.0, 200.0);
+        assert!(near(at, [150.0, 100.0]), "{at:?}");
+    }
+
+    #[test]
+    fn at_most_so_many_points_are_drawn() {
+        let many = vec![0_u8; 50_001];
+        assert_eq!(sample(many.as_slice(), MOST_DRAWN).count(), 16_667);
+        assert_eq!(sample(&many[..100], MOST_DRAWN).count(), 100);
+        assert_eq!(sample(&many[..0], MOST_DRAWN).count(), 0);
+        assert_eq!(sample(many.as_slice(), 0).count(), 1);
+    }
 }

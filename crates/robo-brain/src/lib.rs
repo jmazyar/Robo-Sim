@@ -9,14 +9,20 @@ pub mod kinematics;
 mod localize;
 mod maps;
 mod navigator;
+mod particles;
+mod paths;
 mod planner;
+mod workings;
 
 pub use grid::{CELL, GridMap, NoWay};
 pub use maps::Found;
+pub use workings::Workings;
 
 use std::sync::Arc;
 
-use robo_msgs::{Command, JointState, Obstacle, Pose, RobotConfig, RobotKind, Sensors};
+use robo_msgs::{
+    Command, Fitted, JointState, Obstacle, Pose, RobotConfig, RobotKind, Sensors, ToolName,
+};
 
 /// Without fresh sensor data for this long, the robot is told to stop.
 pub const SENSOR_TIMEOUT: f64 = 0.5;
@@ -62,6 +68,13 @@ pub trait Brain: Send + Sync {
     fn trust_odometry(&mut self) {}
     /// Closes the gripper if true, opens it if false, once it stands still.
     fn grip(&mut self, _close: bool) {}
+    /// Fits an arm with another of the tools in its robot file, once it
+    /// stands still.
+    fn use_tool(&mut self, _name: ToolName) {}
+    /// The tool fitted to an arm now, and whether it is on.
+    fn tool(&self) -> Option<Fitted> {
+        None
+    }
     /// For an arm whose motion something else plans, such as MoveIt: the
     /// joint values that bring the tool to `goal`, near those of now, where
     /// nothing that the brain knows of is in the way.
@@ -84,6 +97,14 @@ pub trait Brain: Send + Sync {
     fn pose(&self) -> Option<Pose> {
         None
     }
+    /// Keeps what the methods of navigation try, for `workings`, while `on`.
+    /// Off at first, as it costs time.
+    fn show_workings(&mut self, _on: bool) {}
+    /// What the methods of navigation tried last, once `show_workings` asked
+    /// for it: particles, searched cells, trees and imagined ways.
+    fn workings(&self) -> Option<&Workings> {
+        None
+    }
 }
 
 /// What a brain thinks at one moment, to show it while the brain works on.
@@ -97,6 +118,10 @@ pub struct View {
     pub map: Arc<Vec<[f64; 2]>>,
     /// Where the robot is on the map.
     pub pose: Option<Pose>,
+    /// An arm's tool, and whether it is on.
+    pub tool: Option<Fitted>,
+    /// What the methods of navigation tried, if `Brain::show_workings` asked.
+    pub workings: Option<Workings>,
 }
 
 impl View {
@@ -106,6 +131,8 @@ impl View {
         self.reason = brain.reason().map(str::to_owned);
         self.path = brain.path();
         self.pose = brain.pose();
+        self.tool = brain.tool();
+        self.workings = brain.workings().cloned();
         if let Some(map) = map {
             self.map = map;
         }
@@ -117,10 +144,11 @@ impl View {
 }
 
 pub fn make_brain(cfg: &RobotConfig) -> anyhow::Result<Box<dyn Brain>> {
+    let nav = cfg.navigation;
     Ok(match &cfg.kind {
-        RobotKind::Mobile(m) => Box::new(navigator::Navigator::for_mobile(m)),
-        RobotKind::Drone(d) => Box::new(navigator::Navigator::for_drone(d)),
-        RobotKind::Legged(l) => Box::new(navigator::Navigator::for_legged(l)),
-        RobotKind::Arm(a) => Box::new(arm::ArmBrain::new(a)?),
+        RobotKind::Mobile(m) => Box::new(navigator::Navigator::for_mobile(m).with(nav)),
+        RobotKind::Drone(d) => Box::new(navigator::Navigator::for_drone(d).with(nav)),
+        RobotKind::Legged(l) => Box::new(navigator::Navigator::for_legged(l).with(nav)),
+        RobotKind::Arm(a) => Box::new(arm::ArmBrain::new(a)?.with(nav.arm_planner)),
     })
 }

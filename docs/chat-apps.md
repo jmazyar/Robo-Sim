@@ -121,6 +121,7 @@ python3 robosim_mcp.py --check --real tcp/192.168.1.20:7447 --robot unitree_go2
 | `go_to` | goes to a place or a position, around obstacles, and says if it got there |
 | `stop` | stops the robot at once |
 | `move_tool`, `grip`, `move_joints` | moves an arm and its gripper |
+| `use_tool` | fits another tool on a simulated arm, such as a pen or a magnet |
 | `say` | speaks out loud |
 | `step` | lets time pass |
 | `reset` | starts the simulation again |

@@ -56,14 +56,14 @@ const ROS2_STEPS: &[&str] = &[
 
 const UNITREE_STEPS: &[&str] = &[
     "Let the robot stand in its normal walking mode.",
-    "Connect a computer to the robot's network, with the cable or by Wi-Fi.",
+    "Connect a computer to the robot's network, with the cable or by Wi-Fi. By cable, it needs a fixed address there, such as 192.168.123.99 with the mask 255.255.255.0: Check the connection, below, tells how.",
     "On that computer, start the Zenoh bridge with this command. Unitree's robots use ROS 2 Foxy or Humble messages, and ROS_DOMAIN_ID 0.",
     "Enter that computer's address below.",
 ];
 
 const MAVLINK_STEPS: &[&str] = &[
     "Let PX4 send MAVLink to this computer, by the telemetry radio or the network.",
-    "Enter where to wait for it, such as udpin:0.0.0.0:14540. With udpout:192.168.1.20:14540, the app calls the drone instead.",
+    "Choose Wait for it, and the port that it sends to, such as 14540. With Call it, the app sends to the drone's IP address and port first.",
     "Keep the remote control at hand: the pilot always wins.",
 ];
 
@@ -75,7 +75,7 @@ const UR_STEPS: &[&str] = &[
 
 const JSON_STEPS: &[&str] = &[
     "Start the adapter program for your robot. The guide links to an example, which shows the messages.",
-    "Enter the address and port where it waits, such as 192.168.1.20:9000.",
+    "Enter the IP address and port where it waits, such as 192.168.1.20 and 9000.",
 ];
 
 /// What to do on the robot's side, step by step, and a command to copy.
@@ -189,26 +189,30 @@ pub(super) fn connect(
     prepare(ui, connection);
     let settings = &mut files.1;
     let robot = crate::library::id(&options.robot);
+    let recent = settings.recent_addresses.get(&robot);
+    let recent = recent.map_or(&[][..], Vec::as_slice);
     let address = settings.addresses.entry(robot).or_default();
     let zenoh = !matches!(
         connection,
         Connection::Mavlink | Connection::Ur | Connection::Json
     );
+    let net = &mut this.net;
     let mut changed = false;
     egui::Grid::new("real").show(ui, |ui| {
-        ui.label("Address");
-        let field = egui::TextEdit::singleline(address).hint_text(connection.example());
-        changed |= ui.add_sized([300.0, 20.0], field).lost_focus();
-        ui.end_row();
+        changed |= net.rows(ui, connection, address, recent);
         if zenoh {
             ui.label("Namespace").on_hover_text(NAMESPACE_HELP);
             let field = egui::TextEdit::singleline(&mut settings.namespace).hint_text("none");
-            let response = ui.add_sized([300.0, 20.0], field);
+            let response = ui.add_sized([260.0, 20.0], field);
             changed |= response.on_hover_text(NAMESPACE_HELP).lost_focus();
             ui.end_row();
         }
     });
-    let address = address.trim().to_owned();
+    changed |= net.advanced(ui, connection, address);
+    changed |= net.tools(ui, connection, address);
+    let saved = address.trim().to_owned();
+    // Through the chosen network adapter.
+    let address = net.to_use(connection, &saved);
     if changed {
         settings.addresses.retain(|_, a| !a.trim().is_empty());
         files.0.save_settings(&files.1);
@@ -220,6 +224,9 @@ pub(super) fn connect(
             .on_disabled_hover_text("Enter the robot's address first.")
             .clicked()
         {
+            let robot = crate::library::id(&options.robot);
+            files.1.remember_address(&robot, &saved);
+            files.0.save_settings(&files.1);
             options.address = Address {
                 connect: (!address.is_empty()).then_some(address),
                 listen: None,

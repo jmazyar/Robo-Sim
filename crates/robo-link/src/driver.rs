@@ -12,7 +12,7 @@ use robo_msgs::{
     PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step,
     Twist, limits,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
@@ -145,6 +145,11 @@ pub struct Report {
     pub thermal: Option<Result<Arc<Picture>, String>>,
     /// The newest points in 3D, or why they cannot be shown.
     pub cloud: Option<Result<Arc<Cloud>, String>>,
+    /// The same of the other connected cameras, thermal cameras and 3D
+    /// lidars, after the first of their kind, by name.
+    pub pictures: BTreeMap<String, Result<Arc<Picture>, String>>,
+    pub thermals: BTreeMap<String, Result<Arc<Picture>, String>>,
+    pub clouds: BTreeMap<String, Result<Arc<Cloud>, String>>,
     /// Where the robot's parts are, if it sends ROS's tf.
     pub frames: Option<Arc<Frames>>,
     /// Nav2's global and local costmaps, in the scene.
@@ -243,6 +248,9 @@ impl Driver {
             depth: None,
             thermal: None,
             cloud: None,
+            pictures: BTreeMap::new(),
+            thermals: BTreeMap::new(),
+            clouds: BTreeMap::new(),
             frames: None,
             costmaps: [None, None],
             plan: Vec::new(),
@@ -253,6 +261,7 @@ impl Driver {
             moving: false,
             nav2_drives: false,
             moveit_moves: false,
+            changes_tools: false,
             position: Position::App,
             mapping: Mapping::App,
             navigation: None,
@@ -380,6 +389,9 @@ struct Work {
     depth: Option<Result<Arc<Picture>, String>>,
     thermal: Option<Result<Arc<Picture>, String>>,
     cloud: Option<Result<Arc<Cloud>, String>>,
+    pictures: BTreeMap<String, Result<Arc<Picture>, String>>,
+    thermals: BTreeMap<String, Result<Arc<Picture>, String>>,
+    clouds: BTreeMap<String, Result<Arc<Cloud>, String>>,
     frames: Option<Arc<Frames>>,
     costmaps: [Option<Arc<Costmap>>; 2],
     plan: Vec<[f64; 3]>,
@@ -393,6 +405,8 @@ struct Work {
     /// Who does what, as the robot file says.
     nav2_drives: bool,
     moveit_moves: bool,
+    /// An arm whose tool somebody changes when asked.
+    changes_tools: bool,
     position: Position,
     mapping: Mapping,
     /// How Nav2 or MoveIt does with the goal, when it drives or moves.
@@ -464,6 +478,15 @@ impl Work {
             }
             if let Some(cloud) = self.robot.cloud() {
                 self.cloud = Some(cloud.map(Arc::new).map_err(|e| format!("{e:#}")));
+            }
+            for (name, picture) in self.robot.other_cameras() {
+                self.pictures.insert(name, shown(picture));
+            }
+            for (name, picture) in self.robot.other_thermals() {
+                self.thermals.insert(name, shown(picture));
+            }
+            for (name, cloud) in self.robot.other_clouds() {
+                self.clouds.insert(name, shown(cloud));
             }
             if let Some(sound) = self.robot.audio() {
                 Audio::gather(&mut crate::lock(&self.shared).report.sound, sound);
@@ -699,6 +722,12 @@ impl Work {
             Step::Go(pose) => self.brain.set_goal(pose),
             Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
+            Step::UseTool(_) if !self.changes_tools => {
+                crate::lock(&self.shared).report.error = Some(robo_msgs::NO_CHANGER.into());
+                self.stop();
+                return;
+            }
+            Step::UseTool(name) => self.brain.use_tool(name),
         }
         self.goal = Some(step);
     }
@@ -760,6 +789,7 @@ impl Work {
     fn take_roles(&mut self, cfg: &RobotConfig) {
         self.nav2_drives = cfg.driving() == Driving::Nav2;
         self.moveit_moves = cfg.motion() == Motion::MoveIt;
+        self.changes_tools = matches!(&cfg.kind, RobotKind::Arm(a) if a.changer.is_some());
         self.position = cfg.position();
         self.mapping = cfg.mapping();
         self.slam = cfg.roles.slam;
@@ -973,6 +1003,9 @@ impl Work {
         r.depth.clone_from(&self.depth);
         r.thermal.clone_from(&self.thermal);
         r.cloud.clone_from(&self.cloud);
+        r.pictures.clone_from(&self.pictures);
+        r.thermals.clone_from(&self.thermals);
+        r.clouds.clone_from(&self.clouds);
         r.frames.clone_from(&self.frames);
         r.costmaps.clone_from(&self.costmaps);
         r.plan.clone_from(&self.plan);
@@ -981,6 +1014,11 @@ impl Work {
         r.later.extend(&self.later);
         (r.status, r.can_land) = (status, can_land);
     }
+}
+
+/// What arrived, to be shown, or why it cannot be.
+fn shown<T>(arrived: anyhow::Result<T>) -> Result<Arc<T>, String> {
+    arrived.map(Arc::new).map_err(|e| format!("{e:#}"))
 }
 
 #[cfg(test)]

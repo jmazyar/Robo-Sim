@@ -6,14 +6,15 @@ use crate::planner::{self, blend};
 use crate::{Brain, SENSOR_TIMEOUT, State};
 use anyhow::ensure;
 use robo_msgs::{
-    Arm, Command, JointState, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose, Sensors, Time,
+    Arm, Command, Fitted, JointState, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose,
+    Sensors, Time, Tool, ToolKind, ToolName,
 };
 
 const POINTS_PER_SECOND: f64 = 20.0;
 /// Every joint must get this close for a motion to count as done, in rad.
 const ARRIVED: f64 = 0.005;
-/// How long a gripper takes to open or close, in seconds.
-const GRIP_TIME: f64 = 0.8;
+/// How long changing the tool takes, in seconds.
+const SWITCH_TIME: f64 = 0.2;
 /// The tool's steps along a straight line, in metres.
 const LINE_STEP: f64 = 0.01;
 /// The most that a joint may turn from one step of a line to the next, in rad.
@@ -27,6 +28,8 @@ struct Motion {
 }
 
 pub struct ArmBrain {
+    /// How it finds a way for its joints.
+    planner: robo_msgs::ArmPlanner,
     chain: Chain,
     body: ArmBody,
     speed: f64,
@@ -39,7 +42,12 @@ pub struct ArmBrain {
     motion: Option<Motion>,
     state: State,
     reason: Option<String>,
-    has_gripper: bool,
+    /// Every tool that can be fitted, which one is, and whether it is on.
+    tools: Vec<Tool>,
+    fitted: usize,
+    on: bool,
+    /// Another tool to fit, once the arm stands still.
+    switch: Option<usize>,
     /// To close (true) or open, once the arm stands still.
     grip: Option<bool>,
     /// The gripper moves until then.
@@ -55,14 +63,17 @@ impl ArmBrain {
             cfg.home.len(),
             chain.limits.len()
         );
-        if let Some(g) = &cfg.gripper {
+        let tools = cfg.tools();
+        for g in tools.iter().filter_map(|t| t.fingers.as_ref()) {
             ensure!(
                 g.open.len() == g.joints.len() && g.closed.len() == g.joints.len(),
                 "the gripper needs one 'open' and one 'closed' position per joint"
             );
         }
+        let fitted = cfg.start_index();
         let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home, &cfg.tool_link)?;
         Ok(Self {
+            planner: robo_msgs::ArmPlanner::default(),
             chain,
             speed: cfg.speed,
             body,
@@ -74,10 +85,19 @@ impl ArmBrain {
             motion: None,
             state: State::NoSensors,
             reason: None,
-            has_gripper: cfg.gripper.is_some(),
+            tools,
+            fitted,
+            on: false,
+            switch: None,
             grip: None,
             gripping: None,
         })
+    }
+
+    /// Finds the ways for its joints with `planner`.
+    pub fn with(mut self, planner: robo_msgs::ArmPlanner) -> Self {
+        self.planner = planner;
+        self
     }
 
     /// Around everything it knows about, its own links included.
@@ -101,7 +121,7 @@ impl ArmBrain {
                 None => "The arm cannot reach this point.".into(),
             }
         })?;
-        let mut path = planner::plan(&start, &to, &self.chain.limits, free)
+        let mut path = planner::plan_by(self.planner, &start, &to, &self.chain.limits, free)
             .ok_or("There is no free way to this point.")?;
         if start != from {
             path.insert(0, from.to_vec());
@@ -248,6 +268,26 @@ impl Brain for ArmBrain {
         self.state = State::Moving;
     }
 
+    fn use_tool(&mut self, name: ToolName) {
+        match self.tools.iter().position(|t| t.name == name.as_str()) {
+            Some(i) => {
+                self.switch = Some(i);
+                self.state = State::Moving;
+            }
+            None => {
+                let names: Vec<&str> = self.tools.iter().map(|t| t.name.as_str()).collect();
+                let names = names.join(", ");
+                self.reason = Some(format!("This arm has no tool '{name}', only {names}."));
+                self.state = State::Blocked;
+            }
+        }
+    }
+
+    fn tool(&self) -> Option<Fitted> {
+        let name = ToolName::new(&self.tools.get(self.fitted)?.name).ok()?;
+        Some(Fitted { name, on: self.on })
+    }
+
     fn joints_for(&self, goal: &Pose) -> Result<JointState, String> {
         let Some(from) = self.joints.as_deref() else {
             return Err("The arm's joints are not known yet.".into());
@@ -272,6 +312,7 @@ impl Brain for ArmBrain {
     fn cancel(&mut self) {
         self.goal = None;
         self.grip = None;
+        self.switch = None;
         self.gripping = None;
         self.stop = self.motion.take().is_some();
         self.state = State::Idle;
@@ -311,21 +352,38 @@ impl Brain for ArmBrain {
         }
         if self.motion.is_none()
             && self.goal.is_none()
+            && let Some(i) = self.switch.take()
+        {
+            // What the old tool held stays where it is.
+            self.body.release(&q);
+            (self.fitted, self.on) = (i, false);
+            self.chain.set_tool(&self.tools[i]);
+            self.gripping = Some(now + SWITCH_TIME);
+            self.state = State::Moving;
+            return Some(Command::UseTool(ToolName::new(&self.tools[i].name).ok()?));
+        }
+        if self.motion.is_none()
+            && self.goal.is_none()
             && let Some(close) = self.grip.take()
         {
-            if !self.has_gripper {
+            let kind = self.tools[self.fitted].kind;
+            if kind == ToolKind::None {
                 self.state = State::Blocked;
-                self.reason = Some("This arm has no gripper in its robot file.".into());
+                self.reason = Some(match self.tools.len() {
+                    1 => "This arm has no gripper in its robot file.".into(),
+                    _ => "No tool is fitted, so there is no gripper: fit one first.".into(),
+                });
                 return None;
             }
             // What it carries keeps clear of obstacles too.
-            if close {
+            if close && kind.takes() {
                 self.body
                     .hold(&q, self.chain.tool(&q).translation.vector.into());
-            } else {
+            } else if !close {
                 self.body.release(&q);
             }
-            self.gripping = Some(now + GRIP_TIME);
+            self.on = close;
+            self.gripping = Some(now + kind.switch_time());
             self.state = State::Moving;
             return Some(Command::Gripper(close));
         }

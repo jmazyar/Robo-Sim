@@ -38,6 +38,8 @@ const ARM_FREE: &str = "Move the arm away from it first, such as with a step upw
 const ARM_LINE: &str = "Use a normal move, or a line that stays on one side of the arm.";
 const ARM_HELD: &str = "The arm did not get where it should, such as when it touched something or its controller stopped. Look at the robot, then give the goal again.";
 const GRIPPER: &str = "Add the gripper to the robot file, under [type.arm.gripper].";
+const FIT_TOOL: &str =
+    "Choose a tool in Move the arm, or in a program with robot.use_tool(\"gripper\").";
 const SLAM_RUNNING: &str = "Check that the SLAM package runs on the robot, and that it is the one chosen under Who does what.";
 const SLAM_PLACE: &str = "If its services are elsewhere, such as in a namespace, put their place under [topics] as slam_services.";
 const WAY_GOAL: &str = "Choose a goal further from walls: the robot keeps room for its own size.";
@@ -85,6 +87,8 @@ fn for_message(text: &str) -> &'static [&'static str] {
         &[ARM_LINE]
     } else if has("holds the arm") {
         &[ARM_HELD]
+    } else if has("No tool is fitted") {
+        &[FIT_TOOL]
     } else if has("no gripper") {
         &[GRIPPER]
     } else if has("Nothing was heard") {
@@ -144,6 +148,8 @@ mod tests {
         let moveit = "MoveIt has no planning group of that name. Choose the right one.";
         assert_eq!(for_message(moveit), [MOVEIT_GROUP]);
         assert_eq!(for_message("The arm cannot reach this point."), [ARM_REACH]);
+        let bare = "No tool is fitted, so there is no gripper: fit one first.";
+        assert_eq!(for_message(bare), [FIT_TOOL]);
         assert!(for_message("The map was saved.").is_empty());
     }
 }

@@ -30,12 +30,13 @@ const OWN_MAP: &str = "If the robot makes its own map with SLAM, such as slam_to
                        Use it beside its map on the Check page of the real robot window. The \
                        app then shows the robot's map instead of its own.";
 const PAD: &str = "Arrows on the screen that drive the robot while you hold them";
-const SHOW_MAP: &str = "Shows the map and the laser in the view, and opens Map in the panel";
+const SHOW_MAP: &str = "Shows the map and the laser in the view, and opens the Navigation window \
+                        at its map";
 const DRAWING: &str = "The map is being drawn. It is purple in the view.";
 const SAVE: &str = "When the map shows the whole place, save it.";
 const SAVE_WHY: &str = "It is kept in the maps folder of the data folder, in the format of ROS. \
                         The real robot can later start from it and find where it stands.";
-const SAVE_HINT: &str = "The same as Save map under Map in the panel";
+const SAVE_HINT: &str = "The same as Save map under Map in the Navigation window";
 const NO_MAP_YET: &str = "There is no map yet. Drive the robot first.";
 const ON_ROBOT: &str = "A robot with its own SLAM can also keep the map itself: Save on the \
                         robot, on the Drive page of the real robot window.";
@@ -44,7 +45,8 @@ const MAKE_WHY: &str = "Then you can try missions in the real place, in the simu
                         the real robot does them. Small things, such as table legs, become thin \
                         posts. Remove what was only there by chance, such as a person, in the \
                         scene editor.";
-const MAKE_HINT: &str = "The same as Make a scene from it under Map in the panel";
+const MAKE_HINT: &str = "The same as Make a practice scene from this map, under Map in the \
+                         Navigation window";
 const SAVE_FIRST: &str = "Drive the robot or save a map first.";
 const WHILE_REAL: &str = "While the robot is connected, the scene is saved but not opened. \
                          Choose it after disconnecting.";
@@ -180,6 +182,7 @@ fn drive(ui: &mut egui::Ui, session: &Session, show: &mut Show, drawn: bool) {
             show.map = true;
             show.laser = true;
             show.open_map = true;
+            show.navigation = true;
         }
     });
     if drawn {

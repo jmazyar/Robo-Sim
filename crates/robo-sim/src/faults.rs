@@ -194,6 +194,7 @@ impl FaultySensors {
             }
             if self.noise.chance(lost) {
                 new.scan = None;
+                new.scans.clear();
             }
         }
         if self.faults.delay <= 0.0 && self.late.is_empty() {

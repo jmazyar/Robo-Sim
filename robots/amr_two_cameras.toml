@@ -1,0 +1,70 @@
+# The AMR of amr.toml with several sensors of one kind: a camera at the
+# front and one at the back, a thermal camera, and two laser scanners.
+#
+# Each kind of sensor takes one table, as in amr.toml, or a list of tables,
+# written [[...]], with a name each. Names tell them apart: programs ask for
+# robot.camera("rear"), and the app shows each one. Without a name, programs
+# get the first one, which is also the one that the robot drives and maps
+# with.
+#
+# connected = false in a sensor's table: it stays on the robot, but sends
+# nothing, as if it were unplugged.
+name = "AMR with two cameras"
+
+[topics]
+# On a real robot, the first sensor of a kind uses the topic here. The others
+# use the same topic in a namespace of their name, as ROS names the topics of
+# a driver started there: the rear camera's is "rear/camera/image_raw". A
+# sensor whose driver uses another name gives it as `topic` in its table.
+camera = "camera/image_raw"
+thermal = "thermal/image_raw"
+
+[type.mobile]
+drive = "differential"
+size = [0.70, 0.50, 0.25]   # length, width, height in m
+mass = 45.0                 # kg
+wheel_radius = 0.09
+track = 0.44                # distance between the wheels
+max_speed = 1.2             # m/s
+max_accel = 0.8             # m/s2
+max_turn = 1.5              # rad/s
+
+# The first camera: robot.camera() without a name.
+[[type.mobile.camera]]
+name = "front"
+position = [0.36, 0.0, 0.30]
+tilt = 10.0
+
+# yaw = 180: it looks back.
+[[type.mobile.camera]]
+name = "rear"
+position = [-0.36, 0.0, 0.30]
+yaw = 180.0
+tilt = 10.0
+fov = 90.0
+size = [128, 96]
+
+# One table, so it needs no name, but it may have one.
+[type.mobile.thermal]
+name = "front"
+position = [0.35, 0.0, 0.34]
+
+# Two laser scanners on opposite corners, which together see all around the
+# robot's body. The first one maps and finds the robot's position.
+[[type.mobile.lidar]]
+name = "front"
+position = [0.30, 0.20, 0.20]
+rays = 360
+min_range = 0.15
+range = 12.0
+noise = 0.01
+
+[[type.mobile.lidar]]
+name = "back"
+position = [-0.30, -0.20, 0.20]
+rays = 360
+min_range = 0.15
+range = 12.0
+noise = 0.01
+# Its driver sends on its own topic.
+topic = "scan_back"

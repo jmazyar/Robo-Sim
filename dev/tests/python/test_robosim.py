@@ -208,6 +208,52 @@ class Test(unittest.TestCase):
             sim.step(1.5)
             self.assertAlmostEqual(sim.robot.joints["joint_1"], 1.0, delta=0.01)
 
+    def test_changes_tools(self):
+        def state_at(now):
+            return {
+                "time": now,
+                "status": "reached",
+                "real": False,
+                "position": [0, 0, 0],
+                "tool": [0.4, 0.0, 0.3],
+                "tool_name": "pen",
+                "tool_on": True,
+                "tools": ["gripper", "pen"],
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation("arm6", "workcell") as sim:
+                robot = sim.robot
+                robot.use_tool("pen")
+                robot.tool_on()
+                robot.tool_off()
+                self.assertEqual(robot.tool_name, "pen")
+                self.assertTrue(robot.tool_is_on)
+                self.assertEqual(robot.tools, ["gripper", "pen"])
+                # Still where the tool is.
+                self.assertEqual(robot.tool, (0.4, 0.0, 0.3))
+        dos = [request["do"] for request in asked]
+        self.assertEqual(dos[1:], ["use_tool", "tool_on", "tool_off"])
+        self.assertEqual(asked[1], {"do": "use_tool", "name": "pen"})
+
+    def test_an_arm_draws_with_a_pen(self):
+        with robosim.Simulation("arm6", "workcell") as sim:
+            robot = sim.robot
+            self.assertEqual(robot.tool_name, "gripper")
+            self.assertIn("suction", robot.tools)
+            robot.use_tool("pen")
+            self.assertTrue(sim.run_until_done(10))
+            self.assertEqual(robot.tool_name, "pen")
+            self.assertFalse(robot.tool_is_on)
+            robot.tool_on()
+            self.assertTrue(sim.run_until_done(10))
+            self.assertTrue(robot.tool_is_on)
+            robot.tool_off()
+            self.assertTrue(sim.run_until_done(10))
+            self.assertFalse(robot.tool_is_on)
+            with self.assertRaisesRegex(robosim.RoboSimError, "no tool 'laser'"):
+                robot.use_tool("laser")
+
     def test_drone(self):
         with robosim.Simulation("quadcopter", "empty") as sim:
             sim.robot.navigate_to(2, 1, 1.5)
@@ -830,6 +876,54 @@ class Test(unittest.TestCase):
         self.assertEqual(found[1].direction, 50)
         self.assertEqual([t.name for t in robosim._things_in(picture, detector, "CRATE")],
                          ["red crate"])
+
+    def test_several_sensors_of_a_kind_by_name(self):
+        rear = {"width": 2, "height": 1, "rgb": base64.b64encode(bytes(6)).decode(),
+                "fov": 90.0, "position": [-0.3, 0.0, 0.3], "tilt": 0.0, "yaw": 180.0,
+                "name": "rear", "things": []}
+        scan = {"time": 0.0, "start": 0.0, "step": 0.1, "ranges": [2.0]}
+        sensors = [("camera", "front", True), ("camera", "rear", True),
+                   ("lidar", "front", True), ("lidar", "back", True),
+                   ("lidar", "side", False), ("range", "left", True),
+                   ("range", "right", True)]
+
+        def state_at(now):
+            return {
+                "time": now, "status": "idle", "real": False, "estimate": None,
+                "touching": False, "scan": scan,
+                "scans": {"front": scan, "back": dict(scan, ranges=[1.0])},
+                "ranges": [{"range": 0.5, "name": "left"}, {"range": -1, "name": "right"}],
+                "sensors": [{"kind": k, "name": n, "connected": c} for k, n, c in sensors],
+                "picture": rear,
+                "thermal": dict(rear, name="front", celsius=None),
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation() as sim:
+                robot = sim.robot
+                listed = [(s.kind, s.name, s.connected) for s in robot.sensors]
+                self.assertEqual(listed, sensors)
+                picture = robot.camera("rear")
+                self.assertEqual(picture.name, "rear")
+                # It looks back: what is ahead of it is behind the robot.
+                x, _, _ = picture.place(0, 0, 2.0)
+                self.assertLess(x, -2.0)
+                self.assertGreater(abs(picture.direction(0)), 3.0)
+                robot.camera()
+                robot.see(camera="rear")
+                robot.thermal("front")
+                self.assertEqual(robot.lidar().ranges, [2.0])
+                self.assertEqual(robot.lidar("back").ranges, [1.0])
+                self.assertEqual((robot.range(), robot.range("right")), (0.5, math.inf))
+                self.assertEqual(robot.ranges, [0.5, math.inf])
+                with self.assertRaisesRegex(robosim.RoboSimError, "no lidar called 'top'"):
+                    robot.lidar("top")
+                with self.assertRaisesRegex(robosim.RoboSimError, "not connected"):
+                    robot.lidar("side")
+        named = [r for r in asked if r["do"] in ("look", "feel")]
+        self.assertEqual(named, [{"do": "look", "name": "rear"}, {"do": "look"},
+                                 {"do": "look", "name": "rear"},
+                                 {"do": "feel", "name": "front"}])
 
     def test_examples_wait_for_a_real_robots_position(self):
         import io

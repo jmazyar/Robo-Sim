@@ -1,0 +1,7 @@
+# A two-finger gripper. It takes what is between its fingers when it closes.
+# Without `joints`, its fingers are a model of their own; give `joints`,
+# `open` and `closed` when they are joints of the arm's URDF.
+kind = "gripper"
+offset = [0.0, 0.0, 0.12]   # between the fingertips
+mass = 0.9                  # kg
+reach = 0.03                # how near the tool point a thing must be, in metres

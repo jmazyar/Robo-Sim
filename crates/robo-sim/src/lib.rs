@@ -11,6 +11,7 @@ pub mod suite;
 
 pub use faults::Faults;
 pub use look::{Heat, Look, ROOM, Thing};
+pub use robots::{Stroke, ToolView};
 pub use scene::Scene;
 
 use faults::FaultySensors;
@@ -50,8 +51,10 @@ pub struct Simulation {
     steps: u64,
     noise: Noise,
     sensors: FaultySensors,
-    /// What a turning laser scanner has measured of its turn so far.
-    turned: Vec<f32>,
+    /// The connected 2D laser scanners, in the file's order.
+    lidars: Vec<Lidar>,
+    /// What each turning laser scanner has measured of its turn so far.
+    turned: Vec<Vec<f32>>,
     /// Commands on their way to the motors, and when they arrive.
     sent: VecDeque<(f64, Command)>,
     surfaces: Surfaces,
@@ -108,6 +111,10 @@ impl Simulation {
             steps: 0,
             noise: Noise(1),
             sensors,
+            lidars: (cfg.lidars().iter())
+                .filter(|l| l.connected)
+                .cloned()
+                .collect(),
             turned: Vec::new(),
             sent: VecDeque::new(),
             surfaces,
@@ -229,14 +236,19 @@ impl Simulation {
         {
             out.bumper = Some(self.robot_touches_obstacle());
         }
-        if self.steps.is_multiple_of(SCAN_EVERY)
-            && let Some(lidar) = self.robot.lidar().cloned()
-        {
-            let mut scan = self.scan(&lidar);
-            self.sensors.disturb_scan(&mut scan);
-            out.scan = Some(scan);
-        }
         if self.steps.is_multiple_of(SCAN_EVERY) {
+            // The first is the brain's; the others come by name.
+            let lidars = std::mem::take(&mut self.lidars);
+            for (i, lidar) in lidars.iter().enumerate() {
+                let mut scan = self.scan(lidar, i);
+                self.sensors.disturb_scan(&mut scan);
+                if i == 0 {
+                    out.scan = Some(scan);
+                } else {
+                    out.scans.insert(lidar.name.clone(), scan);
+                }
+            }
+            self.lidars = lidars;
             out.ranges = self.ranges();
         }
         Some(self.sensors.deliver(out, self.time()))
@@ -339,18 +351,22 @@ impl Simulation {
     /// A turning laser scanner measures its rays one after the other: in each
     /// step the share of its turn, from where the robot is then.
     fn turn_scanner(&mut self) {
-        let Some(lidar) = self.robot.lidar().filter(|l| l.spinning).cloned() else {
-            return;
-        };
         // Steps into the turn, from 1 to SCAN_EVERY, when it is complete.
         let into = (self.steps - 1) % SCAN_EVERY + 1;
-        if into == 1 {
-            self.turned.clear();
+        let mut all = std::mem::take(&mut self.turned);
+        all.resize(self.lidars.len(), Vec::new());
+        for (lidar, turned) in self.lidars.iter().zip(&mut all) {
+            if !lidar.spinning {
+                continue;
+            }
+            if into == 1 {
+                turned.clear();
+            }
+            let until = lidar.rays * into as usize / SCAN_EVERY as usize;
+            let from = turned.len().min(until);
+            turned.extend(self.cast(lidar, from..until));
         }
-        let until = lidar.rays * into as usize / SCAN_EVERY as usize;
-        let from = self.turned.len().min(until);
-        let ranges = self.cast(&lidar, from..until);
-        self.turned.extend(ranges);
+        self.turned = all;
     }
 
     /// What `lidar`'s rays `which` measure now, without noise.
@@ -394,6 +410,35 @@ impl Simulation {
         query.intersect_shape(pose, &*shape).next().is_none()
     }
 
+    /// The scene as a map, as if it were known exactly: a cell is a wall where
+    /// something that does not walk is between `low` and `high` metres above
+    /// the floor. For `MapMethod::Known`.
+    pub fn true_map(&self, low: f32, high: f32) -> anyhow::Result<robo_brain::GridMap> {
+        let floor = self.colors[0].0;
+        let bodies = &self.world.bodies;
+        let counts = |h: ColliderHandle, c: &Collider| {
+            h != floor
+                && c.user_data != ROBOT
+                && c.user_data != HELD
+                && c.parent().is_none_or(|b| !bodies[b].is_kinematic())
+        };
+        let query = self
+            .world
+            .query_pipeline_with_filter(QueryFilter::new().predicate(&counts));
+        let cell = robo_brain::CELL as f32;
+        let size = self.floor().map(|f| (f / cell).ceil() as usize);
+        let corner = size.map(|n| -(n as f32) * cell / 2.0);
+        let shape = SharedShape::cuboid(cell / 2.0, cell / 2.0, (high - low) / 2.0);
+        let middle = (low + high) / 2.0;
+        let wall = |col: usize, row: usize| {
+            let x = corner[0] + (col as f32 + 0.5) * cell;
+            let y = corner[1] + (row as f32 + 0.5) * cell;
+            let pose = Pose::from_translation(Vector::new(x, y, middle));
+            Some(query.intersect_shape(pose, &*shape).next().is_some())
+        };
+        robo_brain::GridMap::drawn(corner.map(f64::from), size, f64::from(cell), wall)
+    }
+
     /// Whether the light of a laser or camera stops at this collider: not at
     /// the robot itself, and not at glass.
     fn stops_light(&self, handle: ColliderHandle, c: &Collider) -> bool {
@@ -405,7 +450,8 @@ impl Simulation {
         self.surfaces.get(&handle) != Some(&Surface::Dark)
     }
 
-    fn scan(&mut self, lidar: &Lidar) -> LaserScan {
+    /// What the `which`th connected scanner measured in its last turn.
+    fn scan(&mut self, lidar: &Lidar, which: usize) -> LaserScan {
         let scan_time = SCAN_EVERY as f32 / STEPS_PER_SECOND as f32;
         let (start, step) = fan(lidar);
         // As real drivers do, a turning scanner's scan is stamped with when
@@ -413,7 +459,7 @@ impl Simulation {
         let (mut ranges, stamp, time_increment) = if lidar.spinning {
             let first = self.steps + 1 - SCAN_EVERY;
             let stamp = first as f64 / STEPS_PER_SECOND as f64;
-            let ranges = std::mem::take(&mut self.turned);
+            let ranges = std::mem::take(&mut self.turned[which]);
             (ranges, stamp, scan_time / lidar.rays as f32)
         } else {
             (self.cast(lidar, 0..lidar.rays), self.time(), 0.0)
@@ -423,8 +469,12 @@ impl Simulation {
         for r in ranges.iter_mut().filter(|r| r.is_finite()) {
             *r = (*r + self.noise.gauss() * lidar.noise as f32).max(0.0);
         }
+        let frame = match which {
+            0 => "laser".to_owned(),
+            _ => format!("laser_{}", lidar.name),
+        };
         LaserScan {
-            header: Header::new(stamp, "laser"),
+            header: Header::new(stamp, &frame),
             angle_min: start,
             angle_max: start + step * (lidar.rays - 1) as f32,
             angle_increment: step,
@@ -445,7 +495,7 @@ impl Simulation {
         let pose = *self.world.bodies[body].position();
         let now = self.time();
         let mut out = Vec::new();
-        for (i, sensor) in sensors.iter().enumerate() {
+        for (i, sensor) in sensors.iter().enumerate().filter(|(_, s)| s.connected) {
             let (fov, near, far) = sensor.reach();
             let light = sensor.kind.is_light();
             let p = sensor.position.map(|v| v as f32);
@@ -563,6 +613,33 @@ impl Simulation {
         out
     }
 
+    /// The tool on an arm: which one, whether it is on, and where it is.
+    pub fn tool(&self) -> Option<ToolView> {
+        let Robot::Arm(arm) = &self.robot else {
+            return None;
+        };
+        Some(arm.view(&self.world))
+    }
+
+    /// The shapes of the tool on an arm, to draw at `ToolView::link`: none
+    /// for a tool that has a model file of its own, or whose fingers are part
+    /// of the arm's model. They change only when the tool does.
+    pub fn tool_visuals(&self) -> Vec<Visual> {
+        match &self.robot {
+            Robot::Arm(arm) => arm.tool_visuals(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The lines that an arm's pen or torch left on surfaces, as they are
+    /// shown: they never move.
+    pub fn drawn(&self) -> &[Stroke] {
+        match &self.robot {
+            Robot::Arm(arm) => arm.drawn(),
+            _ => &[],
+        }
+    }
+
     /// Position and rotation (x, y, z, w) of every visual, in the same order.
     /// z is up.
     pub fn poses(&self) -> Vec<([f32; 3], [f32; 4])> {
@@ -637,6 +714,31 @@ fn diagonal(sd: f64) -> [f64; 9] {
     c
 }
 
+/// Gives a brain what only the simulation knows, if its `[navigation]` asks
+/// for it: the scene's true map. Returns whether it is to be told the true
+/// position as well.
+fn give_truth(brain: &mut dyn Brain, cfg: &RobotConfig, sim: &Simulation) -> anyhow::Result<bool> {
+    let nav = cfg.navigation;
+    if nav.mapping == robo_msgs::MapMethod::Known
+        && let Some([low, high]) = in_the_way(cfg)
+    {
+        brain.set_map(sim.true_map(low, high)?);
+    }
+    Ok(nav.localization == robo_msgs::Localization::Perfect)
+}
+
+/// Between which heights above the floor things are in the robot's way: up
+/// to its top, or around a drone's cruise height. None for arms.
+fn in_the_way(cfg: &RobotConfig) -> Option<[f32; 2]> {
+    let [low, high] = match &cfg.kind {
+        RobotKind::Mobile(m) => [0.05, m.size[2] + 0.4 * m.wheel_radius],
+        RobotKind::Legged(l) => [0.05, l.size[2]],
+        RobotKind::Drone(d) => [d.cruise_height - 0.4, d.cruise_height + 0.4],
+        RobotKind::Arm(_) => return None,
+    };
+    Some([low.max(0.05) as f32, high as f32])
+}
+
 /// Repeatable sensor noise.
 pub(crate) struct Noise(u64);
 
@@ -680,6 +782,9 @@ pub struct Runner {
     pub carry: Option<Carry>,
     /// The brain is to be told where the robot was put.
     tell: bool,
+    /// The brain is told where the robot really is, with every odometry, for
+    /// `Localization::Perfect`.
+    truth: bool,
 }
 
 /// When and how far a robot is carried away, as if somebody had moved it.
@@ -701,15 +806,31 @@ impl Runner {
         let mut brain = make_brain(cfg)?;
         brain.set_obstacles(&scene.obstacles(cfg)?);
         brain.set_keep_out(&scene.keep_out());
+        let sim = Simulation::new(cfg, scene)?;
+        let truth = give_truth(&mut *brain, cfg, &sim)?;
         Ok(Self {
-            sim: Simulation::new(cfg, scene)?,
+            sim,
             brain,
             manual: None,
             goals: VecDeque::new(),
             goal: None,
             carry: None,
             tell: false,
+            truth,
         })
+    }
+
+    /// Gives the robot a new brain made for `cfg`, such as after its
+    /// `[navigation]` changed. The robot stays where it is, and the new brain
+    /// starts without a map.
+    pub fn renew_brain(&mut self, cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<()> {
+        let mut brain = make_brain(cfg)?;
+        brain.set_obstacles(&scene.obstacles(cfg)?);
+        brain.set_keep_out(&scene.keep_out());
+        self.truth = give_truth(&mut *brain, cfg, &self.sim)?;
+        self.brain = brain;
+        self.goal = None;
+        Ok(())
     }
 
     pub fn step(&mut self) -> anyhow::Result<Option<Sensors>> {
@@ -723,6 +844,7 @@ impl Runner {
                 Step::Go(pose) => self.brain.set_goal(pose),
                 Step::Line(pose) => self.brain.set_line(pose),
                 Step::Grip(close) => self.brain.grip(close),
+                Step::UseTool(name) => self.brain.use_tool(name),
             }
             self.goal = Some(step);
         }
@@ -731,11 +853,12 @@ impl Runner {
         if let Some(carry) = self.carry.take_if(|c| now >= c.at) {
             self.carry_away(carry);
         }
-        if self.tell
+        if (self.tell || self.truth)
             && let Some(s) = &mut sensors
             && let Some(odom) = &s.odom
         {
-            // As RViz's 2D Pose Estimate tells a real robot's navigation.
+            // As RViz's 2D Pose Estimate tells a real robot's navigation. The
+            // true position, every time.
             let header = odom.header.clone();
             let pose = self.sim.truth().pose;
             s.located = Some(robo_msgs::PoseStamped { header, pose });

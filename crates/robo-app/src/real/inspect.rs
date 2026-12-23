@@ -11,7 +11,7 @@ use crate::theme::orange;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Offer;
-use robo_msgs::{RobotConfig, RobotKind, Topics};
+use robo_msgs::{RobotConfig, RobotKind, SensorKind, Topics};
 
 /// Something that the robot must send.
 struct Need {
@@ -428,9 +428,42 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
                 ui.end_row();
             }
         });
+        others(ui, cfg, real);
         voice(ui);
     });
     change
+}
+
+const OTHERS: &str = "The topics above are for the first sensor of each kind. The others' \
+                      come from their names, or a topic = \"…\" in their tables in the \
+                      robot's file.";
+
+/// The topics of the robot's other sensors of a kind, after the first.
+fn others(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) {
+    let mut all = Vec::new();
+    for kind in SensorKind::ALL {
+        if kind == SensorKind::Range {
+            continue;
+        }
+        for (name, topic) in cfg.sensor_topics(kind).into_iter().skip(1) {
+            all.push((kind.key(), name, topic));
+        }
+    }
+    if all.is_empty() {
+        return;
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new("Other sensors").strong())
+        .on_hover_text(OTHERS);
+    for (kind, name, topic) in all {
+        let heard = (real.offers.iter()).any(|o| o.topic.ends_with(&topic));
+        ui.horizontal(|ui| {
+            ui.label(format!("{kind} '{name}': {topic}"));
+            if !heard {
+                ui.colored_label(orange(), "not on the robot");
+            }
+        });
+    }
 }
 
 fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()> {

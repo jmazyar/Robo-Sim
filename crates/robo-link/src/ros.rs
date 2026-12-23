@@ -10,7 +10,8 @@ use robo_msgs::{
     AudioData, AudioInfo, Command, CompressedImage, GoalAnswer, GoalInfo, GoalStatus,
     GoalStatusArray, Gripper, Header, Image, JointState, JointTrajectory, JointTrajectoryPoint,
     NavPath, OccupancyGrid, PointCloud2, PoseStamped, PoseWithCovarianceStamped, RobotConfig,
-    RobotKind, Sensors, SoundRequest, Text, TfMessage, Time, Topics, TwistStamped, decode, encode,
+    RobotKind, SensorKind, Sensors, SoundRequest, Text, TfMessage, Time, Topics, TwistStamped,
+    decode, encode,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
@@ -435,6 +436,44 @@ impl Camera {
 /// A depth picture as it arrives: its header, and the picture unpacked.
 type Depth = (Header, anyhow::Result<Picture>);
 
+/// For each of several sensors of a kind, by name.
+type Named<T> = Vec<(String, T)>;
+
+/// The topic of the first of several sensors, which a robot with only one
+/// of their kind has. Empty: none.
+fn main_topic(named: &[(String, String)]) -> &str {
+    named.first().map_or("", |(_, topic)| topic.as_str())
+}
+
+/// Listens to the topic of each sensor after the first, unless it is empty.
+fn others<T>(
+    named: &[(String, String)],
+    listen: impl Fn(&str) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Named<T>> {
+    let mut all = Vec::new();
+    for (name, topic) in named.iter().skip(1) {
+        if let Some(found) = listen(topic)? {
+            all.push((name.clone(), found));
+        }
+    }
+    Ok(all)
+}
+
+/// What is new of each sensor since the last time, by name.
+fn taken<T, U>(all: &[(String, T)], take: impl Fn(&T) -> Option<U>) -> Vec<(String, U)> {
+    let new = (all.iter()).filter_map(|(name, t)| Some((name.clone(), take(t)?)));
+    new.collect()
+}
+
+/// Listens to the points of a 3D lidar or a depth camera on `topic`, unless
+/// it is empty.
+fn points(link: &Link, topic: &str) -> anyhow::Result<Option<Latest<anyhow::Result<Cloud>>>> {
+    Ok(match topic.trim() {
+        "" => None,
+        topic => Some(link.latest_with(topic, |p: PointCloud2| Cloud::from_msg(&p))?),
+    })
+}
+
 /// The time now, as ROS stamps messages.
 fn now() -> f64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -504,9 +543,11 @@ pub struct ToRobot {
     topics: Topics,
     sensors: (
         Latest<robo_msgs::Odometry>,
-        Latest<robo_msgs::LaserScan>,
+        Option<Latest<robo_msgs::LaserScan>>,
         Latest<robo_msgs::JointState>,
     ),
+    /// The other connected 2D lidars, by name.
+    scans: Named<Latest<robo_msgs::LaserScan>>,
     /// Where the robot's own navigation says it is, if it says so.
     located: Option<Latest<PoseWithCovarianceStamped>>,
     /// For robots with an IMU in their file.
@@ -524,6 +565,10 @@ pub struct ToRobot {
     depth_taken: Option<anyhow::Result<Picture>>,
     thermal: Option<Camera>,
     cloud: Option<Latest<anyhow::Result<Cloud>>>,
+    /// The other connected cameras, thermal cameras and 3D lidars, by name.
+    cameras: Named<Camera>,
+    thermals: Named<Camera>,
+    clouds: Named<Latest<anyhow::Result<Cloud>>>,
     microphone: Option<Microphone>,
     /// The range sensors' topics, and their newest readings.
     ranges: Vec<Option<Latest<robo_msgs::Range>>>,
@@ -538,7 +583,8 @@ pub struct ToRobot {
     /// For arms: MoveIt's, its planning group, and the speed to move at.
     moveit: Option<(Latest<GoalStatusArray>, String, f64)>,
     goal: Latest<PoseStamped>,
-    gripper: Option<Gripper>,
+    /// An arm's tools, and which one is fitted.
+    tools: (Vec<robo_msgs::Tool>, usize),
     offers: Offers,
 }
 
@@ -547,6 +593,13 @@ impl ToRobot {
         let link = Link::open(address)?;
         let topics = cfg.topics.clone();
         let frames = Arc::new(Mutex::new(Frames::default()));
+        // Of the connected sensors of each kind, by name: the first's topic
+        // is the usual one of [topics].
+        let scans = cfg.sensor_topics(SensorKind::Lidar);
+        let cameras = cfg.sensor_topics(SensorKind::Camera);
+        let thermals = cfg.sensor_topics(SensorKind::Thermal);
+        let clouds = cfg.sensor_topics(SensorKind::Lidar3d);
+        let ranges = cfg.sensor_topics(SensorKind::Range);
         let depth_scan = match cfg.camera() {
             (camera, true) if camera.scan && !topics.depth.trim().is_empty() => {
                 let lidar = robo_msgs::Lidar::from_camera(&camera);
@@ -561,16 +614,18 @@ impl ToRobot {
         Ok(Self {
             sensors: (
                 link.latest(&topics.odom)?,
-                link.latest(&topics.scan)?,
+                maybe(&link, main_topic(&scans), false)?,
                 link.latest(&topics.joint_states)?,
             ),
+            scans: others(&scans, |t| maybe(&link, t, false))?,
             located: maybe(&link, &topics.pose, false)?,
             imu: match cfg.imu() {
                 Some(_) => maybe(&link, &topics.imu, false)?,
                 None => None,
             },
             map: maybe(&link, &topics.map, true)?,
-            camera: Camera::listen(&link, &topics.camera)?,
+            camera: Camera::listen(&link, main_topic(&cameras))?,
+            cameras: others(&cameras, |t| Camera::listen(&link, t))?,
             depth: match topics.depth.trim() {
                 "" => None,
                 topic => {
@@ -584,19 +639,15 @@ impl ToRobot {
             depth_scan,
             scan_heard: false,
             depth_taken: None,
-            thermal: Camera::listen(&link, &topics.thermal)?,
-            ranges: (0..cfg.ranges().len())
-                .map(|i| {
-                    let topic = topics.ranges.get(i).map_or("", String::as_str);
-                    maybe(&link, topic, false)
-                })
+            thermal: Camera::listen(&link, main_topic(&thermals))?,
+            thermals: others(&thermals, |t| Camera::listen(&link, t))?,
+            ranges: (ranges.iter())
+                .map(|(_, topic)| maybe(&link, topic, false))
                 .collect::<anyhow::Result<_>>()?,
             // Nothing is known until something is heard.
-            ranges_heard: vec![robo_msgs::Range::default(); cfg.ranges().len()],
-            cloud: match topics.cloud.trim() {
-                "" => None,
-                topic => Some(link.latest_with(topic, |p: PointCloud2| Cloud::from_msg(&p))?),
-            },
+            ranges_heard: vec![robo_msgs::Range::default(); ranges.len()],
+            cloud: points(&link, main_topic(&clouds))?,
+            clouds: others(&clouds, |t| points(&link, t))?,
             microphone: match topics.audio.trim() {
                 "" => None,
                 topic => Some(Microphone::listen(&link, topic)?),
@@ -618,9 +669,9 @@ impl ToRobot {
                 _ => None,
             },
             goal: link.latest(&topics.goal)?,
-            gripper: match &cfg.kind {
-                RobotKind::Arm(a) => a.gripper.clone(),
-                _ => None,
+            tools: match &cfg.kind {
+                RobotKind::Arm(a) => (a.tools(), a.start_index()),
+                _ => (Vec::new(), 0),
             },
             offers: Offers::listen(&link)?,
             link,
@@ -729,7 +780,7 @@ impl RobotLink for ToRobot {
         } else {
             Vec::new()
         };
-        let mut scan = self.sensors.1.take();
+        let mut scan = self.sensors.1.as_ref().and_then(Latest::take);
         self.scan_heard |= scan.is_some();
         if scan.is_none() && !self.scan_heard {
             scan = self.scan_from_depth();
@@ -738,6 +789,7 @@ impl RobotLink for ToRobot {
         Sensors {
             odom: odom.take(),
             scan,
+            scans: taken(&self.scans, Latest::take).into_iter().collect(),
             joints: joints.take(),
             located: (self.located.as_ref())
                 .and_then(Latest::take)
@@ -774,6 +826,18 @@ impl RobotLink for ToRobot {
 
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         self.cloud.as_ref()?.take()
+    }
+
+    fn other_cameras(&mut self) -> Vec<(String, anyhow::Result<Picture>)> {
+        taken(&self.cameras, Camera::take)
+    }
+
+    fn other_thermals(&mut self) -> Vec<(String, anyhow::Result<Picture>)> {
+        taken(&self.thermals, Camera::take)
+    }
+
+    fn other_clouds(&mut self) -> Vec<(String, anyhow::Result<Cloud>)> {
+        taken(&self.clouds, Latest::take)
     }
 
     fn audio(&mut self) -> Option<Audio> {
@@ -949,13 +1013,68 @@ impl RobotLink for ToRobot {
             }
             Command::Velocity(t) => self.link.publish(&self.topics.cmd_vel, t, false),
             Command::Trajectory(t) => self.link.publish(&self.topics.joint_trajectory, t, true),
-            Command::Gripper(close) => {
-                let g =
-                    (self.gripper.as_ref()).context("this arm has no gripper in its robot file")?;
-                let msg = grip_trajectory(g, *close);
-                self.link.publish(&self.topics.gripper, &msg, true)
+            Command::Gripper(on) => {
+                let (tools, fitted) = &self.tools;
+                let tool = tools.get(*fitted).context("this robot has no tools")?;
+                match (&tool.output, &tool.fingers) {
+                    (Some(robo_msgs::ToolOutput::RosGripper { action, .. }), _) => {
+                        self.grip_action(action, tool, *on)
+                    }
+                    // As ros2_control's joint trajectory controllers take it.
+                    (None, Some(g)) => {
+                        let msg = grip_trajectory(g, *on);
+                        self.link.publish(&self.topics.gripper, &msg, true)
+                    }
+                    _ => Err(crate::cannot_switch(tool)),
+                }
+            }
+            Command::UseTool(name) => {
+                let (tools, fitted) = &mut self.tools;
+                *fitted = (tools.iter().position(|t| t.name == name.as_str()))
+                    .with_context(|| format!("the robot file has no tool '{name}'"))?;
+                Ok(())
             }
         }
+    }
+}
+
+/// A goal of control_msgs/action/GripperCommand, as `_action/send_goal`
+/// takes it: with its id in front.
+#[derive(Serialize)]
+struct GripperGoal {
+    goal_id: [u8; 16],
+    /// control_msgs/GripperCommand
+    position: f64,
+    max_effort: f64,
+}
+
+impl ToRobot {
+    /// Turns a tool on or off with a GripperCommand action, without waiting
+    /// for the answer.
+    fn grip_action(&self, action: &str, tool: &robo_msgs::Tool, on: bool) -> anyhow::Result<()> {
+        let Some(robo_msgs::ToolOutput::RosGripper {
+            open,
+            closed,
+            effort,
+            ..
+        }) = &tool.output
+        else {
+            return Err(crate::cannot_switch(tool));
+        };
+        let msg = GripperGoal {
+            goal_id: goal_id(),
+            position: if on { *closed } else { *open },
+            max_effort: *effort,
+        };
+        let key = self.link.action(action, "send_goal");
+        self.link
+            .session
+            .get(key)
+            .payload(encode(&msg)?)
+            .timeout(ANSWER)
+            .callback(|_| {})
+            .wait()
+            .map_err(|e| anyhow!("cannot send the goal to {action}: {e}"))
     }
 }
 
@@ -1005,6 +1124,9 @@ pub struct ToBrain {
     velocity: Velocity,
     trajectory: Latest<robo_msgs::JointTrajectory>,
     gripper: Option<(Gripper, Latest<robo_msgs::JointTrajectory>)>,
+    /// The topics of the connected 2D lidars and range sensors, by name.
+    scans: Named<String>,
+    ranges: Named<String>,
 }
 
 impl ToBrain {
@@ -1027,6 +1149,8 @@ impl ToBrain {
                 },
                 _ => None,
             },
+            scans: cfg.sensor_topics(SensorKind::Lidar),
+            ranges: cfg.sensor_topics(SensorKind::Range),
             link,
             topics,
         })
@@ -1037,7 +1161,13 @@ impl ToBrain {
             self.link.publish(&self.topics.odom, m, false)?;
         }
         if let Some(m) = &sensors.scan {
-            self.link.publish(&self.topics.scan, m, false)?;
+            self.link.publish(main_topic(&self.scans), m, false)?;
+        }
+        for (name, m) in &sensors.scans {
+            let named = self.scans.iter().find(|(n, _)| n == name);
+            if let Some((_, topic)) = named.filter(|(_, topic)| !topic.is_empty()) {
+                self.link.publish(topic, m, false)?;
+            }
         }
         if let Some(m) = &sensors.joints {
             self.link.publish(&self.topics.joint_states, m, false)?;
@@ -1047,9 +1177,9 @@ impl ToBrain {
         {
             self.link.publish(self.topics.imu.trim(), m, false)?;
         }
-        for (m, topic) in sensors.ranges.iter().zip(&self.topics.ranges) {
-            if !topic.trim().is_empty() {
-                self.link.publish(topic.trim(), m, false)?;
+        for (m, (_, topic)) in sensors.ranges.iter().zip(&self.ranges) {
+            if !topic.is_empty() {
+                self.link.publish(topic, m, false)?;
             }
         }
         Ok(())
@@ -1083,6 +1213,19 @@ mod tests {
         assert_eq!(found.kind, "sensor_msgs/msg/LaserScan");
         assert!(!found.listens);
         assert!(offer("@/ab12/@ros2_lv/SS/a/b").is_none());
+    }
+
+    #[test]
+    fn a_gripper_command_has_ros_layout() {
+        let msg = GripperGoal {
+            goal_id: [7; 16],
+            position: 0.8,
+            max_effort: 20.0,
+        };
+        let bytes = encode(&msg).unwrap();
+        assert_eq!(bytes.len(), 4 + 16 + 8 + 8);
+        assert_eq!(bytes[20..28], 0.8f64.to_le_bytes());
+        assert_eq!(bytes[28..36], 20.0f64.to_le_bytes());
     }
 
     #[test]

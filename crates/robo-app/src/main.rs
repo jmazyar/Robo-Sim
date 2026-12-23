@@ -18,6 +18,7 @@ mod library;
 mod lighter;
 mod mapping;
 mod missions;
+mod navigation;
 mod pad;
 mod panel;
 mod programs;
@@ -29,7 +30,9 @@ mod session;
 mod settings;
 mod shop;
 mod terminal;
+mod text_menu;
 mod theme;
+mod tools;
 mod update;
 mod view;
 mod voice;
@@ -214,8 +217,10 @@ pub struct Show {
     grid: bool,
     /// Who made the app.
     about: bool,
-    /// Opens the map's tools in the panel once.
+    /// Opens the map's tools in the Navigation window once.
     open_map: bool,
+    /// The window with the places, the steps, patrols and the map.
+    navigation: bool,
     /// The window to choose the robot's sensors.
     fit: bool,
     /// The window that changes the robot's size, speeds and sensor places.
@@ -357,6 +362,7 @@ fn main() -> anyhow::Result<()> {
     };
     app.add_plugins(DefaultPlugins.set(window).set(graphics).set(threads))
         .add_plugins(EguiPlugin::default())
+        .add_plugins(tools::ToolsPlugin)
         .insert_resource(ClearColor(Color::srgb(0.09, 0.10, 0.12)))
         .insert_resource(GlobalAmbientLight {
             brightness: 450.0,
@@ -397,6 +403,7 @@ fn main() -> anyhow::Result<()> {
             mapping: false,
             terminal: false,
             python: false,
+            navigation: false,
             click_hint: None,
             window: None,
             maximized: false,
@@ -413,6 +420,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<missions::Missions>()
         .init_resource::<terminal::Terminal>()
         .init_resource::<pyenv::PythonSetup>()
+        .init_resource::<navigation::Navigation>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -426,6 +434,7 @@ fn main() -> anyhow::Result<()> {
                 icon::window_icon,
                 chrome::apply,
                 terminal::poll,
+                navigation::patrol,
             ),
         )
         .add_systems(

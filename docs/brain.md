@@ -9,6 +9,7 @@ The brain is the control program that decides what the robot does. It gets senso
 - [Driving](#driving)
 - [Drones and walking robots](#drones-and-walking-robots)
 - [Arms](#arms)
+- [Choosing how the robot maps, finds itself and plans](#choosing-how-the-robot-maps-finds-itself-and-plans)
 - [When the robot has its own software](#when-the-robot-has-its-own-software)
 
 ## What goes in and out
@@ -74,6 +75,69 @@ An arm's goal is a position of its tool, from the arm's base, and possibly a dir
 - **Straight lines**, like MoveL in ABB's RAPID, move the tool along a line in 1 cm steps, for welding, gluing, or going straight down into a box.
 - **Speed.** Every motion starts and ends gently, and no joint moves faster than its limit in the robot's file.
 - **Grippers** close and open on command. In the simulation, a closed gripper takes the loose thing at its tool point.
+
+## Choosing how the robot maps, finds itself and plans
+
+Everything above is what the brain does when you choose nothing. Each step has other methods too, so you can see how they differ: try one, watch the robot, and compare. A `[navigation]` table in the robot file chooses them. Leave out what you do not want to change:
+
+```toml
+[navigation]
+mapping = "build"         # build, saved, known, none
+localization = "particles" # scan-matching, odometry, particles, perfect
+planner = "theta-star"    # a-star, dijkstra, theta-star, rrt-star
+driving = "dwa"           # follow, dwa
+arm_planner = "rrt-star"  # rrt-connect, straight, rrt-star
+```
+
+**The map** (`mapping`)
+
+| Choice | What the robot does |
+| --- | --- |
+| `build` | Draws its map while it drives, as [The map](#the-map) says. The usual choice. |
+| `saved` | Uses the map it was given and never changes it. Without one, it waits and says so. |
+| `known` | Gets the scene's true map at the start, with every wall in it. Only in the simulation: it shows how well the robot would do with a perfect map. |
+| `none` | Keeps only what the latest scan shows. It forgets every wall it no longer sees, so it may drive into dead ends again and again. |
+
+**Knowing where it is** (`localization`)
+
+| Choice | What the robot does |
+| --- | --- |
+| `scan-matching` | Lays every scan over the map, as [Knowing where it is](#knowing-where-it-is) says. The usual choice. |
+| `odometry` | Trusts its wheels alone. Watch how its idea of where it is drifts away the longer it drives. |
+| `particles` | Keeps hundreds of guesses of where it is, as AMCL does on ROS robots. Each guess moves with the wheels, a little differently, and the ones whose view fits the map survive. Lost or started without a place, it spreads the guesses over the whole map and lets them gather. |
+| `perfect` | Is told exactly where it is. Only in the simulation: it shows what the other methods lose. |
+
+**Finding the way** (`planner`)
+
+| Choice | What it does |
+| --- | --- |
+| `a-star` | Searches from cell to cell, first towards the goal. The usual choice. |
+| `dijkstra` | Searches from cell to cell in every direction alike. It finds the same kind of path as A*, but looks at many more cells to find it. |
+| `theta-star` | Like A*, but cuts straight across open space when nothing is in the way, so its paths have fewer corners. |
+| `rrt-star` | Grows a tree of random points from the robot until one reaches the goal, and keeps straightening it. Its paths look different, and it is the usual planner for arms and drones in tight places. The random numbers are the same every time. |
+
+All of them keep the same distance from walls and keep to their current path unless a new one is clearly better.
+
+**Driving** (`driving`)
+
+| Choice | What it does |
+| --- | --- |
+| `follow` | Aims at a point a little ahead on the path, as [Driving](#driving) says. The usual choice. |
+| `dwa` | Imagines the next second and a half for many speeds and turns, drops those that would hit what the laser sees, and takes the one that heads best to the path, stays clearest, and is fastest. It weaves around things that appear without waiting for a new path. |
+
+**Arms** (`arm_planner`)
+
+| Choice | What it does |
+| --- | --- |
+| `rrt-connect` | Two random trees meet, as [Arms](#arms) says. The usual choice. |
+| `straight` | Moves every joint straight to its goal angle at once, and refuses if that would hit something. Fast, but no way around obstacles. |
+| `rrt-star` | One tree that keeps improving: slower, but its motions are often shorter. |
+
+`known` and `perfect` need the simulation's own knowledge, so they work only there. On a real robot, `known` has no map to start from, and `perfect` falls back to the wheels.
+
+**Seeing what it tried.** The brain can keep what each method tried, for the app to draw: the guesses of `particles`, the cells that `a-star`, `dijkstra` and `theta-star` looked at, the tree of `rrt-star`, and the motions that `dwa` imagined, with the one it chose.
+
+**Comparing them.** A [test suite](test-suites.md#comparing-methods) runs the same goal with each choice and lists how often each one got there, how fast, and how often the robot was lost.
 
 ## When the robot has its own software
 

@@ -2,18 +2,24 @@
 //! plans with A*, follows the path, and brakes for anything in the way.
 
 mod drive;
+mod dwa;
 mod locate;
 
-use crate::{Brain, GridMap, NoWay, State};
+use crate::particles::Particles;
+use crate::{Brain, GridMap, NoWay, State, Workings};
 use nalgebra::{Isometry2, Quaternion, UnitQuaternion, Vector2};
 use robo_msgs::{
     Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
-    Pose, RangeSensor, Sensors,
+    Pose, RangeSensor, Sensors, first_connected,
 };
+use robo_msgs::{Localization, MapMethod, Navigation};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 const REPLAN_EVERY: f64 = 0.3;
+/// Why it does not move, when it is to use a map that it was not given.
+const NO_SAVED_MAP: &str = "It is to use a saved map, but was given none. Load a map first.";
+const NO_TRUE_MAP: &str = "It is to use the scene's true map, which only the simulation has.";
 /// While there is no way, it plans again less often, up to this: the search
 /// may cover the whole map.
 const BLOCKED_REPLAN: f64 = 1.0;
@@ -122,6 +128,13 @@ pub struct Navigator {
     /// Last commanded velocity in the robot's frame, to limit acceleration.
     velocity: Vector2<f64>,
     thought_at: f64,
+
+    /// How it maps, finds itself, plans and drives.
+    nav: Navigation,
+    /// The guesses of the particle filter, for `Localization::Particles`.
+    particles: Option<Particles>,
+    /// What the methods tried, while it is asked for.
+    workings: Option<Workings>,
 }
 
 impl Navigator {
@@ -132,7 +145,7 @@ impl Navigator {
         };
         Self {
             height: m.size[2] + 0.4 * m.wheel_radius,
-            range_sensors: m.ranges.clone(),
+            range_sensors: connected(&m.ranges),
             half: Some([m.size[0] / 2.0, m.size[1] / 2.0]),
             gyro: m.imu.map(|_| Gyro::default()),
             ..Self::new(
@@ -141,7 +154,7 @@ impl Navigator {
                 m.max_speed,
                 m.max_accel,
                 m.max_turn,
-                &m.lidar,
+                &first_connected(&m.lidars).cloned(),
             )
         }
     }
@@ -157,7 +170,7 @@ impl Navigator {
         Self {
             max_sideways: sideways,
             height: l.size[2],
-            range_sensors: l.ranges.clone(),
+            range_sensors: connected(&l.ranges),
             half: Some([l.size[0] / 2.0, l.size[1] / 2.0]),
             gyro: l.imu.map(|_| Gyro::default()),
             ..Self::new(
@@ -166,7 +179,7 @@ impl Navigator {
                 l.max_speed,
                 l.max_accel,
                 l.max_turn,
-                &l.lidar,
+                &first_connected(&l.lidars).cloned(),
             )
         }
     }
@@ -175,14 +188,14 @@ impl Navigator {
         Self {
             max_climb: d.max_climb,
             cruise_height: d.cruise_height,
-            range_sensors: d.ranges.clone(),
+            range_sensors: connected(&d.ranges),
             ..Self::new(
                 Motion::Flying,
                 d.radius(),
                 d.max_speed,
                 d.max_accel,
                 1.0,
-                &d.lidar,
+                &first_connected(&d.lidars).cloned(),
             )
         }
     }
@@ -238,7 +251,24 @@ impl Navigator {
             state: State::NoSensors,
             velocity: Vector2::zeros(),
             thought_at: f64::NEG_INFINITY,
+            nav: Navigation::default(),
+            particles: None,
+            workings: None,
         }
+    }
+
+    /// Maps, finds itself, plans and drives as `nav` says.
+    pub fn with(mut self, nav: Navigation) -> Self {
+        // Only scan matching corrects odometry the usual way. Particles do it
+        // their own way, and the true position comes as if the robot said it.
+        self.odometry_only = nav.localization != Localization::ScanMatching;
+        self.nav = nav;
+        self
+    }
+
+    /// A map that it must be given is missing.
+    fn map_missing(&self) -> bool {
+        matches!(self.nav.mapping, MapMethod::Saved | MapMethod::Known) && self.known.is_none()
     }
 
     /// Without a laser scanner, the map starts from the one it was given, and
@@ -301,6 +331,8 @@ impl Brain for Navigator {
                 self.told_at = now;
                 self.finding = false;
                 self.reason = None;
+                // The particles start again around where it was told it is.
+                self.particles = None;
             }
         }
         if let Some(scan) = &sensors.scan {
@@ -335,7 +367,14 @@ impl Brain for Navigator {
 
     fn reason(&self) -> Option<&str> {
         let blocked = self.no_way.filter(|_| self.state == State::Blocked);
-        (self.reason.as_deref()).or_else(|| blocked.and_then(NoWay::says))
+        let missing = match self.nav.mapping {
+            _ if self.state != State::Blocked || !self.map_missing() => None,
+            MapMethod::Known => Some(NO_TRUE_MAP),
+            _ => Some(NO_SAVED_MAP),
+        };
+        (self.reason.as_deref())
+            .or(missing)
+            .or_else(|| blocked.and_then(NoWay::says))
     }
 
     fn set_map(&mut self, map: GridMap) {
@@ -344,16 +383,39 @@ impl Brain for Navigator {
     }
 
     fn find_position(&mut self) {
-        if self.lidar.is_some() && self.map.is_some() {
-            self.finding = true;
-            self.since_search = 0;
-            self.reason = None;
+        if self.lidar.is_none() {
+            return;
+        }
+        match (self.nav.localization, &self.map) {
+            (Localization::ScanMatching, Some(_)) => {
+                self.finding = true;
+                self.since_search = 0;
+                self.reason = None;
+            }
+            (Localization::Particles, Some(map)) => {
+                // Guesses everywhere, until they agree.
+                let here = self.correction * self.corrected_at.unwrap_or(Isometry2::identity());
+                self.particles = Some(Particles::everywhere(map, here));
+                self.finding = true;
+                self.reason = None;
+            }
+            // Odometry alone cannot search, and the true position needs none.
+            _ => {}
         }
     }
 
     fn trust_odometry(&mut self) {
         self.odometry_only = true;
         self.finding = false;
+        self.nav.localization = Localization::Odometry;
+    }
+
+    fn show_workings(&mut self, on: bool) {
+        self.workings = on.then(Workings::default);
+    }
+
+    fn workings(&self) -> Option<&Workings> {
+        self.workings.as_ref()
     }
 
     fn set_goal(&mut self, goal: Pose) {
@@ -452,6 +514,12 @@ fn block_area(map: &mut GridMap, [x, y]: [f64; 2], [l, w]: [f64; 2], yaw: f64) {
     }
 }
 
+/// The range sensors that send anything, in the file's order, as their
+/// readings come.
+fn connected(all: &[RangeSensor]) -> Vec<RangeSensor> {
+    all.iter().filter(|r| r.connected).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::drive::free_way;
@@ -470,12 +538,12 @@ mod tests {
             max_turn: 1.5,
             skin: Default::default(),
             bumper: false,
-            camera: None,
-            lidar_3d: None,
+            cameras: Vec::new(),
+            lidars_3d: Vec::new(),
             ranges: Vec::new(),
-            thermal: None,
+            thermals: Vec::new(),
             imu: None,
-            lidar: Some(Lidar {
+            lidars: vec![Lidar {
                 position: [0.0, 0.0, 0.2],
                 rays: 360,
                 min_range: 0.1,
@@ -483,7 +551,10 @@ mod tests {
                 noise: 0.0,
                 spinning: false,
                 fov: 360.0,
-            }),
+                name: "lidar".into(),
+                connected: true,
+                topic: String::new(),
+            }],
         })
     }
 
@@ -565,6 +636,8 @@ mod tests {
             fov: None,
             min_range: None,
             range: None,
+            name: "sonar".into(),
+            connected: true,
         }
     }
 
@@ -724,5 +797,114 @@ mod tests {
         }
         let x = b.pose().unwrap().position[0];
         assert!((x - 0.95).abs() < 1e-9, "{x}");
+    }
+
+    fn with(nav: Navigation) -> Navigator {
+        brain().with(nav)
+    }
+
+    #[test]
+    fn dwa_stops_before_an_obstacle() {
+        let mut b = with(Navigation {
+            driving: robo_msgs::DriveMethod::Dwa,
+            ..Navigation::default()
+        });
+        b.show_workings(true);
+        b.set_goal(Pose::at([5.0, 0.0, 0.0]));
+        // Nothing around: it speeds up gently.
+        let mut last = 0.0;
+        for i in 0..20 {
+            let t = i as f64 * 0.05;
+            b.sense(&sensors(t, f32::INFINITY), t);
+            let now = speed(b.think(t));
+            assert!(now <= last + 0.1 + 1e-9, "{now} after {last}");
+            last = now;
+        }
+        assert!(last > 0.3, "{last}");
+        let workings = b.workings().unwrap();
+        assert!(workings.chosen.is_some() && !workings.trajectories.is_empty());
+        // Something close all around: it stops at once.
+        b.sense(&sensors(1.0, 0.4), 1.0);
+        assert_eq!(speed(b.think(1.0)), 0.0);
+    }
+
+    #[test]
+    fn a_saved_map_must_be_given_and_stays_as_it_was() {
+        let mut b = with(Navigation {
+            mapping: MapMethod::Saved,
+            ..Navigation::default()
+        });
+        b.set_goal(Pose::at([2.0, 0.0, 0.0]));
+        b.sense(&sensors(0.0, 3.0), 0.0);
+        assert_eq!(speed(b.think(0.0)), 0.0);
+        assert_eq!(b.state(), State::Blocked);
+        assert_eq!(b.reason(), Some(NO_SAVED_MAP));
+        b.set_map(GridMap::around([0.0, 0.0]));
+        for i in 1..10 {
+            let t = i as f64 * 0.1;
+            b.sense(&sensors(t, 3.0), t);
+            b.think(t);
+        }
+        // The walls it sees are not drawn on the map it was given.
+        assert_eq!(b.map().map(|m| m.occupied().count()), Some(0));
+        assert_eq!(b.state(), State::Moving);
+    }
+
+    #[test]
+    fn without_a_map_it_keeps_only_what_it_sees_now() {
+        let walls = |nav: Navigation| {
+            let mut b = with(nav);
+            for i in 0..5 {
+                let t = i as f64 * 0.1;
+                b.sense(&sensors(t, 3.0), t);
+            }
+            // The walls are gone.
+            b.sense(&sensors(0.5, f32::INFINITY), 0.5);
+            b.map().map_or(0, |m| m.occupied().count())
+        };
+        assert!(walls(Navigation::default()) > 0);
+        let none = Navigation {
+            mapping: MapMethod::NoMap,
+            ..Navigation::default()
+        };
+        assert_eq!(walls(none), 0);
+    }
+
+    #[test]
+    fn particles_stay_where_a_robot_stands_still() {
+        let mut b = with(Navigation {
+            localization: Localization::Particles,
+            ..Navigation::default()
+        });
+        b.show_workings(true);
+        for i in 0..20 {
+            let t = i as f64 * 0.1;
+            b.sense(&sensors(t, 3.0), t);
+        }
+        let at = b.pose().unwrap().position;
+        assert!(at[0].hypot(at[1]) < 0.1, "{at:?}");
+        let particles = &b.workings().unwrap().particles;
+        assert!(!particles.is_empty());
+        let weight: f64 = particles.iter().map(|p| p[3]).sum();
+        assert!((weight - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_true_position_is_taken_as_it_is_told() {
+        let mut b = with(Navigation {
+            localization: Localization::Perfect,
+            ..Navigation::default()
+        });
+        for i in 0..10 {
+            let t = i as f64 * 0.1;
+            let mut seen = sensors(t, 3.0);
+            // Odometry says it stands still, but it is told it moved.
+            let header = Header::new(t, "map");
+            let pose = Pose::at([i as f64 * 0.1, 0.5, 0.0]);
+            seen.located = Some(robo_msgs::PoseStamped { header, pose });
+            b.sense(&seen, t);
+        }
+        let at = b.pose().unwrap().position;
+        assert!((at[0] - 0.9).abs() < 1e-9 && (at[1] - 0.5).abs() < 1e-9);
     }
 }

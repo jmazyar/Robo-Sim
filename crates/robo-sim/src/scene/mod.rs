@@ -102,6 +102,9 @@ pub struct BoxItem {
     pub surface: Surface,
     /// In kg. Without it the object cannot be moved.
     pub mass: Option<f32>,
+    /// It is made of metal: a magnet on an arm can take it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub metal: bool,
     pub color: Option<[f32; 3]>,
     /// What it is, such as "crate" or "person": what a simulated camera
     /// recognizes it as.
@@ -124,6 +127,9 @@ pub struct CylinderItem {
     #[serde(default, skip_serializing_if = "Surface::is_plain")]
     pub surface: Surface,
     pub mass: Option<f32>,
+    /// It is made of metal: a magnet on an arm can take it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub metal: bool,
     pub color: Option<[f32; 3]>,
     pub name: Option<String>,
     /// A person as tall as the cylinder, with legs, arms and a head, instead of
@@ -294,6 +300,7 @@ impl Scene {
                     pitch: 0.0,
                     surface: Surface::Plain,
                     mass: None,
+                    metal: false,
                     color: None,
                     name: None,
                     walk_to: None,
@@ -323,6 +330,7 @@ impl Scene {
                 height: MAP_WALL,
                 surface: Surface::Plain,
                 mass: None,
+                metal: false,
                 color: None,
                 name: None,
                 person: false,

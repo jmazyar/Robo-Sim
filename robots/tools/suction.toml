@@ -1,0 +1,7 @@
+# A suction cup. It takes a loose box whose flat top is just below it, while
+# it points down onto that top, and nothing heavier than its payload.
+kind = "suction"
+offset = [0.0, 0.0, 0.10]   # the cup's rim
+mass = 0.4                  # kg
+reach = 0.02                # the most between the rim and the top, in metres
+payload = 2.0               # kg

@@ -77,13 +77,14 @@ radians unless a parameter says degrees, times in seconds. x points forward, y
 to the left, z up; positions are on the scene's map. Start with robot_state.
 Look before you drive: laser_scan, camera_picture, places. Prefer go_to, which
 plans a way around obstacles, to drive, which does not avoid them. Arms use
-move_tool, grip and move_joints. When robot_state says real: true, every
+move_tool, grip, use_tool and move_joints. When robot_state says real: true, every
 command moves a real robot: go slowly and stop when unsure."""
 INSTRUCTIONS = " ".join(INSTRUCTIONS.split())
 
 #: The tools that move the robot or run code.
 _MOVING = (
-    "drive go_to stop move_tool grip move_joints say step graphs run_python run_mission"
+    "drive go_to stop move_tool grip use_tool move_joints say step graphs run_python "
+    "run_mission"
 ).split()
 _REAL_NOTE = "When robot_state says real: true, this moves the real robot."
 
@@ -126,7 +127,8 @@ TOOLS = [
             "it is real, its position (x, y, z in metres) and heading (radians and degrees), "
             "speed, status (idle, moving, reached, blocked, driving...), why it is blocked, "
             "whether it touches something, battery if known, an arm's tool position and "
-            "joint angles, and the time. Call this first, and after every move."
+            "joint angles, its sensors by kind and name, and the time. Call this first, and "
+            "after every move."
         ),
         "inputSchema": _schema(),
         "annotations": _LOOKS,
@@ -153,6 +155,11 @@ TOOLS = [
                     "default": False,
                     "description": "also give every ray: angle in radians and range in m",
                 },
+                "lidar": {
+                    "type": "string",
+                    "description": "which laser scanner, by name, for a robot with several "
+                    "(robot_state lists its sensors); the first without one",
+                },
             }
         ),
         "annotations": _LOOKS,
@@ -172,7 +179,12 @@ TOOLS = [
                 "name": {
                     "type": "string",
                     "description": "only list things whose name contains this, such as crate",
-                }
+                },
+                "camera": {
+                    "type": "string",
+                    "description": "which camera, by name, for a robot with several "
+                    "(robot_state lists its sensors); the first without one",
+                },
             }
         ),
         "annotations": _LOOKS,
@@ -272,6 +284,17 @@ TOOLS = [
             "or opens it (close: false), and waits until done. Only for arms."
         ),
         "inputSchema": _schema({"close": {"type": "boolean", "default": True}}),
+        "annotations": _MOVES,
+    },
+    {
+        "name": "use_tool",
+        "title": "Use tool",
+        "description": (
+            "Fits an arm with another of its tools, by name, such as suction, magnet or pen "
+            "(robot_state lists them under tools), and waits until done. grip then turns it "
+            "on (close: true) and off. Only for simulated arms."
+        ),
+        "inputSchema": _schema({"name": {"type": "string"}}, ["name"]),
         "annotations": _MOVES,
     },
     {
@@ -790,12 +813,23 @@ class Server:
         if tool is not None:
             state["tool"] = tool
             state["joints"] = robot.joints
+            for key in ("tool_name", "tool_on", "tools", "tool_note"):
+                if raw.get(key) is not None:
+                    state[key] = raw[key]
+        # A robot may have several of a kind, such as two cameras.
+        sensors = raw.get("sensors") or []
+        if sensors:
+            state["sensors"] = [
+                f"{s['kind']} {s['name']}" + ("" if s["connected"] else " (not connected)")
+                for s in sensors
+            ]
         return state
 
     def _tool_laser_scan(self, args):
         sim = self.connection()
         count = 16 if int(_float(args, "sectors", 8)) == 16 else 8
-        scan = sim.robot.lidar()
+        name = args.get("lidar")
+        scan = sim.robot.lidar(name) if name else sim.robot.lidar()
         ranges = list(sim.robot.ranges)
         if scan is None and not ranges:
             raise ToolError("This robot has no laser scanner and no range sensors.")
@@ -825,7 +859,7 @@ class Server:
     def _tool_camera_picture(self, args):
         sim = self.connection()
         robot = sim.robot
-        picture = robot.camera()
+        picture = robot.camera(args["camera"]) if args.get("camera") else robot.camera()
         found = []
         detector = getattr(sim, "_names", None)
         if detector is not None and not picture.real:
@@ -989,6 +1023,18 @@ class Server:
         robot.grip(close=close)
         result, _ = self._wait(sim, 10.0)
         return {"closed": close, "result": result, "now": self._state(sim)}
+
+    def _tool_use_tool(self, args):
+        sim = self.connection()
+        robot = self._arm(sim)
+        if robot.real:
+            raise ToolError("A real arm's tool is changed by hand: use a program or the app.")
+        name = str(args.get("name") or "")
+        if name not in robot.tools:
+            raise ToolError(f"This arm has no tool {name!r}, only {', '.join(robot.tools)}.")
+        robot.use_tool(name)
+        result, _ = self._wait(sim, 10.0)
+        return {"tool": robot.tool_name, "result": result, "now": self._state(sim)}
 
     def _tool_move_joints(self, args):
         sim = self.connection()

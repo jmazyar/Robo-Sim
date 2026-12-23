@@ -86,7 +86,11 @@ impl Px4 {
         let (socket, to) = match text.split_once(':') {
             // Wait for the drone, or call it.
             Some(("udpin", on)) => (UdpSocket::bind(parse(on)?), None),
-            Some(("udpout", to)) => (UdpSocket::bind("0.0.0.0:0"), Some(parse(to)?)),
+            Some(("udpout", to)) => {
+                // From the chosen network adapter, as with Zenoh's `#bind=`.
+                let (to, from) = to.split_once("#bind=").unwrap_or((to, "0.0.0.0"));
+                (UdpSocket::bind((from, 0)), Some(parse(to)?))
+            }
             _ => {
                 bail!("the address must look like udpin:0.0.0.0:14540 or udpout:192.168.1.20:14540")
             }

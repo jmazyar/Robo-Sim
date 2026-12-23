@@ -4,6 +4,7 @@
 mod connect;
 mod drive;
 mod inspect;
+mod network;
 mod rehearse;
 mod senses;
 mod widgets;
@@ -12,10 +13,11 @@ pub(crate) use connect::{ZENOH_HINTS, prepare};
 pub(crate) use inspect::topic_of;
 pub(crate) use widgets::{PictureView, check, step};
 
-use crate::Options;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
 use crate::session::Session;
+use crate::terminal::Terminal;
 use crate::theme::green;
+use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -81,6 +83,8 @@ pub struct RealWindow {
     shift: bool,
     /// Tests pick the robot up once and put it down elsewhere.
     carry: bool,
+    /// The Connect page's network adapter, and what its check found.
+    net: network::Network,
 }
 
 impl RealWindow {
@@ -99,11 +103,12 @@ impl RealWindow {
             map_name: "map".into(),
             shift: false,
             carry: false,
+            net: network::Network::default(),
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.testing.is_some()
+        self.testing.is_some() || self.net.busy()
     }
 
     /// Opens the window at its Connect page, to see what the robot senses.
@@ -201,8 +206,18 @@ pub fn window(
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
+    mut terminal: ResMut<Terminal>,
+    mut show: ResMut<Show>,
 ) -> Result {
     this.collect();
+    if let Some(command) = this.net.run.take() {
+        terminal.run(command);
+        show.terminal = true;
+    }
+    if (!this.open || this.page != 1) && this.net.listed() {
+        // Listed again, and checked again, when the Connect page opens.
+        this.net.forget();
+    }
     if !this.open {
         return Ok(());
     }

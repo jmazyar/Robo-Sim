@@ -18,11 +18,12 @@ use crate::panel::Files;
 use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
+use crate::text_menu;
 use crate::theme::red;
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
-use bevy_egui::egui;
+use bevy_egui::{EguiClipboard, egui};
 use egui::RichText;
 use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand};
@@ -131,6 +132,9 @@ const OTHER_ROBOT: &str = "It is made for another kind of robot than this one, b
 
 /// How many lines of what Python printed go to the AI, to fix a program.
 const MOST_SENT: usize = 40;
+/// The text boxes with a right-click menu.
+const TASK_BOX: &str = "program task";
+const CODE_BOX: &str = "program code";
 
 const ABOUT: &str = "A Python program drives the robot here, as it would drive the real \
                      one. It needs Python: this computer's, or Robo-Sim's own (Program > \
@@ -321,10 +325,12 @@ impl Programs {
             }
         });
         let task = egui::TextEdit::multiline(&mut self.task)
+            .id(egui::Id::new(TASK_BOX))
             .hint_text("find the crate and stop in front of it")
             .desired_rows(2)
             .desired_width(f32::INFINITY);
-        ui.add(task);
+        let task = ui.add(task);
+        text_menu::menu(&task, egui::Id::new(TASK_BOX), true);
         ui.horizontal(|ui| {
             let can = !busy && !self.task.trim().is_empty();
             let write = ui.add_enabled(can, egui::Button::new("Write the program"));
@@ -421,7 +427,7 @@ impl Programs {
             job.wrap.max_width = wrap;
             ui.fonts_mut(|f| f.layout_job(job))
         };
-        let id = egui::Id::new("program code");
+        let id = egui::Id::new(CODE_BOX);
         // The AI's program replaces it soon.
         let writing = self.writes();
         let jump = self.jump.take();
@@ -446,6 +452,7 @@ impl Programs {
                     .desired_width(f32::INFINITY)
                     .layouter(&mut layouter);
                 let output = code.show(ui);
+                text_menu::menu(&output.response, id, !writing);
                 if let Some(range) = output.cursor_range {
                     self.cursor = Some(range.primary.index.0);
                 }
@@ -1061,6 +1068,7 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
 }
 
 /// The inside of the Program window, which docks.
+#[allow(clippy::too_many_arguments)]
 pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut programs: ResMut<Programs>,
@@ -1069,7 +1077,15 @@ pub fn tab(
     options: Res<Options>,
     mut files: ResMut<Files>,
     mut terminal: ResMut<Terminal>,
+    mut clipboard: ResMut<EguiClipboard>,
 ) {
+    // What was chosen in the right-click menus of the text boxes.
+    for name in [TASK_BOX, CODE_BOX] {
+        let id = egui::Id::new(name);
+        let paste = text_menu::wants_paste(ui.ctx(), id);
+        let pasted = paste.then(|| clipboard.get_text()).flatten();
+        text_menu::apply(ui.ctx(), id, pasted);
+    }
     let now = Now {
         real: session.is_real(),
         arm: session.is_arm(),
@@ -1155,6 +1171,7 @@ fn line(goal: &Goal, session: &Session) -> String {
     match *goal {
         Goal::Hand(Hand::Close) => "robot.grip()".to_owned(),
         Goal::Hand(Hand::Open) => "robot.grip(close=False)".to_owned(),
+        Goal::Tool { tool } => format!("robot.use_tool({:?})", tool.as_str()),
         Goal::Line { .. } => format!("robot.move_tool({x}, {y}, {z}, straight=True)"),
         _ if arm => format!("robot.move_tool({x}, {y}, {z})"),
         Goal::Facing { heading, .. } => {

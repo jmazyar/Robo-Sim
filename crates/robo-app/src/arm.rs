@@ -10,7 +10,8 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use robo_brain::kinematics::Chain;
-use robo_msgs::{Pose, RobotKind};
+use robo_msgs::{Pose, RobotKind, Tool, ToolKind, ToolName};
+use robo_sim::suite::{Goal, Hand};
 
 /// The size of each view, in points.
 const VIEW: f32 = 230.0;
@@ -21,6 +22,10 @@ const SLIDE_PER_POINT: f64 = 0.002;
 
 const ABOUT: &str = "Drag the tool's tip, the ring, to where it should go, or a joint, a \
                      dot, to turn it. The arm moves when you let go, around obstacles.";
+
+/// For a real arm that somebody changes the tool of.
+const BY_HAND: &str = "The arm cannot change its tool itself: fit the tool by hand first, \
+                       then choose it here.";
 
 /// What the mouse holds.
 #[derive(Clone, Copy, PartialEq)]
@@ -36,6 +41,10 @@ enum Order {
     Tool([f64; 3]),
     /// The tool goes where these joint angles put it.
     Pose(Pose),
+    /// Another tool is fitted.
+    UseTool(ToolName),
+    /// The tool is turned on, or off.
+    Switch(bool),
 }
 
 /// What the window remembers between frames.
@@ -51,6 +60,24 @@ pub struct ArmWindow {
     /// The way from the base, in radians, that the view from the side looks
     /// across.
     across: f64,
+    /// The arm's tools, as its robot file lists them.
+    tools: Vec<Tool>,
+    /// The tool that `chain` reaches to, once it is known.
+    chain_tool: Option<ToolName>,
+}
+
+/// What the row of the tool shows.
+struct ToolRow<'a> {
+    tools: &'a [Tool],
+    /// The tool fitted now.
+    current: Option<&'a Tool>,
+    on: bool,
+    /// Why it took nothing when it was last turned on.
+    note: Option<String>,
+    /// Whether another tool can be chosen.
+    switches: bool,
+    /// What to know about changing tools.
+    advice: Option<&'static str>,
 }
 
 pub fn window(
@@ -70,13 +97,48 @@ pub fn window(
     let name = session.cfg.name.clone();
     if state.chain.as_ref().is_none_or(|(known, _)| *known != name) {
         state.chain = Chain::of(arm).ok().map(|chain| (name, chain));
+        state.tools = arm.tools();
+        state.chain_tool = None;
         state.angles = None;
         state.target = None;
     }
     let home = arm.home.clone();
     let ctx = contexts.ctx_mut()?;
-    let Some((name, chain)) = state.chain.take() else {
+    let Some((name, mut chain)) = state.chain.take() else {
         return Ok(());
+    };
+    // Goals are for the tool point of the tool fitted now.
+    let fitted = session.view.tool;
+    if let Some(f) = fitted
+        && state.chain_tool != Some(f.name)
+        && let Some(tool) = state.tools.iter().find(|t| t.name == f.name.as_str())
+    {
+        chain.set_tool(tool);
+        state.chain_tool = Some(f.name);
+    }
+    let tools = std::mem::take(&mut state.tools);
+    let current = match fitted {
+        Some(f) => tools.iter().find(|t| t.name == f.name.as_str()),
+        None => tools.get(arm.start_index()),
+    };
+    let real = session.is_real();
+    let (switches, advice) = match (real, arm.changer) {
+        (false, _) => (true, None),
+        (true, Some(_)) => (true, Some(BY_HAND)),
+        (true, None) => (false, Some(robo_msgs::NO_CHANGER)),
+    };
+    let note = if real {
+        None
+    } else {
+        session.sim().tool().and_then(|t| t.note)
+    };
+    let row = ToolRow {
+        tools: &tools,
+        current,
+        on: fitted.is_some_and(|f| f.on),
+        note,
+        switches,
+        advice,
     };
     let now: Vec<f64> = (chain.limits.iter().enumerate())
         .map(|(i, limit)| {
@@ -94,14 +156,23 @@ pub fn window(
         .resizable(false)
         .show(ctx, |ui| {
             order = state.ui(ui, &chain, &now, &home, moves, unit);
+            if let Some(o) = tool_row(ui, &row, moves) {
+                order = Some(o);
+            }
         });
     show.arm = open;
+    state.tools = tools;
     match order {
         Some(Order::Tool(at)) => {
             options.tool = at;
             session.go(at);
         }
         Some(Order::Pose(pose)) => session.go_pose(pose),
+        Some(Order::UseTool(tool)) => session.then(Goal::Tool { tool }),
+        Some(Order::Switch(on)) => {
+            let hand = if on { Hand::Close } else { Hand::Open };
+            session.then(Goal::Hand(hand));
+        }
         None => {}
     }
     state.chain = Some((name, chain));
@@ -280,6 +351,71 @@ impl ArmWindow {
         }
         None
     }
+}
+
+/// The tool: which one is fitted, and a switch to turn it on and off.
+fn tool_row(ui: &mut egui::Ui, row: &ToolRow, moves: bool) -> Option<Order> {
+    let choices = row.tools.len() > 1;
+    if !choices && row.current.is_none_or(|t| t.kind == ToolKind::None) {
+        return None;
+    }
+    let mut order = None;
+    ui.separator();
+    ui.add_enabled_ui(moves, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Tool").strong());
+            let name = row.current.map_or("", |t| t.name.as_str());
+            if choices {
+                let choose = ui.add_enabled_ui(row.switches, |ui| {
+                    egui::ComboBox::from_id_salt("arm tool")
+                        .selected_text(name)
+                        .show_ui(ui, |ui| {
+                            for t in row.tools {
+                                let fitted = t.name == name;
+                                let pick = ui.selectable_label(fitted, t.name.as_str());
+                                if pick.clicked() && !fitted {
+                                    order = ToolName::new(&t.name).ok().map(Order::UseTool);
+                                }
+                            }
+                        });
+                });
+                if let Some(advice) = row.advice {
+                    choose.response.on_disabled_hover_text(advice);
+                }
+            } else {
+                ui.label(name);
+            }
+            let words = row.current.and_then(|t| switch_words(t.kind));
+            if let Some((on, off)) = words {
+                if ui.selectable_label(row.on, on).clicked() {
+                    order = Some(Order::Switch(true));
+                }
+                if ui.selectable_label(!row.on, off).clicked() {
+                    order = Some(Order::Switch(false));
+                }
+            }
+        });
+    });
+    if let Some(note) = &row.note {
+        ui.weak(note.as_str());
+    }
+    if choices && let Some(advice) = row.advice {
+        ui.weak(advice);
+    }
+    order
+}
+
+/// What turning a tool on and off is called: on, then off.
+fn switch_words(kind: ToolKind) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        ToolKind::None => return None,
+        ToolKind::Gripper => ("Close", "Open"),
+        ToolKind::Suction => ("Suck", "Let go"),
+        ToolKind::Magnet => ("Magnet on", "Magnet off"),
+        ToolKind::Pen => ("Pen down", "Pen up"),
+        ToolKind::Torch => ("Torch on", "Torch off"),
+        ToolKind::Screwdriver => ("Spin", "Stop"),
+    })
 }
 
 /// How one view puts the arm on the screen.

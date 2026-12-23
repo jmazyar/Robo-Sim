@@ -282,6 +282,7 @@ impl RobotLink for Json {
                 json!({"trajectory": {"joints": t.joint_names, "points": points}})
             }
             Command::Gripper(close) => json!({"gripper": {"close": close}}),
+            Command::UseTool(name) => json!({"tool": {"use": name.as_str()}}),
         })
     }
 

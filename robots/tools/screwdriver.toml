@@ -1,0 +1,6 @@
+# A screwdriver. While it is on, it turns: the arm reports it as turning. The
+# simulation does not model screws.
+kind = "screwdriver"
+offset = [0.0, 0.0, 0.15]   # the bit's tip
+mass = 1.2                  # kg
+reach = 0.01                # metres

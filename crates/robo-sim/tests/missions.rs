@@ -120,6 +120,7 @@ fn plain_box(pos: [f32; 3], size: [f32; 3]) -> BoxItem {
         pitch: 0.0,
         surface: Surface::Plain,
         mass: None,
+        metal: false,
         color: None,
         name: None,
         walk_to: None,
@@ -712,6 +713,7 @@ fn a_blind_robot_with_a_bumper_finds_its_way_around_a_box() {
         pitch: 0.0,
         surface: Surface::Plain,
         mass: None,
+        metal: false,
         color: None,
         name: None,
         walk_to: None,
@@ -791,6 +793,7 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
         pitch: 0.0,
         surface: Surface::Plain,
         mass: None,
+        metal: false,
         color: None,
         name: None,
         walk_to: None,
@@ -942,6 +945,7 @@ fn people_have_legs_and_face_where_they_walk() {
         height: 1.8,
         surface: Surface::Plain,
         mass: None,
+        metal: false,
         color: None,
         name: Some("person".into()),
         person: true,
@@ -994,6 +998,7 @@ fn range_sensors_depth_scanners_and_thermal_cameras() {
         height: 1.8,
         surface: Surface::Plain,
         mass: None,
+        metal: false,
         color: None,
         name: None,
         person: true,
@@ -1025,4 +1030,66 @@ fn range_sensors_depth_scanners_and_thermal_cameras() {
     let heat = sim.feel(cfg.thermal().unwrap());
     let warmest = heat.celsius.iter().copied().fold(0.0, f32::max);
     assert!(warmest > 30.0, "the person is {warmest} °C");
+}
+
+/// Each connected laser scanner scans: the first one for the brain, the
+/// others by name. One that is not connected sends nothing.
+#[test]
+fn every_connected_scanner_scans() {
+    let (cfg, scene) = load("amr_two_cameras", "empty");
+    let listen = |cfg: &RobotConfig| {
+        let mut sim = Simulation::new(cfg, &scene).unwrap();
+        let mut seen = robo_msgs::Sensors::default();
+        for _ in 0..STEPS_PER_SECOND / 2 {
+            if let Some(s) = sim.step() {
+                seen.update(s);
+            }
+        }
+        seen
+    };
+    let both = listen(&cfg);
+    let frame = both.scan.map(|s| s.header.frame_id);
+    assert_eq!(frame.as_deref(), Some("laser"));
+    assert_eq!(both.scans.len(), 1);
+    assert_eq!(both.scans["back"].header.frame_id, "laser_back");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let file = format!("{root}/robots/amr_two_cameras.toml");
+    let text = std::fs::read_to_string(file).unwrap();
+    let back = "name = \"back\"";
+    let off = text.replace(back, &format!("{back}\nconnected = false"));
+    let front = listen(&RobotConfig::parse(&off).unwrap());
+    assert!(front.scan.is_some() && front.scans.is_empty());
+    // Without the front one, the back one is the brain's.
+    let ahead = "position = [0.30, 0.20, 0.20]";
+    let off = text.replace(ahead, &format!("{ahead}\nconnected = false"));
+    let cfg = RobotConfig::parse(&off).unwrap();
+    assert_eq!(cfg.lidar().map(|l| l.name.as_str()), Some("back"));
+    let back_only = listen(&cfg);
+    assert!(back_only.scan.is_some() && back_only.scans.is_empty());
+    // With neither, nothing comes.
+    let off = off.replace(back, &format!("{back}\nconnected = false"));
+    let none = listen(&RobotConfig::parse(&off).unwrap());
+    assert!(none.scan.is_none() && none.scans.is_empty());
+}
+
+/// Two cameras give two pictures, each from where it is and the way it
+/// looks: the front one sees the crate ahead, the rear one the table behind.
+#[test]
+fn two_cameras_give_two_pictures() {
+    let (cfg, mut scene) = load("amr_two_cameras", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    let named = |name: &str, x: f32| BoxItem {
+        name: Some(name.into()),
+        ..plain_box([x, 0.0, 0.25], [0.5, 0.5, 0.5])
+    };
+    let boxes = [named("crate", 2.0), named("table", -2.0)];
+    scene.boxes.extend(boxes);
+    let sim = Simulation::new(&cfg, &scene).unwrap();
+    let [front, rear] = [0, 1].map(|i| sim.look(&cfg.cameras()[i]));
+    assert_eq!((front.width, rear.width), (160, 128));
+    let names = |look: &robo_sim::Look| -> Vec<String> {
+        look.things.iter().map(|t| t.name.clone()).collect()
+    };
+    assert_eq!(names(&front), ["crate"]);
+    assert_eq!(names(&rear), ["table"]);
 }

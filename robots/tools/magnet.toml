@@ -1,0 +1,7 @@
+# An electromagnet. It takes loose things made of metal (`metal = true` in
+# the scene) that are within reach, and nothing heavier than its payload.
+kind = "magnet"
+offset = [0.0, 0.0, 0.06]   # the face of the magnet
+mass = 0.8                  # kg
+reach = 0.02                # metres
+payload = 5.0               # kg

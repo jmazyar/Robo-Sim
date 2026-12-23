@@ -1,0 +1,425 @@
+//! Finds where the robot is with many guesses at once, as AMCL does. Every
+//! particle is one guess. They move as odometry says, each with an error of
+//! its own; those whose view of the walls fits the map gain weight; then the
+//! likely ones are copied and the unlikely ones dropped. When the scans fit
+//! much worse than they used to, some guesses start anew at random free
+//! places, so that a robot that was carried away finds itself again.
+
+use crate::grid::{CELL, GridMap, N, OCCUPIED};
+use nalgebra::{Isometry2, Point2, Vector2};
+use std::f64::consts::PI;
+
+/// How many guesses it keeps once it knows roughly where it is.
+const COUNT: usize = 300;
+/// How many it starts with when it does not know at all.
+const EVERYWHERE: usize = 3000;
+/// Guesses that spread more than this, in metres, are still searching.
+const SEARCHING: f64 = 1.0;
+/// How far the guesses spread around where the robot was put: m and rad.
+const SPREAD: [f64; 2] = [0.1, 0.05];
+/// The error of odometry, as AMCL's alpha1 to alpha4: of a turn per rad
+/// turned, of a turn per metre driven, of the way per metre, and of the way
+/// per rad.
+const ALPHA: [f64; 4] = [0.2, 0.2, 0.2, 0.2];
+/// How far a laser point may be from a wall and still fit well, in metres.
+const SIGMA: f64 = 0.1;
+/// The share of points that hit something that is not on the map.
+const STRAY: f64 = 0.2;
+/// How many points of a scan are weighed.
+const POINTS: usize = 60;
+/// Neighbouring points err alike, so a scan counts as this many points that
+/// are independent of each other.
+const INDEPENDENT: f64 = 10.0;
+/// After this much way or turn, in m or rad, the guesses are weighed again.
+const MOVED: f64 = 0.05;
+/// How fast the long and the short average of the fit follow it.
+const SLOW: f64 = 0.02;
+const FAST: f64 = 0.3;
+/// The most guesses that start anew at once, as a share.
+const MOST_FRESH: f64 = 0.5;
+/// The guesses spread no more than this, in metres, once it knows where it
+/// is.
+const SETTLED: f64 = 0.25;
+/// Guesses this close together count as one place, in metres.
+const TOGETHER: f64 = 0.5;
+
+pub struct Particles {
+    /// x, y, heading and weight.
+    all: Vec<[f64; 4]>,
+    seed: u64,
+    /// Way and turn since the guesses were last weighed.
+    moved: [f64; 2],
+    weighed: bool,
+    /// The long and the short average of how well the scans fit, as AMCL's
+    /// w_slow and w_fast.
+    slow: f64,
+    fast: f64,
+    /// Free places for new guesses, and how many more times they are used
+    /// before they are looked up again.
+    free: Vec<[f64; 2]>,
+    stale: u32,
+}
+
+impl Particles {
+    fn empty() -> Self {
+        Self {
+            all: Vec::new(),
+            // A fixed random sequence: the same run gives the same guesses.
+            seed: 7,
+            moved: [0.0; 2],
+            weighed: false,
+            slow: 0.0,
+            fast: 0.0,
+            free: Vec::new(),
+            stale: 0,
+        }
+    }
+
+    /// Guesses around `at`, where the robot was put or thinks it is.
+    pub fn around(at: Isometry2<f64>) -> Self {
+        let mut p = Self::empty();
+        let [x, y] = [at.translation.x, at.translation.y];
+        let yaw = at.rotation.angle();
+        for _ in 0..COUNT {
+            let g = [p.gauss(), p.gauss(), p.gauss()];
+            let [d, a] = SPREAD;
+            let w = 1.0 / COUNT as f64;
+            let guess = [x + d * g[0], y + d * g[1], wrap(yaw + a * g[2]), w];
+            p.all.push(guess);
+        }
+        p
+    }
+
+    /// Guesses everywhere on the map that is free, facing every way. On a map
+    /// without free space, around `fallback`.
+    pub fn everywhere(map: &GridMap, fallback: Isometry2<f64>) -> Self {
+        let mut p = Self::empty();
+        p.free = free_places(map);
+        if p.free.is_empty() {
+            return Self::around(fallback);
+        }
+        for _ in 0..EVERYWHERE {
+            if let Some(guess) = p.anywhere(1.0 / EVERYWHERE as f64) {
+                p.all.push(guess);
+            }
+        }
+        p
+    }
+
+    /// The guesses: x, y, heading in rad, and weight.
+    pub fn all(&self) -> &[[f64; 4]] {
+        &self.all
+    }
+
+    /// Moves the guesses by `moved`, what odometry measured since the last
+    /// time, and weighs them with `points`, the laser's hits in the robot's
+    /// frame, once the robot has moved enough.
+    pub fn update(&mut self, map: &GridMap, points: &[Vector2<f64>], moved: Isometry2<f64>) {
+        self.drive(moved);
+        self.moved[0] += moved.translation.vector.norm();
+        self.moved[1] += moved.rotation.angle().abs();
+        if self.weighed && self.moved[0] < MOVED && self.moved[1] < MOVED {
+            return;
+        }
+        if self.weigh(map, points) {
+            self.moved = [0.0; 2];
+            self.weighed = true;
+            self.resample(map);
+        }
+    }
+
+    /// Where the robot most likely is: the middle of the place where most
+    /// guesses are.
+    pub fn estimate(&self) -> Isometry2<f64> {
+        let close = |a: &[f64; 4], b: &[f64; 4]| (a[0] - b[0]).hypot(a[1] - b[1]) < TOGETHER;
+        let crowd = |a: &[f64; 4]| self.all.iter().filter(|b| close(a, b)).count();
+        // Every guess is compared with every other: few enough once settled.
+        let step = self.all.len() / COUNT + 1;
+        let Some(centre) = (self.all.iter()).step_by(step).max_by_key(|a| crowd(a)) else {
+            return Isometry2::identity();
+        };
+        let (mut x, mut y, mut cos, mut sin, mut weight) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for p in self.all.iter().filter(|p| close(centre, p)) {
+            x += p[3] * p[0];
+            y += p[3] * p[1];
+            cos += p[3] * p[2].cos();
+            sin += p[3] * p[2].sin();
+            weight += p[3];
+        }
+        if weight <= 0.0 {
+            return Isometry2::identity();
+        }
+        Isometry2::new(Vector2::new(x / weight, y / weight), sin.atan2(cos))
+    }
+
+    /// Whether the guesses agree on where the robot is.
+    pub fn settled(&self) -> bool {
+        self.spread() < SETTLED
+    }
+
+    /// How far the guesses are from their middle, in metres: the root of the
+    /// mean square.
+    fn spread(&self) -> f64 {
+        let n = self.all.len().max(1) as f64;
+        let x = self.all.iter().map(|p| p[0]).sum::<f64>() / n;
+        let y = self.all.iter().map(|p| p[1]).sum::<f64>() / n;
+        let square: f64 = (self.all.iter())
+            .map(|p| (p[0] - x).powi(2) + (p[1] - y).powi(2))
+            .sum();
+        (square / n).sqrt()
+    }
+
+    /// Every guess moves as odometry says, with an error that grows with the
+    /// way and the turn, as AMCL's "diff" model has it: a turn, a straight
+    /// way, and another turn.
+    fn drive(&mut self, moved: Isometry2<f64>) {
+        let t = moved.translation.vector;
+        let turn = moved.rotation.angle();
+        if t.norm() < 1e-6 && turn.abs() < 1e-6 {
+            return;
+        }
+        // Backwards is a way below 0, not a half turn.
+        let back = if t.x < 0.0 { -1.0 } else { 1.0 };
+        let way = back * t.norm();
+        let first = if t.norm() > 0.01 {
+            (back * t.y).atan2(back * t.x)
+        } else {
+            0.0
+        };
+        let second = wrap(turn - first);
+        let [a1, a2, a3, a4] = ALPHA;
+        let sd = [
+            a1 * first.abs() + a2 * way.abs(),
+            a3 * way.abs() + a4 * (first.abs() + second.abs()),
+            a1 * second.abs() + a2 * way.abs(),
+        ];
+        let mut all = std::mem::take(&mut self.all);
+        for p in &mut all {
+            let heading = p[2] + first + sd[0] * self.gauss();
+            let way = way + sd[1] * self.gauss();
+            p[0] += way * heading.cos();
+            p[1] += way * heading.sin();
+            p[2] = wrap(heading + second + sd[2] * self.gauss());
+        }
+        self.all = all;
+    }
+
+    /// Weighs every guess by how well the points fit the walls from there.
+    /// False if there was nothing to weigh with.
+    fn weigh(&mut self, map: &GridMap, points: &[Vector2<f64>]) -> bool {
+        let every = points.len() / POINTS + 1;
+        let few: Vec<_> = points.iter().step_by(every).collect();
+        if few.is_empty() || self.all.is_empty() {
+            return false;
+        }
+        let n = few.len() as f64;
+        let fits = |p: &[f64; 4]| -> f64 {
+            let at = Isometry2::new(Vector2::new(p[0], p[1]), p[2]);
+            (few.iter())
+                .map(|q| {
+                    let w = at * Point2::from(**q);
+                    let d = nearest_wall(map, [w.x, w.y]);
+                    let near = (-0.5 * (d / SIGMA).powi(2)).exp();
+                    (STRAY + (1.0 - STRAY) * near).ln()
+                })
+                .sum()
+        };
+        let logs: Vec<f64> = self.all.iter().map(fits).collect();
+        let best = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        // How well the scan fits, per point and on average: a sudden drop
+        // means that the robot is not where the guesses are.
+        let fit = logs.iter().map(|l| (l / n).exp()).sum::<f64>() / logs.len() as f64;
+        if self.slow <= 0.0 {
+            (self.slow, self.fast) = (fit, fit);
+        } else {
+            self.slow += SLOW * (fit - self.slow);
+            self.fast += FAST * (fit - self.fast);
+        }
+        let mut total = 0.0;
+        for (p, l) in self.all.iter_mut().zip(&logs) {
+            p[3] = ((l - best) * INDEPENDENT / n).exp();
+            total += p[3];
+        }
+        for p in &mut self.all {
+            p[3] /= total;
+        }
+        true
+    }
+
+    /// Low-variance resampling: draws guesses as likely as their weights,
+    /// with one random number for all, so that none is lost by chance. Some
+    /// start anew elsewhere, the more the worse the scans fit lately.
+    fn resample(&mut self, map: &GridMap) {
+        let count = if self.spread() > SEARCHING {
+            self.all.len()
+        } else {
+            COUNT
+        };
+        let Some(&first) = self.all.first() else {
+            return;
+        };
+        let start = self.uniform() / count as f64;
+        let (mut i, mut sum) = (0, first[3]);
+        let mut picked = Vec::with_capacity(count);
+        for k in 0..count {
+            let u = start + k as f64 / count as f64;
+            while u > sum && i + 1 < self.all.len() {
+                i += 1;
+                sum += self.all[i][3];
+            }
+            picked.push(self.all[i]);
+        }
+        let fresh = if self.slow > 0.0 {
+            (1.0 - self.fast / self.slow).clamp(0.0, MOST_FRESH)
+        } else {
+            0.0
+        };
+        if fresh > 0.0 {
+            if self.stale == 0 {
+                self.free = free_places(map);
+                self.stale = 50;
+            }
+            self.stale -= 1;
+            for p in &mut picked {
+                if self.uniform() < fresh
+                    && let Some(new) = self.anywhere(0.0)
+                {
+                    *p = new;
+                }
+            }
+        }
+        let w = 1.0 / picked.len() as f64;
+        for p in &mut picked {
+            p[3] = w;
+        }
+        self.all = picked;
+    }
+
+    /// A guess at a random free place, facing a random way, if the map has
+    /// free places.
+    fn anywhere(&mut self, weight: f64) -> Option<[f64; 4]> {
+        if self.free.is_empty() {
+            return None;
+        }
+        let i = ((self.uniform() * self.free.len() as f64) as usize).min(self.free.len() - 1);
+        let [x, y] = self.free[i];
+        let dx = (self.uniform() - 0.5) * CELL;
+        let dy = (self.uniform() - 0.5) * CELL;
+        let yaw = PI * (2.0 * self.uniform() - 1.0);
+        Some([x + dx, y + dy, yaw, weight])
+    }
+
+    /// Between 0 and 1, never either.
+    fn uniform(&mut self) -> f64 {
+        self.seed = self
+            .seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    }
+
+    fn gauss(&mut self) -> f64 {
+        (-2.0 * self.uniform().ln()).sqrt() * (2.0 * PI * self.uniform()).cos()
+    }
+}
+
+/// The middles of the cells that the map has seen free.
+fn free_places(map: &GridMap) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for y in map.rows.clone() {
+        for x in 0..N {
+            if map.cells[y * N + x] < 0 {
+                out.push(map.center((x, y)));
+            }
+        }
+    }
+    out
+}
+
+/// How far `p` is from the middle of the nearest wall within two cells, in
+/// metres: infinite if none is that close.
+fn nearest_wall(map: &GridMap, p: [f64; 2]) -> f64 {
+    let Some((cx, cy)) = map.cell(p) else {
+        return f64::INFINITY;
+    };
+    let mut nearest = f64::INFINITY;
+    for y in cy.saturating_sub(2)..(cy + 3).min(N) {
+        for x in cx.saturating_sub(2)..(cx + 3).min(N) {
+            if map.cells[y * N + x] >= OCCUPIED {
+                // Where the wall is within its cell, if that is known.
+                let [wx, wy] = match map.walls.get(&(x, y)) {
+                    Some((mean, _)) => [mean.x, mean.y],
+                    None => map.center((x, y)),
+                };
+                nearest = nearest.min((wx - p[0]).hypot(wy - p[1]));
+            }
+        }
+    }
+    nearest
+}
+
+fn wrap(angle: f64) -> f64 {
+    (angle + PI).rem_euclid(2.0 * PI) - PI
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walls of a room of 8 m x 6 m, with a pillar, as a scanner at `at`
+    /// sees them, in its frame.
+    fn room(at: &Isometry2<f64>) -> Vec<Vector2<f64>> {
+        let wall = |from: [f64; 2], to: [f64; 2]| {
+            (0..60).map(move |i| {
+                let s = (f64::from(i) + 0.5) / 60.0;
+                Vector2::new(
+                    from[0] + s * (to[0] - from[0]),
+                    from[1] + s * (to[1] - from[1]),
+                )
+            })
+        };
+        wall([4.0, -3.0], [4.0, 3.0])
+            .chain(wall([-4.0, -3.0], [-4.0, 3.0]))
+            .chain(wall([-4.0, 3.0], [4.0, 3.0]))
+            .chain(wall([-4.0, -3.0], [4.0, -3.0]))
+            .chain(wall([2.0, 1.0], [2.0, 2.0]))
+            .map(|p| at.inverse_transform_point(&p.into()).coords)
+            .collect()
+    }
+
+    #[test]
+    fn the_guesses_gather_where_the_robot_is() {
+        let mut map = GridMap::around([0.0, 0.0]);
+        for _ in 0..3 {
+            for p in room(&Isometry2::identity()) {
+                map.add_ray([0.0, 0.0], p.into(), true);
+            }
+        }
+        let mut truth = Isometry2::new(Vector2::new(1.0, -0.5), 0.6);
+        // Where it was put is a little off.
+        let mut cloud = Particles::around(Isometry2::new(Vector2::new(1.12, -0.58), 0.65));
+        let step = Isometry2::new(Vector2::new(0.06, 0.0), 0.02);
+        for _ in 0..30 {
+            truth *= step;
+            cloud.update(&map, &room(&truth), step);
+        }
+        let at = cloud.estimate();
+        let off = (at.translation.vector - truth.translation.vector).norm();
+        let turned = (truth.rotation.inverse() * at.rotation).angle().abs();
+        assert!(off < 0.08, "{off} m off");
+        assert!(turned < 0.05, "{turned} rad off");
+        assert!((cloud.all().iter().map(|p| p[3]).sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn guesses_that_stand_still_stay() {
+        let at = Isometry2::new(Vector2::new(2.0, 1.0), -0.3);
+        let mut cloud = Particles::around(at);
+        let before = cloud.all().to_vec();
+        cloud.drive(Isometry2::identity());
+        assert_eq!(cloud.all(), &before[..]);
+        assert!(cloud.settled());
+        let off = (cloud.estimate().translation.vector - at.translation.vector).norm();
+        assert!(off < 0.05, "{off}");
+    }
+}

@@ -2,17 +2,19 @@
 //! come from the controller's RTDE interface, and motions go there as small
 //! programs. The robot must be in remote control mode.
 
-use crate::{Address, CONNECT_AGAIN, RobotLink, dial, lock};
+use crate::{Address, CONNECT_AGAIN, RobotLink, cannot_switch, dial, lock};
 use anyhow::{Context, bail, ensure};
-use robo_msgs::{Command, Header, JointState, JointTrajectory, Sensors};
+use robo_msgs::{
+    Command, Header, JointState, JointTrajectory, RobotConfig, RobotKind, Sensors, Tool, ToolOutput,
+};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const RTDE_PORT: u16 = 30004;
-const SCRIPT_PORT: u16 = 30002;
+pub(crate) const RTDE_PORT: u16 = 30004;
+pub(crate) const SCRIPT_PORT: u16 = 30002;
 
 const JOINTS: [&str; 6] = [
     "shoulder_pan_joint",
@@ -40,10 +42,13 @@ pub(crate) struct Ur {
     /// Whether `send` has said once that the connection ended. The status
     /// keeps saying it.
     told: bool,
+    /// The arm's tools, and which one is fitted.
+    tools: Vec<Tool>,
+    fitted: usize,
 }
 
 impl Ur {
-    pub fn connect(address: &Address) -> anyhow::Result<Self> {
+    pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Self> {
         let host = address
             .connect
             .as_deref()
@@ -98,6 +103,14 @@ impl Ur {
             shared,
             moving: false,
             told: false,
+            tools: match &cfg.kind {
+                RobotKind::Arm(a) => a.tools(),
+                _ => Vec::new(),
+            },
+            fitted: match &cfg.kind {
+                RobotKind::Arm(a) => a.start_index(),
+                _ => 0,
+            },
         })
     }
 }
@@ -216,16 +229,20 @@ impl RobotLink for Ur {
         }
         let t = match cmd {
             Command::Trajectory(t) => t,
-            // Most grippers on a UR hang on the tool's first digital output.
-            Command::Gripper(close) => {
-                let on = if *close { "True" } else { "False" };
+            Command::Gripper(on) => {
+                let tool = self.tools.get(self.fitted);
+                let program = switch(tool.context("this robot has no tools")?, *on)?;
                 self.moving = false;
                 return self
                     .script
-                    .write_all(
-                        format!("def grip():\n  set_tool_digital_out(0, {on})\nend\n").as_bytes(),
-                    )
+                    .write_all(program.as_bytes())
                     .context("cannot send to the robot");
+            }
+            Command::UseTool(name) => {
+                let tools = &self.tools;
+                self.fitted = (tools.iter().position(|t| t.name == name.as_str()))
+                    .with_context(|| format!("the robot file has no tool '{name}'"))?;
+                return Ok(());
             }
             Command::Velocity(_) => bail!("an arm only understands trajectories"),
         };
@@ -245,6 +262,21 @@ impl RobotLink for Ur {
         }
         problem(s.robot_mode, s.safety_mode).map(String::from)
     }
+}
+
+/// A program that turns the tool on or off.
+fn switch(tool: &Tool, on: bool) -> anyhow::Result<String> {
+    let on = if on { "True" } else { "False" };
+    let set = match &tool.output {
+        Some(ToolOutput::UrDigital { pin, cabinet }) => {
+            let place = if *cabinet { "standard" } else { "tool" };
+            format!("set_{place}_digital_out({pin}, {on})")
+        }
+        // Most grippers on a UR hang on the tool's first digital output.
+        None if tool.fingers.is_some() => format!("set_tool_digital_out(0, {on})"),
+        _ => return Err(cannot_switch(tool)),
+    };
+    Ok(format!("def grip():\n  {set}\nend\n"))
 }
 
 const SAFEGUARD: &str = "Safeguard stop: something such as a light curtain or a door is \
@@ -300,6 +332,30 @@ mod tests {
             assert!(problem(7, fault).is_some(), "{fault}");
         }
         assert!(problem(3, 1).unwrap().contains("off"));
+    }
+
+    #[test]
+    fn tools_are_switched_by_their_outputs() -> anyhow::Result<()> {
+        let text = "name = \"Arm\"\nconnection = \"ur\"\n[type.arm]\nurdf = \"arm.urdf\"\n\
+                    tool_link = \"tool0\"\nhome = [0.0]\nspeed = 0.5\n\
+                    [type.arm.gripper]\njoints = [\"a\"]\nopen = [0.05]\nclosed = [0.0]\n\
+                    [[type.arm.tool]]\nuse = \"suction\"\n\
+                    output = { kind = \"ur-digital\", pin = 3, cabinet = true }\n\
+                    [[type.arm.tool]]\nuse = \"pen\"\n";
+        let RobotKind::Arm(arm) = RobotConfig::parse(text)?.kind else {
+            bail!("not an arm");
+        };
+        let tools = arm.tools();
+        // As before: the gripper on the tool's first output.
+        assert_eq!(
+            switch(&tools[0], true)?,
+            "def grip():\n  set_tool_digital_out(0, True)\nend\n"
+        );
+        let standard = switch(&tools[1], false)?;
+        assert!(standard.contains("set_standard_digital_out(3, False)"));
+        let pen = switch(&tools[2], true).err().map(|e| e.to_string());
+        assert!(pen.is_some_and(|e| e.contains("'pen' cannot be turned on")));
+        Ok(())
     }
 
     #[test]
