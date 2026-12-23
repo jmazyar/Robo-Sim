@@ -1,21 +1,14 @@
 name: Build/Release
 
-# Started by hand from the Actions tab: pick the branch, the tag, the platforms, and
-# whether to publish a release or only build the files.
+# Started by hand from the Actions tab: pick the branch, the tag and the platforms.
+# It publishes a release, but only of code that passed its Check.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version tag, such as v0.1, v1.1.0 or v1.1.0-beta.1. Empty to publish the next patch version after the newest release; with Build only, a development build.
+        description: Version tag, such as v0.1, v1.1.0 or v1.1.0-beta.1. Empty for the next patch version after the newest release.
         type: string
         default: ''
-      mode:
-        description: What to do with the files
-        type: choice
-        options:
-          - Publish release
-          - Build only
-        default: Publish release
       windows-x64:
         description: Windows x64
         type: boolean
@@ -36,17 +29,13 @@ on:
         description: macOS (universal)
         type: boolean
         default: true
-      unchecked:
-        description: Publish even if the last Check of this commit failed or is missing
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
-# Releases wait for each other, one at a time. Build only runs don't wait.
+# Releases wait for each other, one at a time.
 concurrency:
-  group: ${{ inputs.mode == 'Build only' && format('build-{0}', github.run_id) || 'release' }}
+  group: release
   cancel-in-progress: false
 
 env:
@@ -74,7 +63,6 @@ jobs:
       # passed. Checks that checked nothing, or were cancelled for a newer
       # one, don't count; one stopped because the code did not compile does.
       - name: Did the code pass its Check?
-        if: inputs.mode == 'Publish release' && !inputs.unchecked
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,12 +102,12 @@ jobs:
                 exit 0
                 ;;
               failure | timed_out | startup_failure)
-                echo "::error title=The Check failed::The last Check, on ${sha::7}, failed: $url. Fix it and check again, or tick 'Publish even if…' to release anyway."
+                echo "::error title=The Check failed::The last Check, on ${sha::7}, failed: $url. Fix it and check again."
                 exit 1
                 ;;
             esac
           done <<< "$runs"
-          echo "::error title=No Check::No Check has run on this code. Start one (Actions, Check, Run workflow), or tick 'Publish even if…' to release anyway."
+          echo "::error title=No Check::No Check has run on this code. Start one: Actions, Check, Run workflow."
           exit 1
       - name: Plan the run
         id: plan
@@ -127,7 +115,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-          MODE: ${{ inputs.mode }}
           WINDOWS_X64: ${{ inputs.windows-x64 }}
           WINDOWS_ARM64: ${{ inputs.windows-arm64 }}
           LINUX_X64: ${{ inputs.linux-x64 }}
@@ -136,7 +123,7 @@ jobs:
         run: |
           # The tag is the only source of the version; Cargo.toml has none.
           tag="${TAG// /}"
-          if [[ -z "$tag" && "$MODE" == 'Publish release' ]]; then
+          if [[ -z "$tag" ]]; then
             # The next patch version after the newest published release that is not a
             # pre-release, or v0.0.1 for the first. Tags count too: a release that
             # was deleted leaves its tag behind, which can't be used again.
@@ -154,34 +141,30 @@ jobs:
             fi
             echo "No tag was entered: after ${newest:-no release}, this release is $tag."
           fi
-          if [[ -n "$tag" ]]; then
-            [[ "$tag" == v* ]] || tag="v$tag"
-            if [[ ! "$tag" =~ ^v([0-9]+)(\.([0-9]+))?(\.([0-9]+))?(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::$tag is not a version tag. Use the form v0.1, v1.2.3 or v1.2.3-beta.1."
-              exit 1
-            fi
-            # Cargo needs three numbers, so v0.1 builds as version 0.1.0. The tag and the
-            # release keep the name as entered.
-            version="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}${BASH_REMATCH[6]}"
-            # Only after the version is read: these tests replace BASH_REMATCH.
-            # Cargo refuses numbers with a leading 0, empty parts, and a suffix
-            # part that is a number with a leading 0: say so now, not after the build.
-            if [[ "$tag" =~ (^v|\.)0[0-9] || "$tag" =~ \.\.|\.-|-\.|-$|\.$ || "$tag" =~ [-.]0[0-9]+(\.|$) ]]; then
-              echo "::error::$tag is not a version Cargo accepts. Write numbers without a leading 0, such as v1.2.3 or v1.2.3-beta.1."
-              exit 1
-            fi
+          [[ "$tag" == v* ]] || tag="v$tag"
+          if [[ ! "$tag" =~ ^v([0-9]+)(\.([0-9]+))?(\.([0-9]+))?(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$tag is not a version tag. Use the form v0.1, v1.2.3 or v1.2.3-beta.1."
+            exit 1
           fi
-          if [[ "$MODE" == 'Publish release' ]]; then
-            if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
-              echo "::error::$tag is already published. Choose a new tag."
-              exit 1
-            fi
-            # A tag that already exists must point at the commit being built.
-            tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
-            if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
-              echo "::error::$tag already exists on another commit (${tagged::7}). Choose a new tag, or run the workflow from that commit."
-              exit 1
-            fi
+          # Cargo needs three numbers, so v0.1 builds as version 0.1.0. The tag and the
+          # release keep the name as entered.
+          version="${BASH_REMATCH[1]}.${BASH_REMATCH[3]:-0}.${BASH_REMATCH[5]:-0}${BASH_REMATCH[6]}"
+          # Only after the version is read: these tests replace BASH_REMATCH.
+          # Cargo refuses numbers with a leading 0, empty parts, and a suffix
+          # part that is a number with a leading 0: say so now, not after the build.
+          if [[ "$tag" =~ (^v|\.)0[0-9] || "$tag" =~ \.\.|\.-|-\.|-$|\.$ || "$tag" =~ [-.]0[0-9]+(\.|$) ]]; then
+            echo "::error::$tag is not a version Cargo accepts. Write numbers without a leading 0, such as v1.2.3 or v1.2.3-beta.1."
+            exit 1
+          fi
+          if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+            echo "::error::$tag is already published. Choose a new tag."
+            exit 1
+          fi
+          # A tag that already exists must point at the commit being built.
+          tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
+          if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
+            echo "::error::$tag already exists on another commit (${tagged::7}). Choose a new tag, or run the workflow from that commit."
+            exit 1
           fi
 
           all='[
@@ -202,7 +185,7 @@ jobs:
           fi
           # The latest release must have every download: the README's links and
           # the app's updater look for them there.
-          if [[ "$MODE" == 'Publish release' && "$tag" != *-* && "$(jq '.include | length' <<< "$matrix")" != 5 ]]; then
+          if [[ "$tag" != *-* && "$(jq '.include | length' <<< "$matrix")" != 5 ]]; then
             echo "::error::A release that becomes the latest needs every platform. Tick all of them, or use a pre-release tag such as $tag-beta.1."
             exit 1
           fi
@@ -212,7 +195,7 @@ jobs:
             echo "matrix=$matrix"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### $MODE: ${tag:-development build}"
+            echo "### Release $tag"
             echo "Commit \`${GITHUB_SHA::7}\` on \`$GITHUB_REF_NAME\`. Platforms: $(jq -r '[.include[].name] | join(", ")' <<< "$matrix")."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -366,12 +349,11 @@ jobs:
           name: release-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
-          # A published release keeps the files; Build only runs have a week.
-          retention-days: 7
+          # Only until the release job has them: the release keeps the files.
+          retention-days: 1
 
   release:
     needs: [plan, build]
-    if: inputs.mode != 'Build only'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
