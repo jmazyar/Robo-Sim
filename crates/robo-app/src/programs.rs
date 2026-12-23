@@ -8,7 +8,7 @@ use crate::code;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, red};
 use crate::session::Session;
 use crate::{Options, Show};
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -678,7 +678,9 @@ impl Programs {
         });
         (self.failed, self.error_line) = (false, None);
         let name = ai.label();
-        self.say(format!("{name} fixes the program. That takes a minute or so."));
+        self.say(format!(
+            "{name} fixes the program. That takes a minute or so."
+        ));
         Ok(())
     }
 
@@ -715,7 +717,9 @@ impl Programs {
         });
         (self.failed, self.error_line) = (false, None);
         let name = ai.label();
-        self.say(format!("{name} writes the program. That takes a minute or so."));
+        self.say(format!(
+            "{name} writes the program. That takes a minute or so."
+        ));
         Ok(())
     }
 
@@ -1043,9 +1047,10 @@ impl Chats {
         ensure!(!session.is_real(), CHATS_REAL);
         install(folder)?;
         let guest = Guest::new(session.cfg.clone(), options.scene()?)?;
-        let link = Link::at(guest, CHAT_PORT);
-        let taken = || format!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
-        self.link = Some(link.with_context(taken)?);
+        let Ok(link) = Link::at(guest, CHAT_PORT) else {
+            bail!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
+        };
+        self.link = Some(link);
         self.said.clear();
         Ok(())
     }

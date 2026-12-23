@@ -3,7 +3,7 @@
 
 use super::Editor;
 use super::fields::number;
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{anyhow, bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
@@ -174,7 +174,7 @@ fn copy_model(
     made: &mut Vec<PathBuf>,
 ) -> anyhow::Result<(PathBuf, Vec<String>)> {
     let read = std::fs::read(file);
-    let bytes = read.with_context(|| format!("cannot read {}", file.display()))?;
+    let bytes = read.map_err(|e| anyhow!("cannot read {}: {e}", file.display()))?;
     let (bytes, missing) = if extension(file) == "obj" {
         let (renamed, missing) = copy_colors(file, &bytes, folder, made)?;
         (renamed.map_or(bytes, String::into_bytes), missing)
@@ -204,7 +204,7 @@ fn copy_colors(
             continue;
         }
         let read = std::fs::read(&source);
-        let bytes = read.with_context(|| format!("cannot copy {}", source.display()))?;
+        let bytes = read.map_err(|e| anyhow!("cannot copy {}: {e}", source.display()))?;
         let used = put(&bytes, name, folder, made)?;
         if used != name {
             renamed.push((name.to_owned(), used));
@@ -218,12 +218,7 @@ fn copy_colors(
 /// is there, it takes a free one, such as part-2.stl. A file there with the
 /// same bytes is used as it is. Returns the name used, and adds a file it
 /// writes to `made`.
-fn put(
-    bytes: &[u8],
-    name: &str,
-    folder: &Path,
-    made: &mut Vec<PathBuf>,
-) -> anyhow::Result<String> {
+fn put(bytes: &[u8], name: &str, folder: &Path, made: &mut Vec<PathBuf>) -> anyhow::Result<String> {
     let mut n = 1;
     loop {
         let free = numbered(name, n);
@@ -233,7 +228,7 @@ fn put(
                 std::fs::create_dir_all(inside)?;
             }
             let written = std::fs::write(&copy, bytes);
-            written.with_context(|| format!("cannot copy {name}"))?;
+            written.map_err(|e| anyhow!("cannot copy {name}: {e}"))?;
             made.push(copy);
             return Ok(free);
         }
