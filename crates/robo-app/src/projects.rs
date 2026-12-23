@@ -219,7 +219,7 @@ fn open_project(
     }
     files.1.namespace = project.namespace.clone();
     use_pair(robot, scene, session, options, files);
-    programs.from_project(&project.program, &project.task, &data);
+    programs.open_project(&project.program, &project.task, &data);
     Ok(())
 }
 
