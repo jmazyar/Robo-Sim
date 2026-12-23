@@ -1,10 +1,12 @@
 //! The robots and scenes the app offers, and its settings. Everything lives in
 //! one folder beside the app, so it can be carried around and edited.
 
+use crate::files::write_atomic;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 macro_rules! built_in {
@@ -47,6 +49,74 @@ pub struct Settings {
     pub recent_folders: Vec<PathBuf>,
     /// The AI that writes programs, answers about runs and drives.
     pub ai: crate::ai::Choice,
+    /// How the app shows angles. Files keep their own units.
+    pub angles: Angles,
+}
+
+/// How the app shows and takes angles: in degrees or in radians. Files keep
+/// their own units: degrees in scene and suite files, and in robot files
+/// for all but turn rates and joints, which are in radians.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Angles {
+    #[default]
+    Degrees,
+    Radians,
+}
+
+impl Angles {
+    /// An angle in degrees, as it is shown.
+    pub fn show(self, degrees: f64) -> f64 {
+        match self {
+            Angles::Degrees => degrees,
+            Angles::Radians => degrees.to_radians(),
+        }
+    }
+
+    /// An angle as it was entered, in degrees.
+    pub fn take(self, shown: f64) -> f64 {
+        match self {
+            Angles::Degrees => shown,
+            Angles::Radians => shown.to_degrees(),
+        }
+    }
+
+    /// What follows the number.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Angles::Degrees => "°",
+            Angles::Radians => " rad",
+        }
+    }
+
+    /// The unit's name in a graph's series, such as "Joint 1 deg".
+    pub fn name(self) -> &'static str {
+        match self {
+            Angles::Degrees => "deg",
+            Angles::Radians => "rad",
+        }
+    }
+
+    /// How many decimals are worth showing.
+    pub fn decimals(self) -> usize {
+        match self {
+            Angles::Degrees => 0,
+            Angles::Radians => 2,
+        }
+    }
+
+    /// An angle in degrees as text, such as "90°" or "1.57 rad".
+    pub fn text(self, degrees: f64) -> String {
+        let decimals = self.decimals();
+        let shown = self.show(degrees);
+        // Not "-0°".
+        let shown = if shown.abs() < 0.5 * 0.1f64.powi(decimals as i32) {
+            0.0
+        } else {
+            shown
+        };
+        format!("{shown:.decimals$}{}", self.unit())
+    }
 }
 
 /// The colours of the panels and menus.
@@ -81,6 +151,7 @@ impl Default for Settings {
             recent: Vec::new(),
             recent_folders: Vec::new(),
             ai: crate::ai::Choice::default(),
+            angles: Angles::Degrees,
         }
     }
 }
@@ -149,16 +220,40 @@ impl Library {
         self.folder.join("update")
     }
 
-    pub fn settings(&self) -> Settings {
-        fs::read_to_string(self.folder.join("settings.toml"))
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+    /// The settings, and what to tell about them. Settings that cannot be
+    /// read are kept aside as settings.toml.bad, and the app starts with the
+    /// usual ones, so that the next save does not lose them.
+    pub fn settings(&self) -> (Settings, Option<String>) {
+        let file = self.folder.join("settings.toml");
+        let why = match fs::read_to_string(&file) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(settings) => return (settings, None),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => return (Settings::default(), None),
+            Err(e) => e.to_string(),
+        };
+        let bad = self.folder.join("settings.toml.bad");
+        let told = match fs::rename(&file, &bad) {
+            Ok(()) => format!(
+                "The settings could not be read, so the usual ones are used. The old ones \
+                 are kept in {}. {why}",
+                bad.display()
+            ),
+            Err(_) => format!(
+                "The settings in {} could not be read, so the usual ones are used. {why}",
+                file.display()
+            ),
+        };
+        (Settings::default(), Some(told))
     }
 
+    /// Saves the settings whole, or leaves the old ones as they were.
     pub fn save_settings(&self, settings: &Settings) {
-        if let Ok(text) = toml::to_string(settings) {
-            let _ = fs::write(self.folder.join("settings.toml"), text);
+        let file = self.folder.join("settings.toml");
+        let saved = toml::to_string(settings).map_err(std::io::Error::other);
+        if let Err(e) = saved.and_then(|text| write_atomic(&file, text)) {
+            eprintln!("The settings were not saved in {}: {e}", file.display());
         }
     }
 }

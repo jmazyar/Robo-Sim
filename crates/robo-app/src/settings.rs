@@ -2,9 +2,10 @@
 //! in the data folder.
 
 use crate::Show;
-use crate::library::{Graphics, Theme, label};
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, set_theme};
+use crate::library::{Angles, Graphics, Theme, label};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
+use crate::theme::set_theme;
 use crate::update::{self, Updater};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -14,6 +15,8 @@ const ABOUT: &str = "Every change is saved at once, in settings.toml in the data
 const THEME: &str = "The colours of the panels, menus and windows.";
 const GRAPHICS: &str = "How much the 3D view draws. Light uses the least power and suits slow \
                         computers and laptops on battery.";
+const ANGLES: &str = "How the app shows angles, and how its fields take them. Files keep \
+                      their own units, whichever is chosen here.";
 const UPDATES: &str = "When the app starts, it asks GitHub whether there is a newer version. \
                        Nothing is installed without asking you.";
 const DEVELOPMENT: &str = "This is a development build. It does not look for new versions.";
@@ -77,6 +80,15 @@ pub fn window(
                     .on_hover_text(GRAPHICS);
             }
             changed |= settings.graphics != graphics;
+
+            heading(ui, "Units");
+            let angles = settings.angles;
+            ui.horizontal(|ui| {
+                ui.label("Angles").on_hover_text(ANGLES);
+                ui.radio_value(&mut settings.angles, Angles::Degrees, "Degrees");
+                ui.radio_value(&mut settings.angles, Angles::Radians, "Radians");
+            });
+            changed |= settings.angles != angles;
 
             heading(ui, "Updates");
             if update::enabled() {

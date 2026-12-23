@@ -4,11 +4,13 @@
 use crate::Options;
 use crate::browse::{self, Browser};
 use crate::editor::Editor;
+use crate::files::write_atomic;
 use crate::library::{id, label};
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, green, orange, red};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::{Made, Shop, head, import_map, is_map};
+use crate::theme::{green, orange, red};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -505,7 +507,7 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
             let robots = folder.join("robots");
             let (robot, warnings) = library::import(&file, kind, &robots)?;
             let text = std::fs::read_to_string(&robot)?;
-            std::fs::write(&robot, fit_topics(text, &offers)?)?;
+            write_atomic(&robot, fit_topics(text, &offers)?)?;
             Ok((Made::Robot(robot), warnings))
         });
         this.page = 3;

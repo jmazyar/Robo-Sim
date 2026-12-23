@@ -2,7 +2,8 @@
 //! adding them from a file, and placing them.
 
 use super::Editor;
-use super::fields::number;
+use super::fields::{angle, number};
+use crate::library::Angles;
 use anyhow::{anyhow, bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -94,13 +95,13 @@ fn bounds(editor: &mut Editor, m: &MeshItem) -> Option<([f32; 3], [f32; 3])> {
 /// The middle of the model's box, in the scene.
 fn middle(m: &MeshItem, (low, high): ([f32; 3], [f32; 3])) -> Vec2 {
     let inside = Vec2::new(low[0] + high[0], low[1] + high[1]) * m.scale / 2.0;
-    Vec2::new(m.pos[0], m.pos[1]) + Vec2::from_angle(m.yaw).rotate(inside)
+    Vec2::new(m.pos[0], m.pos[1]) + Vec2::from_angle(m.yaw.to_radians()).rotate(inside)
 }
 
 /// Puts the model's middle at `at`, and its bottom on the floor.
 fn stand(m: &mut MeshItem, (low, high): ([f32; 3], [f32; 3]), at: Vec2) {
     let inside = Vec2::new(low[0] + high[0], low[1] + high[1]) * m.scale / 2.0;
-    let to = at - Vec2::from_angle(m.yaw).rotate(inside);
+    let to = at - Vec2::from_angle(m.yaw.to_radians()).rotate(inside);
     m.pos = [to.x, to.y, -low[2] * m.scale];
 }
 
@@ -302,7 +303,8 @@ fn is_inside(name: &str) -> bool {
 
 /// The scene's 3D models, each with where it stands, and adding more.
 /// Returns whether a value is still changing.
-pub fn models(ui: &mut egui::Ui, scene: &mut Scene, editor: &mut Editor) -> bool {
+/// Angles show in the chosen unit.
+pub fn models(ui: &mut egui::Ui, scene: &mut Scene, editor: &mut Editor, angles: Angles) -> bool {
     let mut busy = false;
     // The wizard has just added one: its settings show.
     let newest = std::mem::take(&mut editor.show_new);
@@ -325,7 +327,7 @@ pub fn models(ui: &mut egui::Ui, scene: &mut Scene, editor: &mut Editor) -> bool
             .id_salt(("model", i))
             .open(last.then_some(true))
             .show(ui, |ui| {
-                let (changing, again) = model(ui, m, found, i);
+                let (changing, again) = model(ui, m, found, (i, angles));
                 busy |= changing;
                 // Its size or what is up changed: it stays where it was.
                 if let Some(again) = again
@@ -350,7 +352,7 @@ fn model(
     ui: &mut egui::Ui,
     m: &mut MeshItem,
     found: Option<([f32; 3], [f32; 3])>,
-    i: usize,
+    (i, angles): (usize, Angles),
 ) -> (bool, Option<Vec2>) {
     let (mut busy, mut again) = (false, None);
     let keep = found.map(|f| middle(m, f));
@@ -368,15 +370,7 @@ fn model(
         });
         ui.end_row();
         ui.label("Turn");
-        let mut degrees = m.yaw.to_degrees().round();
-        let turn = egui::DragValue::new(&mut degrees)
-            .range(-180.0..=180.0)
-            .suffix("°");
-        let turned = ui.add(turn);
-        busy |= turned.dragged() || turned.has_focus();
-        if turned.changed() {
-            m.yaw = degrees.to_radians();
-        }
+        busy |= angle(ui, &mut m.yaw, 180.0, angles);
         ui.end_row();
         ui.label("Units").on_hover_text(UNITS_HINT);
         let now = UNITS.iter().find(|u| (u.0 - m.scale).abs() < 1e-6);

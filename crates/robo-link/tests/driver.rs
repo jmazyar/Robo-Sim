@@ -25,8 +25,8 @@ fn listens_first_and_then_drives_to_the_same_places() {
     let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
     let mut scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
     // The robot itself counts from 0, 0.
-    scene.start = [-2.0, 1.0, 1.0];
-    let at = scene.start.map(f64::from);
+    scene.start = [-2.0, 1.0, 60.0];
+    let at = scene.start_radians().map(f64::from);
     let (practice, mut cfg, address) = Practice::start(&cfg, &scene).unwrap();
     let driver = Driver::listen(&cfg, &address, Some(at)).unwrap();
     let near = |r: &Report, to: [f64; 2], d: f64| {

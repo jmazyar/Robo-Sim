@@ -1,6 +1,7 @@
 //! The numbers of the selected item.
 
 use super::changes::Item;
+use crate::library::Angles;
 use bevy_egui::egui;
 use robo_sim::Scene;
 use robo_sim::scene::Surface;
@@ -22,9 +23,23 @@ pub fn number(
     shown.dragged() || shown.has_focus()
 }
 
-/// Everything about the selected item. Returns whether a value is still
-/// changing, and whether the item should go.
-pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) {
+/// An angle in degrees, shown and typed in the chosen unit, from `-limit` to
+/// `limit` degrees. Returns whether it is still changing.
+pub fn angle(ui: &mut egui::Ui, degrees: &mut f32, limit: f32, angles: Angles) -> bool {
+    let shown = |v: f32| angles.show(v.into()) as f32;
+    let before = shown(*degrees);
+    let mut value = before;
+    let range = -shown(limit)..=shown(limit);
+    let busy = number(ui, &mut value, range, angles.unit());
+    if value != before {
+        *degrees = angles.take(value.into()) as f32;
+    }
+    busy
+}
+
+/// Everything about the selected item, with angles in the chosen unit.
+/// Returns whether a value is still changing, and whether the item should go.
+pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item, angles: Angles) -> (bool, bool) {
     let (mut busy, mut gone) = (false, false);
     let place = -200.0..=200.0;
     egui::Grid::new("fields").num_columns(4).show(ui, |ui| {
@@ -36,26 +51,25 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
             }
             ui.end_row();
         };
-        let mut degrees = |ui: &mut egui::Ui, name: &str, angle: &mut f32| {
-            let before = angle.to_degrees();
-            let mut value = before;
-            row(ui, name, &mut [&mut value], -360.0..=360.0, "°");
-            if value != before {
-                *angle = value.to_radians();
-            }
+        let turn = |ui: &mut egui::Ui, name: &str, degrees: &mut f32, limit: f32| {
+            ui.label(name);
+            let busy = angle(ui, degrees, limit, angles);
+            ui.end_row();
+            busy
         };
         match item {
             Item::Start => {
                 let [x, y, yaw] = &mut scene.start;
-                degrees(ui, "Turn", yaw);
+                let turning = turn(ui, "Turn", yaw, 360.0);
                 row(ui, "Start", &mut [x, y], place, " m");
+                busy |= turning;
             }
             Item::Box(i) => {
                 let Some(b) = scene.boxes.get_mut(i) else {
                     return;
                 };
-                degrees(ui, "Turn", &mut b.yaw);
-                degrees(ui, "Tilt", &mut b.pitch);
+                let turning = turn(ui, "Turn", &mut b.yaw, 360.0);
+                let turning = turn(ui, "Tilt", &mut b.pitch, 360.0) | turning;
                 let [x, y, z] = &mut b.pos;
                 row(ui, "Centre", &mut [x, y, z], place.clone(), " m");
                 let (height, stands) = (b.size[2], on_floor(b.pos[2], b.size[2]));
@@ -65,7 +79,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                     b.pos[2] = b.size[2] / 2.0;
                 }
                 surface(ui, &mut b.surface);
-                busy |= name(ui, &mut b.name);
+                busy |= turning | name(ui, &mut b.name);
                 let target = (&mut b.walk_to, &mut b.speed);
                 busy |= motion(ui, b.pos, &mut b.mass, target);
             }
@@ -96,7 +110,7 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item) -> (bool, bool) 
                 row(ui, "Height", &mut [z], 0.0..=50.0, " m");
                 faces(ui, &mut p.heading);
                 if let Some(heading) = &mut p.heading {
-                    row(ui, "Way", &mut [heading], -180.0..=180.0, "°");
+                    busy |= turn(ui, "Way", heading, 180.0);
                 }
                 busy |= label(ui, &mut p.name);
             }

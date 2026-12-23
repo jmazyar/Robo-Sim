@@ -20,8 +20,8 @@ pub enum Item {
 const CRATE: [f32; 3] = [0.76, 0.58, 0.36];
 const SHELF: [f32; 3] = [0.25, 0.42, 0.68];
 const PERSON: [f32; 3] = [0.90, 0.45, 0.20];
-/// How steep a ready-made ramp is, in rad: about 7 degrees.
-const RAMP: f32 = 0.12;
+/// How steep a ready-made ramp is, in degrees.
+const RAMP: f32 = 7.0;
 
 pub fn new_box(at: Vec2, size: [f32; 3]) -> BoxItem {
     BoxItem {
@@ -78,11 +78,14 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
         "Table" => scene.boxes.push(new_box(at, [1.2, 0.8, 0.75])),
         // A tilted plate, sunk until its top is 1 cm below the floor at the low
         // end, as the edge of a real ramp is thin: castors meet its slope.
-        "Ramp" => scene.boxes.push(BoxItem {
-            pitch: RAMP,
-            pos: [at.x, at.y, RAMP.sin() - 0.03 * RAMP.cos() - 0.01],
-            ..new_box(at, [2.0, 1.2, 0.06])
-        }),
+        "Ramp" => {
+            let (sin, cos) = RAMP.to_radians().sin_cos();
+            scene.boxes.push(BoxItem {
+                pitch: RAMP,
+                pos: [at.x, at.y, sin - 0.03 * cos - 0.01],
+                ..new_box(at, [2.0, 1.2, 0.06])
+            })
+        }
         "Sill" => scene.boxes.push(new_box(at, [0.1, 1.0, 0.03])),
         "Glass wall" => scene.boxes.push(BoxItem {
             surface: Surface::Glass,
@@ -166,12 +169,13 @@ pub fn free_place(scene: &Scene, item: Item, near: Vec2) -> Option<Vec2> {
         .find(|p| others.clearance(p.to_array()) > radius)
 }
 
-/// The box around an item: centre, size and yaw. None if it is gone.
+/// The box around an item: centre, size and yaw in radians. None if it is
+/// gone.
 pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
     Some(match item {
         Item::Box(i) => {
             let b = scene.boxes.get(i)?;
-            (b.pos, b.size, b.yaw)
+            (b.pos, b.size, b.yaw.to_radians())
         }
         Item::Cylinder(i) => {
             let c = scene.cylinders.get(i)?;
@@ -180,7 +184,7 @@ pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
         }
         Item::Start => {
             let [x, y, yaw] = scene.start;
-            ([x, y, 0.2], [0.8, 0.8, 0.4], yaw)
+            ([x, y, 0.2], [0.8, 0.8, 0.4], yaw.to_radians())
         }
         Item::Place(i) => {
             let p = scene.places.get(i)?;
@@ -252,22 +256,27 @@ pub fn place(scene: &mut Scene, item: Item, to: Vec2) {
     }
 }
 
+/// Turns an item by `by` degrees. Its angle stays from -180 to 180 degrees.
 pub fn turn(scene: &mut Scene, item: Item, by: f32) {
     match item {
         Item::Box(i) => {
             if let Some(b) = scene.boxes.get_mut(i) {
-                b.yaw += by;
+                b.yaw = wrapped(b.yaw + by);
             }
         }
         Item::Cylinder(_) | Item::Zone(_) => {}
-        Item::Start => scene.start[2] += by,
+        Item::Start => scene.start[2] = wrapped(scene.start[2] + by),
         Item::Place(i) => {
             if let Some(p) = scene.places.get_mut(i) {
-                let heading = p.heading.unwrap_or(0.0) + by.to_degrees();
-                p.heading = Some((heading + 180.0).rem_euclid(360.0) - 180.0);
+                p.heading = Some(wrapped(p.heading.unwrap_or(0.0) + by));
             }
         }
     }
+}
+
+/// An angle in degrees, turned into the range from -180 to 180.
+fn wrapped(degrees: f32) -> f32 {
+    (degrees + 180.0).rem_euclid(360.0) - 180.0
 }
 
 pub fn remove(scene: &mut Scene, item: Item) {
@@ -369,7 +378,7 @@ mod tests {
         assert_eq!(pick(&s, from, Vec3::Y).unwrap().0, pillar);
         assert_eq!(pick(&s, from + Vec3::X, Vec3::Y).unwrap().0, shelf);
         // Turned by 90 degrees, the shelf is not there any more.
-        turn(&mut s, shelf, std::f32::consts::FRAC_PI_2);
+        turn(&mut s, shelf, 90.0);
         assert!(pick(&s, from + Vec3::X, Vec3::Y).is_none());
         let above = Vec3::new(-4.0, 0.0, 5.0);
         assert_eq!(pick(&s, above, -Vec3::Z).unwrap().0, Item::Start);
@@ -411,8 +420,8 @@ mod tests {
         remove(&mut s, place);
         assert_eq!(add(&mut s, "Place", Vec2::ZERO), Item::Place(1));
         assert_eq!(s.places[1].name, "Place 1");
-        turn(&mut s, Item::Place(0), std::f32::consts::FRAC_PI_2);
-        assert_eq!(s.places[0].heading.map(f32::round), Some(90.0));
+        turn(&mut s, Item::Place(0), 90.0);
+        assert_eq!(s.places[0].heading, Some(90.0));
         let zone = add(&mut s, "Keep out", Vec2::new(3.0, 0.0));
         assert!(s.zones[0].keep_out && s.zones[0].contains([3.5, 0.5]));
         assert_eq!(s.keep_out(), vec![[3.0, 0.0, 2.0, 2.0]]);

@@ -1,6 +1,6 @@
 name = "Warehouse"
 floor = [24.0, 16.0]
-start = [-10.0, -6.0, 0.0]   # x, y, heading
+start = [-10.0, -6.0, 0.0]   # x, y, heading in degrees
 
 # Outer walls
 [[box]]

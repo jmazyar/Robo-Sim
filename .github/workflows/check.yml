@@ -122,7 +122,6 @@ jobs:
           if [[ "$EVENT" == push ]]; then
             # The commit of the last checked push on this branch that passed:
             # the newest passed run whose commit message ends with ", check".
-            # ci.yml is this workflow's older name.
             for sha in $(for workflow in check.yml ci.yml; do
               gh run list --workflow "$workflow" --branch "$BRANCH" --event push \
                 --status success --limit 50 --json headSha --jq '.[].headSha' 2>/dev/null || true

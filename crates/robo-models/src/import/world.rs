@@ -132,7 +132,8 @@ fn build(world: &World, folder: &Path, warnings: &mut Warnings) -> anyhow::Resul
     }
     if let Some((name, at)) = world.robots.first() {
         let t = at.translation;
-        scene.start = [t.x as f32, t.y as f32, at.rotation.euler_angles().2 as f32];
+        let heading = at.rotation.euler_angles().2.to_degrees();
+        scene.start = [t.x as f32, t.y as f32, heading as f32];
         warnings.push(format!(
             "The robot '{name}' is not part of the scene, but yours starts in its place."
         ));
@@ -211,7 +212,7 @@ impl Adder<'_> {
         let item = |pos: Vector3<f64>, size: [f64; 3], yaw: f64| BoxItem {
             pos: pos.map(|v| v as f32).into(),
             size: size.map(|v| v.max(0.001) as f32),
-            yaw: yaw as f32,
+            yaw: yaw.to_degrees() as f32,
             pitch: 0.0,
             surface: Surface::Plain,
             mass: mass.map(|m| m as f32),

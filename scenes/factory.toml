@@ -1,7 +1,7 @@
 # A factory floor: two assembly lines with workers, machines, pallets, a glass office, and a forklift lane to keep out of.
 name = "Factory"
 floor = [30.0, 20.0]
-start = [-13.5, 0.0, 0.0]   # x, y, heading in rad
+start = [-13.5, 0.0, 0.0]   # x, y, heading in degrees
 
 # Outer walls
 [[box]]

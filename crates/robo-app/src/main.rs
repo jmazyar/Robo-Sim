@@ -8,6 +8,7 @@ mod chrome;
 mod code;
 mod displays;
 mod editor;
+mod files;
 mod fit;
 mod graphs;
 mod icon;
@@ -15,6 +16,7 @@ mod importer;
 mod library;
 mod lighter;
 mod mapping;
+mod missions;
 mod pad;
 mod panel;
 mod programs;
@@ -24,6 +26,7 @@ mod sensors;
 mod session;
 mod settings;
 mod shop;
+mod theme;
 mod update;
 mod view;
 mod voice;
@@ -226,6 +229,8 @@ pub struct Show {
     settings: bool,
     /// The window to choose the AI.
     ai: bool,
+    /// The window for AI missions.
+    missions: bool,
     /// The steps to map a real place and make a scene of it.
     mapping: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
@@ -246,7 +251,7 @@ fn main() -> anyhow::Result<()> {
         let (input, output) = (std::io::stdin().lock(), std::io::stdout().lock());
         return robo_models::serve::serve(library.folder(), input, output);
     }
-    let mut settings = library.settings();
+    let (mut settings, told) = library.settings();
     if args.screenshot.is_some() {
         // The pictures for the README show everything the app can draw.
         settings.graphics = library::Graphics::Full;
@@ -289,6 +294,7 @@ fn main() -> anyhow::Result<()> {
         options.replay = Some((suite, args.seed));
     }
     let mut session = options.simulate()?;
+    session.error = told;
     if let Some(arm) = session.arm {
         options.tool = arm.tool;
     }
@@ -378,6 +384,7 @@ fn main() -> anyhow::Result<()> {
             arm: true,
             settings: false,
             ai: false,
+            missions: false,
             mapping: false,
             click_hint: None,
             window: None,
@@ -392,6 +399,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<voice::Voice>()
         .init_resource::<ai::Ai>()
         .init_resource::<programs::Chats>()
+        .init_resource::<missions::Missions>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -416,7 +424,7 @@ fn main() -> anyhow::Result<()> {
                 editor::mouse,
                 view::click_goal,
                 advance,
-                (programs::serve, programs::serve_chats),
+                (programs::serve, programs::serve_chats, missions::serve).chain(),
                 view::rebuild,
                 ApplyDeferred,
                 view::move_shapes,
@@ -426,7 +434,7 @@ fn main() -> anyhow::Result<()> {
                 sensors::update,
                 displays::measure,
                 view::draw_kept,
-                view::draw_overlays,
+                (view::draw_overlays, missions::draw),
                 editor::outline,
             )
                 .chain(),
@@ -445,7 +453,7 @@ fn main() -> anyhow::Result<()> {
                 fit::window,
                 properties::window,
                 displays::window,
-                programs::window,
+                (programs::window, missions::window).chain(),
                 voice::window,
                 pad::pad,
                 arm::window,
@@ -559,6 +567,7 @@ fn drive_by_hand(
 /// Draws often only while something moves, and never more often than the eye
 /// can follow. Otherwise it waits for the mouse, the keyboard, or the next
 /// moment when something can have changed.
+#[allow(clippy::too_many_arguments)]
 fn save_power(
     session: Res<Session>,
     shop: Res<Shop>,

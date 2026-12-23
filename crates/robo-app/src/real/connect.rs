@@ -1,8 +1,9 @@
 //! Choosing the robot, what to start on it, and connecting to it.
 
 use super::{RealWindow, step};
-use crate::panel::{Files, orange};
+use crate::panel::Files;
 use crate::session::{RealRobot, Session};
+use crate::theme::orange;
 use crate::{Options, restart};
 use bevy_egui::egui;
 use egui::RichText;

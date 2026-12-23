@@ -13,8 +13,9 @@ pub(crate) use inspect::topic_of;
 pub(crate) use widgets::{PictureView, check, step};
 
 use crate::Options;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT, green};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
 use crate::session::Session;
+use crate::theme::green;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
@@ -131,7 +132,8 @@ impl RealWindow {
             goals: session.mission.clone(),
             vary: Vary {
                 start: if arm { 0.0 } else { 0.2 },
-                heading: if arm { 0.0 } else { 0.2 },
+                // Degrees.
+                heading: if arm { 0.0 } else { 11.5 },
                 people: !arm,
                 shift: if self.shift && !arm { 0.5 } else { 0.0 },
                 carry: if self.carry && !arm { 2.0 } else { 0.0 },

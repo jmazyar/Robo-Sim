@@ -2,7 +2,9 @@
 //! where its sensors sit. It writes them into the robot's file and keeps the
 //! notes in it, so nobody has to edit it by hand.
 
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
+use crate::files::write_atomic;
+use crate::library::Angles;
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
@@ -11,7 +13,7 @@ use egui::RichText;
 use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 const ABOUT: &str = "Change a value, then press Save. The app writes it into the robot's file, \
                      keeps the notes in it, and starts the robot again. Point at a name to see \
@@ -26,6 +28,12 @@ const NAME: &str = "What the app calls this robot.";
 const KIND: &str = "What sort of robot it is.";
 const MODEL: &str = "The file with the arm's links and joints.";
 const TOOL_LINK: &str = "The part of the arm that goals are for.";
+
+/// Units of fields that are angles in the robot's file: degrees, radians,
+/// and radians per second. They show in the chosen unit.
+const DEG: &str = "°";
+const RAD: &str = " rad";
+const RAD_S: &str = " rad/s";
 
 /// A number in the robot's file, and how to show it.
 struct Field {
@@ -113,10 +121,11 @@ const MAX_ACCEL: Field = Field {
 const MAX_TURN: Field = Field {
     key: "max_turn",
     name: "Top turn rate",
-    unit: " rad/s",
+    unit: RAD_S,
     min: 0.01,
     max: 50.0,
-    about: "The fastest it turns, in radians per second. 1 rad/s is about 57° each second.",
+    about: "The fastest it turns, each second. The file has it in radians per second: 1 rad/s is \
+            about 57° each second.",
 };
 
 const MAX_SIDEWAYS: Field = Field {
@@ -210,8 +219,27 @@ const HOME: Field = Field {
     unit: "",
     min: -10.0,
     max: 10.0,
-    about: "The joint positions at start-up, in the order of the model: radians for joints that \
-            turn, metres for joints that slide.",
+    about: "The joint positions at start-up, in the order of the model: angles for joints that \
+            turn, which the file has in radians, and metres for joints that slide.",
+};
+
+/// The start position of a joint that turns, and of one that slides.
+const HOME_TURN: Field = Field {
+    key: "home",
+    name: "Start angles",
+    unit: RAD,
+    min: -10.0,
+    max: 10.0,
+    about: HOME.about,
+};
+
+const HOME_SLIDE: Field = Field {
+    key: "home",
+    name: "Start angles",
+    unit: " m",
+    min: -10.0,
+    max: 10.0,
+    about: HOME.about,
 };
 
 const TOOL_OFFSET: Field = Field {
@@ -278,7 +306,7 @@ const SCAN_WIDTH: Field = Field {
     unit: "°",
     min: 1.0,
     max: 360.0,
-    about: "How wide it looks, in degrees, around straight ahead. 360: all the way around.",
+    about: "How wide it looks, around straight ahead. 360°: all the way around.",
 };
 
 const NOISE: Field = Field {
@@ -297,7 +325,7 @@ const TILT: Field = Field {
     unit: "°",
     min: -90.0,
     max: 90.0,
-    about: "How far it looks down, in degrees. 0 looks straight ahead.",
+    about: "How far it looks down. 0 looks straight ahead.",
 };
 
 const VIEW_WIDTH: Field = Field {
@@ -306,7 +334,7 @@ const VIEW_WIDTH: Field = Field {
     unit: "°",
     min: 1.0,
     max: 179.0,
-    about: "How wide it sees, in degrees.",
+    about: "How wide it sees.",
 };
 
 const DEPTH_RANGE: Field = Field {
@@ -329,6 +357,8 @@ type Seen = (PathBuf, Option<SystemTime>);
 #[derive(Default)]
 pub struct Working {
     seen: Option<Seen>,
+    /// When the file was looked at last, to see whether it changed.
+    looked: Option<Instant>,
     values: Option<Values>,
     problem: Option<String>,
 }
@@ -338,16 +368,24 @@ struct Values {
     before: RobotConfig,
     now: RobotConfig,
     wrong: Wrong,
+    /// Whether `now` differs from `before`, as last checked.
+    edited: bool,
 }
 
 impl Working {
     /// Reads the robot's file again when it is another one, or when it has
-    /// changed and nothing is being changed here.
+    /// changed and nothing is being changed here. The same file is looked at
+    /// once a second, not in every frame.
     fn load(&mut self, path: &Path) {
+        let same = self.seen.as_ref().is_some_and(|(p, _)| p == path);
+        let lately = self.looked.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        if same && lately {
+            return;
+        }
+        self.looked = Some(Instant::now());
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         let seen = Some((path.to_path_buf(), modified));
-        let edited = self.values.as_ref().is_some_and(Values::edited);
-        let same = self.seen.as_ref().is_some_and(|(p, _)| p == path);
+        let edited = self.values.as_ref().is_some_and(|v| v.edited);
         if self.seen == seen || (edited && same) {
             return;
         }
@@ -362,12 +400,10 @@ impl Working {
 }
 
 impl Values {
-    fn edited(&self) -> bool {
-        entries(&self.before) != entries(&self.now)
-    }
-
-    /// Finds the values that the robot's file cannot have.
+    /// Finds whether values changed, and those that the robot's file cannot
+    /// have.
     fn check(&mut self, path: &Path) {
+        self.edited = entries(&self.before) != entries(&self.now);
         let checked = std::fs::read_to_string(path)
             .map_err(|e| Wrong::from([(String::new(), e.to_string())]))
             .and_then(|text| apply(&text, &self.before, &self.now));
@@ -383,6 +419,7 @@ fn read(path: &Path) -> anyhow::Result<Values> {
         before: cfg.clone(),
         now: cfg,
         wrong: Wrong::new(),
+        edited: false,
     })
 }
 
@@ -417,6 +454,7 @@ pub fn window(
     mut contexts: EguiContexts,
     mut session: ResMut<Session>,
     options: Res<Options>,
+    files: Res<Files>,
     mut show: ResMut<Show>,
     mut state: Local<Working>,
 ) -> Result {
@@ -427,6 +465,7 @@ pub fn window(
     }
     let ctx = contexts.ctx_mut()?;
     let mut open = true;
+    let angles = files.1.angles;
     egui::Window::new("Robot properties")
         .open(&mut open)
         .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
@@ -434,18 +473,29 @@ pub fn window(
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(560.0)
-                .show(ui, |ui| contents(ui, &mut session, &options, &mut state));
+                .show(ui, |ui| {
+                    contents(ui, &mut session, &options, &mut state, angles);
+                });
         });
     show.properties = open;
     Ok(())
 }
 
-fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, state: &mut Working) {
+/// Angles show in the chosen unit.
+fn contents(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &Options,
+    state: &mut Working,
+    angles: Angles,
+) {
     if session.is_real() {
         ui.label("Disconnect the real robot first: this changes the robot's file.");
         return;
     }
     state.load(&options.robot);
+    // Which of an arm's joints slide, for their start positions.
+    let slides = session.sliding();
     let red = ui.visuals().error_fg_color;
     let Some(v) = &mut state.values else {
         let problem = state.problem.as_deref().unwrap_or(IN_FILE);
@@ -453,13 +503,13 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, state: 
         return;
     };
     ui.label(ABOUT);
-    if fields(ui, &mut v.now, &v.wrong) {
+    if fields(ui, &mut v.now, &v.wrong, angles, &slides) {
         v.check(&options.robot);
     }
     ui.add_space(4.0);
     ui.weak(SENSORS);
     ui.separator();
-    let edited = v.edited();
+    let edited = v.edited;
     if let Some(wrong) = v.wrong.get("") {
         ui.colored_label(red, wrong.as_str());
     }
@@ -477,6 +527,7 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, state: 
     if undo {
         v.now = v.before.clone();
         v.wrong.clear();
+        v.edited = false;
     }
     if save {
         match write_file(&options.robot, v) {
@@ -502,7 +553,7 @@ fn write_file(path: &Path, v: &Values) -> anyhow::Result<()> {
             return Err(anyhow::Error::msg(first));
         }
     };
-    std::fs::write(path, text)?;
+    write_atomic(path, text)?;
     Ok(())
 }
 
@@ -511,6 +562,10 @@ struct Form<'a> {
     table: String,
     wrong: &'a Wrong,
     changed: bool,
+    /// How angles show. The file keeps its own units.
+    angles: Angles,
+    /// Whether each of an arm's joints slides, in the order of its model.
+    slides: &'a [bool],
 }
 
 impl Form<'_> {
@@ -525,9 +580,25 @@ impl Form<'_> {
         wrong.cloned()
     }
 
+    /// One value to drag or type. Angles show in the chosen unit.
+    fn value(&self, ui: &mut egui::Ui, field: &Field, v: &mut f64) -> egui::Response {
+        let radians = matches!(field.unit, RAD | RAD_S);
+        if field.unit != DEG && !radians {
+            return ui.add(drag(v, field, None));
+        }
+        let degrees = if radians { v.to_degrees() } else { *v };
+        let mut shown = self.angles.show(degrees);
+        let response = ui.add(drag(&mut shown, field, Some(self.angles)));
+        if response.changed() {
+            let degrees = self.angles.take(shown);
+            *v = if radians { degrees.to_radians() } else { degrees };
+        }
+        response
+    }
+
     fn number(&mut self, ui: &mut egui::Ui, field: &Field, v: &mut f64) {
         let wrong = self.name(ui, field);
-        let shown = ui.add(drag(v, field));
+        let shown = self.value(ui, field, v);
         self.changed |= shown.on_hover_text(field.about).changed();
         end(ui, wrong);
     }
@@ -536,7 +607,25 @@ impl Form<'_> {
         let wrong = self.name(ui, field);
         ui.horizontal_wrapped(|ui| {
             for v in values.iter_mut() {
-                let shown = ui.add(drag(v, field));
+                let shown = self.value(ui, field, v);
+                self.changed |= shown.on_hover_text(field.about).changed();
+            }
+        });
+        end(ui, wrong);
+    }
+
+    /// An arm's joint positions: angles for joints that turn, and metres for
+    /// joints that slide. Joints that the model does not have show as the
+    /// file has them.
+    fn joints(&mut self, ui: &mut egui::Ui, field: &Field, values: &mut [f64]) {
+        let wrong = self.name(ui, field);
+        ui.horizontal_wrapped(|ui| {
+            for (k, v) in values.iter_mut().enumerate() {
+                let shown = match self.slides.get(k) {
+                    Some(true) => ui.add(drag(v, &HOME_SLIDE, None)),
+                    Some(false) => self.value(ui, &HOME_TURN, v),
+                    None => ui.add(drag(v, field, None)),
+                };
                 self.changed |= shown.on_hover_text(field.about).changed();
             }
         });
@@ -596,16 +685,31 @@ fn end(ui: &mut egui::Ui, wrong: Option<String>) {
 
 /// A number to drag or type. A value in the file outside the field's range
 /// stays as it is until it is changed, so it does not count as a change.
-fn drag<'a>(v: &'a mut f64, field: &Field) -> egui::DragValue<'a> {
-    // Degrees move by at least a tenth, so that 0° does not crawl.
-    let least = if field.unit == "°" { 0.1 } else { 0.001 };
+/// With `angles`, it is an angle shown in that unit.
+fn drag<'a>(v: &'a mut f64, field: &Field, angles: Option<Angles>) -> egui::DragValue<'a> {
+    // The limits of angles that the file has in radians are in radians.
+    let radians = matches!(field.unit, RAD | RAD_S);
+    let degrees = |x: f64| if radians { x.to_degrees() } else { x };
+    // Angles move by at least a tenth of a degree, so that 0° does not crawl.
+    let (least, range, unit) = match angles {
+        Some(a) => {
+            let unit = match (field.unit, a) {
+                (RAD_S, Angles::Degrees) => "°/s",
+                (RAD_S, Angles::Radians) => " rad/s",
+                _ => a.unit(),
+            };
+            let range = a.show(degrees(field.min))..=a.show(degrees(field.max));
+            (a.show(0.1), range, unit)
+        }
+        None => (0.001, field.min..=field.max, field.unit),
+    };
     let speed = (v.abs() * 0.005).max(least);
     egui::DragValue::new(v)
         .speed(speed)
-        .range(field.min..=field.max)
+        .range(range)
         .clamp_existing_to_range(false)
         .max_decimals(4)
-        .suffix(field.unit)
+        .suffix(unit)
 }
 
 fn drive_name(drive: Drive) -> &'static str {
@@ -635,11 +739,19 @@ fn read_only(ui: &mut egui::Ui, name: &str, value: &str, about: &str) {
 }
 
 /// The robot's values, to change. Returns whether one changed.
-fn fields(ui: &mut egui::Ui, cfg: &mut RobotConfig, wrong: &Wrong) -> bool {
+fn fields(
+    ui: &mut egui::Ui,
+    cfg: &mut RobotConfig,
+    wrong: &Wrong,
+    angles: Angles,
+    slides: &[bool],
+) -> bool {
     let mut form = Form {
         table: String::new(),
         wrong,
         changed: false,
+        angles,
+        slides,
     };
     let kind = match cfg.kind {
         RobotKind::Mobile(_) => "Wheeled robot",
@@ -730,7 +842,7 @@ fn fields(ui: &mut egui::Ui, cfg: &mut RobotConfig, wrong: &Wrong) -> bool {
                 read_only(ui, "Model", &a.urdf.display().to_string(), MODEL);
                 read_only(ui, "Tool link", &a.tool_link, TOOL_LINK);
                 form.number(ui, &ARM_SPEED, &mut a.speed);
-                form.numbers(ui, &HOME, &mut a.home);
+                form.joints(ui, &HOME, &mut a.home);
                 form.numbers(ui, &TOOL_OFFSET, &mut a.tool_offset);
             });
             if let Some(g) = &mut a.gripper {

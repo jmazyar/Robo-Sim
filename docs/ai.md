@@ -340,6 +340,14 @@ if __name__ == "__main__":
     robosim.main(task, scene="home")
 ```
 
+## AI missions
+
+A mission is the next step up: say *find and photograph the red crate*, and the robot plans the steps, does them, takes checked photos, remembers where it saw things, and writes a report. It works with or without an AI service. In the app: **Program → AI missions…**. See [AI missions](missions.md).
+
+```sh
+python -m robosim_missions --mission "find and photograph the red crate"
+```
+
 ## Moving to the real robot
 
 - **The camera.** The robot file names its camera's topic, and the depth camera's, in `[topics]` as `camera` and `depth`. Without depth, `see()` gives directions but not positions. `see()` takes the depth picture only when it is as large as the colour picture, as aligned depth from RealSense and similar cameras is. See [Run on a real robot](real-robots.md).

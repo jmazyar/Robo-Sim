@@ -3,10 +3,11 @@
 use crate::editor::Editor;
 use crate::graphs::Graphs;
 use crate::importer::Importer;
-use crate::library::{Graphics, Library, Settings, Theme, id, label};
+use crate::library::{Angles, Graphics, Library, Settings, Theme, id, label};
 use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::shop::Shop;
+use crate::theme::{blue, green, orange, red, rgb, set_theme, themed};
 use crate::update::{self, Updater};
 use crate::view::{ADD_STOP, AIM, SEND};
 use crate::view::{Pace, Shapes};
@@ -21,51 +22,12 @@ use robo_msgs::RobotKind;
 use robo_sim::Scene;
 use robo_sim::suite::{Goal, Hand};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const PANEL_WIDTH: f32 = 310.0;
 /// Of the menu bar above everything, and the status bar below.
 pub const MENU_HEIGHT: f32 = 30.0;
 pub const STATUS_HEIGHT: f32 = 28.0;
-
-/// The panel is drawn light instead of dark.
-static LIGHT: AtomicBool = AtomicBool::new(false);
-
-pub fn set_theme(ctx: &egui::Context, theme: Theme) {
-    LIGHT.store(theme == Theme::Light, Ordering::Relaxed);
-    ctx.set_theme(match theme {
-        Theme::Dark => egui::Theme::Dark,
-        Theme::Light => egui::Theme::Light,
-    });
-}
-
-/// `dark` on the dark panel, and `light` on the light one, so that both can
-/// be read.
-pub fn themed(dark: Color32, light: Color32) -> Color32 {
-    let light_panel = LIGHT.load(Ordering::Relaxed);
-    if light_panel { light } else { dark }
-}
-
-const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-    Color32::from_rgb(r, g, b)
-}
-
-pub fn green() -> Color32 {
-    themed(rgb(120, 220, 140), rgb(25, 135, 60))
-}
-
-pub fn orange() -> Color32 {
-    themed(rgb(255, 180, 90), rgb(190, 100, 0))
-}
-
-pub fn red() -> Color32 {
-    themed(rgb(255, 120, 110), rgb(200, 40, 30))
-}
-
-pub fn blue() -> Color32 {
-    themed(rgb(120, 180, 255), rgb(30, 100, 200))
-}
 
 /// The colours of the "built with" badges, as on the project page.
 const RUST: Color32 = rgb(0xCE, 0x42, 0x2B);
@@ -117,6 +79,10 @@ pub fn panel(
     pace: Res<Pace>,
     shapes: Res<Shapes>,
 ) -> Result {
+    // The graphs name their angles in the chosen unit.
+    if session.angles != files.1.angles {
+        session.angles = files.1.angles;
+    }
     let ctx = contexts.ctx_mut()?;
     // Space stops the robot. It must not also press the button that has the
     // focus, which may be the one that starts it.
@@ -157,7 +123,7 @@ pub fn panel(
     }
     egui::Panel::bottom("status bar")
         .exact_size(STATUS_HEIGHT)
-        .show(&mut root, |ui| status_bar(ui, &session));
+        .show(&mut root, |ui| status_bar(ui, &session, files.1.angles));
     edit_bar(ctx, &mut session, &mut options, &mut editor, &show);
     egui::Panel::left("panel")
         .exact_size(PANEL_WIDTH)
@@ -174,7 +140,7 @@ pub fn panel(
                 ui.separator();
                 controls(ui, &mut session, &options, editor.open);
                 if !editor.open {
-                    goal(ui, &mut session, &mut options);
+                    goal(ui, &mut session, &mut options, files.1.angles);
                     if session.can_move() {
                         voice::panel_ui(ui, &mut voice, &session);
                     }
@@ -189,7 +155,7 @@ pub fn panel(
                         });
                 }
                 ui.separator();
-                status(ui, &session);
+                status(ui, &session, files.1.angles);
                 ui.separator();
                 ui.add_enabled_ui(!editor.open, |ui| {
                     real_robot(ui, &mut session, &mut options, &mut real);
@@ -783,6 +749,10 @@ impl Menus<'_> {
             if tip(ui, true, "AI settings…", AI_SETTINGS) {
                 self.show.ai = true;
             }
+            let missions = "The robot plans a task in steps and does it, with photos and tests";
+            if tip(ui, true, "AI missions…", missions) {
+                self.show.missions = true;
+            }
         });
         ui.menu_button("View", |ui| {
             if entry(ui, true, "Displays…", "") {
@@ -901,7 +871,8 @@ fn shortcuts(ui: &mut egui::Ui) {
 }
 
 /// One line at the bottom: where it runs, the time, and how the robot is.
-fn status_bar(ui: &mut egui::Ui, session: &Session) {
+/// The heading shows in the chosen unit.
+fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
     ui.horizontal_centered(|ui| {
         let (state, color) = state_text(session);
         ui.label(RichText::new(state).strong().color(color));
@@ -930,10 +901,9 @@ fn status_bar(ui: &mut egui::Ui, session: &Session) {
             ui.label(RichText::new(format!("x {x:.2}  y {y:.2}  z {z:.2} m")).monospace())
                 .on_hover_text("Where the robot is, as far as its brain knows");
             ui.separator();
-            ui.label(
-                RichText::new(format!("{:.0}°", tidy(pose.yaw().to_degrees(), 0))).monospace(),
-            )
-            .on_hover_text("Heading");
+            let heading = angles.text(pose.yaw().to_degrees());
+            ui.label(RichText::new(heading).monospace())
+                .on_hover_text("Heading");
             ui.separator();
             let speed = (vx * vx + vy * vy + vz * vz).sqrt();
             ui.label(RichText::new(format!("{speed:.2} m/s")).monospace());
@@ -1095,7 +1065,8 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
     }
 }
 
-fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
+/// Headings show in the chosen unit.
+fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, angles: Angles) {
     if !session.can_move() {
         return;
     }
@@ -1143,7 +1114,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
             .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
         places(ui, session);
-        program(ui, session);
+        program(ui, session, angles);
     } else {
         ui.label(format!("{SEND} on the floor to send the robot there."))
             .on_hover_text(FACING);
@@ -1153,7 +1124,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
                 .on_hover_text("How high it flies for clicks on the floor");
         }
         places(ui, session);
-        mission(ui, session);
+        mission(ui, session, angles);
     }
 }
 
@@ -1391,12 +1362,14 @@ pub(crate) fn free_name(base: &str, scenes: &Path, maps: &Path) -> (String, Stri
 }
 
 /// The steps it was told last, to do them again.
-fn mission(ui: &mut egui::Ui, session: &mut Session) {
+fn mission(ui: &mut egui::Ui, session: &mut Session, angles: Angles) {
     if session.mission.len() < 2 {
         return;
     }
     let arm = session.is_arm();
-    let text: Vec<String> = session.mission.iter().map(|g| step_text(g, arm)).collect();
+    let text: Vec<String> = (session.mission.iter())
+        .map(|g| step_text(g, arm, angles))
+        .collect();
     ui.horizontal_wrapped(|ui| {
         ui.label(format!("Mission: {} steps", text.len()))
             .on_hover_text(text.join(" → "));
@@ -1410,7 +1383,7 @@ fn mission(ui: &mut egui::Ui, session: &mut Session) {
     });
 }
 
-fn step_text(goal: &Goal, arm: bool) -> String {
+fn step_text(goal: &Goal, arm: bool, angles: Angles) -> String {
     match goal {
         Goal::At([x, y, z]) if arm => format!("Go to {x:.2} {y:.2} {z:.2}"),
         Goal::Line { line: [x, y, z] } => format!("Straight to {x:.2} {y:.2} {z:.2}"),
@@ -1418,14 +1391,14 @@ fn step_text(goal: &Goal, arm: bool) -> String {
         Goal::Facing {
             at: [x, y, _],
             heading,
-        } => format!("{x:.1} {y:.1}, facing {heading:.0}°"),
+        } => format!("{x:.1} {y:.1}, facing {}", angles.text(*heading)),
         Goal::Hand(Hand::Close) => "Close the gripper".into(),
         Goal::Hand(Hand::Open) => "Open the gripper".into(),
     }
 }
 
 /// An arm's steps, like the lines of a robot program. Each can be removed.
-fn program(ui: &mut egui::Ui, session: &mut Session) {
+fn program(ui: &mut egui::Ui, session: &mut Session, angles: Angles) {
     if session.mission.is_empty() {
         return;
     }
@@ -1435,7 +1408,7 @@ fn program(ui: &mut egui::Ui, session: &mut Session) {
     egui::Grid::new("program").show(ui, |ui| {
         for (i, goal) in session.mission.iter().enumerate() {
             ui.label(format!("{}", i + 1));
-            ui.label(step_text(goal, true));
+            ui.label(step_text(goal, true, angles));
             if ui
                 .small_button("✖")
                 .on_hover_text("Remove this step")
@@ -1474,7 +1447,8 @@ fn state_text(session: &Session) -> (&'static str, Color32) {
     }
 }
 
-fn status(ui: &mut egui::Ui, session: &Session) {
+/// Joint angles show in the chosen unit, and joints that slide in metres.
+fn status(ui: &mut egui::Ui, session: &Session, angles: Angles) {
     let (text, color) = state_text(session);
     ui.label(RichText::new(text).strong().size(17.0).color(color));
     if let Some(reason) = &session.view.reason {
@@ -1501,7 +1475,15 @@ fn status(ui: &mut egui::Ui, session: &Session) {
         .show(ui, |ui| {
             for (name, angle) in session.joints.iter().take(8) {
                 ui.label(name);
-                ui.label(RichText::new(format!("{:7.1} deg", angle.to_degrees())).monospace());
+                // Joints that slide are in metres.
+                let text = if session.slides(name) {
+                    format!("{angle:7.3} m")
+                } else {
+                    let shown = angles.show(angle.to_degrees());
+                    let decimals = angles.decimals() + 1;
+                    format!("{shown:7.decimals$} {}", angles.name())
+                };
+                ui.label(RichText::new(text).monospace());
                 ui.end_row();
             }
         });

@@ -68,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Newest first, from every branch: whether a run counts is decided
-          # by its commit, below. ci.yml is the Check's older name.
+          # by its commit, below.
           runs=$(for workflow in check.yml ci.yml; do
             gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --limit 100 \
               --json createdAt,databaseId,headSha,status,conclusion,url \
@@ -377,7 +377,8 @@ jobs:
           tag="$TAG"
           (cd dist && sha256sum -- * > SHA256SUMS.txt)
           notes="$RUNNER_TEMP/release-notes.md"
-          # Only the page text from release-notes.sh: no list of changes or changelog link.
+          # The page text is release-notes.sh's, with what's new from CHANGES.md; GitHub's
+          # generated "What's Changed" list and "Full Changelog" link are left out.
           .github/scripts/release-notes.sh "$tag" "$GITHUB_REPOSITORY" dist > "$notes"
           repo=(--repo "$GITHUB_REPOSITORY")
           # Tags with a suffix, such as v1.1.0-beta.1, become pre-releases; others become

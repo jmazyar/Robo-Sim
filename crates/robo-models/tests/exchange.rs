@@ -39,6 +39,32 @@ fn a_scene_survives_the_way_there_and_back() {
     }
 }
 
+/// 3D models come back already turned, with a yaw of 0, so only the start and
+/// the boxes keep their angles.
+#[test]
+fn angles_survive_the_way_there_and_back() {
+    let dir = folder("angles");
+    let robot = RobotConfig::load(root().join("robots/amr.toml")).unwrap();
+    let mut scene = Scene::load(root().join("scenes/warehouse.toml")).unwrap();
+    scene.start[2] = 60.0;
+    // A shelf, which stands on the floor.
+    assert_eq!(scene.boxes[4].pitch, 0.0);
+    scene.boxes[4].yaw = 30.0;
+    let same = |a: f32, b: f32| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs() < 1e-3;
+    for (format, file) in [(Format::Gazebo, "world.sdf"), (Format::Mujoco, "scene.xml")] {
+        let to = dir.join(format.name().to_lowercase());
+        export(&robot, &scene, format, &to).unwrap();
+        let (file, _) = world::import(&to.join(file), &dir.join("scenes")).unwrap();
+        let back = Scene::load(file).unwrap();
+        let heading = back.start[2];
+        assert!(same(heading, 60.0), "{format:?}: the start faces {heading}");
+        assert_eq!(back.boxes.len(), scene.boxes.len(), "{format:?}");
+        for (a, b) in back.boxes.iter().zip(&scene.boxes) {
+            assert!(same(a.yaw, b.yaw), "{format:?}: yaw {} is {}", b.yaw, a.yaw);
+        }
+    }
+}
+
 #[test]
 fn an_arm_survives_the_way_there_and_back() {
     let dir = folder("arm");

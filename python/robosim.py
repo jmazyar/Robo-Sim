@@ -616,12 +616,7 @@ class Robot:
                 numbers[str(key)] = number
         if not numbers:
             return
-        try:
-            self._sim._ask("plot", values=numbers)
-        except RoboSimError as e:
-            if not _unknown(e):
-                raise
-            # An older Robo-Sim, which draws nothing.
+        self._sim._ask("plot", values=numbers)
 
     def on(self, event, handler=None, *, distance=0.5, seconds=1.0):
         """Calls `handler(robot)` when `event` happens. Events are checked
@@ -682,14 +677,8 @@ class Robot:
         or else with the computer's voice. If neither can speak, the text is
         printed instead, so a program goes on all the same."""
         text = str(text)
-        try:
-            answer = self._sim._ask("say", text=text)
-            spoken = _value(answer, "spoken")
-        except RoboSimError:
-            if self._sim._input is None:
-                raise  # the connection is gone
-            spoken = False  # such as an older Robo-Sim, which does not know it
-        if spoken:
+        answer = self._sim._ask("say", text=text)
+        if _value(answer, "spoken"):
             return
         try:
             import robosim_voice
@@ -703,13 +692,8 @@ class Robot:
         none: with the robot's own microphone if it has one, or else with the
         computer's. Needs robosim_voice.py beside this file, and
         `pip install sounddevice faster-whisper`."""
-        try:
-            answer = self._sim._ask("hear", seconds=float(seconds))
-            audio, rate = _value(answer, "audio"), _value(answer, "rate")
-        except RoboSimError as e:
-            if not _unknown(e):
-                raise
-            audio, rate = None, None  # an older Robo-Sim
+        answer = self._sim._ask("hear", seconds=float(seconds))
+        audio, rate = _value(answer, "audio"), _value(answer, "rate")
         try:
             import robosim_voice
         except ImportError:
@@ -1211,12 +1195,6 @@ def _value(answer, key):
         if isinstance(where, dict) and key in where:
             return where[key]
     return None
-
-
-def _unknown(error):
-    """Whether Robo-Sim did not know a request, as older ones do not."""
-    text = str(error).lower()
-    return "unknown variant" in text or "not a valid request" in text
 
 
 def _read_lines(stream, lines):

@@ -50,7 +50,7 @@ if str(HERE) not in sys.path:
 import robosim  # noqa: E402
 
 NAME = "robo-sim"
-VERSION = "1.0.0"
+VERSION = "0.0.1"
 #: Where the app listens when "Let AI chats use Robo-Sim" is on.
 DEFAULT_APP = "127.0.0.1:47447"
 
@@ -82,7 +82,9 @@ command moves a real robot: go slowly and stop when unsure."""
 INSTRUCTIONS = " ".join(INSTRUCTIONS.split())
 
 #: The tools that move the robot or run code.
-_MOVING = "drive go_to stop move_tool grip move_joints say step graphs run_python".split()
+_MOVING = (
+    "drive go_to stop move_tool grip move_joints say step graphs run_python run_mission"
+).split()
 _REAL_NOTE = "When robot_state says real: true, this moves the real robot."
 
 
@@ -373,6 +375,28 @@ TOOLS = [
             ["code"],
         ),
         "annotations": _ANY,
+    },
+    {
+        "name": "run_mission",
+        "title": "Run a mission",
+        "description": (
+            "Does a mission from a task in plain words with robosim_missions, such as "
+            "'find and photograph the red crate', 'go to Charger and come back' or 'find "
+            "the person': plans the steps, does them, takes checked photos, and writes a "
+            "report with them in the data folder's missions/. Returns what happened and "
+            "where the report is. Plans are made by heart, without an AI. A mission can "
+            "take minutes: `seconds` (default 300, at most 600) ends it sooner."
+        ),
+        "inputSchema": _schema(
+            {
+                "task": {"type": "string", "description": "the mission, in plain words"},
+                "seconds": _number(
+                    "time limit, at most 600", default=300, minimum=1, maximum=600
+                ),
+            },
+            ["task"],
+        ),
+        "annotations": _MOVES,
     },
     {
         "name": "write_program",
@@ -1049,6 +1073,39 @@ class Server:
         if error:
             return [{"type": "text", "text": text}], True
         return text
+
+    def _tool_run_mission(self, args):
+        task = str(args.get("task", "")).strip()
+        if not task:
+            raise ToolError("Give the mission, such as 'find and photograph the crate'.")
+        seconds = _float(args, "seconds", 300.0, lo=1.0, hi=_MOST_PYTHON)
+        try:
+            import robosim_missions
+        except ImportError as e:
+            raise ToolError(f"robosim_missions.py is needed beside this file ({e}).") from None
+        sim = self.connection()
+        # The app's data folder, when this file is in it; or else the current one.
+        data = HERE.parent.parent if HERE.parent.name == "programs" else Path.cwd()
+        # The scene that this server was given, for the memory's key; or else
+        # "custom", as the app does not say which scene it shows.
+        scene = self.scene or None
+        scope = {
+            "sim": sim, "missions": robosim_missions, "task": task, "data": data, "scene": scene,
+        }
+        code = "result = missions.run(sim, task, data=data, scene=scene, emit=missions.quiet)"
+        _, error, finished, stopped = _run_code(code, scope, seconds, self.progress)
+        if stopped or not finished:
+            self.disconnect()
+        result = scope.get("result")
+        if not result:
+            text = (error or "The mission did not finish.").rstrip()
+            return [{"type": "text", "text": text}], True
+        return {
+            "ok": result["ok"],
+            "summary": result["summary"],
+            "photos": [p["path"] for p in result["photos"]],
+            "report": str(Path(result["folder"]) / "report.md"),
+        }
 
     def _tool_write_program(self, args):
         task = str(args.get("task", "")).strip()

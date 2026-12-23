@@ -127,6 +127,7 @@ python3 robosim_mcp.py --check --real tcp/192.168.1.20:7447 --robot unitree_go2
 | `graphs` | draws numbers in the app's Graphs window |
 | `run_python` | runs Python code that controls the robot, for up to 10 minutes |
 | `write_program` | writes a robot program for a task, without running it |
+| `run_mission` | does a mission from a task in plain words, such as "find and photograph the crate", and says where its report is |
 
 Many chat apps give up on a tool after about a minute. So `go_to` and `run_python` wait at most 40 seconds unless the chat asks for longer, and tell the chat app how far they got while they wait. If the robot is not there yet, the chat asks again.
 

@@ -2,6 +2,7 @@
 //! and where a real robot sends what they measure. It writes the robot's file,
 //! so nobody has to edit it by hand.
 
+use crate::files::write_atomic;
 use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
 use crate::{Options, Show, restart};
@@ -475,6 +476,6 @@ fn write(options: &Options, table: &str, key: &str, value: Option<&str>) -> anyh
         Some(value) => RobotConfig::change(&text, table, key, value)?,
         None => text,
     };
-    std::fs::write(&options.robot, text)?;
+    write_atomic(&options.robot, text)?;
     Ok(())
 }

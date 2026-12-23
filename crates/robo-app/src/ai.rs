@@ -2,6 +2,7 @@
 //! computer, and its key. Also asking the AI about a run, from the Graphs
 //! window. `python/robosim_ai.py` does the work.
 
+use crate::files::locked;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, CHAT_PORT, Chats, Programs};
 use crate::session::Session;
@@ -15,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The keys entered here, in the data folder, by the names of their
@@ -759,6 +760,7 @@ fn chat_setup(app: &str, folder: &Path, python: &str) -> String {
 }
 
 /// The AI settings window, and the window to ask about a run.
+#[allow(clippy::too_many_arguments)]
 pub fn window(
     mut contexts: EguiContexts,
     mut ai: ResMut<Ai>,
@@ -897,10 +899,6 @@ fn read(stream: impl Read + Send + 'static, printed: Arc<Mutex<Printed>>, err: b
 /// The lines that say something.
 fn filled(lines: &[String]) -> impl Iterator<Item = &str> {
     lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty())
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

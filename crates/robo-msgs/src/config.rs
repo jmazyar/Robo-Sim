@@ -597,6 +597,9 @@ pub struct Lidar {
     pub fov: f64,
 }
 
+/// The most rays a 2D laser scanner may have.
+const MAX_RAYS: usize = 8192;
+
 impl Lidar {
     fn spins() -> bool {
         true
@@ -1061,6 +1064,11 @@ impl RobotConfig {
             ensure!(
                 l.rays >= 8,
                 "{at}.rays is {}; it must be at least 8",
+                l.rays
+            );
+            ensure!(
+                l.rays <= MAX_RAYS,
+                "{at}.rays is {}; it must be at most {MAX_RAYS}",
                 l.rays
             );
             ensure!(

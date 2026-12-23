@@ -10,7 +10,7 @@ goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]
 
 [vary]
 start = 0.5
-heading = 3.0
+heading = 172.0   # degrees
 people = true
 shift = 0.5       # loose objects move up to this far, metres
 carry = 1.5       # once in every run, metres

@@ -2,6 +2,7 @@
 //! use the same brain.
 
 use crate::graphs::History;
+use crate::library::Angles;
 use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
@@ -116,6 +117,11 @@ pub struct Session {
     pub recording: Option<Vec<Goal>>,
     /// Whether it is driven by hand.
     by_hand: bool,
+    /// How the app shows angles, as the settings say: the panel keeps it so.
+    pub angles: Angles,
+    /// An arm's joints that move, in the order of its model: their names,
+    /// and whether they slide, in metres, instead of turning.
+    moving: Vec<(String, bool)>,
 }
 
 impl Session {
@@ -234,10 +240,14 @@ impl Session {
     }
 
     fn new(cfg: RobotConfig, scene: &Scene, mode: Mode) -> anyhow::Result<Self> {
+        let mut moving = Vec::new();
         let arm = match &cfg.kind {
             RobotKind::Arm(a) => {
                 let chain = Chain::of(a)?;
                 let tool = chain.tool(&a.home).translation.vector.into();
+                moving = (chain.limits.iter().zip(chain.moving()))
+                    .map(|(limit, (_, slides))| (limit.name.clone(), slides))
+                    .collect();
                 Some(ArmInfo {
                     reach: chain.reach(),
                     tool,
@@ -269,6 +279,8 @@ impl Session {
             seen: Sensors::default(),
             recording: None,
             by_hand: false,
+            angles: Angles::Degrees,
+            moving,
         })
     }
 
@@ -276,6 +288,7 @@ impl Session {
     pub fn replace(&mut self, mut new: Session) {
         new.generation = self.generation + 1;
         new.pace = self.pace;
+        new.angles = self.angles;
         new.recording = self.recording.take();
         if new.mission.is_empty() && new.is_arm() == self.is_arm() {
             new.mission = std::mem::take(&mut self.mission);
@@ -384,6 +397,17 @@ impl Session {
 
     pub fn is_arm(&self) -> bool {
         self.arm.is_some()
+    }
+
+    /// Whether the joint named `joint` slides, so that its position is in
+    /// metres, not an angle in radians.
+    pub fn slides(&self, joint: &str) -> bool {
+        (self.moving.iter()).any(|(name, slides)| *slides && name == joint)
+    }
+
+    /// Whether each of an arm's joints slides, in the order of its model.
+    pub fn sliding(&self) -> Vec<bool> {
+        self.moving.iter().map(|(_, slides)| *slides).collect()
     }
 
     fn pose_for(&self, position: [f64; 3]) -> Pose {
@@ -617,16 +641,30 @@ impl Session {
             Mode::Simulated { run, .. } => run.sim.time(),
             Mode::Real { start, .. } => start.elapsed().as_secs_f64(),
         };
+        // Most frames come between two samples.
+        if !self.history.due(now) {
+            return;
+        }
         let mut values = Vec::new();
+        // Angles in the chosen unit, and named so; a new unit starts the
+        // graphs again. Joints that slide are in metres.
+        let unit = self.angles.name();
+        let angle = |rad: f64| self.angles.show(rad.to_degrees());
         if self.is_arm() {
             for (name, q) in self.joints.iter().take(8) {
-                values.push((format!("{name} deg"), q.to_degrees()));
+                let value = if self.slides(name) {
+                    (format!("{name} m"), *q)
+                } else {
+                    (format!("{name} {unit}"), angle(*q))
+                };
+                values.push(value);
             }
         } else if let Some(odom) = &self.odom {
             let [x, y, z] = odom.twist.linear;
             let speed = (x * x + y * y + z * z).sqrt();
             values.push(("Speed m/s".into(), speed));
-            values.push(("Turning deg/s".into(), odom.twist.angular[2].to_degrees()));
+            let turning = angle(odom.twist.angular[2]);
+            values.push((format!("Turning {unit}/s"), turning));
             if let Some(scan) = &self.scan {
                 let nearest = scan.hits().map(|[x, y]| x.hypot(y)).reduce(f64::min);
                 let nearest = nearest.unwrap_or(f64::NAN);
@@ -634,8 +672,8 @@ impl Session {
             }
             if let Some(imu) = &self.imu {
                 let [x, y, _] = imu.linear_acceleration;
-                let turn = imu.angular_velocity[2].to_degrees();
-                values.push(("Gyro, turning deg/s".into(), turn));
+                let turn = angle(imu.angular_velocity[2]);
+                values.push((format!("Gyro, turning {unit}/s"), turn));
                 values.push(("IMU, acceleration m/s²".into(), x.hypot(y)));
             }
             if let (false, Some(pose)) = (self.is_real(), self.pose()) {
@@ -788,10 +826,12 @@ impl Session {
     }
 }
 
-/// Where the robot stands in the scene when it starts. Arms are bolted to it.
+/// Where the robot stands in the scene when it starts, with its heading in
+/// radians. Arms are bolted to it.
 fn stands_at(cfg: &RobotConfig, scene: &Scene, at_start: bool) -> Option<[f64; 3]> {
     let moves = !matches!(cfg.kind, RobotKind::Arm(_));
-    (moves && at_start).then(|| scene.start.map(f64::from))
+    let start = scene.start_radians().map(f64::from);
+    (moves && at_start).then_some(start)
 }
 
 /// Nothing moves, and nothing will until it is told to: no goal, no keys
