@@ -592,7 +592,11 @@ impl Form<'_> {
         let response = ui.add(drag(&mut shown, field, Some(self.angles)));
         if response.changed() {
             let degrees = self.angles.take(shown);
-            *v = if radians { degrees.to_radians() } else { degrees };
+            *v = if radians {
+                degrees.to_radians()
+            } else {
+                degrees
+            };
         }
         response
     }

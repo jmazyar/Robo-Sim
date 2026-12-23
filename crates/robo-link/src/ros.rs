@@ -420,7 +420,9 @@ impl Camera {
             "" => None,
             // image_transport's name for compressed pictures.
             topic if topic.ends_with("compressed") => Some(Self(link.latest_with(topic, unpack)?)),
-            topic => Some(Self(link.latest_with(topic, |p: Image| Picture::from_image(&p))?)),
+            topic => Some(Self(
+                link.latest_with(topic, |p: Image| Picture::from_image(&p))?,
+            )),
         })
     }
 
