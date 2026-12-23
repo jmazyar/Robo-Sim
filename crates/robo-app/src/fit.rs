@@ -113,12 +113,12 @@ const SCANNERS: [(&str, f64, usize, f64, f64, f64); 7] = [
     ("SICK TiM571", 270.0, 811, 0.05, 25.0, 0.02),
 ];
 
-type Lidar3d = (&'static str, usize, usize, [f64; 2], f64, f64);
+type Lidar3dModel = (&'static str, usize, usize, [f64; 2], f64, f64);
 
 /// 3D lidars: lines, rays on each, how far down and up in degrees, and
 /// nearest and farthest in metres. Lines times rays is about how many points
 /// one turn gives.
-const LIDARS_3D: [Lidar3d; 6] = [
+const LIDARS_3D: [Lidar3dModel; 6] = [
     ("Velodyne VLP-16", 16, 1800, [15.0, 15.0], 0.5, 100.0),
     ("Ouster OS1-32", 32, 1024, [22.5, 22.5], 0.5, 90.0),
     ("Ouster OS1-64", 64, 1024, [22.5, 22.5], 0.5, 90.0),
