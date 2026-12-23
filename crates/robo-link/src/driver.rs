@@ -68,11 +68,8 @@ impl Frame {
     /// frame.
     pub fn back(&self, [x, y, yaw]: [f64; 3]) -> Pose {
         let at = self.0.inverse() * Isometry2::new(Vector2::new(x, y), yaw);
-        let half = at.rotation.angle() / 2.0;
-        Pose {
-            position: [at.translation.x, at.translation.y, 0.0],
-            orientation: [0.0, 0.0, half.sin(), half.cos()],
-        }
+        let position = [at.translation.x, at.translation.y, 0.0];
+        Pose::facing(position, at.rotation.angle())
     }
 }
 
@@ -1013,11 +1010,7 @@ mod tests {
 
     #[test]
     fn the_origin_moves_to_where_the_robot_stands() {
-        let turned = |x: f64, y: f64, yaw: f64| {
-            let mut p = Pose::at([x, y, 0.1]);
-            p.orientation = [0.0, 0.0, (yaw / 2.0).sin(), (yaw / 2.0).cos()];
-            p
-        };
+        let turned = |x: f64, y: f64, yaw: f64| Pose::facing([x, y, 0.1], yaw);
         let frame = Frame::standing_at([-10.0, -6.0, 1.0], &turned(3.0, 4.0, 0.5));
         let here = frame.place(&turned(3.0, 4.0, 0.5));
         assert!((here.position[0] + 10.0).abs() < 1e-9 && (here.position[1] + 6.0).abs() < 1e-9);

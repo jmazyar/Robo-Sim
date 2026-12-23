@@ -7,7 +7,7 @@ goals = [[10.0, 6.0, 0.0]]
 
 [vary]
 start = 0.5
-heading = 3.0
+heading = 172.0   # degrees
 people = true
 
 [faults]

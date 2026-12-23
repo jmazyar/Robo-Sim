@@ -75,16 +75,15 @@ impl Simulation {
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
         let (walkers, mut colors, surfaces, names, warmth) = scene.build(&mut world)?;
         let scenery = colors.len();
+        let start = scene.start_radians();
         let robot = match &cfg.kind {
             RobotKind::Mobile(m) => {
-                Robot::Mobile(MobileSim::new(m, &mut world, scene.start, &mut colors))
+                Robot::Mobile(MobileSim::new(m, &mut world, start, &mut colors))
             }
-            RobotKind::Drone(d) => {
-                Robot::Drone(DroneSim::new(d, &mut world, scene.start, &mut colors))
-            }
-            RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, &mut world, scene.start)?),
+            RobotKind::Drone(d) => Robot::Drone(DroneSim::new(d, &mut world, start, &mut colors)),
+            RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, &mut world, start)?),
             RobotKind::Legged(l) => {
-                Robot::Legged(LeggedSim::new(l, &mut world, scene.start, &mut colors))
+                Robot::Legged(LeggedSim::new(l, &mut world, start, &mut colors))
             }
         };
         let skin = Skin::of(cfg)?;

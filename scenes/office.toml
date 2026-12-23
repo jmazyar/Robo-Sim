@@ -1,7 +1,7 @@
 # An office: a corridor, rooms with doors, desks, people, and a server room to keep out of.
 name = "Office"
 floor = [20.0, 14.0]
-start = [-9.0, -0.4, 0.0]   # x, y, heading in rad
+start = [-9.0, -0.4, 0.0]   # x, y, heading in degrees
 
 # Outer walls
 [[box]]

@@ -1,7 +1,7 @@
 //! Small pieces that the guiding windows share: numbered steps, checks, and
 //! pictures.
 
-use crate::panel::{blue, green, orange, red};
+use crate::theme::{blue, green, orange, red};
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Picture;

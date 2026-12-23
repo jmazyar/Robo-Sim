@@ -1,6 +1,7 @@
 //! A map that the robot draws itself from laser scans, and A* on top of it.
 
 use nalgebra::{Matrix2, SymmetricEigen, Vector2};
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
@@ -62,6 +63,22 @@ impl NoWay {
             NoWay::Closed => None,
         }
     }
+}
+
+/// What `plan` keeps of every cell: the lowest cost to reach it and the cell
+/// it is reached from, `u32::MAX` for none. Kept from plan to plan, so that
+/// the large arrays are not made anew every time; `touched` are the cells to
+/// set back, and `open` the cells to visit next.
+#[derive(Default)]
+struct Scratch {
+    best: Vec<u32>,
+    parent: Vec<u32>,
+    touched: Vec<u32>,
+    open: BinaryHeap<Reverse<(u32, u32, Cell)>>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
 #[derive(Clone)]
@@ -280,60 +297,79 @@ impl GridMap {
             let (dx, dy) = (x.abs_diff(goal.0) as u32, y.abs_diff(goal.1) as u32);
             10 * dx.max(dy) + 4 * dx.min(dy)
         };
-        let mut best = vec![u32::MAX; N * N];
-        let mut parent = vec![u32::MAX; N * N];
-        let mut open = BinaryHeap::new();
-        best[start.1 * N + start.0] = 0;
-        open.push(Reverse((h(start), 0u32, start)));
-        while let Some(Reverse((_, g, c))) = open.pop() {
-            let i = c.1 * N + c.0;
-            if g > best[i] {
-                continue;
+        SCRATCH.with_borrow_mut(|scratch| {
+            let Scratch {
+                best,
+                parent,
+                touched,
+                open,
+            } = scratch;
+            // Only the cells that the last plan reached are set back.
+            for &i in touched.iter() {
+                best[i as usize] = u32::MAX;
+                parent[i as usize] = u32::MAX;
             }
-            if c == goal {
-                if self
-                    .length(current, from, to, &cost)
-                    .is_some_and(|l| f64::from(l) < KEEP * f64::from(g))
-                {
-                    return Ok(current.to_vec());
-                }
-                let mut path = vec![to];
-                let mut at = parent[i];
-                while at != u32::MAX {
-                    path.push(self.center((at as usize % N, at as usize / N)));
-                    at = parent[at as usize];
-                }
-                path.reverse();
-                return Ok(path);
-            }
-            for (dx, dy, len) in [
-                (1, 0, 10),
-                (-1, 0, 10),
-                (0, 1, 10),
-                (0, -1, 10),
-                (1, 1, 14),
-                (1, -1, 14),
-                (-1, 1, 14),
-                (-1, -1, 14),
-            ] {
-                let (x, y) = (c.0 as i32 + dx, c.1 as i32 + dy);
-                if x < 0 || y < 0 || x >= N as i32 || y >= N as i32 {
+            touched.clear();
+            best.resize(N * N, u32::MAX);
+            parent.resize(N * N, u32::MAX);
+            open.clear();
+            let first = start.1 * N + start.0;
+            best[first] = 0;
+            touched.push(first as u32);
+            open.push(Reverse((h(start), 0u32, start)));
+            while let Some(Reverse((_, g, c))) = open.pop() {
+                let i = c.1 * N + c.0;
+                if g > best[i] {
                     continue;
                 }
-                let j = y as usize * N + x as usize;
-                if cost[j] == u8::MAX {
-                    continue;
+                if c == goal {
+                    if self
+                        .length(current, from, to, &cost)
+                        .is_some_and(|l| f64::from(l) < KEEP * f64::from(g))
+                    {
+                        return Ok(current.to_vec());
+                    }
+                    let mut path = vec![to];
+                    let mut at = parent[i];
+                    while at != u32::MAX {
+                        path.push(self.center((at as usize % N, at as usize / N)));
+                        at = parent[at as usize];
+                    }
+                    path.reverse();
+                    return Ok(path);
                 }
-                let g = g + len + cost[j] as u32;
-                if g < best[j] {
-                    best[j] = g;
-                    parent[j] = i as u32;
-                    let n = (x as usize, y as usize);
-                    open.push(Reverse((g + h(n), g, n)));
+                for (dx, dy, len) in [
+                    (1, 0, 10),
+                    (-1, 0, 10),
+                    (0, 1, 10),
+                    (0, -1, 10),
+                    (1, 1, 14),
+                    (1, -1, 14),
+                    (-1, 1, 14),
+                    (-1, -1, 14),
+                ] {
+                    let (x, y) = (c.0 as i32 + dx, c.1 as i32 + dy);
+                    if x < 0 || y < 0 || x >= N as i32 || y >= N as i32 {
+                        continue;
+                    }
+                    let j = y as usize * N + x as usize;
+                    if cost[j] == u8::MAX {
+                        continue;
+                    }
+                    let g = g + len + cost[j] as u32;
+                    if g < best[j] {
+                        if best[j] == u32::MAX {
+                            touched.push(j as u32);
+                        }
+                        best[j] = g;
+                        parent[j] = i as u32;
+                        let n = (x as usize, y as usize);
+                        open.push(Reverse((g + h(n), g, n)));
+                    }
                 }
             }
-        }
-        Err(NoWay::Closed)
+            Err(NoWay::Closed)
+        })
     }
 
     /// How long a path is, in the units of `plan`. None if it is not usable.

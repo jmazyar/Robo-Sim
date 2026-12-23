@@ -5,6 +5,7 @@
 //! `robosim_voice.py`.
 
 use crate::ai::Choice;
+use crate::files::locked;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{self, Programs};
 use crate::session::Session;
@@ -15,7 +16,7 @@ use egui::RichText;
 use robo_sim::scene::Scene;
 use std::path::Path;
 use std::process::Child;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const FIND: &str = "The robot turns around and looks for it, and goes to the places of the \
@@ -601,10 +602,6 @@ fn wait(child: Child, done: Arc<Mutex<Option<Done>>>) {
         };
         *locked(&done) = Some(done_);
     });
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The names of the things in the scene, such as crate and person.

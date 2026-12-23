@@ -2,8 +2,8 @@
 //! the camera.
 
 use super::{RealWindow, check, step};
-use crate::panel::{green, orange, red};
 use crate::session::{RealRobot, Session};
+use crate::theme::{green, orange, red};
 use bevy_egui::egui;
 use egui::{Color32, RichText};
 use robo_msgs::LaserScan;
@@ -53,27 +53,29 @@ pub(super) fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWind
         Some(s) if s < 1.0 => check(ui, Some(true), "Receiving data."),
         Some(s) => check(ui, Some(false), format!("Nothing heard for {s:.0} s.")),
     }
+    // Angles in the chosen unit.
+    let angle = |rad: f64| session.angles.text(rad.to_degrees());
     egui::Grid::new("readings").show(ui, |ui| {
         if let Some(odom) = &session.odom {
             let [x, y, _] = odom.pose.position;
-            let heading = odom.pose.yaw().to_degrees();
+            let heading = angle(odom.pose.yaw());
             ui.label("Position");
-            ui.label(format!("x {x:.2} m, y {y:.2} m, facing {heading:.0}°"));
+            ui.label(format!("x {x:.2} m, y {y:.2} m, facing {heading}"));
             ui.end_row();
             let [ahead, aside, _] = odom.twist.linear;
             let speed = ahead.hypot(aside);
-            let turning = odom.twist.angular[2].to_degrees();
+            let turning = angle(odom.twist.angular[2]);
             ui.label("Speed");
-            ui.label(format!("{speed:.2} m/s, turning {turning:.0}°/s"));
+            ui.label(format!("{speed:.2} m/s, turning {turning}/s"));
             ui.end_row();
         }
         if let Some(imu) = &session.imu {
-            let turning = imu.angular_velocity[2].to_degrees();
+            let turning = angle(imu.angular_velocity[2]);
             let [x, y, up] = imu.linear_acceleration;
             let level = x.hypot(y);
             ui.label("IMU");
             ui.label(format!(
-                "turning {turning:.0}°/s, accelerating {level:.2} m/s², {up:.1} m/s² up"
+                "turning {turning}/s, accelerating {level:.2} m/s², {up:.1} m/s² up"
             ));
             ui.end_row();
         }
@@ -125,9 +127,17 @@ pub(super) fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWind
         let title = format!("Joint angles ({})", session.joints.len());
         egui::CollapsingHeader::new(title).show(ui, |ui| {
             egui::Grid::new("joints").show(ui, |ui| {
+                let a = session.angles;
+                let decimals = a.decimals() + 1;
                 for (name, angle) in &session.joints {
                     ui.label(name.as_str());
-                    ui.label(format!("{:.1}°", angle.to_degrees()));
+                    // Joints that slide are in metres.
+                    if session.slides(name) {
+                        ui.label(format!("{angle:.3} m"));
+                    } else {
+                        let shown = a.show(angle.to_degrees());
+                        ui.label(format!("{shown:.decimals$}{}", a.unit()));
+                    }
                     ui.end_row();
                 }
             });

@@ -122,7 +122,7 @@ pub fn export(
 impl<'a> Export<'a> {
     fn new(cfg: &'a RobotConfig, scene: &Scene, warnings: &mut Warnings) -> anyhow::Result<Self> {
         let (robot, home) = robot(cfg)?;
-        let [x, y, heading] = scene.start.map(f64::from);
+        let [x, y, heading] = scene.start_radians().map(f64::from);
         let mut start = at([x, y, 0.0], heading);
         if let RobotKind::Drone(_) = cfg.kind {
             // Standing on its feet.
@@ -133,9 +133,10 @@ impl<'a> Export<'a> {
         let mut moving = 0;
         for (i, b) in scene.boxes.iter().enumerate() {
             moving += usize::from(b.walk_to.is_some());
-            let mut pose = at(b.pos.map(f64::from), b.yaw.into());
+            let mut pose = at(b.pos.map(f64::from), b.yaw.to_radians().into());
             // A ramp.
-            pose.rotation *= UnitQuaternion::from_euler_angles(0.0, b.pitch.into(), 0.0);
+            let pitch = f64::from(b.pitch.to_radians());
+            pose.rotation *= UnitQuaternion::from_euler_angles(0.0, pitch, 0.0);
             things.push(Object {
                 name: format!("box_{}", i + 1),
                 pose,
@@ -160,7 +161,7 @@ impl<'a> Export<'a> {
         for (i, m) in scene.meshes.iter().enumerate() {
             things.push(Object {
                 name: format!("model_{}", i + 1),
-                pose: at(m.pos.map(f64::from), m.yaw.into()),
+                pose: at(m.pos.map(f64::from), m.yaw.to_radians().into()),
                 geometry: Geometry::Mesh {
                     file: m.file.clone(),
                     scale: [m.scale.into(); 3],

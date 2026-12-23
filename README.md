@@ -92,7 +92,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 | **Linux** | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-linux-x64.tar.gz) · [ARM64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-linux-arm64.tar.gz) | [x64](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-tools-linux-x64.tar.gz) · [ARM64 (Jetson, Raspberry Pi)](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-tools-linux-arm64.tar.gz) |
 | **macOS** | [Apple Silicon and Intel](https://github.com/jmazyar/Robo-Sim/releases/latest/download/robo-sim-macos-universal.zip) | |
 
-Direct links always download the newest version. The app needs Windows 10 or macOS 11 at least. Checksums and older versions are on the [releases page](https://github.com/jmazyar/Robo-Sim/releases).
+Direct links always download the newest version. The app needs Windows 10 or macOS 11 at least. Checksums are on the [releases page](https://github.com/jmazyar/Robo-Sim/releases).
 
 ### Installation notes
 
@@ -193,6 +193,7 @@ A Python program can ask what the camera sees and go there: `robot.see()` return
 | [Other simulators](docs/other-simulators.md) | Import from and export to Gazebo, MuJoCo, and URDF |
 | [Python](docs/python.md) | Controlling robots from Python, in the simulation and for real |
 | [AI](docs/ai.md) | Seeing things with the camera, detectors, and programs from plain language |
+| [AI missions](docs/missions.md) | Tasks in plain words, such as "find and photograph the red crate": a plan, photos, and a report |
 | [Chat apps](docs/chat-apps.md) | Letting AI chats in Cursor, VS Code, Windsurf and others see and drive the robot |
 | [Design](dev/design.md) | For developers: the code and the choices behind it |
 

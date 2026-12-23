@@ -1,7 +1,7 @@
 # A hospital ward: a long corridor with patient rooms, people both ways, and an operating room to keep out of.
 name = "Hospital ward"
 floor = [30.0, 12.0]
-start = [-13.5, 0.0, 0.0]   # x, y, heading in rad
+start = [-13.5, 0.0, 0.0]   # x, y, heading in degrees
 
 # Outer walls
 [[box]]

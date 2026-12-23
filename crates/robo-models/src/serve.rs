@@ -374,7 +374,7 @@ fn goal(to: [f64; 3], heading: Option<f64>, down: bool) -> anyhow::Result<Pose> 
     if down {
         goal.orientation = [0.0, 1.0, 0.0, 0.0];
     } else if let Some(h) = heading {
-        goal.orientation = [0.0, 0.0, (h / 2.0).sin(), (h / 2.0).cos()];
+        goal.orientation = robo_msgs::yaw_rotation(h);
     }
     Ok(goal)
 }

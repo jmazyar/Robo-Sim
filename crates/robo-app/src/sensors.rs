@@ -3,9 +3,10 @@
 //! robot from its topics.
 
 use crate::Show;
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, orange};
+use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::{PictureView, RealWindow};
 use crate::session::{RealRobot, Session};
+use crate::theme::orange;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};

@@ -5,8 +5,9 @@ mod fields;
 mod models;
 mod wizard;
 
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, SAMPLES, free_name, orange};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, SAMPLES, free_name};
 use crate::session::Session;
+use crate::theme::orange;
 use crate::view::{self, Orbit};
 use crate::{Options, restart};
 use bevy::prelude::*;
@@ -279,7 +280,7 @@ pub fn keys(
     } else if control && keys.just_pressed(KeyCode::KeyD) {
         editor.selected = duplicate(&mut scene, item).or(Some(item));
     } else if !control && keys.just_pressed(KeyCode::KeyR) {
-        turn(&mut scene, item, 15f32.to_radians());
+        turn(&mut scene, item, 15.0);
     }
     editor.apply(scene, &mut session, &mut options);
 }
@@ -311,7 +312,7 @@ pub fn outline(editor: Res<Editor>, options: Res<Options>, mut gizmos: Gizmos) {
         }
     }
     view::draw_marks(&mut gizmos, &scene.places, &scene.zones);
-    let [x, y, yaw] = scene.start;
+    let [x, y, yaw] = scene.start_radians();
     let from = root * Vec3::new(x, y, 0.05);
     let to = Vec3::new(x + yaw.cos(), y + yaw.sin(), 0.05);
     gizmos.arrow(from, root * to, Color::srgb(0.2, 0.95, 0.5));
@@ -338,6 +339,7 @@ pub fn window(
     let mut done = false;
     let middle = view::to_bevy().inverse() * orbit.target;
     let at = rounded(middle.truncate(), editor.snap.max(0.1));
+    let angles = files.1.angles;
     egui::Window::new("Scene editor")
         .open(&mut open)
         .resizable(false)
@@ -378,7 +380,7 @@ pub fn window(
             ui.separator();
             match editor.selected {
                 Some(item) => {
-                    let (changing, gone) = fields(ui, &mut scene, item);
+                    let (changing, gone) = fields(ui, &mut scene, item, angles);
                     busy |= changing;
                     if gone {
                         remove(&mut scene, item);
@@ -404,7 +406,7 @@ pub fn window(
                 busy |= number(ui, width, 1.0..=200.0, " m");
             });
             ui.separator();
-            busy |= models(ui, &mut scene, &mut editor);
+            busy |= models(ui, &mut scene, &mut editor, angles);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Name");

@@ -48,7 +48,7 @@ goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]   # x, y, z, one after the other
 
 [vary]
 start = 0.5       # metres
-heading = 3.0     # rad
+heading = 180.0   # degrees
 boxes = 4
 people = true
 
@@ -75,7 +75,7 @@ Under `[vary]`. All are off unless given.
 | Setting | What it does |
 | --- | --- |
 | `start` | Moves the start up to this far, in metres |
-| `heading` | Turns the start up to this far, in rad. 3.0 is almost any direction. |
+| `heading` | Turns the start up to this far, in degrees. 180 is any direction. |
 | `boxes` | Puts this many boxes in the way, at random places. There is always a way around them, and none stands on the start or a goal. |
 | `people` | People start somewhere else on their way |
 | `shift` | Moves loose objects, those with a `mass`, by up to this far in metres, as a warehouse changes from day to day. Fixed things such as walls stay. |

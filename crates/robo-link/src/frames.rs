@@ -101,7 +101,7 @@ mod tests {
             child_frame_id: child.into(),
             transform: Transform {
                 translation: at,
-                rotation: [0.0, 0.0, (yaw / 2.0).sin(), (yaw / 2.0).cos()],
+                rotation: robo_msgs::yaw_rotation(yaw),
             },
         }
     }

@@ -74,6 +74,8 @@ if __name__ == "__main__":
 
 `robosim.find(sim, "crate")` looks for a thing and goes to it: the robot turns around and looks, then looks from the scene's places, and stops in front of what it found. It returns the thing, or None. Give it a detector on a real robot, as for `see`: `robosim.find(sim, "crate", robosim.Colors({"crate": (194, 148, 92)}))`. `places=False` only looks where the robot stands. [AI](ai.md#finding-things) says more.
 
+`robosim_missions.run(sim, "find and photograph the crate")` does a whole mission from plain words: it plans the steps, finds the thing, takes photos from a few sides, and writes a report. See [AI missions](missions.md).
+
 `robot.say("Hello")` speaks: with the robot's own speaker if it has one, or else with the computer's voice. If neither can, it prints `Robot says: Hello`, and the program goes on.
 
 `robot.listen(seconds=5)` listens and returns the words it heard, or `""`: with the robot's own microphone if it has one, or else with the computer's. It needs [robosim_voice.py](../python/robosim_voice.py) beside `robosim.py`, and `pip install sounddevice faster-whisper`. The first time, it downloads a speech model. Without the packages, it raises `RoboSimError`, which says what to install.

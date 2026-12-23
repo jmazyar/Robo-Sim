@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "robosim"
-version = "0.1.0"
+version = "0.0.1"
 description = "Run robots in Robo-Sim from Python"
 requires-python = ">=3.8"
 
@@ -18,4 +18,4 @@ yolo = ["ultralytics"]
 voice = ["sounddevice", "faster-whisper"]
 
 [tool.setuptools]
-py-modules = ["robosim", "robosim_ai", "robosim_mcp", "robosim_voice"]
+py-modules = ["robosim", "robosim_ai", "robosim_mcp", "robosim_missions", "robosim_voice"]

@@ -2,7 +2,8 @@
 //! where it should go, or a joint to turn it: the arm moves when the mouse is
 //! let go, a real arm too, around obstacles.
 
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH};
+use crate::library::Angles;
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
 use crate::{Options, Show};
 use bevy::prelude::*;
@@ -57,6 +58,7 @@ pub fn window(
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
     mut options: ResMut<Options>,
+    files: Res<Files>,
     mut state: Local<ArmWindow>,
 ) -> Result {
     let RobotKind::Arm(arm) = &session.cfg.kind else {
@@ -83,6 +85,7 @@ pub fn window(
         })
         .collect();
     let moves = session.can_move();
+    let unit = files.1.angles;
     let mut open = true;
     let mut order = None;
     egui::Window::new("Move the arm")
@@ -90,7 +93,7 @@ pub fn window(
         .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
         .resizable(false)
         .show(ctx, |ui| {
-            order = state.ui(ui, &chain, &now, &home, moves);
+            order = state.ui(ui, &chain, &now, &home, moves, unit);
         });
     show.arm = open;
     match order {
@@ -113,6 +116,7 @@ impl ArmWindow {
         now: &[f64],
         home: &[f64],
         moves: bool,
+        unit: Angles,
     ) -> Option<Order> {
         let mut order = None;
         ui.weak(ABOUT);
@@ -141,23 +145,29 @@ impl ArmWindow {
         for (k, limit) in chain.limits.iter().enumerate() {
             let slides = moving.get(k).is_some_and(|(_, s)| *s);
             let value = self.angles.as_ref().map_or(now[k], |q| q[k]);
-            let (mut shown, unit) = if slides {
+            // Joints that turn show in the chosen unit.
+            let show = |q: f64| unit.show(q.to_degrees());
+            let (mut shown, suffix) = if slides {
                 (value, " m")
             } else {
-                (value.to_degrees(), "°")
+                (show(value), unit.unit())
             };
             let range = if slides {
                 limit.min..=limit.max
             } else {
-                limit.min.to_degrees()..=limit.max.to_degrees()
+                show(limit.min)..=show(limit.max)
             };
             let slider = egui::Slider::new(&mut shown, range)
                 .text(limit.name.as_str())
-                .suffix(unit);
+                .suffix(suffix);
             let response = ui.add(slider);
             if response.changed() {
                 let angles = self.angles.get_or_insert_with(|| now.to_vec());
-                angles[k] = if slides { shown } else { shown.to_radians() };
+                angles[k] = if slides {
+                    shown
+                } else {
+                    unit.take(shown).to_radians()
+                };
             }
             let done = response.drag_stopped() || (response.changed() && !response.dragged());
             if done && let Some(q) = self.angles.take() {

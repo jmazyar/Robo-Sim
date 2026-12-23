@@ -1,7 +1,7 @@
 //! A file browser that the app draws itself: places to start from, the
 //! folders used lately, and the folders and files of the wanted kinds.
 
-use crate::panel::red;
+use crate::theme::red;
 use bevy_egui::egui;
 use egui::RichText;
 use std::path::{Path, PathBuf};
@@ -494,7 +494,10 @@ mod tests {
         let gone = here.join("robo-sim-browse-no-such-folder");
         let data = PathBuf::from("data");
         assert_eq!(start(Some(here.as_path()), &[], &data), here);
-        assert_eq!(start(Some(gone.as_path()), &[here.clone()], &data), here);
+        assert_eq!(
+            start(Some(gone.as_path()), std::slice::from_ref(&here), &data),
+            here
+        );
     }
 
     #[test]

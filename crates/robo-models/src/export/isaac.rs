@@ -183,9 +183,10 @@ impl Export<'_> {
         s += "\n\n";
         s += CONNECT;
         let p = self.start.translation;
-        let heading = self.start.rotation.euler_angles().2;
+        // Degrees, as in the scene file; setup.json has the radians.
+        let heading = self.start.rotation.euler_angles().2.to_degrees();
         s += &format!(
-            "It starts at x {:.3}, y {:.3}, z {:.3} m, heading {heading:.3} rad.\n",
+            "It starts at x {:.3}, y {:.3}, z {:.3} m, facing {heading:.1} degrees.\n",
             p.x, p.y, p.z
         );
         if !self.home.is_empty() {

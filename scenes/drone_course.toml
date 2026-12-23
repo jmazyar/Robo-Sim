@@ -1,7 +1,7 @@
 # An outdoor course for drones: gates, trees, a building to land on, and a no-fly zone.
 name = "Drone course"
 floor = [24.0, 24.0]
-start = [-9.0, -9.0, 0.79]   # x, y, heading in rad
+start = [-9.0, -9.0, 45.0]   # x, y, heading in degrees
 
 # Gates: two posts and a bar, to fly through
 [[cylinder]]
@@ -19,7 +19,7 @@ name = "gate"
 [[box]]
 pos = [-4.0, -4.0, 3.0]
 size = [0.2, 2.6, 0.2]
-yaw = 0.79
+yaw = 45.0
 color = [0.9, 0.3, 0.2]
 name = "gate"
 [[cylinder]]
@@ -37,7 +37,7 @@ name = "gate"
 [[box]]
 pos = [3.0, 0.0, 3.0]
 size = [0.2, 2.6, 0.2]
-yaw = 1.57
+yaw = 90.0
 color = [0.9, 0.3, 0.2]
 name = "gate"
 [[cylinder]]

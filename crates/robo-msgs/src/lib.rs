@@ -56,11 +56,25 @@ pub struct Pose {
     pub orientation: [f64; 4],
 }
 
+/// The orientation, x, y, z and w, of a turn by `yaw` radians about z.
+pub fn yaw_rotation(yaw: f64) -> [f64; 4] {
+    let half = yaw / 2.0;
+    [0.0, 0.0, half.sin(), half.cos()]
+}
+
 impl Pose {
     pub fn at(position: [f64; 3]) -> Self {
         Self {
             position,
             orientation: [0.0; 4],
+        }
+    }
+
+    /// At `position`, turned `yaw` radians about z.
+    pub fn facing(position: [f64; 3], yaw: f64) -> Self {
+        Self {
+            position,
+            orientation: yaw_rotation(yaw),
         }
     }
 

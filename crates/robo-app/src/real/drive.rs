@@ -4,8 +4,9 @@
 use super::connect::listen;
 use super::{RealWindow, Try, check, step};
 use crate::Options;
-use crate::panel::orange;
+use crate::files::write_atomic;
 use crate::session::Session;
+use crate::theme::orange;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_brain::GridMap;
@@ -390,7 +391,7 @@ fn change_robot_file(
     let changed = values.iter().try_for_each(|(key, value)| {
         let text = std::fs::read_to_string(&options.robot)?;
         let text = RobotConfig::change(&text, table, key, &format!("{value:?}"))?;
-        std::fs::write(&options.robot, text)?;
+        write_atomic(&options.robot, text)?;
         anyhow::Ok(())
     });
     match changed {
@@ -505,13 +506,13 @@ fn try_out(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) {
         Try::Left => (
             "left",
             "right",
-            format!("{:.0}°", way.abs().to_degrees()),
+            session.angles.text(way.abs().to_degrees()),
             0.03,
         ),
         Try::Right => (
             "right",
             "left",
-            format!("{:.0}°", way.abs().to_degrees()),
+            session.angles.text(way.abs().to_degrees()),
             0.03,
         ),
     };

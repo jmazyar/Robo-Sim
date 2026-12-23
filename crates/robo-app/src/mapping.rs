@@ -2,9 +2,10 @@
 //! a scene of it to practise in. Each step leads to the app's own tools.
 
 use crate::editor::Editor;
-use crate::panel::{FROM_MAP, Files, MENU_HEIGHT, PANEL_WIDTH, green, orange};
+use crate::panel::{FROM_MAP, Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::{Purpose, RealWindow, step};
 use crate::session::Session;
+use crate::theme::{green, orange};
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};

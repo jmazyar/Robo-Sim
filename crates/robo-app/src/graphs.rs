@@ -42,12 +42,15 @@ pub struct History {
 }
 
 impl History {
+    /// Whether a sample at `time` would be kept: one is kept every [`EVERY`]
+    /// seconds.
+    pub fn due(&self, time: f64) -> bool {
+        let last = self.samples.back().map(|(last, _)| *last);
+        last.is_none_or(|last| time - last >= EVERY - 1e-6)
+    }
+
     pub fn add(&mut self, time: f64, values: Vec<(String, f64)>) {
-        if self
-            .samples
-            .back()
-            .is_some_and(|(last, _)| time - last < EVERY - 1e-6)
-        {
+        if !self.due(time) {
             return;
         }
         let (names, values): (Vec<_>, Vec<_>) = values.into_iter().unzip();

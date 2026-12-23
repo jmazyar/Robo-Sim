@@ -263,7 +263,7 @@ impl GridMap {
                 (yaw, few.iter().map(|p| turn * p / CELL).collect())
             })
             .collect();
-        let mut best = BinaryHeap::new();
+        let mut best: BinaryHeap<Reverse<Ranked>> = BinaryHeap::new();
         for &(x, y) in free
             .iter()
             .filter(|(x, y)| x % stride == 0 && y % stride == 0)
@@ -271,9 +271,16 @@ impl GridMap {
             let [cx, cy] = self.center((x, y));
             let at = Vector2::new((cx - self.origin[0]) / CELL, (cy - self.origin[1]) / CELL);
             for (yaw, turned) in &headings {
-                let score: f64 = turned.iter().map(|p| field.near(at + p)).sum();
+                let least = match best.peek() {
+                    Some(Reverse(Ranked(least, _))) if best.len() >= KEEP => *least,
+                    _ => f64::NEG_INFINITY,
+                };
+                // One that cannot beat the worst kept is still pushed and
+                // taken out again, with a score below every other: the heap
+                // then ends up just as it would with its full score.
+                let score = score(&field, at, turned, least).unwrap_or(f64::NEG_INFINITY);
                 best.push(Reverse(Ranked(score, [cx, cy, *yaw])));
-                if best.len() > 40 {
+                if best.len() > KEEP {
                     best.pop();
                 }
             }
@@ -313,6 +320,26 @@ impl GridMap {
             Found::Unsure
         }
     }
+}
+
+/// How many of the best places `find` lays over the walls exactly.
+const KEEP: usize = 40;
+
+/// How well the points, turned and in cells, lie on the walls when the robot
+/// is at `at`: the sum of `near` over them, added up in their order. None as
+/// soon as the sum cannot get above `least` any more, as each point adds at
+/// most 1.
+fn score(field: &Field, at: Vector2<f64>, turned: &[Vector2<f64>], least: f64) -> Option<f64> {
+    let mut sum = 0.0;
+    for (i, p) in turned.iter().enumerate() {
+        sum += field.near(at + p);
+        // With room for rounding.
+        let left = (turned.len() - i - 1) as f64;
+        if sum + left + 1e-6 < least {
+            return None;
+        }
+    }
+    Some(sum)
 }
 
 /// A score with a place, ordered by the score.

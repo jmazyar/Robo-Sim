@@ -139,6 +139,17 @@ impl Link {
         &self,
         topic: &str,
     ) -> anyhow::Result<Latest<T>> {
+        self.latest_with(topic, |msg: T| msg)
+    }
+
+    /// Like `latest`, but keeps what `turn` makes of each message. It runs as
+    /// the message arrives, on Zenoh's thread, so that slow work such as
+    /// unpacking a picture does not hold up whoever takes it.
+    pub fn latest_with<T: DeserializeOwned, U: Send + 'static>(
+        &self,
+        topic: &str,
+        turn: impl Fn(T) -> U + Send + Sync + 'static,
+    ) -> anyhow::Result<Latest<U>> {
         let slot = Arc::new(Mutex::new(None));
         let write = slot.clone();
         let arrived = self.count(topic);
@@ -147,11 +158,12 @@ impl Link {
             .callback(move |sample| {
                 // A message that does not parse counts as not received, so the
                 // brain's sensor timeout stops the robot.
-                if let Ok(msg) = decode::<T>(&sample.payload().to_bytes())
-                    && let Ok(mut slot) = write.lock()
-                {
-                    *slot = Some(msg);
-                    arrived();
+                if let Ok(msg) = decode::<T>(&sample.payload().to_bytes()) {
+                    let msg = turn(msg);
+                    if let Ok(mut slot) = write.lock() {
+                        *slot = Some(msg);
+                        arrived();
+                    }
                 }
             })
             .background()
@@ -397,31 +409,29 @@ fn navigation_of(status: i8, planner: Planner) -> Option<Navigation> {
     })
 }
 
-/// A camera's pictures, as they arrive.
-enum Camera {
-    Raw(Latest<Image>),
-    Compressed(Latest<CompressedImage>),
-}
+/// A camera's pictures, unpacked as they arrive.
+struct Camera(Latest<anyhow::Result<Picture>>);
 
 impl Camera {
     /// Listens to `topic` unless it is empty.
     fn listen(link: &Link, topic: &str) -> anyhow::Result<Option<Self>> {
+        let unpack = |p: CompressedImage| Picture::from_compressed(&p);
         Ok(match topic.trim() {
             "" => None,
             // image_transport's name for compressed pictures.
-            topic if topic.ends_with("compressed") => Some(Self::Compressed(link.latest(topic)?)),
-            topic => Some(Self::Raw(link.latest(topic)?)),
+            topic if topic.ends_with("compressed") => Some(Self(link.latest_with(topic, unpack)?)),
+            topic => Some(Self(link.latest_with(topic, |p: Image| Picture::from_image(&p))?)),
         })
     }
 
     /// The newest picture, if one arrived since the last call.
     fn take(&self) -> Option<anyhow::Result<Picture>> {
-        match self {
-            Self::Raw(raw) => raw.take().map(|p| Picture::from_image(&p)),
-            Self::Compressed(small) => small.take().map(|p| Picture::from_compressed(&p)),
-        }
+        self.0.take()
     }
 }
+
+/// A depth picture as it arrives: its header, and the picture unpacked.
+type Depth = (Header, anyhow::Result<Picture>);
 
 /// The time now, as ROS stamps messages.
 fn now() -> f64 {
@@ -502,7 +512,7 @@ pub struct ToRobot {
     /// The robot's own map, if it has one and it is used.
     map: Option<Latest<OccupancyGrid>>,
     camera: Option<Camera>,
-    depth: Option<Latest<Image>>,
+    depth: Option<Latest<Depth>>,
     /// For a depth camera that serves as the robot's scanner: the camera,
     /// and its scanner. The app makes the scans of the depth pictures until
     /// the robot sends scans itself.
@@ -511,7 +521,7 @@ pub struct ToRobot {
     /// The depth picture that the last scan was made of, to be shown too.
     depth_taken: Option<anyhow::Result<Picture>>,
     thermal: Option<Camera>,
-    cloud: Option<Latest<PointCloud2>>,
+    cloud: Option<Latest<anyhow::Result<Cloud>>>,
     microphone: Option<Microphone>,
     /// The range sensors' topics, and their newest readings.
     ranges: Vec<Option<Latest<robo_msgs::Range>>>,
@@ -559,7 +569,16 @@ impl ToRobot {
             },
             map: maybe(&link, &topics.map, true)?,
             camera: Camera::listen(&link, &topics.camera)?,
-            depth: maybe(&link, &topics.depth, false)?,
+            depth: match topics.depth.trim() {
+                "" => None,
+                topic => {
+                    let unpack = |p: Image| {
+                        let picture = Picture::from_image(&p);
+                        (p.header, picture)
+                    };
+                    Some(link.latest_with(topic, unpack)?)
+                }
+            },
             depth_scan,
             scan_heard: false,
             depth_taken: None,
@@ -572,7 +591,10 @@ impl ToRobot {
                 .collect::<anyhow::Result<_>>()?,
             // Nothing is known until something is heard.
             ranges_heard: vec![robo_msgs::Range::default(); cfg.ranges().len()],
-            cloud: maybe(&link, &topics.cloud, false)?,
+            cloud: match topics.cloud.trim() {
+                "" => None,
+                topic => Some(link.latest_with(topic, |p: PointCloud2| Cloud::from_msg(&p))?),
+            },
             microphone: match topics.audio.trim() {
                 "" => None,
                 topic => Some(Microphone::listen(&link, topic)?),
@@ -684,9 +706,7 @@ impl ToRobot {
     /// camera serves as its scanner, as depthimage_to_laserscan makes one.
     fn scan_from_depth(&mut self) -> Option<robo_msgs::LaserScan> {
         let (camera, lidar) = self.depth_scan.as_ref()?;
-        let image = self.depth.as_ref()?.take()?;
-        let picture = Picture::from_image(&image);
-        let at = image.header;
+        let (at, picture) = self.depth.as_ref()?.take()?;
         let scan = picture.as_ref().ok().map(|p| p.scan(camera, lidar, at));
         self.depth_taken = Some(picture);
         scan
@@ -742,8 +762,8 @@ impl RobotLink for ToRobot {
         if self.depth_scan.is_some() && !self.scan_heard {
             return self.depth_taken.take();
         }
-        let picture = self.depth.as_ref()?.take()?;
-        Some(Picture::from_image(&picture))
+        let (_, picture) = self.depth.as_ref()?.take()?;
+        Some(picture)
     }
 
     fn thermal(&mut self) -> Option<anyhow::Result<Picture>> {
@@ -751,8 +771,7 @@ impl RobotLink for ToRobot {
     }
 
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
-        let points = self.cloud.as_ref()?.take()?;
-        Some(Cloud::from_msg(&points))
+        self.cloud.as_ref()?.take()
     }
 
     fn audio(&mut self) -> Option<Audio> {

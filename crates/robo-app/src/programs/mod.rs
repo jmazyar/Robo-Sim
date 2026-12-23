@@ -2,33 +2,34 @@
 //! AI from a task in plain language. A program talks to the app as it would
 //! to `robo-serve`, through `python/robosim.py`, which the app carries.
 
+mod link;
+mod python;
+
+pub use link::{CHAT_PORT, Chats, serve_chats};
+pub(crate) use python::{install, python, python_path};
+
+use self::link::{Link, new_guest};
+use self::python::{keep, say};
 use crate::ai::Choice;
 use crate::browse::{self, Browser};
 use crate::code;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, red};
+use crate::files::{locked, write_atomic};
+use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
+use crate::theme::red;
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::RichText;
-use robo_models::serve::{Answer, Guest};
 use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand};
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::process::Child;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The Python module that programs use, and the one that writes programs.
-const ROBOSIM: &str = include_str!("../../../python/robosim.py");
-const ROBOSIM_AI: &str = include_str!("../../../python/robosim_ai.py");
-/// The one that listens and speaks.
-const ROBOSIM_VOICE: &str = include_str!("../../../python/robosim_voice.py");
-const ROBOSIM_MCP: &str = include_str!("../../../python/robosim_mcp.py");
 /// Programs to start from.
 const EXAMPLES: [Example; 7] = [
     Example {
@@ -36,7 +37,7 @@ const EXAMPLES: [Example; 7] = [
         title: "Wander around",
         about: "Drives, and turns away from obstacles with its laser.",
         suits: Suits::Moving,
-        text: include_str!("../../../examples/wander.py"),
+        text: include_str!("../../../../examples/wander.py"),
     },
     Example {
         file: "patrol.py",
@@ -44,21 +45,21 @@ const EXAMPLES: [Example; 7] = [
         about: "Goes to the scene's places one after the other, a few rounds, and says where \
                 it is.",
         suits: Suits::Any,
-        text: include_str!("../../../examples/patrol.py"),
+        text: include_str!("../../../../examples/patrol.py"),
     },
     Example {
         file: "fetch.py",
         title: "Find a crate",
         about: "Looks around for a crate, and at the scene's places, and stops in front of it.",
         suits: Suits::Moving,
-        text: include_str!("../../../examples/fetch.py"),
+        text: include_str!("../../../../examples/fetch.py"),
     },
     Example {
         file: "follow.py",
         title: "Follow a person",
         about: "Follows the nearest person and keeps a distance. Stops when it has lost them.",
         suits: Suits::Moving,
-        text: include_str!("../../../examples/follow.py"),
+        text: include_str!("../../../../examples/follow.py"),
     },
     Example {
         file: "map_room.py",
@@ -66,7 +67,7 @@ const EXAMPLES: [Example; 7] = [
         about: "Drives around for a while, so that its laser draws the map, then goes back \
                 to the start.",
         suits: Suits::Moving,
-        text: include_str!("../../../examples/map_room.py"),
+        text: include_str!("../../../../examples/map_room.py"),
     },
     Example {
         file: "voice.py",
@@ -74,14 +75,14 @@ const EXAMPLES: [Example; 7] = [
         about: "Listens, and goes to the place or finds the thing that it heard. \"Stop\" \
                 ends it.",
         suits: Suits::Any,
-        text: include_str!("../../../examples/voice.py"),
+        text: include_str!("../../../../examples/voice.py"),
     },
     Example {
         file: "pick_place.py",
         title: "Pick and place",
         about: "An arm picks up the red cube and puts it down in another spot on the table.",
         suits: Suits::Arm,
-        text: include_str!("../../../examples/pick_place.py"),
+        text: include_str!("../../../../examples/pick_place.py"),
     },
 ];
 
@@ -126,14 +127,7 @@ impl Suits {
 const OTHER_ROBOT: &str = "It is made for another kind of robot than this one, but you can \
                            try it.";
 
-#[cfg(windows)]
-const PYTHONS: [&str; 2] = ["python", "py"];
-#[cfg(not(windows))]
-const PYTHONS: [&str; 2] = ["python3", "python"];
-
-/// How many lines of what Python printed are kept.
-const MOST_LINES: usize = 500;
-/// How many of them go to the AI, to fix a program.
+/// How many lines of what Python printed go to the AI, to fix a program.
 const MOST_SENT: usize = 40;
 
 const ABOUT: &str = "A Python program drives the robot here, as it would drive the real \
@@ -141,6 +135,9 @@ const ABOUT: &str = "A Python program drives the robot here, as it would drive t
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
 const REAL: &str = "Programs run in the simulation. Disconnect the real robot first.";
+/// Why a program that ran was stopped.
+const AGAIN: &str = "The simulation started again, so the program was stopped.";
+const REAL_NOW: &str = "A real robot was connected, so the program was stopped.";
 const CHECK_SETUP: &str = "Says what this computer has for programs: Python, the AI, and \
                            listening and speaking. Nothing is installed.";
 /// The Python that checks the setup. It prints what is missing, and how to
@@ -186,7 +183,7 @@ const AI_SETTINGS: &str = "Which AI writes, fixes and drives: a service, or a mo
                            computer";
 const FILE: &str = "The program's file. A path that is not whole starts in the data folder.";
 const OPEN: &str = "Choose a Python program to open. Changes to the one shown that are not \
-                    saved are kept in programs/unsaved.py.";
+                    saved are kept in programs, in a file named unsaved and the time.";
 const SAVE: &str = "Saves the program in the file named on the left";
 const SAVE_AS: &str = "Choose a folder and a name to save the program under";
 const CLEAR: &str = "Clears what the program printed. The program and its error mark stay.";
@@ -207,6 +204,8 @@ pub struct Programs {
     file: String,
     /// What Python printed, the newest last.
     output: Arc<Mutex<VecDeque<String>>>,
+    /// The lines of a mission that are events for the AI missions window.
+    events: Arc<Mutex<VecDeque<String>>>,
     /// Python, writing a program or running one.
     job: Option<Job>,
     /// Where the cursor is in the program, in characters, and where it goes.
@@ -227,6 +226,8 @@ struct Job {
     link: Option<Link>,
     /// The AI drives, live.
     pilot: bool,
+    /// An AI mission, or a test of one, from the AI missions window.
+    mission: bool,
 }
 
 /// What the window shows of the session.
@@ -625,7 +626,7 @@ impl Programs {
     /// Says what this computer has for programs, in the window.
     fn check(&mut self, folder: &Path) -> anyhow::Result<()> {
         install(folder)?;
-        let mut child = self.start(folder, &["-c", CHECK], None)?;
+        let mut child = self.start(folder, &["-c", CHECK], None, false)?;
         self.say("Checks the setup…");
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -669,12 +670,13 @@ impl Programs {
         ];
         let choice = ai.args();
         args.extend(choice.iter().map(String::as_str));
-        let child = self.start(folder, &args, None)?;
+        let child = self.start(folder, &args, None, false)?;
         self.job = Some(Job {
             child,
             writes: Some(file),
             link: None,
             pilot: false,
+            mission: false,
         });
         (self.failed, self.error_line) = (false, None);
         let name = ai.label();
@@ -707,13 +709,14 @@ impl Programs {
         ];
         let choice = ai.args();
         args.extend(choice.iter().map(String::as_str));
-        let child = self.start(folder, &args, None)?;
+        let child = self.start(folder, &args, None, false)?;
         self.file = name;
         self.job = Some(Job {
             child,
             writes: Some(file),
             link: None,
             pilot: false,
+            mission: false,
         });
         (self.failed, self.error_line) = (false, None);
         let name = ai.label();
@@ -741,7 +744,7 @@ impl Programs {
         args.extend(["--robot", robot.as_str(), "--scene", scene.as_str()]);
         let choice = ai.args();
         args.extend(choice.iter().map(String::as_str));
-        self.launch(folder, session, options, &args, true)?;
+        self.launch(folder, session, options, &args, true, false)?;
         let name = ai.label();
         self.say(format!("{name} drives the robot. Stop ends it at once."));
         Ok(())
@@ -757,13 +760,13 @@ impl Programs {
         ensure!(!session.is_real(), REAL);
         let file = self.save(folder)?;
         let path = file.display().to_string();
-        self.launch(folder, session, options, &[path.as_str()], false)?;
+        self.launch(folder, session, options, &[path.as_str()], false, false)?;
         self.say(format!("Runs {}", self.file));
         Ok(())
     }
 
     /// Starts Python with `args` as a program that drives the robot in the
-    /// view.
+    /// view: the AI if `pilot`, or an AI mission.
     fn launch(
         &mut self,
         folder: &Path,
@@ -771,12 +774,12 @@ impl Programs {
         options: &Options,
         args: &[&str],
         pilot: bool,
+        mission: bool,
     ) -> anyhow::Result<()> {
         ensure!(!session.is_real(), REAL);
         install(folder)?;
-        let guest = Guest::new(session.cfg.clone(), options.scene()?)?;
-        let link = Link::new(guest)?;
-        let child = self.start(folder, args, Some(link.port()?))?;
+        let link = Link::new(new_guest(session, options)?, session.generation)?;
+        let child = self.start(folder, args, Some(link.port()?), mission)?;
         session.paused = false;
         session.from_program = Default::default();
         self.job = Some(Job {
@@ -784,20 +787,32 @@ impl Programs {
             writes: None,
             link: Some(link),
             pilot,
+            mission,
         });
         (self.failed, self.error_line) = (false, None);
         Ok(())
     }
 
-    fn stop(&mut self, session: &mut Session) {
-        if let Some(mut job) = self.job.take() {
-            let _ = job.child.kill();
-            let _ = job.child.wait();
-            if job.link.is_some() {
-                session.stop();
+    pub fn stop(&mut self, session: &mut Session) {
+        self.end(Some(session), "Stopped.");
+    }
+
+    /// Stops Python, and says `why`. A program leaves the robot in `session`
+    /// standing.
+    fn end(&mut self, session: Option<&mut Session>, why: &str) {
+        let Some(mut job) = self.job.take() else {
+            return;
+        };
+        let _ = job.child.kill();
+        let _ = job.child.wait();
+        if let (Some(session), Some(_)) = (session, &job.link) {
+            // The simulation goes on, as it did before a mission was held.
+            if job.mission {
+                session.paused = false;
             }
-            self.say("Stopped.");
+            session.stop();
         }
+        self.say(why);
     }
 
     /// Shows the file browser that opens a program, or the one that saves
@@ -862,9 +877,11 @@ impl Programs {
         if self.code == self.saved || self.code.trim().is_empty() {
             return;
         }
-        let file = folder.join("programs").join("unsaved.py");
+        let since = SystemTime::now().duration_since(UNIX_EPOCH);
+        let name = format!("unsaved-{}.py", stamp(since.map_or(0, |d| d.as_secs())));
+        let file = folder.join("programs").join(name);
         let kept = std::fs::create_dir_all(folder.join("programs"))
-            .and_then(|()| std::fs::write(&file, &self.code));
+            .and_then(|()| write_atomic(&file, &self.code));
         match kept {
             Ok(()) => self.say(format!(
                 "Your changes that were not saved are kept in {}.",
@@ -884,7 +901,7 @@ impl Programs {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if let Err(e) = std::fs::write(&file, &self.code) {
+        if let Err(e) = write_atomic(&file, &self.code) {
             bail!("cannot save {}: {e}", file.display());
         }
         self.saved.clone_from(&self.code);
@@ -892,231 +909,81 @@ impl Programs {
         Ok(file)
     }
 
-    /// Starts Python, and keeps what it prints.
-    fn start(&self, folder: &Path, args: &[&str], app: Option<u16>) -> anyhow::Result<Child> {
+    /// Starts Python, and keeps what it prints: the events of a `mission`
+    /// apart.
+    fn start(
+        &self,
+        folder: &Path,
+        args: &[&str],
+        app: Option<u16>,
+        mission: bool,
+    ) -> anyhow::Result<Child> {
         let mut child = match python(folder, args, app) {
             Ok(child) => child,
             Err(e) => bail!("Python did not start ({e}). Install it from python.org."),
         };
+        let (output, events) = (&self.output, &self.events);
         if let Some(out) = child.stdout.take() {
-            keep(out, Arc::clone(&self.output));
+            keep(out, Arc::clone(output), Arc::clone(events), mission);
         }
         if let Some(err) = child.stderr.take() {
-            keep(err, Arc::clone(&self.output));
+            keep(err, Arc::clone(output), Arc::clone(events), mission);
         }
         Ok(child)
     }
-}
 
-/// The running program's connection to the app.
-struct Link {
-    listener: TcpListener,
-    stream: Option<TcpStream>,
-    /// Lines from the program, not answered yet.
-    lines: Arc<Mutex<VecDeque<String>>>,
-    guest: Guest,
-    /// The simulated time at which to answer the program's step.
-    until: Option<f64>,
-    /// The program closed its connection.
-    closed: Arc<AtomicBool>,
-}
-
-impl Link {
-    fn new(guest: Guest) -> std::io::Result<Self> {
-        Self::at(guest, 0)
+    /// Whether Python runs an AI mission, or tests one.
+    pub fn on_mission(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.mission)
     }
 
-    /// Listens on `port`, or on any free one for 0.
-    fn at(guest: Guest, port: u16) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", port))?;
-        listener.set_nonblocking(true)?;
-        Ok(Self {
-            listener,
-            stream: None,
-            lines: Arc::default(),
-            guest,
-            until: None,
-            closed: Arc::default(),
-        })
-    }
-
-    fn port(&self) -> std::io::Result<u16> {
-        Ok(self.listener.local_addr()?.port())
-    }
-
-    /// Takes the program's connection, once it comes.
-    fn accept(&mut self) {
-        let Ok((stream, _)) = self.listener.accept() else {
-            return;
-        };
-        let lines = Arc::clone(&self.lines);
-        let closed = Arc::clone(&self.closed);
-        if let (Ok(()), Ok(reader)) = (stream.set_nonblocking(false), stream.try_clone()) {
-            closed.store(false, Ordering::Relaxed);
-            std::thread::spawn(move || {
-                for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                    locked(&lines).push_back(line);
-                }
-                closed.store(true, Ordering::Relaxed);
-            });
-            self.stream = Some(stream);
-        }
-    }
-
-    /// Draws what the program plotted in the Graphs window.
-    fn plot(&mut self, session: &mut Session) {
-        let Some((runner, _)) = session.for_program() else {
-            return;
-        };
-        let time = runner.sim.time();
-        if let Some(values) = self.guest.take_plots() {
-            session.from_program.add_more(time, values);
-        }
-    }
-
-    /// Answers what the program asked, as far as the simulation has come.
-    fn serve(&mut self, session: &mut Session) {
-        if self.stream.is_none() {
-            self.accept();
-        }
-        let Some(stream) = &mut self.stream else {
-            return;
-        };
-        let Some((runner, seen)) = session.for_program() else {
-            return;
-        };
-        if let Some(until) = self.until {
-            if runner.sim.time() < until {
-                return;
-            }
-            self.until = None;
-            let _ = writeln!(stream, "{}", self.guest.reply(runner, seen));
-        }
-        loop {
-            let Some(line) = locked(&self.lines).pop_front() else {
-                return;
-            };
-            match self.guest.answer(runner, seen, &line) {
-                Answer::Now(reply) => {
-                    let _ = writeln!(stream, "{reply}");
-                }
-                Answer::After(seconds) => {
-                    self.until = Some(runner.sim.time() + seconds);
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Where AI chat apps reach the app, through `python/robosim_mcp.py`.
-pub const CHAT_PORT: u16 = 47447;
-/// The answer to a second chat app, while one is connected.
-const CHAT_BUSY: &str = "{\"ok\": false, \"error\": \"Another AI chat uses Robo-Sim now. \
-                         Disconnect it in AI settings.\"}";
-const CHATS_REAL: &str = "A real robot is connected, so AI chats no longer drive here. Run \
-                          robosim_mcp.py --real for it: see docs/chat-apps.md.";
-
-/// AI chat apps, such as Cursor, VS Code and Windsurf, that see and drive the
-/// robot in the view, one at a time.
-#[derive(Resource, Default)]
-pub struct Chats {
-    link: Option<Link>,
-    /// What went wrong, or what was done.
-    pub said: String,
-}
-
-impl Chats {
-    /// Whether chat apps are welcome.
-    pub fn listens(&self) -> bool {
-        self.link.is_some()
-    }
-
-    /// Whether a chat app is connected now.
-    pub fn connected(&self) -> bool {
-        self.link.as_ref().is_some_and(|link| link.stream.is_some())
-    }
-
-    /// Welcomes chat apps on [`CHAT_PORT`].
-    pub fn listen(
+    /// Runs `python -m robosim_missions` with `args`: with the robot in the
+    /// view if `live`, or on its own, as tests do, with its own simulations.
+    pub fn mission(
         &mut self,
-        session: &Session,
-        options: &Options,
         folder: &Path,
+        session: &mut Session,
+        options: &Options,
+        args: &[&str],
+        live: bool,
     ) -> anyhow::Result<()> {
-        ensure!(!session.is_real(), CHATS_REAL);
-        install(folder)?;
-        let guest = Guest::new(session.cfg.clone(), options.scene()?)?;
-        let Ok(link) = Link::at(guest, CHAT_PORT) else {
-            bail!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
-        };
-        self.link = Some(link);
-        self.said.clear();
+        ensure!(!self.busy(), "A program runs already: stop it first.");
+        let mut all = vec!["-m", "robosim_missions"];
+        all.extend_from_slice(args);
+        locked(&self.events).clear();
+        if live {
+            self.launch(folder, session, options, &all, false, true)?;
+        } else {
+            install(folder)?;
+            let child = self.start(folder, &all, None, true)?;
+            self.job = Some(Job {
+                child,
+                writes: None,
+                link: None,
+                pilot: false,
+                mission: true,
+            });
+        }
         Ok(())
     }
 
-    /// Turns chat apps away.
-    pub fn close(&mut self, session: &mut Session) {
-        if self.connected() {
-            session.stop();
+    /// Holds the mission that runs in the view, or lets it go on. It is held
+    /// while the simulation is paused, whoever paused it: the answers to its
+    /// requests wait.
+    pub fn pause(&self, paused: bool, session: &mut Session) {
+        if self.runs() && self.on_mission() {
+            session.paused = paused;
         }
-        self.link = None;
     }
 
-    /// Ends the chat app's connection. It connects again when it next uses a
-    /// tool.
-    pub fn disconnect(&mut self) {
-        let stream = self.link.as_ref().and_then(|link| link.stream.as_ref());
-        if let Some(stream) = stream {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+    /// Whether the mission that runs in the view is held.
+    pub fn paused(&self, session: &Session) -> bool {
+        self.runs() && self.on_mission() && session.paused
     }
-}
 
-/// Answers the AI chat app, while no program drives the robot.
-pub fn serve_chats(
-    mut chats: ResMut<Chats>,
-    programs: Res<Programs>,
-    mut session: ResMut<Session>,
-    options: Res<Options>,
-) {
-    let chats = &mut *chats;
-    if chats.link.is_some() && session.is_real() {
-        chats.close(&mut session);
-        chats.said = CHATS_REAL.to_owned();
-        return;
-    }
-    let Some(link) = &mut chats.link else {
-        return;
-    };
-    // A chat app that left: the robot stops, and the next one is welcome.
-    if link.stream.is_some() && link.closed.load(Ordering::Relaxed) {
-        link.stream = None;
-        link.until = None;
-        locked(&link.lines).clear();
-        session.stop();
-    }
-    if link.stream.is_none() {
-        link.accept();
-        if link.stream.is_none() {
-            return;
-        }
-        // Each chat starts afresh, with the robot and scene shown now.
-        let cfg = session.cfg.clone();
-        match options.scene().and_then(|scene| Guest::new(cfg, scene)) {
-            Ok(guest) => link.guest = guest,
-            Err(e) => chats.said = format!("{e:#}"),
-        }
-        session.paused = false;
-    }
-    while let Ok((mut other, _)) = link.listener.accept() {
-        let _ = other.set_nonblocking(false);
-        let _ = writeln!(other, "{CHAT_BUSY}");
-    }
-    let program = programs.job.as_ref().is_some_and(|job| job.link.is_some());
-    if !program {
-        link.serve(&mut session);
-        link.plot(&mut session);
+    /// The events of the mission that came since the last call.
+    pub fn take_events(&self) -> Vec<String> {
+        locked(&self.events).drain(..).collect()
     }
 }
 
@@ -1126,16 +993,30 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     let Some(job) = &mut programs.job else {
         return;
     };
+    // A program drives one simulation. When that started again, or a real
+    // robot took its place, it has nothing left to drive, and what is shown
+    // now is left as it is.
+    let gone = |link: &Link| link.generation != session.generation || session.is_real();
+    if job.link.as_ref().is_some_and(gone) {
+        let why = if session.is_real() { REAL_NOW } else { AGAIN };
+        programs.end(None, why);
+        return;
+    }
     if let Some(link) = &mut job.link {
-        link.serve(&mut session);
+        // A mission is held while the simulation is paused.
+        let held = job.mission && session.paused;
+        link.serve(&mut session, held);
         link.plot(&mut session);
     }
     let Ok(Some(status)) = job.child.try_wait() else {
         return;
     };
-    let (writes, pilot) = (job.writes.take(), job.pilot);
+    let (writes, pilot, mission) = (job.writes.take(), job.pilot, job.mission);
     // A program that ended, also with an error, leaves the robot standing.
     if job.link.is_some() {
+        if mission {
+            session.paused = false;
+        }
         session.stop();
     }
     programs.job = None;
@@ -1150,6 +1031,8 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
         Some(_) => "No program was written: see why above.",
         None if pilot && status.success() => "The AI has stopped driving.",
         None if pilot => "The AI stopped driving with an error: see above.",
+        None if mission && status.success() => "The mission has ended.",
+        None if mission => "The mission ended with an error: see above.",
         None if status.success() => "The program has ended.",
         None => {
             let file = Path::new(&programs.file).file_name().unwrap_or_default();
@@ -1302,113 +1185,27 @@ fn fix_text(ai: &Choice) -> String {
     )
 }
 
-/// Puts the Python modules where programs find them, in the data folder.
-pub(crate) fn install(folder: &Path) -> std::io::Result<()> {
-    let modules = folder.join("programs").join("modules");
-    std::fs::create_dir_all(&modules)?;
-    let files = [
-        ("robosim.py", ROBOSIM),
-        ("robosim_ai.py", ROBOSIM_AI),
-        ("robosim_voice.py", ROBOSIM_VOICE),
-        ("robosim_mcp.py", ROBOSIM_MCP),
-    ];
-    for (name, text) in files {
-        let file = modules.join(name);
-        if std::fs::read_to_string(&file).ok().as_deref() != Some(text) {
-            std::fs::write(file, text)?;
-        }
-    }
-    Ok(())
-}
-
-/// The whole path of the Python that works here, or its plain name if none
-/// answers.
-pub(crate) fn python_path() -> String {
-    for name in PYTHONS {
-        let mut command = Command::new(name);
-        command
-            .args(["-c", "import sys; print(sys.executable)"])
-            .stdin(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window.
-            command.creation_flags(0x0800_0000);
-        }
-        if let Ok(out) = command.output()
-            && out.status.success()
-        {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !path.is_empty() {
-                return path;
-            }
-        }
-    }
-    PYTHONS[0].to_owned()
-}
-
-/// Starts Python with `args`, in `folder`, where it finds `robosim`. With
-/// `app`, the program talks to the app on that port.
-pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io::Result<Child> {
-    let mut last = None;
-    for name in PYTHONS {
-        let mut command = Command::new(name);
-        command
-            .args(args)
-            .current_dir(folder)
-            .env("PYTHONPATH", folder.join("programs").join("modules"))
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(port) = app {
-            command.env("ROBO_SIM_APP", format!("127.0.0.1:{port}"));
-        }
-        // The AI's keys from its settings, but not when it only lists the
-        // services, which says whether a key is in the environment.
-        if args.get(1) == Some(&"robosim_ai") && !args.contains(&"--providers") {
-            crate::ai::give_keys(&mut command, folder);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window.
-            command.creation_flags(0x0800_0000);
-        }
-        match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| std::io::Error::other("no Python")))
-}
-
-/// Keeps what comes out of `stream` in `output`, line by line.
-fn keep(stream: impl Read + Send + 'static, output: Arc<Mutex<VecDeque<String>>>) {
-    std::thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            say(&output, line);
-        }
-    });
-}
-
-fn say(output: &Mutex<VecDeque<String>>, line: String) {
-    let mut output = locked(output);
-    output.push_back(line);
-    while output.len() > MOST_LINES {
-        output.pop_front();
-    }
-}
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// A file name from the task's first words, such as find_the_crate.py.
 /// How the File field shows a file: in the data folder `data`, from there.
 fn shown_path(file: &Path, data: &Path) -> String {
     let inside = file.strip_prefix(data).unwrap_or(file);
     inside.display().to_string()
+}
+
+/// A file name from the task's first words, such as find_the_crate.py.
+/// The time `secs` after 1970, in UTC, for a file name: 20261223-142500.
+fn stamp(secs: u64) -> String {
+    let (days, rest) = (secs / 86_400, secs % 86_400);
+    // From the days, as in Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let (era, of_era) = (z / 146_097, z % 146_097);
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted + 2) / 5 + 1;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
 }
 
 fn file_name(task: &str) -> String {
@@ -1442,6 +1239,13 @@ mod tests {
         assert_eq!(shown_path(&inside, &data), want.display().to_string());
         let outside = PathBuf::from("elsewhere").join("go.py");
         assert_eq!(shown_path(&outside, &data), outside.display().to_string());
+    }
+
+    #[test]
+    fn times_are_stamped() {
+        assert_eq!(stamp(0), "19700101-000000");
+        assert_eq!(stamp(951_782_400), "20000229-000000");
+        assert_eq!(stamp(1_700_000_000), "20231114-221320");
     }
 
     #[test]

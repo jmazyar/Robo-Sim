@@ -6,6 +6,7 @@ use crate::{Address, CONNECT_AGAIN, RobotLink, dial, lock};
 use anyhow::{Context, bail};
 use robo_msgs::{
     Command, Header, Imu, JointState, LaserScan, Odometry, Pose, PoseStamped, Sensors, Twist,
+    yaw_rotation,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -193,13 +194,12 @@ fn store(m: Message, now: f64, shared: &mut Shared) {
         shared.invalid = None;
     }
     if let Some(o) = m.odom {
-        let (sin, cos) = (o.yaw / 2.0).sin_cos();
         shared.sensors.odom = Some(Odometry {
             header: Header::new(now, "odom"),
             child_frame_id: "base_link".into(),
             pose: Pose {
                 position: o.position,
-                orientation: o.orientation.unwrap_or([0.0, 0.0, sin, cos]),
+                orientation: (o.orientation).unwrap_or_else(|| yaw_rotation(o.yaw)),
             },
             twist: Twist {
                 linear: o.velocity,
@@ -254,13 +254,9 @@ fn store(m: Message, now: f64, shared: &mut Shared) {
         });
     }
     if let Some(l) = m.located {
-        let (sin, cos) = (l.yaw / 2.0).sin_cos();
         shared.sensors.located = Some(PoseStamped {
             header: Header::new(now, "map"),
-            pose: Pose {
-                position: l.position,
-                orientation: [0.0, 0.0, sin, cos],
-            },
+            pose: Pose::facing(l.position, l.yaw),
         });
     }
     if m.status.is_some() {

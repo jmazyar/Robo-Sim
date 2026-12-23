@@ -4,8 +4,10 @@
 use super::connect::{listen, troubleshoot};
 use super::{check, step};
 use crate::Options;
-use crate::panel::{Files, orange};
+use crate::files::write_atomic;
+use crate::panel::Files;
 use crate::session::{RealRobot, Session};
+use crate::theme::orange;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Offer;
@@ -443,7 +445,7 @@ fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()>
         }
         None => Topics::change(&text, key, value)?,
     };
-    std::fs::write(&options.robot, text)?;
+    write_atomic(&options.robot, text)?;
     Ok(())
 }
 

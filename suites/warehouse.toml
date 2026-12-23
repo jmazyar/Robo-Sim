@@ -8,7 +8,7 @@ goals = [[10.0, 6.0, 0.0], [-10.0, 2.0, 0.0]]   # x, y, z, one after the other
 # What is different in every run
 [vary]
 start = 0.5       # metres
-heading = 3.0     # rad
+heading = 172.0   # degrees
 boxes = 4         # more boxes in the way
 people = true     # start elsewhere on their way
 # shift = 0.5     # move loose objects (with a mass), metres

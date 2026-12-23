@@ -70,7 +70,7 @@ impl Simulation {
             let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
             let filter = QueryFilter::new().predicate(&stops);
             let query = self.world.query_pipeline_with_filter(filter);
-            let (mut part, mut named) = (Look::default(), Vec::new());
+            let (mut part, mut named) = (Look::default(), Seen::new());
             for v in rows {
                 for u in 0..width {
                     // x ahead, y left, z up.
@@ -87,7 +87,7 @@ impl Simulation {
                             part.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
                             part.rgba.push(255);
                             if self.names.contains_key(&id) {
-                                named.push(([u, v], id));
+                                add(&mut named, id, ([u, v], [u, v], 1));
                             }
                             if self.reflects(id) {
                                 part.depth.push(distance * along.x);
@@ -110,16 +110,13 @@ impl Simulation {
             height,
             ..Default::default()
         };
-        let mut seen: HashMap<ColliderHandle, ([usize; 2], [usize; 2], usize)> = HashMap::new();
+        let mut seen = Seen::new();
         for (part, named) in in_parallel(height, rows) {
             look.rgba.extend(part.rgba);
             look.depth.extend(part.depth);
             look.points.extend(part.points);
-            for ([u, v], id) in named {
-                let (low, high, count) = seen.entry(id).or_insert(([u, v], [u, v], 0));
-                *low = [low[0].min(u), low[1].min(v)];
-                *high = [high[0].max(u), high[1].max(v)];
-                *count += 1;
+            for (id, area) in named {
+                add(&mut seen, id, area);
             }
         }
         look.things = (seen.into_iter())
@@ -221,6 +218,19 @@ impl Simulation {
         let at = pose * Vector::new(p[0], p[1], p[2] - height);
         (at, pose.rotation)
     }
+}
+
+/// The named things in a picture: the lowest and the highest pixel of each,
+/// and how many pixels show it.
+type Seen = HashMap<ColliderHandle, ([usize; 2], [usize; 2], usize)>;
+
+/// Counts `area`, pixels of the thing `id`, to what was seen of it.
+fn add(seen: &mut Seen, id: ColliderHandle, area: ([usize; 2], [usize; 2], usize)) {
+    let (low, high, count) = area;
+    let (l, h, n) = seen.entry(id).or_insert((low, high, 0));
+    *l = [l[0].min(low[0]), l[1].min(low[1])];
+    *h = [h[0].max(high[0]), h[1].max(high[1])];
+    *n += count;
 }
 
 /// Splits `0..count` into a few runs, one for each thread, and returns what

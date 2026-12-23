@@ -175,7 +175,7 @@ fn robots_drive_up_ramps_and_over_sills() {
     let tilt: f32 = 0.12;
     let middle = tilt.sin() - 0.03 * tilt.cos() - 0.01;
     let ramp = BoxItem {
-        pitch: -tilt,
+        pitch: -tilt.to_degrees(),
         ..plain_box([2.0, 0.0, middle], [2.0, 1.2, 0.06])
     };
     let mut sim = amr_with(vec![ramp]);
@@ -756,7 +756,7 @@ fn a_saved_map_tells_the_robot_where_it_stands() {
     assert!(!hit, "touched a wall of the map");
 
     // Somewhere else, turned, and without being told where.
-    scene.start = [9.0, 6.5, 2.5];
+    scene.start = [9.0, 6.5, 143.0];
     let mut run = Runner::new(&cfg, &scene).unwrap();
     run.brain = robo_brain::make_brain(&cfg).unwrap();
     run.brain.set_map(robo_brain::GridMap::load(&file).unwrap());

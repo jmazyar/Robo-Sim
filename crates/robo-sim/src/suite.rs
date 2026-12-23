@@ -133,12 +133,13 @@ impl Goal {
 
 /// A pose at `at` that faces `heading` degrees.
 pub fn facing(at: [f64; 3], heading: f64) -> Pose {
-    let half = heading.to_radians() / 2.0;
-    Pose {
-        position: at,
-        orientation: [0.0, 0.0, half.sin(), half.cos()],
-    }
+    Pose::facing(at, heading.to_radians())
 }
+
+/// The longest a suite's mission may take, in simulated seconds.
+const MAX_TIME: f64 = 3600.0;
+/// The most boxes a suite may put in the way.
+const MAX_BOXES: u32 = 1000;
 
 fn runs() -> u64 {
     20
@@ -150,7 +151,7 @@ fn runs() -> u64 {
 pub struct Vary {
     /// Moves the start up to this far, in metres.
     pub start: f32,
-    /// Turns the start up to this far, in rad.
+    /// Turns the start up to this far, in degrees.
     pub heading: f32,
     /// Loose boxes that stand in the way. There is always a way around them.
     pub boxes: u32,
@@ -241,6 +242,7 @@ impl Suite {
             (0.0..=1.0).contains(&suite.pass.rate),
             "rate must be between 0 and 1"
         );
+        suite.check()?;
         for e in &suite.expect {
             ensure!(
                 e.ends_in.is_some() != e.never_in.is_some(),
@@ -249,6 +251,50 @@ impl Suite {
         }
         suite.faults.check()?;
         Ok(suite)
+    }
+
+    /// Whether the numbers of `pass`, `vary` and the goals make sense. Each
+    /// message names the key and its value.
+    fn check(&self) -> anyhow::Result<()> {
+        let (max_time, tolerance) = (self.pass.max_time, self.pass.tolerance);
+        ensure!(
+            max_time.is_finite() && max_time > 0.0 && max_time <= MAX_TIME,
+            "pass.max_time must be more than 0 and at most {MAX_TIME}, not {max_time}"
+        );
+        ensure!(
+            tolerance.is_finite() && tolerance > 0.0,
+            "pass.tolerance must be more than 0, not {tolerance}"
+        );
+        let v = &self.vary;
+        for (key, value) in [
+            ("start", v.start),
+            ("heading", v.heading),
+            ("shift", v.shift),
+            ("carry", v.carry),
+        ] {
+            ensure!(
+                value.is_finite() && value >= 0.0,
+                "vary.{key} must be 0 or more, not {value}"
+            );
+        }
+        ensure!(
+            v.boxes <= MAX_BOXES,
+            "vary.boxes must be at most {MAX_BOXES}, not {}",
+            v.boxes
+        );
+        for (i, goal) in self.goals.iter().enumerate() {
+            let heading = match goal {
+                Goal::Facing { heading, .. } => *heading,
+                _ => 0.0,
+            };
+            let point = goal.point().unwrap_or_default();
+            ensure!(
+                point.iter().all(|v| v.is_finite()) && heading.is_finite(),
+                "goal {}: its x, y, z and heading must not hold inf or nan",
+                i + 1
+            );
+        }
+        Ok(())
     }
 
     /// Sets up the run with this seed.
@@ -380,7 +426,7 @@ impl Suite {
             .fold(SIZE, f32::max)
             + SIZE;
         let mut left = self.vary.boxes;
-        for _ in 0..self.vary.boxes * 200 {
+        for _ in 0..self.vary.boxes.saturating_mul(200) {
             if left == 0 {
                 break;
             }
@@ -390,7 +436,7 @@ impl Suite {
                 scene.boxes.push(BoxItem {
                     pos: [at[0], at[1], height / 2.0],
                     size: [SIZE, SIZE, height],
-                    yaw: random.uniform(),
+                    yaw: random.uniform().to_degrees(),
                     pitch: 0.0,
                     surface: Surface::Plain,
                     mass: None,
