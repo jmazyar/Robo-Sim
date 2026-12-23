@@ -19,6 +19,14 @@ zune-jpeg.workspace = true
 clap.workspace = true
 
 # This computer's network adapters, for the Connect page. On Windows it lists
-# them with Npcap's Packet library, so it is left out there.
+# them with Npcap's Packet library, so it is left out there: Windows' own
+# GetAdaptersAddresses lists them instead.
 [target.'cfg(unix)'.dependencies]
 pnet_datalink = "0.35"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }

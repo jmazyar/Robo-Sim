@@ -293,6 +293,35 @@ impl Programs {
         say(&self.output, line.into());
     }
 
+    /// The program's file and its task, as a project keeps them. A program
+    /// with changes is saved first, one without a file in programs, named
+    /// after the project. The file is empty when there is no program.
+    pub fn for_project(&mut self, folder: &Path, name: &str) -> anyhow::Result<(String, String)> {
+        let changed = self.code != self.saved || self.file.trim().is_empty();
+        if changed && !self.code.trim().is_empty() {
+            if self.file.trim().is_empty() {
+                let mut file = format!("programs/{name}.py");
+                for n in 2.. {
+                    if !folder.join(&file).exists() {
+                        break;
+                    }
+                    file = format!("programs/{name} {n}.py");
+                }
+                self.file = file;
+            }
+            self.save(folder)?;
+        }
+        Ok((self.file.trim().to_owned(), self.task.clone()))
+    }
+
+    /// Shows the program and the task that a project keeps.
+    pub fn from_project(&mut self, file: &str, task: &str, folder: &Path) {
+        self.task = task.to_owned();
+        if !file.trim().is_empty() {
+            self.open_file(&folder.join(file), folder);
+        }
+    }
+
     /// The program shown and what Python printed, for the AI to read.
     pub fn shown(&self) -> (&str, Vec<String>) {
         (&self.code, locked(&self.output).iter().cloned().collect())

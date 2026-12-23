@@ -29,8 +29,8 @@ const OUTSIDE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 const ADAPTER_HELP: &str = "Which of this computer's network connections leads to the robot: \
                             the cable, Wi-Fi or USB. Any lets the computer choose.";
-const WINDOWS_ADAPTER: &str = "Windows chooses the adapter by the robot's address. The check \
-                               below tells which one it uses.";
+const SYSTEM_ADAPTER: &str = "The system chooses the adapter by the robot's address. The \
+                              check below tells which one it uses.";
 const IP_HELP: &str = "The robot's address in the network, such as 192.168.1.20. The robot's \
                        screen, app or router shows it.";
 const SEARCH_HELP: &str = "The robot's address in the network, such as 192.168.1.20. Leave it \
@@ -278,7 +278,7 @@ impl Network {
         ui.label("Network adapter").on_hover_text(ADAPTER_HELP);
         ui.horizontal(|ui| {
             if !net::LISTS_ADAPTERS {
-                ui.weak("Chosen by Windows").on_hover_text(WINDOWS_ADAPTER);
+                ui.weak("By the system").on_hover_text(SYSTEM_ADAPTER);
                 return;
             }
             self.adapter_choice(ui);

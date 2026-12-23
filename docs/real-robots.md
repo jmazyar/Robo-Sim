@@ -26,7 +26,7 @@ While it is connected, the app sends nothing before **Let it drive**. The connec
 
 The **Connect** page of **Robot → Connect to a real robot…** asks for:
 
-- **Network adapter**: the connection of this computer that leads to the robot, such as Ethernet, Wi-Fi or USB, with its address. The app picks the one in the robot's network by itself; **Any** lets the computer choose. **Refresh** lists them again, after you plug in a cable. With ROS 2 and Unitree robots, the connection goes out through the chosen adapter, and so does MAVLink with **Call it**. On Windows, Windows chooses the adapter, and the check tells which one it uses.
+- **Network adapter**: the connection of this computer that leads to the robot, such as Ethernet, Wi-Fi or USB, with its address. The app picks the one in the robot's network by itself; **Any** lets the computer choose. **Refresh** lists them again, after you plug in a cable. With ROS 2 and Unitree robots, the connection goes out through the chosen adapter, and so does MAVLink with **Call it**.
 - **Robot's IP**: such as `192.168.1.20`. For ROS 2 and Unitree, leave it empty to search the local network. A drone with **Wait for it** needs none: it sends to this computer.
 - **Port**: filled in with the usual one, 7447 for the Zenoh bridge, 14540 for PX4 and 9000 for JSON adapters. Universal Robots always use 30004 and 30002.
 - **Recent**: the addresses this robot was connected to before.

@@ -56,6 +56,10 @@ pub struct Settings {
     pub angles: Angles,
     /// Which Python runs programs, the AI and listening.
     pub python: WhichPython,
+    /// The side panel's width, in points, as it was dragged.
+    pub panel_width: f32,
+    /// The side panel is folded away to the left.
+    pub panel_hidden: bool,
 }
 
 /// Which Python the app uses.
@@ -169,6 +173,8 @@ impl Default for Settings {
             ai: crate::ai::Choice::default(),
             angles: Angles::Degrees,
             python: WhichPython::Own,
+            panel_width: crate::panel::PANEL_WIDTH,
+            panel_hidden: false,
         }
     }
 }
@@ -237,6 +243,21 @@ impl Library {
         self.scenes = toml_files(&self.folder.join("scenes"));
     }
 
+    /// Moves a scene to the Deleted folder, and the map drawn in it to
+    /// Deleted/maps, and lists the files again.
+    pub fn put_away(&mut self, file: &Path) -> anyhow::Result<()> {
+        let deleted = self.folder.join("Deleted");
+        move_into(file, &deleted)?;
+        for ext in ["yaml", "pgm"] {
+            let map = self.maps_folder().join(format!("{}.{ext}", id(file)));
+            if map.is_file() {
+                move_into(&map, &deleted.join("maps"))?;
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+
     pub fn folder(&self) -> &Path {
         &self.folder
     }
@@ -300,6 +321,22 @@ fn beside_the_app() -> anyhow::Result<PathBuf> {
         .find(|p| p.extension().is_some_and(|e| e == "app"))
         .unwrap_or(&exe);
     Ok(app.parent().context("The app has no folder")?.to_owned())
+}
+
+/// Moves `file` into `folder`, under a name that no file there has yet.
+fn move_into(file: &Path, folder: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(folder)?;
+    let name = file.file_name().context("not a file")?;
+    let ext = file.extension().unwrap_or_default().to_string_lossy();
+    let mut to = folder.join(name);
+    for n in 2.. {
+        if !to.exists() {
+            break;
+        }
+        to = folder.join(format!("{} ({n}).{ext}", id(file)));
+    }
+    fs::rename(file, &to)?;
+    Ok(())
 }
 
 fn toml_files(folder: &Path) -> Vec<PathBuf> {

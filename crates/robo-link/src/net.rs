@@ -12,9 +12,8 @@ use std::time::{Duration, Instant};
 use zenoh::Wait;
 use zenoh::config::WhatAmI;
 
-/// Whether `adapters` can list them here. On Windows, pnet_datalink lists
-/// them with the Packet library of Npcap, which the app must not need.
-pub const LISTS_ADAPTERS: bool = cfg!(unix);
+/// Whether `adapters` can list them here.
+pub const LISTS_ADAPTERS: bool = cfg!(any(unix, windows));
 
 /// The dashboard server of Universal Robots' controllers, which says what
 /// it is.
@@ -39,7 +38,13 @@ pub struct Adapter {
 
 impl Adapter {
     pub fn new(name: String, ips: Vec<(Ipv4Addr, u8)>) -> Self {
-        let mut label = format!("{} ({name})", kind(&name));
+        let kind = kind(&name);
+        // Windows' names, such as "Wi-Fi 2", say it already.
+        let mut label = if name.to_lowercase().starts_with(&kind.to_lowercase()) {
+            name.clone()
+        } else {
+            format!("{kind} ({name})")
+        };
         if let Some((ip, prefix)) = ips.first() {
             label += &format!(" {ip}/{prefix}");
         }
@@ -66,8 +71,9 @@ impl Adapter {
 
 /// What kind of adapter a name usually means, in words.
 fn kind(name: &str) -> &'static str {
+    let name = name.to_lowercase();
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
-    if starts(&["wl", "wifi", "ath"]) {
+    if starts(&["wl", "wifi", "wi-fi", "ath"]) {
         "Wi-Fi"
     } else if starts(&["usb", "enx", "rndis"]) {
         "USB"
@@ -105,8 +111,84 @@ pub fn adapters() -> Vec<Adapter> {
 }
 
 /// This computer's adapters that are up, with IPv4 addresses, but not the
-/// loopback. Empty where `LISTS_ADAPTERS` is false.
-#[cfg(not(unix))]
+/// loopback, by the names that Windows shows, such as "Wi-Fi".
+#[cfg(windows)]
+pub fn adapters() -> Vec<Adapter> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    // In u64s, so that the list in it is aligned. Windows says how many bytes
+    // it needs when they are too few.
+    let (family, none) = (u32::from(AF_INET), std::ptr::null());
+    let mut size: u32 = 16 * 1024;
+    let mut filled = None;
+    for _ in 0..3 {
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let first = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: the buffer has room for `size` bytes, aligned for the list.
+        let error = unsafe { GetAdaptersAddresses(family, flags, none, first, &mut size) };
+        if error == 0 {
+            filled = Some(buffer);
+            break;
+        }
+        if error != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+    }
+    let Some(buffer) = filled else {
+        return Vec::new();
+    };
+    let mut adapters = Vec::new();
+    let mut next = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    // SAFETY: Windows filled the buffer with a list of adapters, each with a
+    // list of its addresses, which point into the buffer only.
+    unsafe {
+        while let Some(a) = next.as_ref() {
+            next = a.Next.cast_const();
+            if a.OperStatus != IfOperStatusUp || a.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+                continue;
+            }
+            let mut ips = Vec::new();
+            let mut address = a.FirstUnicastAddress.cast_const();
+            while let Some(u) = address.as_ref() {
+                address = u.Next.cast_const();
+                let at = u.Address.lpSockaddr;
+                if at.is_null() || (*at).sa_family != AF_INET {
+                    continue;
+                }
+                let v4 = &*at.cast::<SOCKADDR_IN>();
+                let ip = Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr));
+                ips.push((ip, u.OnLinkPrefixLength));
+            }
+            if !ips.is_empty() {
+                adapters.push(Adapter::new(wide(a.FriendlyName), ips));
+            }
+        }
+    }
+    adapters
+}
+
+/// A name that Windows ends with a zero.
+#[cfg(windows)]
+fn wide(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: Windows ends the text with a zero, and it is that long.
+    unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    }
+}
+
+/// This computer's adapters: none listed here.
+#[cfg(not(any(unix, windows)))]
 pub fn adapters() -> Vec<Adapter> {
     Vec::new()
 }
@@ -551,6 +633,10 @@ mod tests {
         assert_eq!(kind("enx00e04c680001"), "USB");
         assert_eq!(kind("docker0"), "Virtual");
         assert_eq!(kind("en0"), "Network");
+        assert_eq!(kind("Wi-Fi 2"), "Wi-Fi");
+        assert_eq!(kind("vEthernet (WSL)"), "Virtual");
+        let wifi = Adapter::new("Wi-Fi".into(), vec![(Ipv4Addr::new(192, 168, 1, 5), 24)]);
+        assert_eq!(wifi.label, "Wi-Fi 192.168.1.5/24");
     }
 
     #[test]
