@@ -616,7 +616,10 @@ impl Ai {
                 .max_height(420.0)
                 .show(ui, |ui| markdown(ui, answer));
             if let Some(folder) = &self.asked {
-                ui.weak(format!("What it read, and its answer: {}", folder.display()));
+                ui.weak(format!(
+                    "What it read, and its answer: {}",
+                    folder.display()
+                ));
             }
         }
         ask
@@ -910,7 +913,11 @@ mod tests {
         for (app, _) in CHAT_APPS {
             let text = chat_setup(app, folder, "/usr/bin/python3");
             let all: serde_json::Value = serde_json::from_str(&text).unwrap();
-            let servers = if app == "VS Code" { "servers" } else { "mcpServers" };
+            let servers = if app == "VS Code" {
+                "servers"
+            } else {
+                "mcpServers"
+            };
             let server = &all[servers]["robo-sim"];
             let file = server["args"][0].as_str().unwrap();
             assert!(file.ends_with("robosim_mcp.py"), "{text}");

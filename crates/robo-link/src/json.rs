@@ -123,7 +123,9 @@ impl Json {
         let (read, write) = (stream.try_clone()?, shared.clone());
         std::thread::spawn(move || {
             listen(read, &write);
-            lock(&write).close(format!("The adapter closed the connection. {CONNECT_AGAIN}"));
+            lock(&write).close(format!(
+                "The adapter closed the connection. {CONNECT_AGAIN}"
+            ));
         });
         Ok(Self {
             stream,
@@ -343,7 +345,9 @@ mod tests {
         }
         assert_eq!(shared.status().as_deref(), Some("battery 80%"));
         // An ended connection comes first, and the first reason stays.
-        shared.close(format!("The adapter closed the connection. {CONNECT_AGAIN}"));
+        shared.close(format!(
+            "The adapter closed the connection. {CONNECT_AGAIN}"
+        ));
         shared.close("Later".into());
         assert!(shared.status().unwrap().ends_with(CONNECT_AGAIN));
     }

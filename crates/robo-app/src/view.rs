@@ -472,7 +472,10 @@ pub fn move_camera(
     let (top, bottom) = ((MENU_HEIGHT * scale) as u32, (STATUS_HEIGHT * scale) as u32);
     let (w, h) = (window.physical_width(), window.physical_height());
     let area = if w > left + 50 && h > top + bottom + 50 {
-        Some((UVec2::new(left, top), UVec2::new(w - left, h - top - bottom)))
+        Some((
+            UVec2::new(left, top),
+            UVec2::new(w - left, h - top - bottom),
+        ))
     } else {
         None
     };

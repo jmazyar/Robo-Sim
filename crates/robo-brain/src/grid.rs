@@ -266,9 +266,8 @@ impl GridMap {
         let (Some(start), Some(goal)) = (self.cell(from), self.cell(to)) else {
             return Err(NoWay::Far);
         };
-        let inside = |[x, y, l, w]: [f64; 4]| {
-            (to[0] - x).abs() <= l / 2.0 && (to[1] - y).abs() <= w / 2.0
-        };
+        let inside =
+            |[x, y, l, w]: [f64; 4]| (to[0] - x).abs() <= l / 2.0 && (to[1] - y).abs() <= w / 2.0;
         if keep_out.iter().any(|a| inside(*a)) {
             return Err(NoWay::KeptOut);
         }
