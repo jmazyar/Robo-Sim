@@ -84,7 +84,11 @@ pub fn window(
     let saving = *saving;
     let mut open = true;
     let (mut picked, mut cancel) = (None, false);
-    let title = if saving { "Save project" } else { "Open project" };
+    let title = if saving {
+        "Save project"
+    } else {
+        "Open project"
+    };
     egui::Window::new(title)
         .open(&mut open)
         .default_size([560.0, 420.0])
