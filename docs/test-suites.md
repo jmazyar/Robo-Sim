@@ -69,6 +69,12 @@ rate = 0.9
 goals = [[0.5, 0.2, 0.3], { line = [0.5, 0.2, 0.12] }, "close", [0.5, -0.2, 0.3], "open"]
 ```
 
+Three more goals work for every robot. `{ wait = 2.0 }` stands still for that many seconds, more than 0 and at most 600. `{ say = "hello" }` says the words; in a test suite they are only noted. `{ find = "crate" }` turns on the spot until the camera sees a thing whose name holds the word, as the scene's **Name** gives it, and not hidden behind something; after a full turn without it, the run fails with "found no 'crate'". A robot without a camera in its file looks with one at its front, as in the simulation. Arms do not turn, so they cannot find:
+
+```toml
+goals = [[2.0, 1.0, 0.0], { find = "crate" }, { say = "I see the crate" }, { wait = 2.0 }]
+```
+
 ## What changes in every run
 
 Under `[vary]`. All are off unless given.
@@ -158,6 +164,6 @@ The other lists are `mapping`, `localization` and `arm_planner`. Each run with a
 | [find-itself.toml](../suites/find-itself.toml) | Loose things move, and the robot is picked up and put down elsewhere once in every run: it must notice and find where it is again |
 | [drone.toml](../suites/drone.toml) | A drone flies through the warehouse past boxes and people |
 | [arm.toml](../suites/arm.toml) | An arm reaches three places over a table, with late and lost messages |
-| [compare-planners.toml](../suites/compare-planners.toml) | A short trip around a shelf, then the same with A*, Theta* and RRT* side by side |
+| [compare-planners.toml](../suites/compare-planners.toml) | A short trip around a shelf with A*, then the same with Theta* and RRT* |
 
 The files explain every setting they use.

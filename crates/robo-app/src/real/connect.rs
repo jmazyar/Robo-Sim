@@ -1,10 +1,11 @@
 //! Choosing the robot, what to start on it, and connecting to it.
 
 use super::{RealWindow, step};
+use crate::{Options, restart};
 use crate::panel::Files;
 use crate::session::{RealRobot, Session};
+use crate::text_menu;
 use crate::theme::orange;
-use crate::{Options, restart};
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Address;
@@ -204,6 +205,7 @@ pub(super) fn connect(
             ui.label("Namespace").on_hover_text(NAMESPACE_HELP);
             let field = egui::TextEdit::singleline(&mut settings.namespace).hint_text("none");
             let response = ui.add_sized([260.0, 20.0], field);
+            text_menu::menu(&response, true);
             changed |= response.on_hover_text(NAMESPACE_HELP).lost_focus();
             ui.end_row();
         }

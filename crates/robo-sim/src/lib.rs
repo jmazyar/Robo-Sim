@@ -19,8 +19,8 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
-    Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind, Sensors,
-    Step, Twist,
+    Camera, Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind,
+    Sensors, Step, Twist, Words,
 };
 use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
 use scene::{FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
@@ -785,7 +785,36 @@ pub struct Runner {
     /// The brain is told where the robot really is, with every odometry, for
     /// `Localization::Perfect`.
     truth: bool,
+    /// The words of `Step::Say`, for the app to speak. Test suites leave
+    /// them.
+    pub said: Vec<Words>,
+    /// Why a step failed, such as a `Step::Find` that found nothing. The
+    /// steps after it are dropped.
+    pub failed: Option<String>,
+    /// What it does by itself now, rather than the brain.
+    own: Option<Own>,
+    /// What `Step::Find` looks with.
+    camera: Camera,
 }
+
+/// A step that the runner does by itself, rather than the brain.
+#[derive(Clone, Copy)]
+enum Own {
+    /// Until this simulated time.
+    Wait(f64),
+    /// Turns until the camera sees it, or until it has turned `turned`
+    /// radians, a full circle, or `until`, a simulated time, has come.
+    /// `yaw`: its heading when it looked last.
+    Find {
+        words: Words,
+        turned: f64,
+        yaw: f64,
+        until: f64,
+    },
+}
+
+/// How fast a robot turns while it looks for something, in rad/s.
+const LOOK_TURN: f64 = 0.4;
 
 /// When and how far a robot is carried away, as if somebody had moved it.
 pub struct Carry {
@@ -817,6 +846,10 @@ impl Runner {
             carry: None,
             tell: false,
             truth,
+            said: Vec::new(),
+            failed: None,
+            own: None,
+            camera: cfg.camera().0,
         })
     }
 
@@ -830,23 +863,119 @@ impl Runner {
         self.truth = give_truth(&mut *brain, cfg, &self.sim)?;
         self.brain = brain;
         self.goal = None;
+        self.camera = cfg.camera().0;
         Ok(())
+    }
+
+    /// Drops the steps it has yet to do, and stops waiting or looking around.
+    /// The brain goes on with its own goal.
+    pub fn forget_steps(&mut self) {
+        self.goals.clear();
+        self.goal = None;
+        self.own = None;
+    }
+
+    /// Whether it waits or looks around now, by itself rather than with the
+    /// brain.
+    pub fn busy(&self) -> bool {
+        self.own.is_some()
+    }
+
+    /// Whether the step it took last from `goals` is done.
+    pub fn done(&self) -> bool {
+        match self.goal {
+            None => false,
+            Some(Step::Wait(_) | Step::Say(_) | Step::Find(_)) => self.own.is_none(),
+            Some(_) => self.brain.state() == State::Reached,
+        }
+    }
+
+    /// Starts to look around for `words`, or says why it cannot.
+    fn find(&mut self, words: Words) {
+        if matches!(self.sim.robot, Robot::Arm(_)) {
+            self.fail(format!("an arm cannot turn around to look for '{words}'"));
+            return;
+        }
+        let now = self.sim.time();
+        self.own = Some(Own::Find {
+            words,
+            turned: 0.0,
+            yaw: self.sim.truth().pose.yaw(),
+            // Three times as long as a full circle takes, for when something
+            // holds it.
+            until: now + 3.0 * std::f64::consts::TAU / LOOK_TURN,
+        });
+    }
+
+    /// Ends the step it does, and drops the rest.
+    fn fail(&mut self, why: String) {
+        self.failed = Some(why);
+        self.forget_steps();
+    }
+
+    /// Carries on with what it does by itself. Returns how to drive, when it
+    /// drives rather than the brain.
+    fn carry_on(&mut self, now: f64) -> Option<Twist> {
+        match self.own? {
+            Own::Wait(until) => {
+                if now >= until {
+                    self.own = None;
+                }
+                None
+            }
+            Own::Find {
+                words,
+                turned,
+                yaw,
+                until,
+            } => {
+                if self.sim.sees(&self.camera, words.as_str()) {
+                    self.own = None;
+                    return Some(Twist::default());
+                }
+                if turned >= std::f64::consts::TAU {
+                    self.fail(format!("found no '{words}'"));
+                    return Some(Twist::default());
+                }
+                if now >= until {
+                    self.fail(format!("could not turn around to look for '{words}'"));
+                    return Some(Twist::default());
+                }
+                let heading = self.sim.truth().pose.yaw();
+                let by = heading - yaw;
+                self.own = Some(Own::Find {
+                    words,
+                    turned: turned + by.sin().atan2(by.cos()).abs(),
+                    yaw: heading,
+                    until,
+                });
+                Some(Twist {
+                    angular: [0.0, 0.0, LOOK_TURN],
+                    ..Twist::default()
+                })
+            }
+        }
     }
 
     pub fn step(&mut self) -> anyhow::Result<Option<Sensors>> {
         // The robot must have seen something before it can plan.
         let ready = match self.goal {
+            _ if self.own.is_some() => false,
             None => self.sim.steps >= u64::from(STEPS_PER_SECOND / 2),
-            Some(_) => self.brain.state() == State::Reached,
+            Some(_) => self.done(),
         };
         if ready && let Some(step) = self.goals.pop_front() {
+            // Before it starts, which may fail at once.
+            self.goal = Some(step);
             match step {
                 Step::Go(pose) => self.brain.set_goal(pose),
                 Step::Line(pose) => self.brain.set_line(pose),
                 Step::Grip(close) => self.brain.grip(close),
                 Step::UseTool(name) => self.brain.use_tool(name),
+                Step::Wait(seconds) => self.own = Some(Own::Wait(self.sim.time() + seconds)),
+                Step::Say(words) => self.said.push(words),
+                Step::Find(words) => self.find(words),
             }
-            self.goal = Some(step);
         }
         let mut sensors = self.sim.step();
         let now = self.sim.time();
@@ -867,13 +996,15 @@ impl Runner {
         if let Some(s) = &sensors {
             self.brain.sense(s, now);
         }
-        if self.sim.steps.is_multiple_of(THINK_EVERY)
-            && let Some(cmd) = match self.manual {
+        if self.sim.steps.is_multiple_of(THINK_EVERY) {
+            let own = self.carry_on(now);
+            let cmd = match self.manual.or(own) {
                 Some(twist) => Some(Command::Velocity(twist)),
                 None => self.brain.think(now),
+            };
+            if let Some(cmd) = cmd {
+                self.sim.command(&cmd)?;
             }
-        {
-            self.sim.command(&cmd)?;
         }
         Ok(sensors)
     }

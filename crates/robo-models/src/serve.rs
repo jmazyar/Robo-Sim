@@ -8,8 +8,8 @@ use robo_brain::kinematics::Chain;
 use robo_link::{Address, Audio, Driver, Report, Terms};
 use robo_msgs::limits::{self, Limits};
 use robo_msgs::{
-    Camera, Command, JointTrajectory, JointTrajectoryPoint, LaserScan, Pose, RobotConfig, RobotKind,
-    SensorKind, Sensors, Step, Time, Twist,
+    Camera, Command, JointTrajectory, JointTrajectoryPoint, LaserScan, Pose, RobotConfig,
+    RobotKind, SensorKind, Sensors, Step, Time, Twist,
 };
 use robo_sim::scene::Place;
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
@@ -104,9 +104,13 @@ enum Request {
     },
     /// A camera's picture, in the answer's `picture`: of the one called
     /// `name`, or of the first connected one.
-    Look { name: Option<String> },
+    Look {
+        name: Option<String>,
+    },
     /// A thermal camera's picture, in the answer's `thermal`, as for `look`.
-    Feel { name: Option<String> },
+    Feel {
+        name: Option<String>,
+    },
     /// Says `text` on a real robot's speaker. The answer's `spoken` tells
     /// whether it was sent there: never in a simulation.
     Say {
@@ -1170,7 +1174,10 @@ impl Real {
             Some(Ok(p)) => p,
             Some(Err(e)) => bail!("{e}"),
             None if first => bail!(NO_THERMAL),
-            None => bail!("no picture came from the thermal camera '{}' yet", camera.name),
+            None => bail!(
+                "no picture came from the thermal camera '{}' yet",
+                camera.name
+            ),
         };
         let size = [shown.width, shown.height];
         let mut out = picture(size, &shown.rgba, None, &camera);

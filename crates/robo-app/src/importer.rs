@@ -1,15 +1,16 @@
 //! The import wizard: robots and scenes from other simulators, maps that ROS
 //! robots drew, and a robot made from what a ROS 2 robot tells about itself.
 
-use crate::Options;
 use crate::browse::{self, Browser};
 use crate::editor::Editor;
 use crate::files::write_atomic;
 use crate::library::{id, label};
+use crate::Options;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
 use crate::session::Session;
 use crate::shop::{Made, Shop, head, import_map, is_map};
+use crate::text_menu;
 use crate::theme::{green, orange, red};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -339,11 +340,11 @@ fn listen(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
         let hint = Connection::Ros2.example();
         ui.label("Address");
         let field = egui::TextEdit::singleline(&mut this.address).hint_text(hint);
-        ui.add_sized([300.0, 20.0], field);
+        text_menu::menu(&ui.add_sized([300.0, 20.0], field), true);
         ui.end_row();
         ui.label("Namespace");
         let field = egui::TextEdit::singleline(&mut this.namespace).hint_text("none");
-        ui.add_sized([300.0, 20.0], field);
+        text_menu::menu(&ui.add_sized([300.0, 20.0], field), true);
         ui.end_row();
     });
     let button = egui::Button::new("Listen to it");

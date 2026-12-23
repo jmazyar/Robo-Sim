@@ -172,7 +172,12 @@ impl Navigator {
             current: &self.path,
             keep_out: &self.keep_out,
         };
-        Some(paths::plan(map, self.nav.planner, &way, self.workings.as_mut()))
+        Some(paths::plan(
+            map,
+            self.nav.planner,
+            &way,
+            self.workings.as_mut(),
+        ))
     }
 
     pub(super) fn decide(&mut self, now: f64, dt: f64) -> Twist {

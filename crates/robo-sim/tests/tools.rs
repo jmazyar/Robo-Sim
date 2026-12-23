@@ -86,7 +86,10 @@ fn a_suction_cup_takes_a_box_from_above_but_not_from_the_side() {
     steps.push(Step::Grip(false));
     run_steps(&mut run, steps, 60.0);
     let now = cube(&run.sim, RED);
-    assert!((now[2] - start[2]).abs() < 0.01, "it took the cube: {now:?}");
+    assert!(
+        (now[2] - start[2]).abs() < 0.01,
+        "it took the cube: {now:?}"
+    );
     // Just above its top, which is 3 cm above its middle.
     run_steps(&mut run, pick([start[0], start[1], start[2] + 0.035]), 60.0);
     let now = cube(&run.sim, RED);
@@ -106,7 +109,10 @@ fn a_suction_cup_does_not_lift_more_than_its_payload() {
     steps.extend(pick([start[0], start[1], start[2] + 0.035]));
     run_steps(&mut run, steps, 60.0);
     let now = cube(&run.sim, RED);
-    assert!((now[2] - start[2]).abs() < 0.01, "it took the cube: {now:?}");
+    assert!(
+        (now[2] - start[2]).abs() < 0.01,
+        "it took the cube: {now:?}"
+    );
     let note = run.sim.tool().and_then(|t| t.note).unwrap_or_default();
     assert!(note.contains("0.2 kg"), "{note}");
 }
@@ -123,8 +129,14 @@ fn a_magnet_takes_only_metal() {
     steps.extend(pick([green[0], green[1], green[2] + 0.035]));
     run_steps(&mut run, steps, 90.0);
     let (red_now, green_now) = (cube(&run.sim, RED), cube(&run.sim, GREEN));
-    assert!((red_now[2] - red[2]).abs() < 0.01, "it took plastic: {red_now:?}");
-    assert!(green_now[2] > green[2] + 0.1, "the metal stayed: {green_now:?}");
+    assert!(
+        (red_now[2] - red[2]).abs() < 0.01,
+        "it took plastic: {red_now:?}"
+    );
+    assert!(
+        green_now[2] > green[2] + 0.1,
+        "the metal stayed: {green_now:?}"
+    );
 }
 
 #[test]

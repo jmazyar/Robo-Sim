@@ -7,11 +7,12 @@
 
 use crate::ai::Choice;
 use crate::files::write_atomic;
+use crate::{Options, Show, library, update, view};
 use crate::panel::Files;
 use crate::programs::Programs;
 use crate::session::Session;
+use crate::text_menu;
 use crate::theme::{green, orange, red};
-use crate::{Options, Show, library, update, view};
 use anyhow::{anyhow, bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -472,7 +473,8 @@ impl Missions {
             .hint_text("find and photograph the red crate")
             .desired_rows(2)
             .desired_width(f32::INFINITY);
-        ui.add(task).on_hover_text(TASK);
+        let task = ui.add(task).on_hover_text(TASK);
+        text_menu::menu(&task, true);
         ui.horizontal_wrapped(|ui| {
             ui.weak("Try:");
             for example in EXAMPLES {

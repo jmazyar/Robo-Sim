@@ -349,7 +349,7 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: release-${{ matrix.name }}
           path: dist/*
@@ -374,7 +374,7 @@ jobs:
           fetch-depth: 0
       # What the Check's builds left, so that little is compiled again. Only
       # read: the release does not change what the Check keeps.
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         with:
           path: |
             .cache/cargo/registry
@@ -388,7 +388,7 @@ jobs:
           env UID="$(id -u)" GID="$(id -g)" docker compose -f dev/compose.yaml run --rm \
             -e CARGO_PROFILE_RELEASE_LTO=false -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             -e CARGO_PROFILE_RELEASE_PANIC=unwind screenshots
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: screenshots
           path: docs/screenshots/
@@ -421,7 +421,7 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: release-*
           merge-multiple: true

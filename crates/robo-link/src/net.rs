@@ -236,7 +236,9 @@ pub fn zenoh_answers(endpoint: &str, wait: Duration) -> anyhow::Result<()> {
         ("transport/unicast/open_timeout", millis.as_str()),
     ];
     for (key, value) in settings {
-        config.insert_json5(key, value).map_err(|e| anyhow!("{e}"))?;
+        config
+            .insert_json5(key, value)
+            .map_err(|e| anyhow!("{e}"))?;
     }
     let session = zenoh::open(config).wait().map_err(|e| anyhow!("{e}"))?;
     let _ = session.close().wait();

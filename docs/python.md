@@ -94,7 +94,7 @@ A robot can have [several sensors of one kind](add-a-robot.md#several-sensors-of
 
 ## Finding, speaking, and listening
 
-`robosim.find(sim, "crate")` looks for a thing and goes to it: the robot turns around and looks, then looks from the scene's places, and stops in front of what it found. It returns the thing, or None. Give it a detector on a real robot, as for `see`: `robosim.find(sim, "crate", robosim.Colors({"crate": (194, 148, 92)}))`. `places=False` only looks where the robot stands. [AI](ai.md#finding-things) says more.
+`robosim.find(sim, "crate")` looks for a thing and goes to it: the robot turns around and looks, then looks from the scene's places, and stops in front of what it found. It returns the thing, or None. Give it a detector on a real robot, as for `see`: `robosim.find(sim, "crate", robosim.Colors({"crate": (194, 148, 92)}))`. `places=False` only looks where the robot stands. `robot.find("crate")` only turns on the spot until the camera sees one, and returns it without going there, or None after a full turn, as a **find** step does. [AI](ai.md#finding-things) says more.
 
 `robosim_missions.run(sim, "find and photograph the crate")` does a whole mission from plain words: it plans the steps, finds the thing, takes photos from a few sides, and writes a report. See [AI missions](missions.md).
 

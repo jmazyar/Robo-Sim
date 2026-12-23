@@ -1,6 +1,7 @@
 //! A file browser that the app draws itself: places to start from, the
 //! folders used lately, and the folders and files of the wanted kinds.
 
+use crate::text_menu;
 use crate::theme::red;
 use bevy_egui::egui;
 use egui::RichText;
@@ -157,7 +158,9 @@ impl Browser {
             }
             let width = ui.available_width();
             let field = egui::TextEdit::singleline(&mut self.typed).desired_width(width);
-            if ui.add(field).on_hover_text(PATH).lost_focus() {
+            let field = ui.add(field).on_hover_text(PATH);
+            text_menu::menu(&field, true);
+            if field.lost_focus() {
                 self.go_typed();
             }
         });
@@ -189,7 +192,7 @@ impl Browser {
             let field = egui::TextEdit::singleline(&mut self.filter)
                 .hint_text("Find by name")
                 .desired_width(160.0);
-            ui.add(field).on_hover_text(FILTER);
+            text_menu::menu(&ui.add(field).on_hover_text(FILTER), true);
             ui.checkbox(&mut self.hidden, "Show hidden")
                 .on_hover_text(HIDDEN);
         });
@@ -258,7 +261,7 @@ impl Browser {
             ui.horizontal(|ui| {
                 ui.label("File name").on_hover_text(NAME);
                 let field = egui::TextEdit::singleline(name).desired_width(200.0);
-                ui.add(field).on_hover_text(NAME);
+                text_menu::menu(&ui.add(field).on_hover_text(NAME), true);
                 save = ui.add_enabled(can, egui::Button::new("Save")).clicked();
             });
             if file.is_file() {

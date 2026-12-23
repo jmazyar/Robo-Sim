@@ -10,7 +10,7 @@ use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
     Command, Connection, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose,
     PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step,
-    Twist, limits,
+    Twist, Words, limits,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -169,6 +169,8 @@ pub struct Report {
     /// Whether the robot file names topics for a microphone and a speaker.
     pub microphone: bool,
     pub speaker: bool,
+    /// The words of `Step::Say` since the last report, for the app to speak.
+    pub said: Vec<Words>,
 }
 
 /// How to drive.
@@ -256,6 +258,7 @@ impl Driver {
             plan: Vec::new(),
             goal: None,
             later: VecDeque::new(),
+            waits_until: 0.0,
             manual: None,
             limits: None,
             moving: false,
@@ -346,12 +349,14 @@ impl Driver {
         let notice = shared.report.notice.take();
         let saved = shared.report.saved.take();
         let sound = shared.report.sound.take();
+        let said = std::mem::take(&mut shared.report.said);
         Report {
             sensors,
             error,
             notice,
             saved,
             sound,
+            said,
             ..shared.report.clone()
         }
     }
@@ -397,6 +402,8 @@ struct Work {
     plan: Vec<[f64; 3]>,
     goal: Option<Step>,
     later: VecDeque<Step>,
+    /// When the `Step::Wait` of now is over, on the clock of `start`.
+    waits_until: f64,
     manual: Option<(Twist, f64)>,
     /// The fastest it may go each way when moved directly. None: not at all.
     limits: Option<limits::Limits>,
@@ -558,10 +565,11 @@ impl Work {
                     self.goal = None;
                     self.later.clear();
                 }
-                let reached = if self.elsewhere() {
-                    self.navigation == Some(Navigation::Reached)
-                } else {
-                    self.brain.state() == State::Reached
+                let reached = match self.goal {
+                    Some(Step::Wait(_)) => now >= self.waits_until,
+                    Some(Step::Say(_)) => true,
+                    _ if self.elsewhere() => self.navigation == Some(Navigation::Reached),
+                    _ => self.brain.state() == State::Reached,
                 };
                 if self.goal.is_some() && reached {
                     if let Some(step) = self.later.pop_front() {
@@ -728,6 +736,18 @@ impl Work {
                 return;
             }
             Step::UseTool(name) => self.brain.use_tool(name),
+            Step::Wait(seconds) => {
+                self.waits_until = self.start.elapsed().as_secs_f64() + seconds;
+            }
+            Step::Say(words) => crate::lock(&self.shared).report.said.push(words),
+            Step::Find(words) => {
+                crate::lock(&self.shared).report.error = Some(format!(
+                    "A real robot needs a detector to find '{words}'. A program can, such as \
+                     robot.find(\"{words}\", robosim.Yolo())."
+                ));
+                self.stop();
+                return;
+            }
         }
         self.goal = Some(step);
     }

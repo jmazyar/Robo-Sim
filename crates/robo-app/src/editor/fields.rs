@@ -2,6 +2,7 @@
 
 use super::changes::Item;
 use crate::library::Angles;
+use crate::text_menu;
 use bevy_egui::egui;
 use robo_sim::Scene;
 use robo_sim::scene::Surface;
@@ -141,6 +142,7 @@ fn label(ui: &mut egui::Ui, name: &mut String) -> bool {
     let hint = "What programs, missions and test suites call it, such as Loading station.";
     ui.label("Name").on_hover_text(hint);
     let field = ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
+    text_menu::menu(&field, true);
     ui.end_row();
     field.has_focus()
 }
@@ -205,6 +207,7 @@ fn name(ui: &mut egui::Ui, name: &mut Option<String>) -> bool {
     ui.label("Name").on_hover_text(hint);
     let mut text = name.clone().unwrap_or_default();
     let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0));
+    text_menu::menu(&field, true);
     if field.changed() {
         *name = (!text.trim().is_empty()).then_some(text);
     }

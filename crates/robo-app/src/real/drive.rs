@@ -3,9 +3,10 @@
 
 use super::connect::listen;
 use super::{RealWindow, Try, check, step};
-use crate::Options;
 use crate::files::write_atomic;
+use crate::Options;
 use crate::session::Session;
+use crate::text_menu;
 use crate::theme::orange;
 use bevy_egui::egui;
 use egui::RichText;
@@ -305,7 +306,8 @@ fn slam_tools(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session, s
         let named = slam != Slam::Rtabmap;
         if named {
             let field = egui::TextEdit::singleline(&mut this.map_name);
-            ui.add(field.desired_width(120.0).hint_text("name"));
+            let field = ui.add(field.desired_width(120.0).hint_text("name"));
+            text_menu::menu(&field, true);
         }
         let can = !named || !this.map_name.trim().is_empty();
         let save = ui.add_enabled(can, egui::Button::new("Save on the robot"));
@@ -366,6 +368,7 @@ fn who_moves_the_arm(
             let group = this.group.get_or_insert_with(|| arm.moveit_group.clone());
             let field = egui::TextEdit::singleline(group).hint_text(GROUP_HINT);
             let field = ui.add(field);
+            text_menu::menu(&field, true);
             if field.lost_focus() && group.trim() != arm.moveit_group {
                 change = Some(("type.arm", "moveit_group", group.trim().to_owned()));
             }

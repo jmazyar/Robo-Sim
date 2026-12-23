@@ -5,6 +5,7 @@
 
 use super::check;
 use crate::files::locked;
+use crate::text_menu;
 use crate::theme::orange;
 use bevy_egui::egui;
 use egui::RichText;
@@ -315,6 +316,7 @@ impl Network {
             ui.label(name).on_hover_text(help);
             let field = egui::TextEdit::singleline(&mut self.parts.host).hint_text(hint);
             let response = ui.add_sized([260.0, 20.0], field).on_hover_text(help);
+            text_menu::menu(&response, true);
             changed |= response.changed();
             keep |= response.lost_focus();
             ui.end_row();
@@ -408,7 +410,9 @@ impl Network {
                 ui.horizontal(|ui| {
                     ui.label("Full address").on_hover_text(FULL_HELP);
                     let field = egui::TextEdit::singleline(address).hint_text(connection.example());
-                    keep |= ui.add_sized([280.0, 20.0], field).lost_focus();
+                    let field = ui.add_sized([280.0, 20.0], field);
+                    text_menu::menu(&field, true);
+                    keep |= field.lost_focus();
                 });
                 let used = self.to_use(connection, address);
                 if used != address.trim() {
@@ -561,12 +565,8 @@ fn address_fix(step: Step, robot: Ipv4Addr, adapter: Option<&str>) -> Step {
     );
     if cfg!(windows) {
         let name = adapter.unwrap_or("Ethernet");
-        let words = format!(
-            "{words} Change {name} to the adapter's name, as ipconfig shows it."
-        );
-        let command = format!(
-            "netsh interface ipv4 add address \"{name}\" {own} 255.255.255.0"
-        );
+        let words = format!("{words} Change {name} to the adapter's name, as ipconfig shows it.");
+        let command = format!("netsh interface ipv4 add address \"{name}\" {own} 255.255.255.0");
         step.fix(words).admin(command).run("ipconfig".into())
     } else if cfg!(target_os = "macos") {
         let name = adapter.unwrap_or("en0");
@@ -636,8 +636,10 @@ fn nothing_waits(connection: Connection) -> &'static str {
             "Is the robot switched on, and is Remote Control selected on the pendant?"
         }
         Connection::Json => "Start the adapter program on the robot, and check the port it prints.",
-        _ => "Start the Zenoh bridge on the robot, with the command above. It waits on the port \
-              after -l, such as tcp/0.0.0.0:7447.",
+        _ => {
+            "Start the Zenoh bridge on the robot, with the command above. It waits on the port \
+              after -l, such as tcp/0.0.0.0:7447."
+        }
     }
 }
 

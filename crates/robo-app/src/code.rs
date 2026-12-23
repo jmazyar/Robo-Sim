@@ -6,7 +6,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
 /// Commands to insert, with what they do.
-pub const COMMANDS: [(&str, &str); 19] = [
+pub const COMMANDS: [(&str, &str); 20] = [
     (
         "robot.go_to(\"Kitchen\")",
         "Goes to a place of the scene, or to a thing it sees",
@@ -32,6 +32,10 @@ pub const COMMANDS: [(&str, &str); 19] = [
     (
         "robosim.find(sim, \"crate\")",
         "Looks around and in the places, and goes to the thing",
+    ),
+    (
+        "robot.find(\"crate\")",
+        "Turns on the spot until the camera sees one",
     ),
     (
         "robot.lidar().nearest()",
