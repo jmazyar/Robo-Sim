@@ -47,8 +47,8 @@ impl MobileSim {
             ColliderBuilder::cuboid(l / 2.0, w / 2.0, h / 2.0).mass(0.8 * mass),
             BODY,
         );
-        // The laser scanner, which also shows where the front is.
-        if let Some(lidar) = &cfg.lidar {
+        // The laser scanners, which also show where the front is.
+        for lidar in &cfg.lidars {
             let p = lidar.position.map(|v| v as f32);
             let scanner = ColliderBuilder::new(upright_cylinder(0.05, 0.06)).mass(0.0);
             add(

@@ -57,6 +57,46 @@ closed = [0.0, 0.0]
 reach = 0.03   # how close the tool point must be to a thing to take it, in metres
 ```
 
+### Tools on the arm
+
+An arm can offer several tools, each in a `[[type.arm.tool]]` table of its own. `use` takes a ready-made tool from [robots/tools](../robots/tools), and the other values change it:
+
+```toml
+[type.arm]
+# ... joints, home and speed as above
+start_tool = "suction"    # the tool fitted at the start
+changer = "manual"        # a real arm may change tools, by hand
+
+[[type.arm.tool]]
+name = "suction"
+use = "suction"           # gripper, suction, magnet, pen, torch or screwdriver
+offset = [0.0, 0.0, 0.06] # from the flange to the tool point, in metres
+mass = 0.4
+payload = 2.0             # the most it lifts, in kg
+output = { kind = "ur-digital", pin = 0 }
+```
+
+A tool without `use` names its `kind`. It may also have a `model` to draw, a `rotation`, a `reach` and, for a pen or a torch, the `width` of its line. A gripper has `joints`, `open` and `closed` like `[type.arm.gripper]`.
+
+The first tool is always the one written the old way: "gripper" when the arm has a `[type.arm.gripper]` or a `tool_offset`, else "flange", no tool at all. Robot files without `[[type.arm.tool]]` work as before. Without `start_tool`, the arm starts with that first tool.
+
+What each kind does in the simulation, when it is on:
+
+| Kind | What it does |
+| --- | --- |
+| gripper | Closes its fingers and holds the thing between them. |
+| suction | Holds the top of a loose box when it points down onto it, up to its `payload`. |
+| magnet | Holds a loose box or cylinder with `metal = true` in the scene, up to its `payload`. |
+| pen, torch | Draws a line where its tip touches something: blue for the pen, orange for the torch. |
+| screwdriver | Says that it turns; it moves nothing. |
+
+On a real robot, a tool is turned on and off through its `output`:
+
+- `{ kind = "ur-digital", pin = 0 }` sets a digital output of a Universal Robots arm: of the tool flange (pins 0 and 1), or of the control box with `cabinet = true` (pins 0 to 7).
+- `{ kind = "ros-gripper", action = "/gripper_controller/gripper_cmd" }` sends a control_msgs/GripperCommand goal, with the `open` and `closed` positions (0.0 and 0.8 unless given) and the `effort` (20 N).
+
+A gripper with `joints` needs no output, as before. Robotiq grippers driven by their URCap are not supported yet. A real arm changes tools only with `changer = "manual"`: Robo-Sim then asks the person to fit the tool by hand. [robots/arm6.toml](../robots/arm6.toml) offers all six kinds.
+
 A robot on wheels with a bumper gets `bumper = true` under `[type.mobile]`.
 
 A robot with an IMU gets `imu = {}` under its `[type…]` table. The brain then takes the robot's turns from the gyro, and its way from the wheels, as robot_localization does. The simulated robot sends the readings on the `imu` topic (sensor_msgs/Imu), and the app reads them there from a real one. The IMU's axes must be the robot's: x ahead, y left, z up. The values of a common MEMS IMU are the default; set them from the data sheet if you know them:
@@ -72,7 +112,7 @@ camera = { position = [0.35, 0.0, 0.3], tilt = 10.0, fov = 70.0, size = [160, 12
 lidar_3d = { position = [0.0, 0.0, 0.4], channels = 16, rays = 720, spread = [15.0, 15.0], range = 20.0 }
 ```
 
-Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down and `fov` how wide it sees, both in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up, and a 3D lidar's `noise` how far off its distances may be, 1.5 cm unless set. Like real ones, it measures nothing nearer than `min_range`, 30 cm unless set, and nothing from surfaces that its laser only grazes. `channels` times `rays` is how many points one turn gives: take it from the data sheet's points per second, divided by its turns per second. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
+Positions are in metres, x ahead, y left, and z up, as for the `lidar`. `tilt` is how far the camera looks down, `yaw` where it looks (0 ahead, 90 left, 180 back), and `fov` how wide it sees, all in degrees; `size` is in pixels. `spread` is how far the lowest and the highest laser line look down and up, and a 3D lidar's `noise` how far off its distances may be, 1.5 cm unless set. Like real ones, it measures nothing nearer than `min_range`, 30 cm unless set, and nothing from surfaces that its laser only grazes. `channels` times `rays` is how many points one turn gives: take it from the data sheet's points per second, divided by its turns per second. Everything but `position` may be left out. Arms can have a `camera` too, measured from their base.
 
 A robot with a depth or stereo camera and no laser scanner, such as one with a RealSense, ZED, or OAK-D camera, can use the camera's depth as its scanner: add `scan = true` to its `camera`. The camera's middle row then serves as a laser scan as wide as the camera sees, as `depthimage_to_laserscan` makes one in ROS, and the robot avoids obstacles and draws maps with it. On a real robot, the app makes the scans itself, of the pictures on the `depth` topic, until the robot sends scans of its own on `scan`, such as from `depthimage_to_laserscan`. The row it uses is the one that looks level, so a camera that looks down still sees walls, not the floor. Any `lidar` can also see less than all the way around: `fov = 270.0` for a scanner that sees 270 degrees, centred ahead.
 
@@ -95,6 +135,44 @@ ranges = [
 `yaw` is where it looks, in degrees: 0 ahead, 90 left. `fov`, `min_range`, and `range` change the cone and the reach from those of the usual sensor. A sensor that looks straight ahead ignores the floor, as real ones are mounted to; one with a `tilt` down sees it. The brain slows down and stops for what range sensors measure, so a robot without a laser scanner still stops before it bumps into things. Such a robot also draws a map with them, though a coarse one: a sonar knows how far the nearest thing in its cone is, but not where in the cone it is.
 
 A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [160, 120] }`, has the same settings as a camera. People are warm in it, and everything else is as warm as the room. Glass stops warmth, as for real thermal cameras, though light goes through it.
+
+### Several sensors of one kind
+
+A robot can have several cameras, thermal cameras, laser scanners, 3D lidars, and range sensors. Instead of one table, write a list of tables, `[[...]]`, and give each one a `name` of letters, digits, and `_`, which tells them apart:
+
+```toml
+[[type.mobile.camera]]
+name = "front"
+position = [0.36, 0.0, 0.30]
+
+[[type.mobile.camera]]
+name = "rear"
+position = [-0.36, 0.0, 0.30]
+yaw = 180.0                  # it looks back
+
+[[type.mobile.lidar]]
+name = "front"
+position = [0.30, 0.20, 0.20]
+rays = 360
+min_range = 0.15
+range = 12.0
+
+[[type.mobile.lidar]]
+name = "back"
+position = [-0.30, -0.20, 0.20]
+rays = 360
+min_range = 0.15
+range = 12.0
+topic = "scan_back"          # its driver's own topic
+```
+
+[robots/amr_two_cameras.toml](../robots/amr_two_cameras.toml) is a whole robot with them. A sensor alone of its kind needs no name: it is called after its kind, `camera`, `thermal`, `lidar`, or `lidar_3d`. Range sensors without one are `range1`, `range2`, and so on. A camera's `yaw` is where it looks, as for range sensors.
+
+The first sensor of a kind is the robot's own: the brain maps, finds itself, and avoids obstacles with the first laser scanner, and programs get the first camera's picture unless they name another, as `robot.camera("rear")`.
+
+`connected = false` in a sensor's table leaves it on the robot but makes it send nothing, as if it were unplugged: the next one of its kind then takes its place. With none of a kind connected, the robot is as without it.
+
+On a real robot, the first sensor of a kind uses its topic from `[topics]`, such as `camera` or `scan`. Each other one uses the same topic in a namespace of its name, as ROS names the topics of a driver started in that namespace: with `camera = "camera/image_raw"`, the rear camera's is `rear/camera/image_raw`. A sensor whose driver uses another name gives it as `topic` in its table. Only the first camera's depth comes from `depth`. Range sensors keep their topics in `ranges` of `[topics]`, in their order.
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 

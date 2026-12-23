@@ -17,3 +17,8 @@ zenoh.workspace = true
 zune-core.workspace = true
 zune-jpeg.workspace = true
 clap.workspace = true
+
+# This computer's network adapters, for the Connect page. On Windows it lists
+# them with Npcap's Packet library, so it is left out there.
+[target.'cfg(unix)'.dependencies]
+pnet_datalink = "0.35"

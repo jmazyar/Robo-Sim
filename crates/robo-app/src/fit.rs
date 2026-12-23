@@ -3,6 +3,7 @@
 //! so nobody has to edit it by hand.
 
 use crate::files::write_atomic;
+use crate::properties::{only, told_apart};
 use crate::session::Session;
 use crate::{Options, restart};
 use bevy::prelude::*;
@@ -72,6 +73,7 @@ const REAL: &str = "On a real robot, choose where each comes from in Robot > Run
 const SCAN: &str = "Its row that looks level serves as a laser scan as wide as it sees, as \
                     depthimage_to_laserscan makes one in ROS. On a real robot, the app makes \
                     the scans of its depth pictures itself.";
+const SEVERAL: &str = "It has several of these: edit the robot's file to change them.";
 const RANGES: &str = "Each measures one distance, to the nearest thing in a narrow cone. The \
                       robot brakes for what they find. Sound comes back from glass and dark \
                       things; infrared light does not.";
@@ -159,6 +161,12 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
         if kind.key == "bumper" && !matches!(cfg.kind, RobotKind::Mobile(_)) {
             continue;
         }
+        if several(&cfg, kind.key) {
+            ui.label(RichText::new(kind.name).strong());
+            ui.indent(kind.key, |ui| ui.weak(SEVERAL));
+            ui.add_space(4.0);
+            continue;
+        }
         let had = has(&cfg, kind.key);
         let mut ticked = had;
         ui.checkbox(&mut ticked, RichText::new(kind.name).strong());
@@ -172,11 +180,14 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
             if had && let Some(value) = model(ui, &cfg, kind.key) {
                 change = Some((kind.key, Some(value)));
             }
-            if kind.key == "camera" && had && !has(&cfg, "lidar") {
-                let (mut camera, _) = cfg.camera();
+            if kind.key == "camera"
+                && !has(&cfg, "lidar")
+                && let Some(camera) = only(cfg.cameras())
+            {
+                let mut camera = camera.clone();
                 let scan = ui.checkbox(&mut camera.scan, "Use its depth as the laser scanner");
                 if scan.on_hover_text(SCAN).changed() {
-                    change = Some(("camera", Some(camera_text(&camera))));
+                    change = Some(("camera", Some(camera_text(&camera, "camera"))));
                 }
             }
         });
@@ -228,6 +239,9 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
                     fov: None,
                     min_range: None,
                     range: None,
+                    // Its file names it, by its place in the list.
+                    name: String::new(),
+                    connected: true,
                 });
                 edited = true;
             }
@@ -274,19 +288,31 @@ fn body(cfg: &RobotConfig) -> Option<[f64; 3]> {
 /// Whether the robot's file has this sensor. A scanner that its camera
 /// makes does not count as a laser scanner.
 fn has(cfg: &RobotConfig, key: &str) -> bool {
-    let (camera, own_camera) = cfg.camera();
     match key {
-        "lidar" => cfg.lidar().is_some_and(|l| {
-            let made = own_camera && camera.scan && l.position == camera.position;
-            !made
-        }),
-        "camera" => own_camera,
-        "lidar_3d" => cfg.lidar_3d().is_some_and(|(_, own)| own),
+        "lidar" => match (cfg.lidars(), cfg.cameras().iter().find(|c| c.scan)) {
+            ([l], Some(camera)) => l.position != camera.position,
+            (all, _) => !all.is_empty(),
+        },
+        "camera" => !cfg.cameras().is_empty(),
+        "lidar_3d" => !cfg.lidars_3d().is_empty(),
         "imu" => cfg.imu().is_some(),
         "bumper" => matches!(&cfg.kind, RobotKind::Mobile(m) if m.bumper),
-        "thermal" => cfg.thermal().is_some(),
+        "thermal" => !cfg.thermals().is_empty(),
         _ => false,
     }
+}
+
+/// Whether the robot's file has several sensors of this kind, which only
+/// the file changes.
+fn several(cfg: &RobotConfig, key: &str) -> bool {
+    let count = match key {
+        "lidar" => cfg.lidars().len(),
+        "camera" => cfg.cameras().len(),
+        "lidar_3d" => cfg.lidars_3d().len(),
+        "thermal" => cfg.thermals().len(),
+        _ => 0,
+    };
+    count > 1
 }
 
 /// A usual sensor of this kind, in the robot's file.
@@ -333,24 +359,24 @@ fn model(ui: &mut egui::Ui, cfg: &RobotConfig, key: &str) -> Option<String> {
     let near = |a: f64, b: f64| (a - b).abs() < 0.01;
     let (names, now): (Vec<&str>, Option<usize>) = match key {
         "lidar" => {
-            let l = cfg.lidar()?;
+            let l = only(cfg.lidars())?;
             let now = (SCANNERS.iter())
                 .position(|m| m.2 == l.rays && near(m.1, l.fov) && near(m.4, l.range));
             (SCANNERS.iter().map(|m| m.0).collect(), now)
         }
         "lidar_3d" => {
-            let (l, _) = cfg.lidar_3d()?;
+            let l = only(cfg.lidars_3d())?;
             let now = (LIDARS_3D.iter())
                 .position(|m| m.1 == l.channels && m.2 == l.rays && near(m.5, l.range));
             (LIDARS_3D.iter().map(|m| m.0).collect(), now)
         }
         "camera" => {
-            let (c, _) = cfg.camera();
+            let c = only(cfg.cameras())?;
             let now = (CAMERAS.iter()).position(|m| near(m.1, c.fov) && m.2 == c.size);
             (CAMERAS.iter().map(|m| m.0).collect(), now)
         }
         "thermal" => {
-            let c = cfg.thermal()?;
+            let c = only(cfg.thermals())?;
             let now = (THERMALS.iter()).position(|m| near(m.1, c.fov) && m.2 == c.size);
             (THERMALS.iter().map(|m| m.0).collect(), now)
         }
@@ -377,10 +403,10 @@ fn model(ui: &mut egui::Ui, cfg: &RobotConfig, key: &str) -> Option<String> {
     let i = chosen?;
     let text = match key {
         "lidar" => {
-            let l = cfg.lidar()?;
+            let l = only(cfg.lidars())?;
             let (_, fov, rays, nearest, range, noise) = SCANNERS[i];
             let [x, y, z] = l.position;
-            let parts = [
+            let mut parts = vec![
                 format!("position = [{x:?}, {y:?}, {z:?}]"),
                 format!("rays = {rays}, min_range = {nearest:?}, range = {range:?}"),
                 format!(
@@ -388,40 +414,49 @@ fn model(ui: &mut egui::Ui, cfg: &RobotConfig, key: &str) -> Option<String> {
                     l.spinning
                 ),
             ];
+            parts.extend(told_apart(l, "lidar"));
             format!("{{ {} }}", parts.join(", "))
         }
         "lidar_3d" => {
-            let (l, _) = cfg.lidar_3d()?;
+            let l = only(cfg.lidars_3d())?;
             let (_, channels, rays, [down, up], nearest, range) = LIDARS_3D[i];
             let [x, y, z] = l.position;
-            let parts = [
+            let mut parts = vec![
                 format!("position = [{x:?}, {y:?}, {z:?}]"),
                 format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
                 format!("min_range = {nearest:?}, range = {range:?}"),
             ];
+            parts.extend(told_apart(l, "lidar_3d"));
             format!("{{ {} }}", parts.join(", "))
         }
         "camera" => {
-            let (mut c, _) = cfg.camera();
+            let mut c = only(cfg.cameras())?.clone();
             (_, c.fov, c.size, c.range) = CAMERAS[i];
-            camera_text(&c)
+            camera_text(&c, "camera")
         }
         _ => {
-            let mut c = cfg.thermal()?.clone();
+            let mut c = only(cfg.thermals())?.clone();
             (_, c.fov, c.size) = THERMALS[i];
             c.range = 30.0;
-            camera_text(&c)
+            camera_text(&c, "thermal")
         }
     };
     Some(text)
 }
 
-fn camera_text(c: &Camera) -> String {
+/// `usual`: the name of one alone of its kind.
+fn camera_text(c: &Camera, usual: &str) -> String {
     let ([x, y, z], [w, h]) = (c.position, c.size);
     let (tilt, fov, range, scan) = (c.tilt, c.fov, c.range, c.scan);
-    format!(
-        "{{ position = [{x:?}, {y:?}, {z:?}], tilt = {tilt:?}, fov = {fov:?}, size = [{w}, {h}], range = {range:?}, scan = {scan} }}"
-    )
+    let mut parts = vec![
+        format!("position = [{x:?}, {y:?}, {z:?}], tilt = {tilt:?}, fov = {fov:?}"),
+        format!("size = [{w}, {h}], range = {range:?}, scan = {scan}"),
+    ];
+    if c.yaw != 0.0 {
+        parts.push(format!("yaw = {:?}", c.yaw));
+    }
+    parts.extend(told_apart(c, usual));
+    format!("{{ {} }}", parts.join(", "))
 }
 
 fn ranges_text(all: &[RangeSensor]) -> String {
@@ -441,6 +476,15 @@ fn ranges_text(all: &[RangeSensor]) -> String {
             if let Some(v) = value.filter(|v| *v != 0.0 || key == "min_range") {
                 text += &format!(", {key} = {v:?}");
             }
+        }
+        // A name such as range2 is the one its place gives it.
+        let by_place = (r.name.strip_prefix("range"))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !r.name.is_empty() && !by_place {
+            text += &format!(", name = {:?}", r.name);
+        }
+        if !r.connected {
+            text += ", connected = false";
         }
         text + " }"
     };

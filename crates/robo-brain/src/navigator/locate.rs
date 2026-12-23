@@ -3,9 +3,14 @@
 
 use super::{DOUBTS, LEVEL, Motion, Navigator, SEARCH_EVERY, TOLD, flat, rotation};
 use crate::localize::{align, contradicts};
+use crate::particles::Particles;
 use crate::{Found, GridMap, SENSOR_TIMEOUT};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2, Vector3};
-use robo_msgs::{LaserScan, Odometry, Pose};
+use robo_msgs::{LaserScan, Localization, MapMethod, Odometry, Pose};
+
+/// What it says while it cannot tell where it stands.
+const UNSURE: &str = "It cannot tell where it stands on the map yet. Turn it a little, or put \
+                      it at the start of the scene.";
 
 impl Navigator {
     pub(super) fn add_scan_to_map(&mut self, scan: &LaserScan, now: f64) {
@@ -45,6 +50,26 @@ impl Navigator {
                 .copied()
                 .collect();
             let odom = flat(&measured);
+            if self.nav.localization == Localization::Particles {
+                let last = self.corrected_at.unwrap_or(odom);
+                let here = self.correction * last;
+                let cloud = (self.particles).get_or_insert_with(|| Particles::around(here));
+                cloud.update(map, &points, last.inverse() * odom);
+                self.correction = cloud.estimate() * odom.inverse();
+                self.corrected_at = Some(odom);
+                if let Some(workings) = &mut self.workings {
+                    workings.particles = cloud.all().to_vec();
+                }
+                if self.finding && cloud.settled() {
+                    self.finding = false;
+                    self.reason = None;
+                }
+                if self.finding {
+                    // Nothing goes on the map before the guesses agree.
+                    self.reason = Some(UNSURE.into());
+                    return;
+                }
+            }
             if self.finding {
                 // Nothing goes on the map before the robot knows where it is.
                 self.since_search += 1;
@@ -92,6 +117,13 @@ impl Navigator {
             }
             self.corrected_at.get_or_insert(odom);
         }
+        match self.nav.mapping {
+            MapMethod::Build => {}
+            // On a map that it was given, it only finds itself.
+            MapMethod::Saved | MapMethod::Known => return,
+            // It forgets what it saw before.
+            MapMethod::NoMap => self.map = None,
+        }
         let pose = self.corrected(&measured);
         let rays: Vec<_> = (scan.timed_rays())
             .map(|(after, angle, range, hit)| {
@@ -129,6 +161,13 @@ impl Navigator {
         };
         let pose = self.corrected(&odom.pose);
         let robot = flat(&pose);
+        match self.nav.mapping {
+            MapMethod::Build => {}
+            // The map that it was given, with what it was told of, stays.
+            MapMethod::Saved | MapMethod::Known => return,
+            // It forgets what it measured before.
+            MapMethod::NoMap => self.map = None,
+        }
         if self.map.is_none() {
             // The same map as for planning, with what it was told of.
             self.draw_known_map([pose.position[0], pose.position[1]], self.cruise_height);

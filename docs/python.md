@@ -68,6 +68,8 @@ In the app, **Start from an example…** in the Program window fills in one of t
 
 `robot.move_tool(x, y, z, straight=True)` moves the tool along a straight line, as MoveL does in ABB's RAPID. Without it the tool takes any free path, as MoveJ does.
 
+An arm can carry one of several tools: a gripper, a suction cup, a magnet, a pen, a welding torch or a screwdriver. `robot.tools` lists the ones its robot file offers, `robot.tool_name` is the one fitted now, and `robot.use_tool("pen")` fits another. `robot.tool_on()` and `robot.tool_off()` turn it on and off: the gripper closes and opens, the suction cup and the magnet take and drop, the pen and the torch draw while they touch something. `robot.grip(True)` does the same as `tool_on()`. `robot.tool_is_on` says whether it is on.
+
 ## Seeing, and one program for both places
 
 ```python
@@ -85,6 +87,8 @@ if __name__ == "__main__":
 ```
 
 `robot.see()` finds things in the camera's picture, with their distance and position, and `robot.go_to(thing)` goes there. `robot.camera()` gives the picture itself. `robosim.main(task)` runs `task` in a simulation, or on the real robot with `--real ADDRESS`, so one file serves both. `--robot`, `--scene`, `--speed`, `--seed`, and `--time-limit` change the rest. [AI](ai.md) explains detectors, names in scenes, and programs written from a task in plain language.
+
+A robot can have [several sensors of one kind](add-a-robot.md#several-sensors-of-one-kind), such as a front and a rear camera. `robot.sensors` lists them all, each with its `kind` (`camera`, `thermal`, `lidar`, `lidar_3d`, or `range`), its `name`, and whether it is `connected`. Name one to use it: `robot.camera("rear")`, `robot.thermal("front")`, `robot.lidar("back")`, `robot.range("left")`, and `robot.see(camera="rear")`. Without a name, they use the first one of the kind, as on a robot with only one. A picture's `name` says which camera took it.
 
 `robot.go_to("Loading station")` goes to a place of the scene, by its name, and faces the way the place says. `robot.places` lists them: for each name, x, y, z, and the way to face in degrees, or None. [The guide](guide.md#3-make-the-scene) shows how to add places.
 
@@ -187,4 +191,5 @@ What is different from a simulation:
 - It stops by itself when no command and no `step` comes for two seconds, such as when the program ends or fails. Keep the emergency stop at hand all the same.
 - `robot.position` is where the robot believes it is, counted from where it was switched on, or on its own map. Nobody knows where it really is.
 - Arms move with `move_tool`, which avoids obstacles, and not with `move_joints`. Faults cannot be added, and `reset` does not exist.
+- A real arm changes tools only when its robot file says `changer = "manual"`. `robot.use_tool(name)` then asks you to fit the tool by hand and press Enter.
 - `sim.silence` says how long the robot has not been heard, and `sim.problem` what went wrong, such as a lost connection.

@@ -1019,9 +1019,12 @@ class Mission:
         robot = self.sim.robot
         kind, text = _robot_kind(self.robot_file)
         arm = robot.tool is not None or kind == "arm"
-        camera = True
+        # None of its cameras may be connected.
+        cameras = [s for s in getattr(robot, "sensors", []) if s.kind == "camera"]
+        camera = not cameras or any(s.connected for s in cameras)
         if self.real and text is not None:
-            camera = re.search(r"^\s*camera\s*=", text, re.MULTILINE) is not None
+            named = re.search(r"^\s*camera\s*=", text, re.MULTILINE) is not None
+            camera = camera and named
         return {
             "camera": camera,
             "detector": not self.real or self.detector is not None

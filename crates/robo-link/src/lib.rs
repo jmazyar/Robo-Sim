@@ -7,6 +7,7 @@ mod driver;
 mod frames;
 mod json;
 mod mav;
+pub mod net;
 mod practice;
 mod ros;
 mod slam;
@@ -110,6 +111,19 @@ pub trait RobotLink: Send + Sync {
     fn cloud(&mut self) -> Option<anyhow::Result<Cloud>> {
         None
     }
+    /// The newest pictures of the connected cameras after the first, by
+    /// name: of those that sent one since the last call.
+    fn other_cameras(&mut self) -> Vec<(String, anyhow::Result<Picture>)> {
+        Vec::new()
+    }
+    /// The same for thermal cameras.
+    fn other_thermals(&mut self) -> Vec<(String, anyhow::Result<Picture>)> {
+        Vec::new()
+    }
+    /// The same for the points of 3D lidars.
+    fn other_clouds(&mut self) -> Vec<(String, anyhow::Result<Cloud>)> {
+        Vec::new()
+    }
     /// What the robot's microphone heard since the last call. None if
     /// nothing came, or the robot has no microphone.
     fn audio(&mut self) -> Option<Audio> {
@@ -200,7 +214,7 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
         Connection::UnitreeG1 => unitree(unitree::Model::G1)?,
         Connection::UnitreeH1 => unitree(unitree::Model::H1)?,
         Connection::Mavlink => Box::new(mav::Px4::connect(address)?),
-        Connection::Ur => Box::new(ur::Ur::connect(address)?),
+        Connection::Ur => Box::new(ur::Ur::connect(cfg, address)?),
         Connection::Json => Box::new(json::Json::connect(address)?),
     })
 }
@@ -208,6 +222,18 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
 /// The end of a message about a connection that ended. Nothing more is sent
 /// on it.
 const CONNECT_AGAIN: &str = "Connect again to continue.";
+
+/// Why a real robot cannot turn a tool on or off.
+fn cannot_switch(tool: &robo_msgs::Tool) -> anyhow::Error {
+    if tool.kind == robo_msgs::ToolKind::None {
+        return anyhow::anyhow!("this arm has no gripper in its robot file");
+    }
+    let name = &tool.name;
+    anyhow::anyhow!(
+        "the tool '{name}' cannot be turned on or off on this robot: give it an output that \
+         this connection can use in the robot file"
+    )
+}
 
 /// Connects by TCP without waiting for minutes.
 fn dial(to: &str) -> anyhow::Result<TcpStream> {

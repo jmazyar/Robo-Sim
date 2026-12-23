@@ -5,9 +5,10 @@ use super::{
     BACK_OFF, BLOCKED_REPLAN, BRAKE_MARGIN, BUMPED, GOAL_TOLERANCE, LOOK_AROUND, Motion, Navigator,
     PLAN_MARGIN, REACTION, REPLAN_EVERY, YAW_TOLERANCE, flat, rotation, wrap,
 };
-use crate::{SENSOR_TIMEOUT, State};
-use nalgebra::{Rotation2, UnitQuaternion, Vector2, Vector3};
-use robo_msgs::Twist;
+use crate::grid::Way;
+use crate::{NoWay, SENSOR_TIMEOUT, State, paths};
+use nalgebra::{Isometry2, Rotation2, UnitQuaternion, Vector2, Vector3};
+use robo_msgs::{DriveMethod, Twist};
 
 impl Navigator {
     /// Whether the corners stay clear of everything when it turns a little.
@@ -152,6 +153,28 @@ impl Navigator {
         f64::INFINITY
     }
 
+    /// A path with the chosen planner, or why there is none. None without a
+    /// map, or without the map that it must be given.
+    fn plan_way(
+        &mut self,
+        from: [f64; 2],
+        to: [f64; 2],
+        radius: f64,
+    ) -> Option<Result<Vec<[f64; 2]>, NoWay>> {
+        if self.map_missing() {
+            return None;
+        }
+        let map = self.map.as_ref()?;
+        let way = Way {
+            from,
+            to,
+            radius,
+            current: &self.path,
+            keep_out: &self.keep_out,
+        };
+        Some(paths::plan(map, self.nav.planner, &way, self.workings.as_mut()))
+    }
+
     pub(super) fn decide(&mut self, now: f64, dt: f64) -> Twist {
         let blind = self.lidar.is_some() && now - self.scan_at >= SENSOR_TIMEOUT;
         let lost = blind || now - self.odom_at >= SENSOR_TIMEOUT;
@@ -261,15 +284,7 @@ impl Navigator {
                 Motion::Flying => 3.0 * PLAN_MARGIN,
                 _ => PLAN_MARGIN,
             };
-            let plan = self.map.as_ref().map(|m| {
-                m.plan(
-                    at.into(),
-                    target.into(),
-                    self.radius + margin,
-                    &self.path,
-                    &self.keep_out,
-                )
-            });
+            let plan = self.plan_way(at.into(), target.into(), self.radius + margin);
             match plan {
                 Some(Ok(path)) => {
                     self.state = State::Moving;
@@ -300,6 +315,10 @@ impl Navigator {
             .sqrt()
             .min(1.5 * remaining + 0.02);
         let mut speed = self.max_speed.min(arrive).min(self.corner_speed(at));
+        if self.nav.driving == DriveMethod::Dwa {
+            let here = Isometry2::new(at, yaw);
+            return self.dwa(seen, to_aim, speed, dt, here, out);
+        }
 
         let want = if self.motion == Motion::Differential {
             let turn = dir.y.atan2(dir.x);

@@ -8,8 +8,8 @@ use robo_brain::kinematics::Chain;
 use robo_link::{Address, Audio, Driver, Report, Terms};
 use robo_msgs::limits::{self, Limits};
 use robo_msgs::{
-    Camera, Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Sensors,
-    Step, Time, Twist,
+    Camera, Command, JointTrajectory, JointTrajectoryPoint, LaserScan, Pose, RobotConfig, RobotKind,
+    SensorKind, Sensors, Step, Time, Twist,
 };
 use robo_sim::scene::Place;
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
@@ -80,6 +80,18 @@ enum Request {
     Grip {
         close: bool,
     },
+    /// Turns an arm's tool on: closes a gripper, sucks, draws, and so on.
+    ToolOn,
+    /// Turns an arm's tool off.
+    ToolOff,
+    /// Fits an arm with another of the tools in its robot file.
+    UseTool {
+        name: String,
+        /// For a real arm with `changer = "manual"`: somebody has changed
+        /// the tool by hand.
+        #[serde(default)]
+        fitted: bool,
+    },
     Stop,
     Faults {
         faults: Faults,
@@ -90,10 +102,11 @@ enum Request {
         #[serde(default = "two")]
         far: f32,
     },
-    /// The camera's picture, in the answer's `picture`.
-    Look,
-    /// The thermal camera's picture, in the answer's `thermal`.
-    Feel,
+    /// A camera's picture, in the answer's `picture`: of the one called
+    /// `name`, or of the first connected one.
+    Look { name: Option<String> },
+    /// A thermal camera's picture, in the answer's `thermal`, as for `look`.
+    Feel { name: Option<String> },
     /// Says `text` on a real robot's speaker. The answer's `spoken` tells
     /// whether it was sent there: never in a simulation.
     Say {
@@ -157,8 +170,7 @@ pub fn serve(data: &Path, input: impl BufRead, mut output: impl Write) -> anyhow
 
 fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<Value> {
     let request = serde_json::from_str(line).context("not a valid request")?;
-    let look = matches!(request, Request::Look);
-    let feel = matches!(request, Request::Feel);
+    let [look, feel] = asked_cameras(&request);
     let (say, hear) = talks(&request);
     match request {
         Request::Start {
@@ -200,16 +212,16 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
         Run::Sim(run) => run.state(),
         Run::Real(run) => run.state(),
     };
-    if look {
+    if let Some(name) = look {
         state["picture"] = match run {
-            Run::Sim(run) => run.guest.picture(&run.runner),
-            Run::Real(run) => run.picture()?,
+            Run::Sim(run) => run.guest.picture(&run.runner, name.as_deref())?,
+            Run::Real(run) => run.picture(name.as_deref())?,
         };
     }
-    if feel {
+    if let Some(name) = feel {
         state["thermal"] = match run {
-            Run::Sim(run) => run.guest.thermal(&run.runner),
-            Run::Real(run) => run.thermal()?,
+            Run::Sim(run) => run.guest.thermal(&run.runner, name.as_deref())?,
+            Run::Real(run) => run.thermal(name.as_deref())?,
         };
     }
     if say {
@@ -228,6 +240,16 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
         state["rate"] = rate;
     }
     Ok(state)
+}
+
+/// The camera that `look` asks for and the thermal camera that `feel` asks
+/// for: None if it asks for neither, and Some(None) for the first.
+fn asked_cameras(request: &Request) -> [Option<Option<String>>; 2] {
+    match request {
+        Request::Look { name } => [Some(name.clone()), None],
+        Request::Feel { name } => [None, Some(name.clone())],
+        _ => [None, None],
+    }
 }
 
 /// Whether a request is `say`, and whether it is `hear`.
@@ -289,6 +311,8 @@ fn picture(size: [usize; 2], rgba: &[u8], depth: Option<&[f32]>, camera: &Camera
         "fov": camera.fov,
         "position": camera.position,
         "tilt": camera.tilt,
+        "yaw": camera.yaw,
+        "name": camera.name,
         "things": [],
     })
 }
@@ -297,6 +321,35 @@ fn picture(size: [usize; 2], rgba: &[u8], depth: Option<&[f32]>, camera: &Camera
 fn thermal_camera(robot: &RobotConfig) -> Camera {
     (robot.thermal().cloned()).unwrap_or_else(|| robot.camera().0)
 }
+
+/// The camera of `all` called `name`, or without a name `usual`: the first
+/// connected one, or one in its place. And whether it is that one.
+fn pick(
+    all: &[Camera],
+    usual: Camera,
+    kind: &str,
+    name: Option<&str>,
+) -> anyhow::Result<(Camera, bool)> {
+    let Some(name) = name else {
+        ensure!(
+            all.is_empty() || all.iter().any(|c| c.connected),
+            "none of the robot's {kind}s is connected"
+        );
+        return Ok((usual, true));
+    };
+    let Some(camera) = all.iter().find(|c| c.name == name) else {
+        let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
+        let has = match names.is_empty() {
+            true => format!("its file has no {kind}"),
+            false => format!("its {kind}s are {}", names.join(", ")),
+        };
+        bail!("the robot has no {kind} called '{name}'; {has}")
+    };
+    ensure!(camera.connected, "the {kind} '{name}' is not connected");
+    Ok((camera.clone(), camera.name == usual.name))
+}
+
+const NO_PICTURE: &str = "no picture came from the camera, whose topic is camera in [topics]";
 
 const NO_THERMAL: &str =
     "no picture came from the thermal camera, whose topic is thermal in [topics]";
@@ -397,6 +450,49 @@ fn round(v: f64) -> f64 {
 
 /// What the sensors measured last: odometry, laser, joints, where an arm's
 /// tool is, and the IMU.
+/// A laser scan as a program gets it.
+fn scan_value(s: &LaserScan) -> Value {
+    // JSON knows neither infinity nor NaN.
+    let ranges: Vec<Value> = (s.ranges.iter())
+        .map(|r| match r {
+            r if r.is_nan() => Value::Null,
+            r if r.is_infinite() => json!(-1),
+            r => json!((f64::from(*r) * 1e4).round() / 1e4),
+        })
+        .collect();
+    json!({
+        "time": s.header.stamp.secs(),
+        "start": s.angle_min,
+        "step": s.angle_increment,
+        "ranges": ranges,
+    })
+}
+
+/// Tells a program the robot's sensors: in `sensors`, each one's kind, name
+/// and whether it is connected; in `scans`, the newest scan of each 2D
+/// lidar by name; and in `ranges`, each range sensor's name too.
+fn add_sensors(robot: &RobotConfig, seen: &Sensors, state: &mut Value) {
+    let all = robot.sensors();
+    let listed: Vec<Value> = (all.iter())
+        .map(|s| json!({"kind": s.kind.key(), "name": s.name, "connected": s.connected}))
+        .collect();
+    state["sensors"] = json!(listed);
+    let mut scans: BTreeMap<String, Value> = (seen.scans.iter())
+        .map(|(name, scan)| (name.clone(), scan_value(scan)))
+        .collect();
+    if let (Some(lidar), Some(scan)) = (robot.lidar(), &seen.scan) {
+        scans.insert(lidar.name.clone(), scan_value(scan));
+    }
+    state["scans"] = json!(scans);
+    // The readings are of the connected ones, in the file's order.
+    let ranges = (all.iter()).filter(|s| s.kind == SensorKind::Range && s.connected);
+    if let Some(readings) = state["ranges"].as_array_mut() {
+        for (reading, sensor) in readings.iter_mut().zip(ranges) {
+            reading["name"] = json!(sensor.name);
+        }
+    }
+}
+
 fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
     let odom = seen.odom.as_ref().map(|o| {
         json!({
@@ -406,22 +502,7 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
             "turn": round(o.twist.angular[2]),
         })
     });
-    let scan = seen.scan.as_ref().map(|s| {
-        // JSON knows neither infinity nor NaN.
-        let ranges: Vec<Value> = (s.ranges.iter())
-            .map(|r| match r {
-                r if r.is_nan() => Value::Null,
-                r if r.is_infinite() => json!(-1),
-                r => json!((f64::from(*r) * 1e4).round() / 1e4),
-            })
-            .collect();
-        json!({
-            "time": s.header.stamp.secs(),
-            "start": s.angle_min,
-            "step": s.angle_increment,
-            "ranges": ranges,
-        })
-    });
+    let scan = seen.scan.as_ref().map(scan_value);
     let joints = seen.joints.as_ref().map(|j| {
         let all = j.name.iter().zip(&j.position);
         all.map(|(n, q)| (n.clone(), round(*q)))
@@ -598,18 +679,17 @@ impl Guest {
         line: &str,
     ) -> anyhow::Result<Answer> {
         let request = serde_json::from_str(line).context("not a valid request")?;
-        let look = matches!(request, Request::Look);
-        let feel = matches!(request, Request::Feel);
+        let [look, feel] = asked_cameras(&request);
         let (say, hear) = talks(&request);
         if let Some(seconds) = self.act(runner, seen, request)? {
             return Ok(Answer::After(seconds));
         }
         let mut state = self.state(runner, seen, runner.sim.robot_touches_obstacle());
-        if look {
-            state["picture"] = self.picture(runner);
+        if let Some(name) = look {
+            state["picture"] = self.picture(runner, name.as_deref())?;
         }
-        if feel {
-            state["thermal"] = self.thermal(runner);
+        if let Some(name) = feel {
+            state["thermal"] = self.thermal(runner, name.as_deref())?;
         }
         // A simulated robot has no speaker and hears nothing.
         if say {
@@ -673,6 +753,21 @@ impl Guest {
                 ensure!(self.chain.is_some(), "only arms have a gripper");
                 runner.brain.grip(close);
             }
+            Request::ToolOn => {
+                ensure!(self.chain.is_some(), "only arms have tools");
+                runner.brain.grip(true);
+            }
+            Request::ToolOff => {
+                ensure!(self.chain.is_some(), "only arms have tools");
+                runner.brain.grip(false);
+            }
+            Request::UseTool { name, .. } => {
+                let tool = tool_of(&self.robot, &name)?;
+                if let Some(chain) = &mut self.chain {
+                    chain.set_tool(&tool);
+                }
+                runner.brain.use_tool(robo_msgs::ToolName::new(&name)?);
+            }
             Request::Stop => {
                 runner.manual = None;
                 runner.brain.cancel();
@@ -691,7 +786,7 @@ impl Guest {
             }
             Request::Hear { seconds } => check_hearing(seconds)?,
             Request::Plot { values } => self.plot(values)?,
-            Request::Look | Request::Feel | Request::Say { .. } => {}
+            Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
         }
         Ok(None)
     }
@@ -722,9 +817,11 @@ impl Guest {
         Some(values)
     }
 
-    /// What the camera sees, with the scene's named things in it.
-    fn picture(&self, runner: &Runner) -> Value {
-        let (camera, _) = self.robot.camera();
+    /// What the camera called `name`, or the first, sees, with the scene's
+    /// named things in it.
+    fn picture(&self, runner: &Runner, name: Option<&str>) -> anyhow::Result<Value> {
+        let robot = &self.robot;
+        let (camera, _) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
         let look = runner.sim.look(&camera);
         let size = [look.width, look.height];
         let mut out = picture(size, &look.rgba, Some(look.depth.as_slice()), &camera);
@@ -732,13 +829,14 @@ impl Guest {
             .map(|t| json!({"name": t.name, "area": t.area, "pixels": t.pixels}))
             .collect();
         out["things"] = json!(things);
-        out
+        Ok(out)
     }
 
-    /// What the thermal camera feels: how warm each pixel is, in °C, and a
-    /// picture that is white where it is warm.
-    fn thermal(&self, runner: &Runner) -> Value {
-        let camera = thermal_camera(&self.robot);
+    /// What the thermal camera called `name`, or the first, feels: how warm
+    /// each pixel is, in °C, and a picture that is white where it is warm.
+    fn thermal(&self, runner: &Runner, name: Option<&str>) -> anyhow::Result<Value> {
+        let usual = thermal_camera(&self.robot);
+        let (camera, _) = pick(self.robot.thermals(), usual, "thermal camera", name)?;
         let heat = runner.sim.feel(&camera);
         let grey = |c: f32| ((c - 15.0) / 22.0 * 255.0).clamp(0.0, 255.0) as u8;
         let rgba: Vec<u8> = (heat.celsius.iter())
@@ -749,7 +847,7 @@ impl Guest {
             .map(|c| (f64::from(*c) * 10.0).round() / 10.0)
             .collect();
         out["celsius"] = json!(celsius);
-        out
+        Ok(out)
     }
 
     fn move_joints(
@@ -818,6 +916,11 @@ impl Guest {
             "touching": touched,
             "places": self.scene.places,
         });
+        add_sensors(&self.robot, seen, &mut state);
+        add_tools(&self.robot, runner.brain.tool(), &mut state);
+        if let Some(note) = runner.sim.tool().and_then(|t| t.note) {
+            state["tool_note"] = json!(note);
+        }
         if let Some(note) = &self.note {
             state["note"] = json!(note);
         }
@@ -976,13 +1079,30 @@ impl Real {
                 self.allow_moving();
                 self.driver.go_later(Step::Grip(close));
             }
+            Request::ToolOn => self.turn_tool(true)?,
+            Request::ToolOff => self.turn_tool(false)?,
+            Request::UseTool { name, fitted } => {
+                let tool = tool_of(&self.robot, &name)?;
+                let changer = matches!(&self.robot.kind, RobotKind::Arm(a) if a.changer.is_some());
+                ensure!(changer, robo_msgs::NO_CHANGER);
+                ensure!(
+                    fitted,
+                    "fit the {name} by hand first, then say so: robot.use_tool asks for it"
+                );
+                if let Some(chain) = &mut self.chain {
+                    chain.set_tool(&tool);
+                }
+                self.allow_moving();
+                let name = robo_msgs::ToolName::new(&name)?;
+                self.driver.go_later(Step::UseTool(name));
+            }
             Request::Stop => {
                 self.manual = None;
                 self.driver.stop();
             }
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
             Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
-            Request::Look | Request::Feel => {}
+            Request::Look { .. } | Request::Feel { .. } => {}
             Request::Say { text } => {
                 if self.report.speaker {
                     self.driver.say(text);
@@ -1005,31 +1125,52 @@ impl Real {
         Ok(())
     }
 
+    /// Turns the arm's tool on or off.
+    fn turn_tool(&mut self, on: bool) -> anyhow::Result<()> {
+        ensure!(self.chain.is_some(), "only arms have tools");
+        self.allow_moving();
+        self.driver.go_later(Step::Grip(on));
+        Ok(())
+    }
+
     /// The camera's newest picture, with the depth camera's if it is as large.
-    fn picture(&self) -> anyhow::Result<Value> {
-        let (camera, _) = self.robot.camera();
-        let shown = match &self.report.picture {
+    fn picture(&self, name: Option<&str>) -> anyhow::Result<Value> {
+        let robot = &self.robot;
+        let (camera, first) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
+        let shown = match first {
+            true => self.report.picture.as_ref(),
+            false => self.report.pictures.get(&camera.name),
+        };
+        let shown = match shown {
             Some(Ok(p)) => p,
             Some(Err(e)) => bail!("{e}"),
-            None => bail!("no picture came from the camera, whose topic is camera in [topics]"),
+            None if first => bail!(NO_PICTURE),
+            None => bail!("no picture came from the camera '{}' yet", camera.name),
         };
         let size = [shown.width, shown.height];
         let depth = match &self.report.depth {
             Some(Ok(d)) if [d.width, d.height] == size && !d.metres.is_empty() => Some(&d.metres),
             _ => None,
         };
-        let depth = depth.map(|d| d.as_slice());
+        // Only for the first camera.
+        let depth = depth.filter(|_| first).map(|d| d.as_slice());
         Ok(picture(size, &shown.rgba, depth, &camera))
     }
 
     /// The thermal camera's newest picture. Real thermal cameras send
     /// pictures, in which how warm each pixel is is not known.
-    fn thermal(&self) -> anyhow::Result<Value> {
-        let camera = thermal_camera(&self.robot);
-        let shown = match &self.report.thermal {
+    fn thermal(&self, name: Option<&str>) -> anyhow::Result<Value> {
+        let usual = thermal_camera(&self.robot);
+        let (camera, first) = pick(self.robot.thermals(), usual, "thermal camera", name)?;
+        let shown = match first {
+            true => self.report.thermal.as_ref(),
+            false => self.report.thermals.get(&camera.name),
+        };
+        let shown = match shown {
             Some(Ok(p)) => p,
             Some(Err(e)) => bail!("{e}"),
-            None => bail!(NO_THERMAL),
+            None if first => bail!(NO_THERMAL),
+            None => bail!("no picture came from the thermal camera '{}' yet", camera.name),
         };
         let size = [shown.width, shown.height];
         let mut out = picture(size, &shown.rgba, None, &camera);
@@ -1065,11 +1206,36 @@ impl Real {
             "driving": self.driving,
             "places": self.places,
         });
+        add_sensors(&self.robot, &self.seen, &mut state);
+        add_tools(&self.robot, view.tool, &mut state);
         if let Some(note) = &self.note {
             state["note"] = json!(note);
         }
         state
     }
+}
+
+/// An arm's tool, by name.
+fn tool_of(robot: &RobotConfig, name: &str) -> anyhow::Result<robo_msgs::Tool> {
+    let RobotKind::Arm(arm) = &robot.kind else {
+        bail!("only arms have tools");
+    };
+    let names = arm.tool_names();
+    arm.tool(name)
+        .with_context(|| format!("this arm has no tool '{name}', only {names}"))
+}
+
+/// An arm's tools in the state: all of them, the one fitted, whether it is
+/// on, and how a real arm gets another.
+fn add_tools(robot: &RobotConfig, fitted: Option<robo_msgs::Fitted>, state: &mut Value) {
+    let RobotKind::Arm(arm) = &robot.kind else {
+        return;
+    };
+    let tools: Vec<String> = arm.tools().into_iter().map(|t| t.name).collect();
+    state["tools"] = json!(tools);
+    state["tool_name"] = json!(fitted.map(|f| f.name.to_string()));
+    state["tool_on"] = json!(fitted.is_some_and(|f| f.on));
+    state["changer"] = json!(arm.changer.map(|_| "manual"));
 }
 
 /// A file, or a name in this folder.
@@ -1192,6 +1358,27 @@ mod tests {
         assert_eq!(replies[4]["ok"], false);
     }
 
+    #[test]
+    fn fits_another_tool() {
+        let replies = talk(
+            r#"{"do":"start","robot":"arm6","scene":"name = \"Text\"\nfloor = [5.0, 5.0]\n"}
+            {"do":"step","seconds":0.5}
+            {"do":"use_tool","name":"pen"}
+            {"do":"step","seconds":0.5}
+            {"do":"tool_on"}
+            {"do":"step","seconds":0.5}
+            {"do":"use_tool","name":"laser"}"#,
+        );
+        let state = &replies[1]["state"];
+        assert_eq!(state["tool_name"], "gripper");
+        assert_eq!(state["tools"].as_array().map(Vec::len), Some(6));
+        let state = &replies[5]["state"];
+        assert_eq!(state["tool_name"], "pen");
+        assert_eq!(state["tool_on"], true);
+        let error = replies[6]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("no tool 'laser'"), "{error}");
+    }
+
     /// The same requests for a robot behind a network connection: here the
     /// practice robot, which acts like a real one.
     #[test]
@@ -1261,6 +1448,41 @@ name = "crate"
         assert_eq!(picture["depth"].as_str().unwrap().len(), depth);
         assert_eq!(picture["things"][0]["name"], "crate");
         assert_eq!(base64(b"Robot"), "Um9ib3Q=");
+    }
+
+    #[test]
+    fn looks_with_each_of_several_cameras() {
+        let start = json!({"do": "start", "robot": "amr_two_cameras", "scene": "empty"});
+        let look = |name: &str| json!({"do": "look", "name": name});
+        let requests = [
+            start,
+            look("front"),
+            look("rear"),
+            look("side"),
+            json!({"do": "feel", "name": "front"}),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        let state = &replies[0]["state"];
+        let named = |kind: &str| -> Vec<Value> {
+            let all = state["sensors"].as_array().unwrap().iter();
+            all.filter(|s| s["kind"] == kind)
+                .map(|s| s["name"].clone())
+                .collect()
+        };
+        assert_eq!(named("camera"), [json!("front"), json!("rear")]);
+        assert_eq!(named("lidar"), [json!("front"), json!("back")]);
+        // Each 2D lidar's scans, by name.
+        let scans = &state["scans"];
+        assert!(scans["front"]["ranges"].is_array() && scans["back"]["ranges"].is_array());
+        // Two cameras, two pictures.
+        let [front, rear] = [1, 2].map(|i| &replies[i]["state"]["picture"]);
+        let widths = [front, rear].map(|p| p["width"].as_u64());
+        assert_eq!(widths, [Some(160), Some(128)]);
+        assert_eq!(rear["name"], "rear");
+        let error = replies[3]["error"].as_str().unwrap();
+        assert!(error.contains("its cameras are front, rear"), "{error}");
+        assert_eq!(replies[4]["ok"], true, "{:?}", replies[4]);
     }
 
     #[test]

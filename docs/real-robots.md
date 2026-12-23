@@ -22,6 +22,38 @@ A robot counts its position from where it was switched on, not from a corner of 
 
 While it is connected, the app sends nothing before **Let it drive**. The connection runs separately from the window: if the window hangs for two seconds, the robot is stopped.
 
+## Connecting
+
+The **Connect** page of **Robot → Connect to a real robot…** asks for:
+
+- **Network adapter**: the connection of this computer that leads to the robot, such as Ethernet, Wi-Fi or USB, with its address. The app picks the one in the robot's network by itself; **Any** lets the computer choose. **Refresh** lists them again, after you plug in a cable. With ROS 2 and Unitree robots, the connection goes out through the chosen adapter, and so does MAVLink with **Call it**. On Windows, Windows chooses the adapter, and the check tells which one it uses.
+- **Robot's IP**: such as `192.168.1.20`. For ROS 2 and Unitree, leave it empty to search the local network. A drone with **Wait for it** needs none: it sends to this computer.
+- **Port**: filled in with the usual one, 7447 for the Zenoh bridge, 14540 for PX4 and 9000 for JSON adapters. Universal Robots always use 30004 and 30002.
+- **Recent**: the addresses this robot was connected to before.
+
+**Advanced** shows the whole address that the fields make, as in the table above, and what connecting uses. Type a whole address there for what the fields cannot say, such as Zenoh's options after `#`. Settings saved by earlier versions still work.
+
+**Check the connection** tests the way to the robot, step by step, without moving it, and says what to fix:
+
+1. Does this computer have an address in the robot's network? If not, it shows how to give it one, with the command for your system.
+2. Does the robot answer, and does something wait on its port? The app tries a connection to the port, so it needs no administrator rights. For a drone that sends, it listens for MAVLink for three seconds instead, and tells when another program, such as QGroundControl, already waits on the port.
+3. Is it the right program? The Zenoh bridge must answer as Zenoh, and a Universal Robots controller's dashboard, on port 29999, says what it is.
+4. If it connects but nothing arrives, the firewalls are next: the check says where to look.
+
+Commands that show something, such as `ping`, have a **Run** button that runs them in **Program → Terminal…**. Commands that change the network need administrator rights: copy them into a terminal of your own.
+
+**Find robots** knocks on the port of every address in the adapter's network, 32 at a time, and also asks Zenoh bridges to answer. **Use** fills in the one you choose. **Listen for drones** lists who sends MAVLink to the port. **Stop** ends both.
+
+### A fixed address for this computer
+
+Robots with their own network, such as Unitree's, which uses `192.168.123.x`, have no router that gives this computer an address over the cable. Give it a fixed one in the same network, with a last number that no robot uses, such as `192.168.123.99`, and the mask `255.255.255.0` (`/24`):
+
+- **Windows**: Settings → Network & internet → Ethernet → IP assignment → Edit → Manual, or in a terminal run as administrator: `netsh interface ipv4 add address "Ethernet" 192.168.123.99 255.255.255.0`, with the adapter's name from `ipconfig`.
+- **macOS**: System Settings → Network → the adapter → Details → TCP/IP → Configure IPv4: Manually, or `sudo ifconfig en0 alias 192.168.123.99 255.255.255.0` until the next restart.
+- **Linux**: the network settings → the wired connection → IPv4 → Manual, or `sudo ip addr add 192.168.123.99/24 dev eth0` until the next restart, with the adapter's name from `ip -4 addr`.
+
+On WSL, in a virtual machine or in Docker, this computer's network is a virtual one: searching does not reach the robot, and the adapter list shows the virtual adapter. Enter the robot's IP address, and set the fixed address on the computer itself.
+
 ## ROS 2 robots
 
 | Robot | Sends | Receives |
@@ -104,7 +136,7 @@ Without `[roles]`, the robot's position and map are used when the topics `pose` 
 
 Maps are saved in the format of ROS's map_server, a YAML file and a PGM image. Maps from slam_toolbox or `map_saver_cli` can be loaded too. On the robot: `robo-brain-node robot.toml --map map.yaml --find` starts from the map and finds where the robot stands. `--save-map map.yaml` saves what the robot draws.
 
-Arms with a gripper send its commands as a JointTrajectory of the finger joints, to `gripper_controller/joint_trajectory`. Change it with `gripper = "..."` under `[topics]`.
+Arms with a gripper send its commands as a JointTrajectory of the finger joints, to `gripper_controller/joint_trajectory`. Change it with `gripper = "..."` under `[topics]`. A tool with `output = { kind = "ros-gripper", action = "..." }` in the robot file gets a control_msgs/GripperCommand goal on that action instead. See [Tools on the arm](add-a-robot.md#tools-on-the-arm).
 
 The robot's own controller keeps the fast loops: wheel speed, attitude, and joint position.
 
@@ -117,7 +149,7 @@ To connect:
      eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447
    ```
 
-2. Then either use the app: choose **Robot → Connect to a real robot…** or **Run on the real robot…**, and enter `tcp/<robot address>:7447`.
+2. Then either use the app: choose **Robot → Connect to a real robot…** or **Run on the real robot…**, and enter the robot's IP address, with the port 7447 (`tcp/<robot address>:7447` under **Advanced**).
 3. Or run the brain on the robot, with the robot tools from the release page:
 
    ```sh
@@ -146,11 +178,11 @@ The first goal starts the motors: the drone arms, takes off, climbs to its fligh
 
 Switch the robot on and release the brakes on the teach pendant, and select **Remote Control**. The app sends motions as small programs to port 30002 and reads the joint angles from port 30004. Protective and emergency stops show up in the app but must be released on the pendant.
 
-If you mounted a gripper, set the distance from the flange to its tip in the robot file, for example `tool_offset = [0.0, 0.0, 0.12]`. The gripper itself is not part of the collision check, so leave room for it. **Close** and **Open** switch the tool's first digital output on and off, which is how most grippers on a UR are wired. Check this on the pendant first.
+If you mounted a gripper, set the distance from the flange to its tip in the robot file, for example `tool_offset = [0.0, 0.0, 0.12]`. The gripper itself is not part of the collision check, so leave room for it. **Close** and **Open** switch the tool's first digital output on and off, which is how most grippers on a UR are wired. Check this on the pendant first. A tool with an `output = { kind = "ur-digital", pin = 1 }` switches that output instead, or one of the control box with `cabinet = true`.
 
 ## Unitree
 
-Start the same Zenoh bridge on a computer in the robot's network. The robot must stand, in its normal walking mode. Its 3D scanner must be turned into a flat `scan`, for example with [pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan). Only the EDU versions accept commands from programs.
+Start the same Zenoh bridge on a computer in the robot's network, which is `192.168.123.x`: by cable, that computer needs [a fixed address](#a-fixed-address-for-this-computer) such as `192.168.123.99`. The robot must stand, in its normal walking mode. Its 3D scanner must be turned into a flat `scan`, for example with [pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan). Only the EDU versions accept commands from programs.
 
 ## iRobot Create 3 and TurtleBot 4
 

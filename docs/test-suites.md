@@ -8,6 +8,7 @@ One good run proves little: the next start, a person in another place, or a nois
 - [What counts as a success](#what-counts-as-a-success)
 - [What must hold too](#what-must-hold-too)
 - [Watching a run again](#watching-a-run-again)
+- [Comparing methods](#comparing-methods)
 - [The included suites](#the-included-suites)
 
 ## Running a suite
@@ -62,7 +63,7 @@ tolerance = 0.2
 rate = 0.9
 ```
 
-**Goals** are visited one after the other. For robots on wheels and legs, the height is ignored; drones fly at it. `{ at = [x, y, z], heading = 90.0 }` also says which way the robot is to face there, in degrees: 0 along x, 90 along y. For an arm, a goal is where its tool goes, from the arm's base. `{ line = [x, y, z] }` moves the tool along a straight line, and `"close"` and `"open"` work its gripper:
+**Goals** are visited one after the other. For robots on wheels and legs, the height is ignored; drones fly at it. `{ at = [x, y, z], heading = 90.0 }` also says which way the robot is to face there, in degrees: 0 along x, 90 along y. For an arm, a goal is where its tool goes, from the arm's base. `{ line = [x, y, z] }` moves the tool along a straight line, and `"close"` and `"open"` work its gripper, or turn its tool on and off, also written `"on"` and `"off"`. `{ tool = "pen" }` fits another of its tools:
 
 ```toml
 goals = [[0.5, 0.2, 0.3], { line = [0.5, 0.2, 0.12] }, "close", [0.5, -0.2, 0.3], "open"]
@@ -130,6 +131,24 @@ robo-sim --suite suites/bad-sensors.toml --seed 7
 
 In the app's test window, **Watch** beside a failed run does the same.
 
+## Comparing methods
+
+A `[compare]` table repeats the suite's runs with other [methods of the brain](brain.md#choosing-how-the-robot-maps-finds-itself-and-plans), one list at a time, and prints how each did:
+
+```toml
+[compare]
+planner = ["a-star", "theta-star", "rrt-star"]
+driving = ["follow", "dwa"]
+```
+
+```text
+  Compared, 3 runs each:
+    planner = a-star           100.0 % succeeded,  21.4 s,  12.0 m, 0 bumps, lost 0 times
+    ...
+```
+
+The other lists are `mapping`, `localization` and `arm_planner`. Each run with a choice has the same seed, and so the same start and obstacles, as the suite's own run with that number. "Lost" counts how often the robot's idea of where it is went more than half a metre wrong. The comparison is only for you to read: whether the suite passed is decided by the robot's own file, as before.
+
 ## The included suites
 
 | Suite | What it tests |
@@ -139,5 +158,6 @@ In the app's test window, **Watch** beside a failed run does the same.
 | [find-itself.toml](../suites/find-itself.toml) | Loose things move, and the robot is picked up and put down elsewhere once in every run: it must notice and find where it is again |
 | [drone.toml](../suites/drone.toml) | A drone flies through the warehouse past boxes and people |
 | [arm.toml](../suites/arm.toml) | An arm reaches three places over a table, with late and lost messages |
+| [compare-planners.toml](../suites/compare-planners.toml) | A short trip around a shelf, then the same with A*, Theta* and RRT* side by side |
 
 The files explain every setting they use.

@@ -89,6 +89,8 @@ fn main() -> anyhow::Result<()> {
             say!("The map was not saved: {e:#}");
         }
     };
+    // A real robot: the scene's true map and position do not exist.
+    cfg.navigation.check_real()?;
     let mut robot = robo_link::connect(
         &cfg,
         &Address {

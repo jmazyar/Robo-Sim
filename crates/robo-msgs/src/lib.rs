@@ -7,11 +7,14 @@
 mod config;
 pub mod limits;
 pub mod moveit;
+mod tools;
 
 pub use config::*;
+pub use tools::*;
 
 use byteorder::LittleEndian;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Time {
@@ -534,7 +537,10 @@ pub struct JointTrajectory {
 #[derive(Clone, Debug, Default)]
 pub struct Sensors {
     pub odom: Option<Odometry>,
+    /// Of the first connected 2D lidar, which the brain uses.
     pub scan: Option<LaserScan>,
+    /// The other connected 2D lidars' newest scans, by name.
+    pub scans: BTreeMap<String, LaserScan>,
     pub joints: Option<JointState>,
     /// Where the robot itself says it is on the map, if it knows. Better than
     /// `odom`, which drifts.
@@ -543,7 +549,8 @@ pub struct Sensors {
     pub bumper: Option<bool>,
     /// Turn rates and accelerations, for robots that have an IMU.
     pub imu: Option<Imu>,
-    /// The range sensors' newest distances, in the order of the robot's file.
+    /// The connected range sensors' newest distances, in the order of the
+    /// robot's file.
     pub ranges: Vec<Range>,
 }
 
@@ -552,6 +559,7 @@ impl Sensors {
     pub fn update(&mut self, new: Sensors) {
         self.odom = new.odom.or(self.odom.take());
         self.scan = new.scan.or(self.scan.take());
+        self.scans.extend(new.scans);
         self.joints = new.joints.or(self.joints.take());
         self.located = new.located.or(self.located.take());
         self.bumper = new.bumper.or(self.bumper.take());
@@ -569,8 +577,11 @@ impl Sensors {
 pub enum Command {
     Velocity(Twist),
     Trajectory(JointTrajectory),
-    /// Closes the gripper if true, opens it if false.
+    /// Turns an arm's tool on if true, off if false: closes a gripper or
+    /// opens it, sucks or lets go, and so on.
     Gripper(bool),
+    /// Fits an arm with another of the tools in its robot file.
+    UseTool(ToolName),
 }
 
 /// One step of a mission.
@@ -580,15 +591,18 @@ pub enum Step {
     /// An arm's tool goes there along a straight line. Other robots go there
     /// as with `Go`.
     Line(Pose),
-    /// Closes the gripper if true, opens it if false.
+    /// Turns an arm's tool on if true, off if false: closes a gripper or
+    /// opens it.
     Grip(bool),
+    /// Fits an arm with another of its tools.
+    UseTool(ToolName),
 }
 
 impl Step {
     pub fn pose(&self) -> Option<&Pose> {
         match self {
             Step::Go(p) | Step::Line(p) => Some(p),
-            Step::Grip(_) => None,
+            Step::Grip(_) | Step::UseTool(_) => None,
         }
     }
 }

@@ -5,7 +5,7 @@ use nalgebra::{
     DVector, Dyn, Isometry3, Matrix6, OMatrix, Translation3, U6, Unit, UnitQuaternion, Vector3,
     Vector6,
 };
-use robo_msgs::{Arm, Pose};
+use robo_msgs::{Arm, Pose, Tool};
 use std::path::Path;
 use urdf_rs::JointType;
 
@@ -37,17 +37,21 @@ pub struct Chain {
 type Jacobian = OMatrix<f64, U6, Dyn>;
 
 impl Chain {
+    /// To the tool point of the tool fitted at start-up.
     pub fn of(arm: &Arm) -> anyhow::Result<Self> {
         let mut chain = Self::load(&arm.urdf, &arm.tool_link)?;
-        let [roll, pitch, yaw] = arm.tool_rotation;
         chain.joints.push(Joint {
-            origin: Isometry3::from_parts(
-                Translation3::from(Vector3::from(arm.tool_offset)),
-                UnitQuaternion::from_euler_angles(roll, pitch, yaw),
-            ),
+            origin: tool_point(&arm.fitted_at_start()),
             drive: None,
         });
         Ok(chain)
+    }
+
+    /// To the tool point of another tool, for a chain made by `of`.
+    pub fn set_tool(&mut self, tool: &Tool) {
+        if let Some(last) = self.joints.last_mut() {
+            last.origin = tool_point(tool);
+        }
     }
 
     pub fn load(urdf: &Path, tool_link: &str) -> anyhow::Result<Self> {
@@ -164,6 +168,13 @@ impl Chain {
         *self.frames(q).last().expect("a chain has joints")
     }
 
+    /// The pose of the tool link, for a chain made by `of`: where the tool
+    /// is fixed, before its tool point.
+    pub fn tool_link(&self, q: &[f64]) -> Isometry3<f64> {
+        let frames = self.frames(q);
+        frames[frames.len().saturating_sub(2)]
+    }
+
     fn jacobian(&self, frames: &[Isometry3<f64>]) -> Jacobian {
         let tool = frames
             .last()
@@ -272,6 +283,15 @@ impl Chain {
         }
         None
     }
+}
+
+/// From the tool link to a tool's point.
+fn tool_point(tool: &Tool) -> Isometry3<f64> {
+    let [roll, pitch, yaw] = tool.rotation;
+    Isometry3::from_parts(
+        Translation3::from(Vector3::from(tool.offset)),
+        UnitQuaternion::from_euler_angles(roll, pitch, yaw),
+    )
 }
 
 /// Every link of a robot, side branches such as gripper fingers included.

@@ -61,7 +61,7 @@ impl Simulation {
     pub fn look(&self, camera: &Camera) -> Look {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(camera.position);
-        let turn = rotation * Rotation::from_rotation_y(camera.tilt.to_radians() as f32);
+        let turn = aim(rotation, camera);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
         let light = Vector::from(LIGHT).normalize();
@@ -182,7 +182,7 @@ impl Simulation {
     pub fn feel(&self, camera: &Camera) -> Heat {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(camera.position);
-        let turn = rotation * Rotation::from_rotation_y(camera.tilt.to_radians() as f32);
+        let turn = aim(rotation, camera);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
         let range = camera.range as f32;
@@ -218,6 +218,13 @@ impl Simulation {
         let at = pose * Vector::new(p[0], p[1], p[2] - height);
         (at, pose.rotation)
     }
+}
+
+/// Which way a camera on a robot turned by `rotation` looks: its yaw, then
+/// its tilt down.
+fn aim(rotation: Rotation, camera: &Camera) -> Rotation {
+    let yaw = Rotation::from_rotation_z(camera.yaw.to_radians() as f32);
+    rotation * yaw * Rotation::from_rotation_y(camera.tilt.to_radians() as f32)
 }
 
 /// The named things in a picture: the lowest and the highest pixel of each,

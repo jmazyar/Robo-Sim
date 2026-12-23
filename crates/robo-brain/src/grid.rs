@@ -1,6 +1,7 @@
 //! A map that the robot draws itself from laser scans, and A* on top of it.
 
 use nalgebra::{Matrix2, SymmetricEigen, Vector2};
+use robo_msgs::Planner;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -24,7 +25,7 @@ const MOVING_SCANS: u32 = 10;
 const FREE: i8 = -90;
 
 /// How much longer the current path may be than the best one.
-const KEEP: f64 = 1.2;
+pub(crate) const KEEP: f64 = 1.2;
 /// The cost of a cell in an area to keep out of, for a robot that is in
 /// there already and must leave.
 const LEAVING: u8 = 40;
@@ -79,6 +80,17 @@ struct Scratch {
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
+}
+
+/// What a plan is asked for: see `GridMap::plan`.
+pub(crate) struct Way<'a> {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    /// The least distance to walls.
+    pub radius: f64,
+    /// The path it is on.
+    pub current: &'a [[f64; 2]],
+    pub keep_out: &'a [[f64; 4]],
 }
 
 #[derive(Clone)]
@@ -280,20 +292,53 @@ impl GridMap {
         current: &[[f64; 2]],
         keep_out: &[[f64; 4]],
     ) -> Result<Vec<[f64; 2]>, NoWay> {
+        let way = Way {
+            from,
+            to,
+            radius,
+            current,
+            keep_out,
+        };
+        self.search(&way, Planner::AStar, None)
+    }
+
+    /// The cells of the robot and of the goal, and what every cell costs, or
+    /// why there is no way.
+    pub(crate) fn costs(&self, way: &Way) -> Result<(Cell, Cell, Vec<u8>), NoWay> {
+        let (from, to) = (way.from, way.to);
         let (Some(start), Some(goal)) = (self.cell(from), self.cell(to)) else {
             return Err(NoWay::Far);
         };
         let inside =
             |[x, y, l, w]: [f64; 4]| (to[0] - x).abs() <= l / 2.0 && (to[1] - y).abs() <= w / 2.0;
-        if keep_out.iter().any(|a| inside(*a)) {
+        if way.keep_out.iter().any(|a| inside(*a)) {
             return Err(NoWay::KeptOut);
         }
-        let cost = self.cost_map(radius, start, keep_out);
+        let cost = self.cost_map(way.radius, start, way.keep_out);
         if cost[goal.1 * N + goal.0] == u8::MAX {
             return Err(NoWay::TooClose);
         }
+        Ok((start, goal, cost))
+    }
 
+    /// `plan` from cell to cell: A*, Dijkstra, which searches evenly in
+    /// every direction, or Theta*, which goes straight from a cell's parent
+    /// wherever nothing is in between. Others search as A* does. `seen` gets
+    /// the cells that it expanded, in their order.
+    pub(crate) fn search(
+        &self,
+        way: &Way,
+        how: Planner,
+        mut seen: Option<&mut Vec<[f64; 2]>>,
+    ) -> Result<Vec<[f64; 2]>, NoWay> {
+        let (start, goal, cost) = self.costs(way)?;
+        let (from, to, current) = (way.from, way.to, way.current);
+        let even = how == Planner::Dijkstra;
+        let any_angle = how == Planner::ThetaStar;
         let h = |(x, y): Cell| {
+            if even {
+                return 0;
+            }
             let (dx, dy) = (x.abs_diff(goal.0) as u32, y.abs_diff(goal.1) as u32);
             10 * dx.max(dy) + 4 * dx.min(dy)
         };
@@ -322,6 +367,9 @@ impl GridMap {
                 if g > best[i] {
                     continue;
                 }
+                if let Some(seen) = seen.as_mut() {
+                    seen.push(self.center(c));
+                }
                 if c == goal {
                     if self
                         .length(current, from, to, &cost)
@@ -336,6 +384,10 @@ impl GridMap {
                         at = parent[at as usize];
                     }
                     path.reverse();
+                    if any_angle {
+                        // Its straight lines, with a point in every cell.
+                        path = densify(&path);
+                    }
                     return Ok(path);
                 }
                 for (dx, dy, len) in [
@@ -356,14 +408,24 @@ impl GridMap {
                     if cost[j] == u8::MAX {
                         continue;
                     }
-                    let g = g + len + cost[j] as u32;
+                    let n = (x as usize, y as usize);
+                    let mut g = g + len + cost[j] as u32;
+                    let mut via = i as u32;
+                    if any_angle && parent[i] != u32::MAX {
+                        // Straight from the parent, if nothing is in between.
+                        let p = parent[i] as usize;
+                        if let Some(straight) = self.sight(&cost, (p % N, p / N), n)
+                            && best[p] + straight <= g
+                        {
+                            (g, via) = (best[p] + straight, p as u32);
+                        }
+                    }
                     if g < best[j] {
                         if best[j] == u32::MAX {
                             touched.push(j as u32);
                         }
                         best[j] = g;
-                        parent[j] = i as u32;
-                        let n = (x as usize, y as usize);
+                        parent[j] = via;
                         open.push(Reverse((g + h(n), g, n)));
                     }
                 }
@@ -372,8 +434,40 @@ impl GridMap {
         })
     }
 
+    /// What the straight way from cell `a` to cell `b` costs, in the units
+    /// of `plan`, or None if it passes a cell where the robot does not fit.
+    fn sight(&self, cost: &[u8], a: Cell, b: Cell) -> Option<u32> {
+        let (dx, dy) = (b.0 as f64 - a.0 as f64, b.1 as f64 - a.1 as f64);
+        let cells = dx.hypot(dy);
+        // Three looks per cell, so that no corner is cut.
+        let steps = (3.0 * cells).ceil().max(1.0) as usize;
+        let mut sum = (10.0 * cells).round() as u32;
+        let mut last = a;
+        for k in 1..=steps {
+            let f = k as f64 / steps as f64;
+            let x = (a.0 as f64 + 0.5 + f * dx) as usize;
+            let y = (a.1 as f64 + 0.5 + f * dy) as usize;
+            if (x, y) == last {
+                continue;
+            }
+            let c = cost[y * N + x];
+            if c == u8::MAX {
+                return None;
+            }
+            sum += u32::from(c);
+            last = (x, y);
+        }
+        Some(sum)
+    }
+
     /// How long a path is, in the units of `plan`. None if it is not usable.
-    fn length(&self, path: &[[f64; 2]], from: [f64; 2], to: [f64; 2], cost: &[u8]) -> Option<u32> {
+    pub(crate) fn length(
+        &self,
+        path: &[[f64; 2]],
+        from: [f64; 2],
+        to: [f64; 2],
+        cost: &[u8],
+    ) -> Option<u32> {
         let apart = |a: &[f64; 2], b: &[f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
         if apart(path.first()?, &from) > 0.3 || apart(path.last()?, &to) > CELL {
             return None;
@@ -483,6 +577,22 @@ impl GridMap {
         }
         cost
     }
+}
+
+/// The same way, with a point at least in every cell, as the driving
+/// expects.
+pub(crate) fn densify(path: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for pair in path.windows(2) {
+        let [a, b] = [pair[0], pair[1]];
+        let steps = ((b[0] - a[0]).hypot(b[1] - a[1]) / CELL).ceil().max(1.0) as usize;
+        for k in 0..steps {
+            let f = k as f64 / steps as f64;
+            out.push([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
+        }
+    }
+    out.extend(path.last());
+    out
 }
 
 #[cfg(test)]

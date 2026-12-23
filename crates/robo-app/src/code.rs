@@ -6,7 +6,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId};
 
 /// Commands to insert, with what they do.
-pub const COMMANDS: [(&str, &str); 16] = [
+pub const COMMANDS: [(&str, &str); 19] = [
     (
         "robot.go_to(\"Kitchen\")",
         "Goes to a place of the scene, or to a thing it sees",
@@ -56,6 +56,15 @@ pub const COMMANDS: [(&str, &str); 16] = [
         "robot.grip()",
         "An arm: closes the gripper. grip(close=False) opens it",
     ),
+    (
+        "robot.use_tool(\"pen\")",
+        "An arm: fits another of its tools, by its name",
+    ),
+    (
+        "robot.tool_on()",
+        "An arm: turns its tool on: grips, sucks, draws or welds",
+    ),
+    ("robot.tool_off()", "An arm: turns its tool off"),
 ];
 
 const KEYWORDS: [&str; 33] = [

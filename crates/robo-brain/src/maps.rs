@@ -156,6 +156,20 @@ impl GridMap {
         )
     }
 
+    /// A map that is known exactly, such as a simulated scene's: `size`
+    /// cells of `resolution` metres, whose first cell has its corner at
+    /// `corner`, x and y. `wall` tells for a column and a row whether the
+    /// cell is a wall, free, or unknown (None).
+    pub fn drawn(
+        corner: [f64; 2],
+        size: [usize; 2],
+        resolution: f64,
+        wall: impl Fn(usize, usize) -> Option<bool>,
+    ) -> anyhow::Result<Self> {
+        let place = Isometry2::translation(corner[0], corner[1]);
+        Self::from_cells(size, resolution, place, wall)
+    }
+
     /// A map from a grid of `size` cells of `resolution` metres. `corner` is
     /// where the corner of cell (0, 0) is, with x along the rows. `wall`
     /// tells for a column and a row, counted from that corner, whether the

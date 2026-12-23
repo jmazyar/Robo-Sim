@@ -10,7 +10,7 @@ use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
-use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind};
+use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind, Sensor};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -22,6 +22,7 @@ const BAD: &str = "Values in red cannot be so. Change them, or press Undo change
 const SAVE: &str = "Writes the changes into the robot's file and starts the robot again.";
 const UNDO: &str = "Puts back the values that the robot's file has.";
 const SENSORS: &str = "To add or take away sensors, use Robot > Choose sensors… instead.";
+const SEVERAL: &str = "It has several of these. Edit the robot's file to change them.";
 const IN_FILE: &str =
     "This is only in the robot's file. Change it in any text editor, then load the robot again.";
 const NAME: &str = "What the app calls this robot.";
@@ -427,16 +428,16 @@ fn read(path: &Path) -> anyhow::Result<Values> {
 /// Takes away the laser scanner that a camera makes, which is not in the
 /// robot's file.
 fn forget_made_lidar(cfg: &mut RobotConfig) {
-    let (lidar, camera) = match &mut cfg.kind {
-        RobotKind::Mobile(m) => (&mut m.lidar, &m.camera),
-        RobotKind::Drone(d) => (&mut d.lidar, &d.camera),
-        RobotKind::Legged(l) => (&mut l.lidar, &l.camera),
+    let (lidars, cameras) = match &mut cfg.kind {
+        RobotKind::Mobile(m) => (&mut m.lidars, &m.cameras),
+        RobotKind::Drone(d) => (&mut d.lidars, &d.cameras),
+        RobotKind::Legged(l) => (&mut l.lidars, &l.cameras),
         RobotKind::Arm(_) => return,
     };
     // Only one that is just as the camera makes it: a scanner of the file's
     // own at the camera's place stays.
-    let made = match (lidar.as_ref(), camera) {
-        (Some(l), Some(c)) if c.scan => {
+    let made = match (lidars.as_slice(), cameras.iter().find(|c| c.scan)) {
+        ([l], Some(c)) if c.scan => {
             let m = Lidar::from_camera(c);
             let numbers = [l.range, l.min_range, l.noise, l.fov];
             l.position == m.position
@@ -447,7 +448,7 @@ fn forget_made_lidar(cfg: &mut RobotConfig) {
         _ => false,
     };
     if made {
-        *lidar = None;
+        lidars.clear();
     }
 }
 
@@ -774,10 +775,10 @@ fn fields(
                 ui,
                 &mut form,
                 "type.mobile",
-                m.lidar.as_mut(),
-                m.camera.as_mut(),
-                m.lidar_3d.as_mut(),
-                m.thermal.as_mut(),
+                &mut m.lidars,
+                &mut m.cameras,
+                &mut m.lidars_3d,
+                &mut m.thermals,
             );
         }
         RobotKind::Drone(d) => {
@@ -799,10 +800,10 @@ fn fields(
                 ui,
                 &mut form,
                 "type.drone",
-                d.lidar.as_mut(),
-                d.camera.as_mut(),
-                d.lidar_3d.as_mut(),
-                d.thermal.as_mut(),
+                &mut d.lidars,
+                &mut d.cameras,
+                &mut d.lidars_3d,
+                &mut d.thermals,
             );
         }
         RobotKind::Legged(l) => {
@@ -822,10 +823,10 @@ fn fields(
                 ui,
                 &mut form,
                 "type.legged",
-                l.lidar.as_mut(),
-                l.camera.as_mut(),
-                l.lidar_3d.as_mut(),
-                l.thermal.as_mut(),
+                &mut l.lidars,
+                &mut l.cameras,
+                &mut l.lidars_3d,
+                &mut l.thermals,
             );
         }
         RobotKind::Arm(a) => {
@@ -841,56 +842,87 @@ fn fields(
                 form.table = "type.arm.gripper".into();
                 section(ui, "Gripper", |ui| form.number(ui, &REACH, &mut g.reach));
             }
-            if let Some(c) = &mut a.camera {
-                form.table = "type.arm.camera".into();
-                section(ui, "Camera", |ui| form.camera(ui, c));
+            match a.cameras.as_mut_slice() {
+                [] => {}
+                [c] => {
+                    form.table = "type.arm.camera".into();
+                    section(ui, "Camera", |ui| form.camera(ui, c));
+                }
+                many => several(ui, "Cameras", many.iter().map(|c| (&*c.name, c.position))),
             }
         }
     }
     form.changed
 }
 
-/// The sensors of a robot that moves, as its file has them.
+/// The sensors of a robot that moves, as its file has them. Kinds that it
+/// has several of are only shown: their file changes them.
 fn sensors(
     ui: &mut egui::Ui,
     form: &mut Form<'_>,
     base: &str,
-    lidar: Option<&mut Lidar>,
-    camera: Option<&mut Camera>,
-    lidar_3d: Option<&mut Lidar3d>,
-    thermal: Option<&mut Camera>,
+    lidars: &mut [Lidar],
+    cameras: &mut [Camera],
+    lidars_3d: &mut [Lidar3d],
+    thermals: &mut [Camera],
 ) {
-    if let Some(l) = lidar {
-        form.table = format!("{base}.lidar");
-        section(ui, "Laser scanner", |ui| {
-            form.numbers(ui, &POSITION, &mut l.position);
-            form.number(ui, &RANGE, &mut l.range);
-            form.number(ui, &MIN_RANGE, &mut l.min_range);
-            form.whole(ui, &RAYS, &mut l.rays);
-            form.number(ui, &SCAN_WIDTH, &mut l.fov);
-            form.number(ui, &NOISE, &mut l.noise);
-        });
+    match lidars {
+        [] => {}
+        [l] => {
+            form.table = format!("{base}.lidar");
+            section(ui, "Laser scanner", |ui| {
+                form.numbers(ui, &POSITION, &mut l.position);
+                form.number(ui, &RANGE, &mut l.range);
+                form.number(ui, &MIN_RANGE, &mut l.min_range);
+                form.whole(ui, &RAYS, &mut l.rays);
+                form.number(ui, &SCAN_WIDTH, &mut l.fov);
+                form.number(ui, &NOISE, &mut l.noise);
+            });
+        }
+        many => several(ui, "Laser scanners", many.iter().map(|l| (&*l.name, l.position))),
     }
-    if let Some(c) = camera {
-        form.table = format!("{base}.camera");
-        section(ui, "Camera", |ui| form.camera(ui, c));
+    match cameras {
+        [] => {}
+        [c] => {
+            form.table = format!("{base}.camera");
+            section(ui, "Camera", |ui| form.camera(ui, c));
+        }
+        many => several(ui, "Cameras", many.iter().map(|c| (&*c.name, c.position))),
     }
-    if let Some(l) = lidar_3d {
-        form.table = format!("{base}.lidar_3d");
-        section(ui, "3D lidar", |ui| {
-            form.numbers(ui, &POSITION, &mut l.position);
-            form.number(ui, &RANGE, &mut l.range);
-            form.number(ui, &MIN_RANGE, &mut l.min_range);
-            form.number(ui, &NOISE, &mut l.noise);
-        });
+    match lidars_3d {
+        [] => {}
+        [l] => {
+            form.table = format!("{base}.lidar_3d");
+            section(ui, "3D lidar", |ui| {
+                form.numbers(ui, &POSITION, &mut l.position);
+                form.number(ui, &RANGE, &mut l.range);
+                form.number(ui, &MIN_RANGE, &mut l.min_range);
+                form.number(ui, &NOISE, &mut l.noise);
+            });
+        }
+        many => several(ui, "3D lidars", many.iter().map(|l| (&*l.name, l.position))),
     }
-    if let Some(c) = thermal {
-        form.table = format!("{base}.thermal");
-        section(ui, "Thermal camera", |ui| {
-            form.numbers(ui, &POSITION, &mut c.position);
-            form.number(ui, &TILT, &mut c.tilt);
-        });
+    match thermals {
+        [] => {}
+        [c] => {
+            form.table = format!("{base}.thermal");
+            section(ui, "Thermal camera", |ui| {
+                form.numbers(ui, &POSITION, &mut c.position);
+                form.number(ui, &TILT, &mut c.tilt);
+            });
+        }
+        many => several(ui, "Thermal cameras", many.iter().map(|c| (&*c.name, c.position))),
     }
+}
+
+/// Several sensors of one kind: where each is. Only the robot's file changes
+/// them.
+fn several(ui: &mut egui::Ui, title: &str, all: impl Iterator<Item = (&str, [f64; 3])>) {
+    section(ui, title, |ui| {
+        for (name, [x, y, z]) in all {
+            read_only(ui, name, &format!("at [{x}, {y}, {z}]"), SEVERAL);
+        }
+    });
 }
 
 /// One value in the robot's file: its table, its key and its text.
@@ -913,15 +945,16 @@ impl Entries {
         });
     }
 
+    /// Only kinds that the robot has one of: the window changes no others.
     fn sensors(
         &mut self,
         t: &str,
-        lidar: Option<&Lidar>,
-        camera: Option<&Camera>,
-        lidar_3d: Option<&Lidar3d>,
-        thermal: Option<&Camera>,
+        lidars: &[Lidar],
+        cameras: &[Camera],
+        lidars_3d: &[Lidar3d],
+        thermals: &[Camera],
     ) {
-        if let Some(l) = lidar {
+        if let [l] = lidars {
             let t = format!("{t}.lidar");
             self.put(&t, "position", list(&l.position));
             self.put(&t, "range", num(l.range));
@@ -930,17 +963,17 @@ impl Entries {
             self.put(&t, "fov", num(l.fov));
             self.put(&t, "noise", num(l.noise));
         }
-        if let Some(c) = camera {
+        if let [c] = cameras {
             self.camera(&format!("{t}.camera"), c);
         }
-        if let Some(l) = lidar_3d {
+        if let [l] = lidars_3d {
             let t = format!("{t}.lidar_3d");
             self.put(&t, "position", list(&l.position));
             self.put(&t, "range", num(l.range));
             self.put(&t, "min_range", num(l.min_range));
             self.put(&t, "noise", num(l.noise));
         }
-        if let Some(c) = thermal {
+        if let [c] = thermals {
             let t = format!("{t}.thermal");
             self.put(&t, "position", list(&c.position));
             self.put(&t, "tilt", num(c.tilt));
@@ -975,10 +1008,10 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_turn", num(m.max_turn));
             all.sensors(
                 t,
-                m.lidar.as_ref(),
-                m.camera.as_ref(),
-                m.lidar_3d.as_ref(),
-                m.thermal.as_ref(),
+                &m.lidars,
+                &m.cameras,
+                &m.lidars_3d,
+                &m.thermals,
             );
         }
         RobotKind::Drone(d) => {
@@ -994,10 +1027,10 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "cruise_height", num(d.cruise_height));
             all.sensors(
                 t,
-                d.lidar.as_ref(),
-                d.camera.as_ref(),
-                d.lidar_3d.as_ref(),
-                d.thermal.as_ref(),
+                &d.lidars,
+                &d.cameras,
+                &d.lidars_3d,
+                &d.thermals,
             );
         }
         RobotKind::Legged(l) => {
@@ -1011,10 +1044,10 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "plan_sideways", l.plan_sideways.to_string());
             all.sensors(
                 t,
-                l.lidar.as_ref(),
-                l.camera.as_ref(),
-                l.lidar_3d.as_ref(),
-                l.thermal.as_ref(),
+                &l.lidars,
+                &l.cameras,
+                &l.lidars_3d,
+                &l.thermals,
             );
         }
         RobotKind::Arm(a) => {
@@ -1025,7 +1058,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             if let Some(g) = &a.gripper {
                 all.put("type.arm.gripper", "reach", num(g.reach));
             }
-            if let Some(c) = &a.camera {
+            if let [c] = a.cameras.as_slice() {
                 all.camera("type.arm.camera", c);
             }
         }
@@ -1119,16 +1152,10 @@ fn apply(text: &str, before: &RobotConfig, now: &RobotConfig) -> Result<String, 
 /// A sensor's whole value, as one line of the robot's file.
 fn inline(cfg: &RobotConfig, sensor: &str) -> Option<String> {
     match sensor {
-        "lidar" => cfg.lidar().map(lidar_text),
-        "camera" => {
-            let (c, own) = cfg.camera();
-            own.then(|| camera_text(&c))
-        }
-        "lidar_3d" => {
-            let (l, own) = cfg.lidar_3d()?;
-            own.then(|| lidar_3d_text(&l))
-        }
-        "thermal" => cfg.thermal().map(camera_text),
+        "lidar" => only(cfg.lidars()).map(lidar_text),
+        "camera" => only(cfg.cameras()).map(|c| camera_text(c, "camera")),
+        "lidar_3d" => only(cfg.lidars_3d()).map(lidar_3d_text),
+        "thermal" => only(cfg.thermals()).map(|c| camera_text(c, "thermal")),
         "gripper" => match &cfg.kind {
             RobotKind::Arm(a) => a.gripper.as_ref().map(gripper_text),
             _ => None,
@@ -1151,12 +1178,37 @@ fn lidar_text(l: &Lidar) -> String {
     if !l.spinning {
         parts.push("spinning = false".to_owned());
     }
+    parts.extend(told_apart(l, "lidar"));
     format!("{{ {} }}", parts.join(", "))
 }
 
-fn camera_text(c: &Camera) -> String {
+/// The only sensor of a kind. The window changes no kind with several.
+pub(crate) fn only<T>(all: &[T]) -> Option<&T> {
+    match all {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+/// What tells a sensor from others of its kind, where its file sets it.
+/// `usual`: the name of one alone of its kind.
+pub(crate) fn told_apart(s: &impl Sensor, usual: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    if s.name() != usual {
+        parts.push(format!("name = {:?}", s.name()));
+    }
+    if !s.connected() {
+        parts.push("connected = false".to_owned());
+    }
+    if !s.own_topic().is_empty() {
+        parts.push(format!("topic = {:?}", s.own_topic()));
+    }
+    parts
+}
+
+fn camera_text(c: &Camera, usual: &str) -> String {
     let [w, h] = c.size;
-    let parts = [
+    let mut parts = vec![
         format!("position = {}", list(&c.position)),
         format!("tilt = {}", num(c.tilt)),
         format!("fov = {}", num(c.fov)),
@@ -1164,11 +1216,15 @@ fn camera_text(c: &Camera) -> String {
         format!("range = {}", num(c.range)),
         format!("scan = {}", c.scan),
     ];
+    if c.yaw != 0.0 {
+        parts.push(format!("yaw = {}", num(c.yaw)));
+    }
+    parts.extend(told_apart(c, usual));
     format!("{{ {} }}", parts.join(", "))
 }
 
 fn lidar_3d_text(l: &Lidar3d) -> String {
-    let parts = [
+    let mut parts = vec![
         format!("position = {}", list(&l.position)),
         format!("channels = {}, rays = {}", l.channels, l.rays),
         format!("spread = {}", list(&l.spread)),
@@ -1176,6 +1232,7 @@ fn lidar_3d_text(l: &Lidar3d) -> String {
         format!("range = {}", num(l.range)),
         format!("noise = {}", num(l.noise)),
     ];
+    parts.extend(told_apart(l, "lidar_3d"));
     format!("{{ {} }}", parts.join(", "))
 }
 
