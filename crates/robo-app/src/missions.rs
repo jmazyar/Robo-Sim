@@ -683,24 +683,26 @@ impl Missions {
             .id_salt("mission tests")
             .max_height(160.0)
             .show(ui, |ui| {
-                egui::Grid::new("mission tests").num_columns(4).show(ui, |ui| {
-                    for title in ["Run", "Result", "Seconds", "Note"] {
-                        ui.label(RichText::new(title).strong());
-                    }
-                    ui.end_row();
-                    for run in &test.runs {
-                        ui.label(run.seed.to_string());
-                        let color = match run.outcome.as_str() {
-                            "found" | "rightly not found" => green(),
-                            "error" => red(),
-                            _ => orange(),
-                        };
-                        ui.colored_label(color, &run.outcome).on_hover_text(TESTS);
-                        ui.label(format!("{:.0}", run.seconds));
-                        ui.weak(&run.note);
+                egui::Grid::new("mission tests")
+                    .num_columns(4)
+                    .show(ui, |ui| {
+                        for title in ["Run", "Result", "Seconds", "Note"] {
+                            ui.label(RichText::new(title).strong());
+                        }
                         ui.end_row();
-                    }
-                });
+                        for run in &test.runs {
+                            ui.label(run.seed.to_string());
+                            let color = match run.outcome.as_str() {
+                                "found" | "rightly not found" => green(),
+                                "error" => red(),
+                                _ => orange(),
+                            };
+                            ui.colored_label(color, &run.outcome).on_hover_text(TESTS);
+                            ui.label(format!("{:.0}", run.seconds));
+                            ui.weak(&run.note);
+                            ui.end_row();
+                        }
+                    });
             });
         if let Some(t) = &test.tested {
             ui.label(format!(
