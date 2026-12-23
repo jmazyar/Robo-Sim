@@ -315,7 +315,7 @@ impl Programs {
     }
 
     /// Shows the program and the task that a project keeps.
-    pub fn from_project(&mut self, file: &str, task: &str, folder: &Path) {
+    pub fn open_project(&mut self, file: &str, task: &str, folder: &Path) {
         self.task = task.to_owned();
         if !file.trim().is_empty() {
             self.open_file(&folder.join(file), folder);
