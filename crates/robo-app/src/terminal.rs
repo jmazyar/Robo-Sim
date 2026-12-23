@@ -2,14 +2,13 @@
 //! folder, with the chosen Python first on the PATH, and shows what it
 //! prints. Buttons elsewhere in the app run the commands they suggest here.
 
-use crate::Show;
 use crate::files::locked;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::update::{command, open_page};
 use crate::{programs, pyenv};
 use bevy::ecs::system::InMut;
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -448,29 +447,7 @@ pub fn poll(mut terminal: ResMut<Terminal>, files: Res<Files>) {
     }
 }
 
-/// The Terminal window, while `show.terminal` is set.
-pub fn window(
-    mut contexts: EguiContexts,
-    mut show: ResMut<Show>,
-    mut terminal: ResMut<Terminal>,
-    files: Res<Files>,
-) -> Result {
-    if !show.terminal {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    egui::Window::new("Terminal")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 30.0, MENU_HEIGHT + 300.0])
-        .default_size([640.0, 360.0])
-        .show(ctx, |ui| body(ui, &mut terminal, files.0.folder()));
-    show.terminal = open;
-    Ok(())
-}
-
-/// The inside of the Terminal window, for a dock tab.
-#[allow(dead_code)]
+/// The inside of the Terminal window, which docks.
 pub fn tab(InMut(ui): InMut<egui::Ui>, mut terminal: ResMut<Terminal>, files: Res<Files>) {
     body(ui, &mut terminal, files.0.folder());
 }
@@ -503,7 +480,8 @@ fn body(ui: &mut egui::Ui, terminal: &mut Terminal, data: &Path) {
     });
     if let Some(waiting) = terminal.waiting.clone() {
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Stop the running command first, to run: {waiting}"));
+            let ask = format!("Stop the running command first, to run: {waiting}");
+            ui.label(ask);
             if ui.button("Stop it, and run").clicked() {
                 terminal.stop();
                 terminal.queued = terminal.waiting.take();
@@ -624,7 +602,8 @@ mod tests {
         let line = "Claude sign-in: missing: ant auth login, or set ANTHROPIC_API_KEY";
         assert_eq!(runnable(line), Some("ant auth login"));
         let line = "To listen: pip install sounddevice faster-whisper";
-        assert_eq!(runnable(line), Some("pip install sounddevice faster-whisper"));
+        let listen = "pip install sounddevice faster-whisper";
+        assert_eq!(runnable(line), Some(listen));
         assert_eq!(runnable("To speak: sudo apt install espeak-ng"), None);
         assert_eq!(runnable("ollama pull hf.co/USER/REPO"), None);
         assert_eq!(runnable("run `python -m robosim_ai <task>`"), None);

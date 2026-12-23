@@ -5,14 +5,14 @@ use crate::browse::{self, Browser};
 use crate::editor::{Editor, is_model};
 use crate::importer::Importer;
 use crate::library::id;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, use_robot};
+use crate::panel::{Files, use_robot};
 use crate::programs::Programs;
 use crate::session::Session;
 use crate::theme::{blue, green, orange, red};
 use crate::{Options, Show, restart, update};
 use bevy::prelude::*;
 use bevy::window::FileDragAndDrop;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::{Color32, RichText};
 use robo_link::Description;
 use robo_models::Warnings;
@@ -304,15 +304,13 @@ fn take_kind(shop: &mut Shop, what: Dropped) {
     }
 }
 
-pub fn window(
-    mut contexts: EguiContexts,
+/// Takes what the work in the background made. The window is [`tab`].
+pub fn finish(
     mut shop: ResMut<Shop>,
     mut files: ResMut<Files>,
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
-    mut importer: ResMut<Importer>,
 ) -> Result {
-    let ctx = contexts.ctx_mut()?;
     let finished = match &shop.work {
         Some(work) => match work.done.lock().map(|d| d.try_recv()) {
             Ok(Ok(result)) => Some(result),
@@ -358,36 +356,38 @@ pub fn window(
             Err(e) => shop.message = format!("{e:#}"),
         }
     }
-
-    let mut open = shop.open;
-    egui::Window::new("Robots")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
-        .default_size([480.0, 560.0])
-        .show(ctx, |ui| {
-            if let Some(work) = &shop.work {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(work.progress.lock().map_or(String::new(), |p| p.clone()));
-                });
-            } else if !shop.message.is_empty() {
-                let color = if shop.failed { red() } else { orange() };
-                ui.colored_label(color, &shop.message);
-            }
-            import(ui, &mut shop, &mut files, &mut importer);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Search");
-                ui.add(
-                    egui::TextEdit::singleline(&mut shop.search)
-                        .hint_text("maker, name, arm, walking, wheels or drone")
-                        .desired_width(f32::INFINITY),
-                );
-            });
-            list(ui, &mut shop, &files, &mut session, &mut options);
-        });
-    shop.open = open;
     Ok(())
+}
+
+/// The inside of the Robots window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
+    mut shop: ResMut<Shop>,
+    mut files: ResMut<Files>,
+    mut session: ResMut<Session>,
+    mut options: ResMut<Options>,
+    mut importer: ResMut<Importer>,
+) {
+    if let Some(work) = &shop.work {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(work.progress.lock().map_or(String::new(), |p| p.clone()));
+        });
+    } else if !shop.message.is_empty() {
+        let color = if shop.failed { red() } else { orange() };
+        ui.colored_label(color, &shop.message);
+    }
+    import(ui, &mut shop, &mut files, &mut importer);
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("Search");
+        ui.add(
+            egui::TextEdit::singleline(&mut shop.search)
+                .hint_text("maker, name, arm, walking, wheels or drone")
+                .desired_width(f32::INFINITY),
+        );
+    });
+    list(ui, &mut shop, &files, &mut session, &mut options);
 }
 
 fn list(

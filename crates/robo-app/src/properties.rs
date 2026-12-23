@@ -4,11 +4,11 @@
 
 use crate::files::write_atomic;
 use crate::library::Angles;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::session::Session;
-use crate::{Options, Show, restart};
+use crate::{Options, restart};
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind};
 use std::collections::BTreeMap;
@@ -451,35 +451,22 @@ fn forget_made_lidar(cfg: &mut RobotConfig) {
     }
 }
 
-pub fn window(
-    mut contexts: EguiContexts,
+/// The inside of the Robot properties window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
     mut session: ResMut<Session>,
     options: Res<Options>,
     files: Res<Files>,
-    mut show: ResMut<Show>,
     mut state: Local<Working>,
-) -> Result {
-    if !show.properties {
-        // Read the file afresh when the window opens again.
+    mut shown: Local<u64>,
+) {
+    // Read the file afresh when the window shows again.
+    let pass = ui.ctx().cumulative_pass_nr();
+    if pass > *shown + 1 {
         state.seen = None;
-        return Ok(());
     }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    let angles = files.1.angles;
-    egui::Window::new("Robot properties")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
-        .default_width(460.0)
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .max_height(560.0)
-                .show(ui, |ui| {
-                    contents(ui, &mut session, &options, &mut state, angles);
-                });
-        });
-    show.properties = open;
-    Ok(())
+    *shown = pass;
+    contents(ui, &mut session, &options, &mut state, files.1.angles);
 }
 
 /// Angles show in the chosen unit.

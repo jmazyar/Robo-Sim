@@ -1,10 +1,10 @@
 //! Live graphs of what the robot does, and their export.
 
 use crate::ai::Ai;
-use crate::panel::{Files, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::session::Session;
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::{Color32, Pos2, RichText, Stroke};
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -156,63 +156,54 @@ impl Graphs {
     }
 }
 
-pub fn window(
-    mut contexts: EguiContexts,
+/// The inside of the Graphs window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
     mut graphs: ResMut<Graphs>,
     session: Res<Session>,
     files: Res<Files>,
     mut ai: ResMut<Ai>,
-) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    let mut open = graphs.open;
-    egui::Window::new("Graphs")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 20.0, 400.0])
-        .default_size([420.0, 360.0])
-        .show(ctx, |ui| {
-            let history = &session.history;
-            let program = &session.from_program;
-            if history.samples.is_empty() && program.samples.is_empty() {
-                ui.label("Nothing measured yet.");
-                return;
+) {
+    let history = &session.history;
+    let program = &session.from_program;
+    if history.samples.is_empty() && program.samples.is_empty() {
+        ui.label("Nothing measured yet.");
+        return;
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Save as CSV").on_hover_text(CSV).clicked() {
+            graphs.message = match save(&[history, program], &files) {
+                Ok(file) => format!("Saved {}", file.display()),
+                Err(e) => format!("{e:#}"),
+            };
+        }
+        let ask = ui.button("Ask the AI about this run…");
+        if ask.on_hover_text(ASK).clicked() {
+            ai.ask_about_run();
+        }
+    });
+    if !graphs.message.is_empty() {
+        ui.label(&graphs.message);
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        if !history.samples.is_empty() {
+            if session.is_arm() {
+                plot(ui, history, &(0..history.names.len()).collect::<Vec<_>>());
+            } else {
+                for i in 0..history.names.len() {
+                    plot(ui, history, &[i]);
+                }
             }
-            ui.horizontal(|ui| {
-                if ui.button("Save as CSV").on_hover_text(CSV).clicked() {
-                    graphs.message = match save(&[history, program], &files) {
-                        Ok(file) => format!("Saved {}", file.display()),
-                        Err(e) => format!("{e:#}"),
-                    };
-                }
-                let ask = ui.button("Ask the AI about this run…");
-                if ask.on_hover_text(ASK).clicked() {
-                    ai.ask_about_run();
-                }
-            });
-            if !graphs.message.is_empty() {
-                ui.label(&graphs.message);
+        }
+        if !program.samples.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("From the program").strong())
+                .on_hover_text(PLOTTED);
+            for i in 0..program.names.len() {
+                plot(ui, program, &[i]);
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if !history.samples.is_empty() {
-                    if session.is_arm() {
-                        plot(ui, history, &(0..history.names.len()).collect::<Vec<_>>());
-                    } else {
-                        for i in 0..history.names.len() {
-                            plot(ui, history, &[i]);
-                        }
-                    }
-                }
-                if !program.samples.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("From the program").strong())
-                        .on_hover_text(PLOTTED);
-                    for i in 0..program.names.len() {
-                        plot(ui, program, &[i]);
-                    }
-                }
-            });
-        });
-    graphs.open = open;
-    Ok(())
+        }
+    });
 }
 
 fn save(histories: &[&History], files: &Files) -> anyhow::Result<PathBuf> {

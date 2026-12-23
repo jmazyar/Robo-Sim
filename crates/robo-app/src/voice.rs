@@ -6,14 +6,14 @@
 
 use crate::ai::Choice;
 use crate::files::locked;
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::programs::{self, Programs};
 use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
 use crate::{Options, Show};
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use robo_sim::scene::Scene;
 use std::path::Path;
@@ -339,10 +339,9 @@ pub fn panel_ui(ui: &mut egui::Ui, voice: &mut Voice, session: &Session) {
     }
 }
 
-/// Does what was chosen, minds Python, and shows the Voice window.
+/// Does what was chosen, and minds Python. The window is [`tab`].
 #[allow(clippy::too_many_arguments)]
 pub fn window(
-    mut contexts: EguiContexts,
     mut voice: ResMut<Voice>,
     mut programs: ResMut<Programs>,
     mut session: ResMut<Session>,
@@ -441,18 +440,12 @@ pub fn window(
             }
         }
     }
-    if !voice.open {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    egui::Window::new("Voice")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 120.0, MENU_HEIGHT + 60.0])
-        .default_width(420.0)
-        .show(ctx, |ui| voice_ui(ui, voice));
-    voice.open = open;
     Ok(())
+}
+
+/// The inside of the Voice window, which docks.
+pub fn tab(InMut(ui): InMut<egui::Ui>, mut voice: ResMut<Voice>) {
+    voice_ui(ui, &mut voice);
 }
 
 fn voice_ui(ui: &mut egui::Ui, voice: &mut Voice) {

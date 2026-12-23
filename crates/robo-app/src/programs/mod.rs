@@ -14,7 +14,7 @@ use crate::ai::Choice;
 use crate::browse::{self, Browser};
 use crate::code;
 use crate::files::{locked, write_atomic};
-use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::panel::Files;
 use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
@@ -22,7 +22,7 @@ use crate::theme::red;
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
-use bevy_egui::{EguiContexts, egui};
+use bevy_egui::egui;
 use egui::RichText;
 use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand};
@@ -1060,21 +1060,16 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     say(&programs.output, said.to_owned());
 }
 
-pub fn window(
-    mut contexts: EguiContexts,
+/// The inside of the Program window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
     mut programs: ResMut<Programs>,
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
     options: Res<Options>,
     mut files: ResMut<Files>,
     mut terminal: ResMut<Terminal>,
-) -> Result {
-    if !show.program {
-        return Ok(());
-    }
-    let ctx = contexts.ctx_mut()?;
-    let mut open = true;
-    let mut todo = None;
+) {
     let now = Now {
         real: session.is_real(),
         arm: session.is_arm(),
@@ -1085,14 +1080,7 @@ pub fn window(
         data: files.0.folder().to_owned(),
         recent: files.1.recent_folders.clone(),
     };
-    egui::Window::new("Program")
-        .open(&mut open)
-        .default_pos([PANEL_WIDTH + 80.0, MENU_HEIGHT + 40.0])
-        .default_width(540.0)
-        .show(ctx, |ui| {
-            todo = programs.ui(ui, &now);
-        });
-    show.program = open;
+    let todo = programs.ui(ui, &now);
     match todo {
         Some(Todo::AiSettings) => show.ai = true,
         Some(Todo::Terminal(command)) => {
@@ -1113,7 +1101,6 @@ pub fn window(
         }
         None => {}
     }
-    Ok(())
 }
 
 /// A program that gives the robot these goals, one after the other. Goals at

@@ -112,6 +112,12 @@ pub enum RobotKind {
 }
 
 /// Topic names. Change them to match the real robot's.
+///
+/// `scan`, `camera`, `thermal` and `cloud` are those of the first sensor of
+/// their kind. Each other one of the kind is on the same name in its own
+/// namespace, as ROS names the topics of a driver started there: the camera
+/// called "rear" on "rear/camera/image_raw" if `camera` is
+/// "camera/image_raw". A sensor whose `topic` is given is on that instead.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Topics {
@@ -362,21 +368,26 @@ pub struct Mobile {
     pub max_accel: f64,
     /// rad/s
     pub max_turn: f64,
-    /// Without one, only obstacles from the scene file are avoided.
-    pub lidar: Option<Lidar>,
-    /// A camera, which also measures depth. Without one, the app shows what a
+    /// Laser scanners. Without one, only obstacles from the scene file are
+    /// avoided. Each sensor kind takes one table, or a list of them with a
+    /// `name` each, such as `[[type.mobile.lidar]]`.
+    #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
+    pub lidars: Vec<Lidar>,
+    /// Cameras, which also measure depth. Without one, the app shows what a
     /// camera at the front would see.
-    pub camera: Option<Camera>,
-    /// A lidar that measures in 3D. Without one, the app shows what one on
-    /// top would see.
-    pub lidar_3d: Option<Lidar3d>,
+    #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
+    pub cameras: Vec<Camera>,
+    /// Lidars that measure in 3D. Without one, the app shows what one on top
+    /// would see.
+    #[serde(rename = "lidar_3d", default, deserialize_with = "one_or_many")]
+    pub lidars_3d: Vec<Lidar3d>,
     /// Infrared, ultrasonic and time-of-flight sensors, which each measure
     /// one distance in a narrow cone.
     #[serde(default)]
     pub ranges: Vec<RangeSensor>,
-    /// A thermal camera: people are warm, the rest is as warm as the room.
-    #[serde(default)]
-    pub thermal: Option<Camera>,
+    /// Thermal cameras: people are warm, the rest is as warm as the room.
+    #[serde(rename = "thermal", default, deserialize_with = "one_or_many")]
+    pub thermals: Vec<Camera>,
     /// Turn rates and accelerations, from an IMU whose axes are the robot's.
     /// The brain then takes the robot's turns from its gyro, not its wheels.
     #[serde(default)]
@@ -411,21 +422,19 @@ pub struct Drone {
     pub max_accel: f64,
     /// Flight height for goals that do not give one.
     pub cruise_height: f64,
-    /// Without one, only obstacles from the scene file are avoided.
-    pub lidar: Option<Lidar>,
-    /// A camera, which also measures depth. Without one, the app shows what a
-    /// camera at the front would see.
-    pub camera: Option<Camera>,
-    /// A lidar that measures in 3D. Without one, the app shows what one on
-    /// top would see.
-    pub lidar_3d: Option<Lidar3d>,
+    /// As for wheeled robots.
+    #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
+    pub lidars: Vec<Lidar>,
+    #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
+    pub cameras: Vec<Camera>,
+    #[serde(rename = "lidar_3d", default, deserialize_with = "one_or_many")]
+    pub lidars_3d: Vec<Lidar3d>,
     /// Infrared, ultrasonic and time-of-flight sensors, which each measure
     /// one distance in a narrow cone.
     #[serde(default)]
     pub ranges: Vec<RangeSensor>,
-    /// A thermal camera: people are warm, the rest is as warm as the room.
-    #[serde(default)]
-    pub thermal: Option<Camera>,
+    #[serde(rename = "thermal", default, deserialize_with = "one_or_many")]
+    pub thermals: Vec<Camera>,
     /// Turn rates and accelerations, from an IMU whose axes are the robot's.
     /// The brain then takes the robot's turns from its gyro, not its wheels.
     #[serde(default)]
@@ -458,20 +467,19 @@ pub struct Legged {
     /// mode.
     #[serde(default)]
     pub plan_sideways: bool,
-    pub lidar: Option<Lidar>,
-    /// A camera, which also measures depth. Without one, the app shows what a
-    /// camera at the front would see.
-    pub camera: Option<Camera>,
-    /// A lidar that measures in 3D. Without one, the app shows what one on
-    /// top would see.
-    pub lidar_3d: Option<Lidar3d>,
+    /// As for wheeled robots.
+    #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
+    pub lidars: Vec<Lidar>,
+    #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
+    pub cameras: Vec<Camera>,
+    #[serde(rename = "lidar_3d", default, deserialize_with = "one_or_many")]
+    pub lidars_3d: Vec<Lidar3d>,
     /// Infrared, ultrasonic and time-of-flight sensors, which each measure
     /// one distance in a narrow cone.
     #[serde(default)]
     pub ranges: Vec<RangeSensor>,
-    /// A thermal camera: people are warm, the rest is as warm as the room.
-    #[serde(default)]
-    pub thermal: Option<Camera>,
+    #[serde(rename = "thermal", default, deserialize_with = "one_or_many")]
+    pub thermals: Vec<Camera>,
     /// Turn rates and accelerations, from an IMU whose axes are the robot's.
     /// The brain then takes the robot's turns from its gyro, not its wheels.
     #[serde(default)]
@@ -548,9 +556,11 @@ pub struct Arm {
     /// The arm's planning group in MoveIt, for `motion = "moveit"`.
     #[serde(default = "moveit_group")]
     pub moveit_group: String,
-    /// A camera that looks at the work, which also measures depth. Without
-    /// one, the app shows what a camera behind the arm would see.
-    pub camera: Option<Camera>,
+    /// Cameras that look at the work, which also measure depth: one table, or
+    /// several with a `name` each. Without one, the app shows what a camera
+    /// behind the arm would see.
+    #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
+    pub cameras: Vec<Camera>,
 }
 
 /// A gripper whose fingers are joints in the URDF.
