@@ -9,7 +9,7 @@ use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
-use robo_msgs::{Camera, RangeKind, RangeSensor, RobotConfig, RobotKind};
+use robo_msgs::{Camera, Lidar, Lidar3d, RangeKind, RangeSensor, RobotConfig, RobotKind, Sensor};
 
 /// A sensor that a robot can have, by its key in the robot's file.
 struct Kind {
@@ -73,7 +73,13 @@ const REAL: &str = "On a real robot, choose where each comes from in Robot > Run
 const SCAN: &str = "Its row that looks level serves as a laser scan as wide as it sees, as \
                     depthimage_to_laserscan makes one in ROS. On a real robot, the app makes \
                     the scans of its depth pictures itself.";
-const SEVERAL: &str = "It has several of these: edit the robot's file to change them.";
+const LOOKS: &str = "Which way it looks. It moves to the robot's edge on that side.";
+const SITS: &str = "Where it sits: on the robot's edge on that side, as high as it was.";
+const FIRST_CAMERA: &str = "The first one is what programs get without a name, and what the \
+                            robot scans with.";
+const FIRST_SCANNER: &str = "The first one is what the robot avoids obstacles and maps with, \
+                             and what programs get without a name.";
+const FIRST_OTHER: &str = "The first one is what programs get without a name.";
 const RANGES: &str = "Each measures one distance, to the nearest thing in a narrow cone. The \
                       robot brakes for what they find. Sound comes back from glass and dark \
                       things; infrared light does not.";
@@ -161,22 +167,35 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
         if kind.key == "bumper" && !matches!(cfg.kind, RobotKind::Mobile(_)) {
             continue;
         }
-        if several(&cfg, kind.key) {
-            ui.label(RichText::new(kind.name).strong());
-            ui.indent(kind.key, |ui| ui.weak(SEVERAL));
-            ui.add_space(4.0);
-            continue;
-        }
+        let fits = matches!(kind.key, "camera" | "thermal" | "lidar" | "lidar_3d");
+        let many = several(&cfg, kind.key);
         let had = has(&cfg, kind.key);
-        let mut ticked = had;
-        ui.checkbox(&mut ticked, RichText::new(kind.name).strong());
+        let (mut ticked, mut more) = (had, false);
+        ui.horizontal(|ui| {
+            let name = RichText::new(kind.name).strong();
+            if many {
+                ui.label(name);
+            } else {
+                ui.checkbox(&mut ticked, name);
+            }
+            if fits && had {
+                let plus = ui.small_button("+").on_hover_text(another_tip(kind.key));
+                more = plus.clicked();
+            }
+        });
         if ticked != had {
             change = Some((kind.key, ticked.then(|| added(kind.key, body))));
+        }
+        if more {
+            change = Some((kind.key, several_rows(ui, &cfg, kind.key, body, true)));
         }
         ui.indent(kind.key, |ui| {
             ui.label(kind.about);
             ui.weak(format!("ROS 2: {}", kind.ros));
             ui.weak(format!("Elsewhere: {}", kind.other));
+            if many && let Some(value) = several_rows(ui, &cfg, kind.key, body, false) {
+                change = Some((kind.key, Some(value)));
+            }
             if had && let Some(value) = model(ui, &cfg, kind.key) {
                 change = Some((kind.key, Some(value)));
             }
@@ -313,6 +332,310 @@ fn several(cfg: &RobotConfig, key: &str) -> bool {
         _ => 0,
     };
     count > 1
+}
+
+fn another_tip(key: &str) -> &'static str {
+    match key {
+        "camera" => "Add another camera, such as one that looks back",
+        "thermal" => "Add another thermal camera, such as one that looks back",
+        "lidar" => "Add another laser scanner, such as one at the back",
+        _ => "Add another 3D lidar",
+    }
+}
+
+/// A sensor that a robot can have several of, which the window adds, puts
+/// on the robot's edge and removes.
+trait Fitted: Clone + Sensor {
+    /// It looks one way, as cameras do. Scanners see all around: they only
+    /// sit on one side.
+    const LOOKS: bool;
+    fn position(&self) -> [f64; 3];
+    fn position_mut(&mut self) -> &mut [f64; 3];
+    /// Which way it looks, or for a scanner, on which side it sits, in
+    /// degrees.
+    fn way(&self) -> f64 {
+        let [x, y, _] = self.position();
+        y.atan2(x).to_degrees()
+    }
+    fn turn(&mut self, _yaw: f64) {}
+    /// Like a new one: connected, with no name or topic of its own.
+    fn fresh(&mut self);
+    /// Its table in the robot's file. `usual`: the name of one alone of its
+    /// kind.
+    fn text(&self, usual: &str) -> String;
+}
+
+impl Fitted for Camera {
+    const LOOKS: bool = true;
+    fn position(&self) -> [f64; 3] {
+        self.position
+    }
+    fn position_mut(&mut self) -> &mut [f64; 3] {
+        &mut self.position
+    }
+    fn way(&self) -> f64 {
+        self.yaw
+    }
+    /// Only one that looks ahead serves as a scanner.
+    fn turn(&mut self, yaw: f64) {
+        self.yaw = yaw;
+        self.scan &= yaw == 0.0;
+    }
+    fn fresh(&mut self) {
+        self.scan = false;
+        self.connected = true;
+        self.topic.clear();
+        self.name.clear();
+    }
+    fn text(&self, usual: &str) -> String {
+        camera_text(self, usual)
+    }
+}
+
+impl Fitted for Lidar {
+    const LOOKS: bool = false;
+    fn position(&self) -> [f64; 3] {
+        self.position
+    }
+    fn position_mut(&mut self) -> &mut [f64; 3] {
+        &mut self.position
+    }
+    fn fresh(&mut self) {
+        self.connected = true;
+        self.topic.clear();
+        self.name.clear();
+    }
+    fn text(&self, usual: &str) -> String {
+        let [x, y, z] = self.position;
+        let (rays, near, far) = (self.rays, self.min_range, self.range);
+        let (noise, fov, spinning) = (self.noise, self.fov, self.spinning);
+        let mut parts = vec![
+            format!("position = [{x:?}, {y:?}, {z:?}]"),
+            format!("rays = {rays}, min_range = {near:?}, range = {far:?}"),
+            format!("noise = {noise:?}, fov = {fov:?}, spinning = {spinning}"),
+        ];
+        parts.extend(told_apart(self, usual));
+        format!("{{ {} }}", parts.join(", "))
+    }
+}
+
+impl Fitted for Lidar3d {
+    const LOOKS: bool = false;
+    fn position(&self) -> [f64; 3] {
+        self.position
+    }
+    fn position_mut(&mut self) -> &mut [f64; 3] {
+        &mut self.position
+    }
+    fn fresh(&mut self) {
+        self.connected = true;
+        self.topic.clear();
+        self.name.clear();
+    }
+    fn text(&self, usual: &str) -> String {
+        let ([x, y, z], [down, up]) = (self.position, self.spread);
+        let (channels, rays) = (self.channels, self.rays);
+        let (near, far, noise) = (self.min_range, self.range, self.noise);
+        let mut parts = vec![
+            format!("position = [{x:?}, {y:?}, {z:?}]"),
+            format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
+            format!("min_range = {near:?}, range = {far:?}, noise = {noise:?}"),
+        ];
+        parts.extend(told_apart(self, usual));
+        format!("{{ {} }}", parts.join(", "))
+    }
+}
+
+/// Whether a scanner sits in the middle of the robot, on no side.
+fn centred(s: &impl Fitted) -> bool {
+    let [x, y, _] = s.position();
+    x.hypot(y) < 0.05
+}
+
+/// The sensors of a kind that the robot can have several of: a row for each
+/// when it has several, and one more when `more`. Returns the robot file's
+/// new value when they change.
+fn several_rows(
+    ui: &mut egui::Ui,
+    cfg: &RobotConfig,
+    key: &str,
+    body: [f64; 3],
+    more: bool,
+) -> Option<String> {
+    match key {
+        "camera" => rows(ui, cfg.cameras(), key, body, more),
+        "thermal" => rows(ui, cfg.thermals(), key, body, more),
+        "lidar" => rows(ui, cfg.lidars(), key, body, more),
+        _ => rows(ui, cfg.lidars_3d(), key, body, more),
+    }
+}
+
+fn rows<T: Fitted>(
+    ui: &mut egui::Ui,
+    all: &[T],
+    key: &str,
+    body: [f64; 3],
+    more: bool,
+) -> Option<String> {
+    let mut all = all.to_vec();
+    let edited = if more {
+        let new = another(&all, body);
+        all.push(new);
+        true
+    } else {
+        each(ui, &mut all, key, body)
+    };
+    edited.then(|| list_text(&mut all, key))
+}
+
+/// Each of several sensors of a kind: which way it looks or where it sits,
+/// or that it goes. Returns whether one changed.
+fn each<T: Fitted>(ui: &mut egui::Ui, all: &mut Vec<T>, key: &str, body: [f64; 3]) -> bool {
+    let (mut edited, mut gone) = (false, None);
+    let (verb, help) = if T::LOOKS {
+        ("looks", LOOKS)
+    } else {
+        ("sits at the", SITS)
+    };
+    for (i, s) in all.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(s.name());
+            ui.label(verb);
+            let now = if !T::LOOKS && centred(s) {
+                "middle"
+            } else {
+                (ways(T::LOOKS).iter())
+                    .find(|d| same_way(d.0, s.way()))
+                    .map_or("other", |d| d.1)
+            };
+            egui::ComboBox::from_id_salt((key, i))
+                .selected_text(now)
+                .show_ui(ui, |ui| {
+                    for &(yaw, name) in ways(T::LOOKS) {
+                        if ui.selectable_label(now == name, name).clicked() {
+                            aim(s, body, yaw);
+                            edited = true;
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(help);
+            if ui.small_button("Remove").clicked() {
+                gone = Some(i);
+            }
+        });
+    }
+    ui.weak(match key {
+        "camera" => FIRST_CAMERA,
+        "lidar" => FIRST_SCANNER,
+        _ => FIRST_OTHER,
+    });
+    if let Some(i) = gone {
+        all.remove(i);
+        edited = true;
+    }
+    edited
+}
+
+/// The ways a camera looks, or the sides where a scanner sits.
+fn ways(looks: bool) -> &'static [(f64, &'static str); 8] {
+    const SIDES: [(f64, &str); 8] = [
+        (0.0, "front"),
+        (45.0, "front left"),
+        (90.0, "left"),
+        (135.0, "back left"),
+        (180.0, "back"),
+        (-135.0, "back right"),
+        (-90.0, "right"),
+        (-45.0, "front right"),
+    ];
+    if looks { &DIRECTIONS } else { &SIDES }
+}
+
+/// Another sensor like the first, the first way that none looks or sits yet.
+fn another<T: Fitted>(all: &[T], body: [f64; 3]) -> T {
+    let ways = [180.0, 90.0, -90.0, 0.0, 45.0, -45.0, 135.0, -135.0];
+    let used = |w: f64| {
+        let there = |s: &T| !centred_scanner(s) && same_way(s.way(), w);
+        all.iter().any(there)
+    };
+    let free = ways.into_iter().find(|&w| !used(w));
+    let mut new = all[0].clone();
+    new.fresh();
+    aim(&mut new, body, free.unwrap_or(180.0));
+    new
+}
+
+/// A scanner in the middle, which is on no side.
+fn centred_scanner<T: Fitted>(s: &T) -> bool {
+    !T::LOOKS && centred(s)
+}
+
+/// Turns a sensor `yaw` degrees and puts it on the robot's edge that way,
+/// as high as it was.
+fn aim<T: Fitted>(s: &mut T, body: [f64; 3], yaw: f64) {
+    let [x, y, _] = place(body, yaw);
+    let at = s.position_mut();
+    (at[0], at[1]) = (x, y);
+    s.turn(yaw);
+}
+
+fn same_way(a: f64, b: f64) -> bool {
+    let off = (a - b).rem_euclid(360.0);
+    off.min(360.0 - off) < 1.0
+}
+
+/// A name for a sensor that looks `yaw` degrees, or sits on that side.
+fn way_name(yaw: f64) -> &'static str {
+    let names = [
+        (0.0, "front"),
+        (45.0, "front_left"),
+        (90.0, "left"),
+        (135.0, "rear_left"),
+        (180.0, "rear"),
+        (-135.0, "rear_right"),
+        (-90.0, "right"),
+        (-45.0, "front_right"),
+    ];
+    (names.iter())
+        .find(|n| same_way(n.0, yaw))
+        .map_or("other", |n| n.1)
+}
+
+/// Sensors of one kind in the robot's file: one alone as its table, several
+/// as a list, each with a name of its own. Those without one are named by
+/// where they look or sit. `usual`: the name of one alone of its kind.
+fn list_text<T: Fitted>(all: &mut [T], usual: &str) -> String {
+    if let [one] = all {
+        return one.text(usual);
+    }
+    let named = |s: &T| !s.name().is_empty() && s.name() != usual;
+    let mut taken = Vec::new();
+    for s in all.iter().filter(|s| named(s)) {
+        taken.push(s.name().to_owned());
+    }
+    let mut kept: Vec<String> = Vec::new();
+    for s in all.iter_mut() {
+        if named(s) && !kept.iter().any(|k| k == s.name()) {
+            kept.push(s.name().to_owned());
+            continue;
+        }
+        let base = if centred_scanner(s) {
+            "middle"
+        } else {
+            way_name(s.way())
+        };
+        let (mut name, mut n) = (base.to_owned(), 2);
+        while taken.contains(&name) {
+            name = format!("{base}{n}");
+            n += 1;
+        }
+        taken.push(name.clone());
+        kept.push(name.clone());
+        *s.name_mut() = name;
+    }
+    let all: Vec<String> = all.iter().map(|s| s.text("")).collect();
+    format!("[\n    {},\n]", all.join(",\n    "))
 }
 
 /// A usual sensor of this kind, in the robot's file.
@@ -502,4 +825,45 @@ fn write(options: &Options, table: &str, key: &str, value: Option<&str>) -> anyh
     };
     write_atomic(&options.robot, text)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_camera_gets_a_name_and_a_way_of_its_own() -> anyhow::Result<()> {
+        let two = include_str!("../../../robots/amr_two_cameras.toml");
+        let cfg = RobotConfig::parse(two)?;
+        let body = body(&cfg).expect("a robot that moves");
+        let mut all = cfg.cameras().to_vec();
+        all.push(another(&all, body));
+        let value = list_text(&mut all, "camera");
+        let text = RobotConfig::change(two, "type.mobile", "camera", &value)?;
+        let cfg = RobotConfig::parse(&text)?;
+        let names: Vec<&str> = cfg.cameras().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["front", "rear", "left"]);
+        assert_eq!(cfg.cameras()[2].yaw, 90.0);
+        // Down to one, it is a table of its own again.
+        let mut one = vec![cfg.cameras()[0].clone()];
+        let value = list_text(&mut one, "camera");
+        let text = RobotConfig::change(&text, "type.mobile", "camera", &value)?;
+        assert_eq!(RobotConfig::parse(&text)?.cameras().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn another_scanner_sits_at_the_back() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(amr)?;
+        let body = body(&cfg).expect("a robot that moves");
+        let mut all = cfg.lidars().to_vec();
+        all.push(another(&all, body));
+        let value = list_text(&mut all, "lidar");
+        let text = RobotConfig::change(amr, "type.mobile", "lidar", &value)?;
+        let cfg = RobotConfig::parse(&text)?;
+        let names: Vec<&str> = cfg.lidars().iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["middle", "rear"]);
+        Ok(())
+    }
 }

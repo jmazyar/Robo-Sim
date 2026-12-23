@@ -18,8 +18,6 @@ pub const MAC_BUTTONS: f32 = 64.0;
 const EDGE: f32 = 5.0;
 /// The line around the window while it is not maximized, so that it stands
 /// out from what is behind it, as a system's frame would.
-const BORDER: Color32 = Color32::from_gray(160);
-
 /// What the window should do, as asked in the menu bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ask {
@@ -119,14 +117,14 @@ fn button(ui: &mut egui::Ui, glyph: Glyph, tip: &str) -> bool {
 }
 
 /// The window's edges resize it, as a title bar of the system's would, and
-/// a light line shows where they are.
+/// a line like a dialog's border shows where they are.
 pub fn edges(ctx: &egui::Context, show: &mut Show) {
     if !OWN_BUTTONS || show.maximized {
         return;
     }
     let rect = ctx.viewport_rect();
     let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("window border"));
-    let line = Stroke::new(1.0, BORDER);
+    let line = ctx.global_style().visuals.window_stroke;
     ctx.layer_painter(layer)
         .rect_stroke(rect, egui::CornerRadius::ZERO, line, StrokeKind::Inside);
     let Some(at) = ctx.input(|i| i.pointer.hover_pos()) else {

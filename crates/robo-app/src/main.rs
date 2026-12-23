@@ -22,6 +22,7 @@ mod navigation;
 mod pad;
 mod panel;
 mod programs;
+mod projects;
 mod properties;
 mod pyenv;
 mod real;
@@ -245,6 +246,10 @@ pub struct Show {
     terminal: bool,
     /// The window that sets up Robo-Sim's own Python.
     python: bool,
+    /// The File menu asks to open or save a project.
+    project: Option<projects::Ask>,
+    /// The window that deletes one's own scenes.
+    delete_scenes: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -403,6 +408,8 @@ fn main() -> anyhow::Result<()> {
             mapping: false,
             terminal: false,
             python: false,
+            project: None,
+            delete_scenes: false,
             navigation: false,
             click_hint: None,
             window: None,
@@ -421,6 +428,8 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<terminal::Terminal>()
         .init_resource::<pyenv::PythonSetup>()
         .init_resource::<navigation::Navigation>()
+        .init_resource::<settings::SettingsPage>()
+        .init_resource::<projects::Projects>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -484,6 +493,7 @@ fn main() -> anyhow::Result<()> {
                 ai::window,
                 mapping::window,
                 editor::window,
+                projects::window,
             )
                 .chain(),
         )

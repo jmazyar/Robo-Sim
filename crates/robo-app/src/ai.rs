@@ -480,6 +480,11 @@ impl Ai {
                     }
                 });
         }
+        let usual = p.model.as_deref().unwrap_or_default();
+        if choice.model.trim().is_empty() && !usual.is_empty() {
+            let name = p.label();
+            ui.weak(format!("Left empty, it uses {usual}, the usual model of {name}."));
+        }
         if let Some(vision) = &p.vision_model {
             ui.weak(format!("For pictures it uses {vision}."));
         }

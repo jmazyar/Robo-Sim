@@ -35,8 +35,16 @@ pub fn secret(response: &egui::Response) {
     show(response, true, false);
 }
 
+/// Where a box's selection waits while a right click opens its menu.
+fn kept() -> egui::Id {
+    egui::Id::new("text menu selection")
+}
+
+type Selection = (egui::Id, egui::text::CCursorRange);
+
 fn show(response: &egui::Response, editable: bool, copies: bool) {
     let id = response.id;
+    keep_selection(&response.ctx, id);
     response.context_menu(|ui| {
         let ctx = ui.ctx().clone();
         let state = egui::TextEdit::load_state(&ctx, id);
@@ -74,7 +82,40 @@ fn show(response: &egui::Response, editable: bool, copies: bool) {
 pub fn apply(mut contexts: EguiContexts, mut clipboard: ResMut<EguiClipboard>) -> Result {
     let ctx = contexts.ctx_mut()?;
     take(ctx, || clipboard.get_text());
+    note_selection(ctx);
     Ok(())
+}
+
+/// A text box puts its cursor where any mouse button is pressed, so that a
+/// right click would lose what is selected before the menu could copy it.
+/// When a right click starts, the selection of the box with the focus is
+/// noted, for `keep_selection` to give back once the box was drawn.
+fn note_selection(ctx: &egui::Context) {
+    let pressed = ctx.input(|i| i.pointer.secondary_pressed());
+    let focused = ctx.memory(|m| m.focused()).filter(|_| pressed);
+    let noted = focused.and_then(|id| {
+        let range = egui::TextEdit::load_state(ctx, id)?.cursor.char_range()?;
+        Some((id, range))
+    });
+    ctx.data_mut(|d| match noted {
+        Some(noted) => d.insert_temp::<Selection>(kept(), noted),
+        None => d.remove::<Selection>(kept()),
+    });
+}
+
+/// Gives the box `id` back the selection it had when a right click started.
+fn keep_selection(ctx: &egui::Context, id: egui::Id) {
+    let Some((at, range)) = ctx.data(|d| d.get_temp::<Selection>(kept())) else {
+        return;
+    };
+    if at != id || range.primary == range.secondary {
+        return;
+    }
+    ctx.data_mut(|d| d.remove::<Selection>(kept()));
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+        state.cursor.set_char_range(Some(range));
+        state.store(ctx, id);
+    }
 }
 
 /// Does what waits, if anything, with `pasted` giving the clipboard's text.
@@ -120,6 +161,7 @@ fn command_key(key: egui::Key) -> egui::Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::text::{CCursor, CCursorRange};
 
     #[test]
     fn a_choice_waits_for_the_box_and_is_done_once() {
@@ -131,6 +173,23 @@ mod tests {
         assert!(ctx.input(|i| i.events.contains(&pasted)));
         // Done once: the clipboard is not read again.
         take(&ctx, || panic!("read the clipboard again"));
+    }
+
+    #[test]
+    fn a_right_click_keeps_the_selection() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("code");
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        let all = CCursorRange::two(CCursor::new(0usize), CCursor::new(5usize));
+        let noted: Selection = (id, all);
+        ctx.data_mut(|d| d.insert_temp(kept(), noted));
+        // The right click put the cursor where it was pressed.
+        let pressed_at = CCursorRange::one(all.primary);
+        state.cursor.set_char_range(Some(pressed_at));
+        state.store(&ctx, id);
+        keep_selection(&ctx, id);
+        let now = egui::TextEdit::load_state(&ctx, id).and_then(|s| s.cursor.char_range());
+        assert_eq!(now, Some(all));
     }
 
     #[test]

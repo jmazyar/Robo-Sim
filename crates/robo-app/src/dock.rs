@@ -5,7 +5,7 @@
 
 use crate::Show;
 use crate::graphs::Graphs;
-use crate::panel::{MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
+use crate::panel::{MENU_HEIGHT, STATUS_HEIGHT};
 use crate::shop::Shop;
 use crate::voice::Voice;
 use bevy::camera::Viewport;
@@ -348,6 +348,21 @@ pub fn view_rect(ctx: &egui::Context) -> Option<egui::Rect> {
 }
 
 const VIEW: &str = "3D view";
+/// Where the menu finds the open windows, by their titles, and asks for one
+/// in front.
+const OPEN: &str = "open windows";
+const FRONT: &str = "window to the front";
+
+/// The titles of the open windows, the 3D view first.
+pub fn open_windows(ctx: &egui::Context) -> Vec<&'static str> {
+    let open = ctx.data(|d| d.get_temp::<Vec<&'static str>>(egui::Id::new(OPEN)));
+    open.unwrap_or_default()
+}
+
+/// Brings the open window of this title to the front, at the next frame.
+pub fn bring_to_front(ctx: &egui::Context, title: &'static str) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(FRONT), title));
+}
 
 #[derive(Resource)]
 pub struct Dock {
@@ -411,9 +426,23 @@ impl Dock {
         };
         let place = last.unwrap_or_else(|| first_place(dock, tab, area));
         put(dock, tab, place);
-        if let Some(path) = dock.find_tab(&tab) {
-            let _ = dock.set_active_tab(path);
-            dock.set_focused_node_and_surface(path.node_path());
+        self.front(tab, None);
+    }
+
+    /// Shows `tab` above the others in its place, and, floating, its window
+    /// above the other windows.
+    fn front(&mut self, tab: Tab, ctx: Option<&egui::Context>) {
+        let dock = &mut self.layout.dock;
+        let Some(path) = dock.find_tab(&tab) else {
+            return;
+        };
+        let _ = dock.set_active_tab(path);
+        dock.set_focused_node_and_surface(path.node_path());
+        let floating = !path.surface.is_main();
+        if let Some(ctx) = ctx.filter(|_| floating) {
+            // As egui_dock names its windows.
+            let id = egui::Id::new(format!("window {:?}", path.surface));
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
         }
     }
 
@@ -479,7 +508,8 @@ impl Dock {
 /// The room right of the panel, between the menu bar and the status bar.
 fn area(ctx: &egui::Context) -> egui::Rect {
     let all = ctx.viewport_rect();
-    let min = all.min + egui::vec2(PANEL_WIDTH, MENU_HEIGHT);
+    let left = crate::panel::panel_edge(ctx);
+    let min = egui::pos2(left, all.min.y + MENU_HEIGHT);
     let max = all.max - egui::vec2(0.0, STATUS_HEIGHT);
     egui::Rect::from_min_max(min, max.max(min))
 }
@@ -511,11 +541,19 @@ pub fn dock(world: &mut World) {
             }
         }
         dock.sync(world, area);
+        let front = ctx.data_mut(|d| d.remove_temp::<&'static str>(egui::Id::new(FRONT)));
+        let all = std::iter::once(Tab::View).chain(Tab::TOOLS);
+        if let Some(tab) = front.and_then(|title| all.clone().find(|t| t.title() == title)) {
+            dock.front(tab, Some(&ctx));
+        }
         if area.is_positive()
             && let Some(view) = dock.show(world, &ctx, area)
         {
             dock.view = Some(view);
         }
+        let open = open_tabs(&dock.layout.dock);
+        let titles: Vec<&'static str> = all.filter(|t| open.contains(t)).map(Tab::title).collect();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(OPEN), titles));
         let quiet = !ctx.input(|i| i.pointer.any_down());
         if quiet && dock.checked.elapsed() > Duration::from_secs(1) {
             dock.checked = Instant::now();

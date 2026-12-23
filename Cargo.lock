@@ -5503,6 +5503,7 @@ dependencies = [
  "robo-sim",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
  "zenoh",
  "zune-core",
  "zune-jpeg",
