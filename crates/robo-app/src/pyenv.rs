@@ -207,7 +207,7 @@ fn extras(pyproject: &str) -> Vec<Extra> {
                 name: name.clone(),
                 label: "Other",
                 about: "",
-                packages: packages(name),
+                packages: packages(name.as_str()),
             });
         }
     }

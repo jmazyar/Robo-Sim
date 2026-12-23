@@ -635,7 +635,11 @@ mod tests {
     use super::*;
 
     fn area() -> egui::Rect {
-        egui::Rect::from_min_size(egui::pos2(310.0, 30.0), egui::vec2(970.0, 740.0))
+        rect(310.0, 30.0, 1280.0, 770.0)
+    }
+
+    fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1))
     }
 
     #[test]
@@ -668,7 +672,8 @@ mod tests {
         put(&mut layout.dock, Tab::Graphs, Place::With(Tab::Program));
         let rect = egui::Rect::from_min_size(egui::pos2(400.0, 80.0), egui::vec2(300.0, 200.0));
         put(&mut layout.dock, Tab::Sensors, Place::Floating(rect));
-        layout.places.push((Tab::Robots, Place::Beside(Side::Right, 0.7)));
+        let right = Place::Beside(Side::Right, 0.7);
+        layout.places.push((Tab::Robots, right));
         finite(&mut layout.dock);
         let text = serde_json::to_string(&layout).unwrap();
         let back = parse(&text).expect("the layout is read back");
@@ -714,19 +719,12 @@ mod tests {
 
     #[test]
     fn windows_remember_the_side_they_were_on() {
-        let rect = |x0, y0, x1, y1| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
         let view = rect(310.0, 30.0, 1280.0, 500.0);
-        let Some(Place::Beside(Side::Below, kept)) = beside(view, rect(310.0, 500.0, 1280.0, 770.0))
-        else {
-            panic!("it is below the view");
-        };
-        assert!((kept - 470.0 / 740.0).abs() < 1e-4);
+        let below = beside(view, rect(310.0, 500.0, 1280.0, 770.0));
+        assert_eq!(below, Some(Place::Beside(Side::Below, 470.0 / 740.0)));
         let view = rect(310.0, 30.0, 1000.0, 500.0);
-        let Some(Place::Beside(Side::Right, kept)) = beside(view, rect(1000.0, 30.0, 1280.0, 500.0))
-        else {
-            panic!("it is right of the view");
-        };
-        assert!((kept - 690.0 / 970.0).abs() < 1e-4);
+        let right = beside(view, rect(1000.0, 30.0, 1280.0, 500.0));
+        assert_eq!(right, Some(Place::Beside(Side::Right, 690.0 / 970.0)));
         assert_eq!(beside(view, view), None);
     }
 }
