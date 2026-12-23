@@ -378,7 +378,8 @@ impl Working {
     /// once a second, not in every frame.
     fn load(&mut self, path: &Path) {
         let same = self.seen.as_ref().is_some_and(|(p, _)| p == path);
-        let lately = self.looked.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        let second = Duration::from_secs(1);
+        let lately = self.looked.is_some_and(|t| t.elapsed() < second);
         if same && lately {
             return;
         }

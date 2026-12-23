@@ -499,6 +499,19 @@ pub struct JointState {
     pub effort: Vec<f64>,
 }
 
+impl JointState {
+    /// The positions of the joints called `names`, in that order. None if one
+    /// is missing, or has no position. Robots may report their joints in any
+    /// order, and more of them.
+    pub fn positions_of<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Option<Vec<f64>> {
+        let at = |name: &str| {
+            let i = self.name.iter().position(|n| n == name)?;
+            self.position.get(i).copied()
+        };
+        names.into_iter().map(at).collect()
+    }
+}
+
 /// `trajectory_msgs/JointTrajectoryPoint`
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JointTrajectoryPoint {

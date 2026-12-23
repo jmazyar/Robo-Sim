@@ -221,12 +221,8 @@ impl ArmBrain {
 impl Brain for ArmBrain {
     fn sense(&mut self, sensors: &Sensors, now: f64) {
         let Some(msg) = &sensors.joints else { return };
-        // Robots may report joints in any order, and more than the arm's.
-        let find = |name: &str| {
-            let i = msg.name.iter().position(|n| n == name)?;
-            msg.position.get(i).copied()
-        };
-        if let Some(q) = self.chain.limits.iter().map(|l| find(&l.name)).collect() {
+        let names = self.chain.limits.iter().map(|l| l.name.as_str());
+        if let Some(q) = msg.positions_of(names) {
             self.joints = Some(q);
             self.joints_at = now;
         }

@@ -428,13 +428,8 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
             .collect::<BTreeMap<_, _>>()
     });
     let tool = (chain.zip(seen.joints.as_ref())).and_then(|(chain, j)| {
-        let q: Option<Vec<f64>> = (chain.limits.iter())
-            .map(|l| {
-                let i = j.name.iter().position(|n| *n == l.name)?;
-                j.position.get(i).copied()
-            })
-            .collect();
-        let at: [f64; 3] = chain.tool(&q?).translation.vector.into();
+        let q = j.positions_of(chain.limits.iter().map(|l| l.name.as_str()))?;
+        let at: [f64; 3] = chain.tool(&q).translation.vector.into();
         Some(at.map(round))
     });
     let imu = seen.imu.as_ref().map(|i| {
