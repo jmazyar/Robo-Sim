@@ -382,14 +382,17 @@ jobs:
         if: needs.plan.outputs.screenshots == 'true'
         env:
           BRANCH: ${{ github.ref_name }}
+          # Signed as whoever started the run, with GitHub's no-reply address.
+          WHO: ${{ github.actor }}
+          WHO_ID: ${{ github.actor_id }}
         run: |
           git add docs/screenshots
           if git diff --cached --quiet; then
             echo "The screenshots did not change."
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "$WHO"
+          git config user.email "$WHO_ID+$WHO@users.noreply.github.com"
           git commit -m "Update the screenshots"
           git pull --rebase origin "$BRANCH"
           git push origin "HEAD:$BRANCH"
