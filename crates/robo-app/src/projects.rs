@@ -200,8 +200,7 @@ impl SavedStep {
                 find: Words::new(f)?,
             },
             Self {
-                posture: Some(p),
-                ..
+                posture: Some(p), ..
             } => match p.as_str() {
                 "sit" => Goal::Posture(Posture::Sit),
                 "stand" => Goal::Posture(Posture::Stand),

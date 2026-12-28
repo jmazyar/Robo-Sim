@@ -1113,7 +1113,9 @@ fn shot(
             None
         }
         None => {
-            *problem = Some(format!("No photo from the camera '{name}': no picture yet."));
+            *problem = Some(format!(
+                "No photo from the camera '{name}': no picture yet."
+            ));
             None
         }
     }
