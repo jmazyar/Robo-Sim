@@ -285,6 +285,49 @@ impl Library {
         result
     }
 
+    /// Gives a scene a new name: the name inside it, its file and the map
+    /// drawn in it, and lists the files again. Returns the scene's new file.
+    /// Nothing is written over: another scene or map of the new name stops it.
+    pub fn rename_scene(&mut self, file: &Path, name: &str) -> anyhow::Result<PathBuf> {
+        let name = name.trim();
+        let new = crate::editor::file_name(name);
+        anyhow::ensure!(!new.is_empty(), "the name needs a letter or a digit");
+        let old = id(file);
+        // Only the name inside changes when the file's name stays.
+        let same = new.eq_ignore_ascii_case(&old);
+        let to = if same {
+            file.to_owned()
+        } else {
+            file.with_file_name(format!("{new}.toml"))
+        };
+        let maps = self.maps_folder();
+        let map = |id: &str, ext: &str| maps.join(format!("{id}.{ext}"));
+        if !same {
+            anyhow::ensure!(!to.exists(), "there is a scene called {new} already");
+            let taken = map(&new, "yaml").exists() || map(&new, "pgm").exists();
+            anyhow::ensure!(!taken, "there is a map called {new} already");
+        }
+        let text = fs::read_to_string(file)?;
+        write_atomic(&to, with_name(&text, name))?;
+        if !same {
+            fs::remove_file(file)?;
+            let image = map(&old, "pgm");
+            if image.is_file() {
+                fs::rename(&image, map(&new, "pgm"))?;
+            }
+            let yaml = map(&old, "yaml");
+            if yaml.is_file() {
+                let text = fs::read_to_string(&yaml)?;
+                let from = format!("{old}.pgm");
+                let text = with_image(&text, &from, &format!("{new}.pgm"));
+                write_atomic(&map(&new, "yaml"), text)?;
+                fs::remove_file(&yaml)?;
+            }
+        }
+        self.refresh();
+        Ok(to)
+    }
+
     pub fn folder(&self) -> &Path {
         &self.folder
     }
@@ -378,6 +421,55 @@ fn move_back(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A scene file's text with `name` as its name: the `name = ` line above the
+/// first table is replaced, or one is added at the top. Comments and the rest
+/// stay as they were.
+fn with_name(text: &str, name: &str) -> String {
+    let mut quoted = String::from("name = \"");
+    for c in name.chars().filter(|c| !c.is_control()) {
+        if c == '"' || c == '\\' {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    let mut lines: Vec<&str> = Vec::new();
+    let (mut done, mut top) = (false, true);
+    for line in text.lines() {
+        let plain = line.trim_start();
+        top &= !plain.starts_with('[');
+        let key = plain.strip_prefix("name").map(str::trim_start);
+        if top && !done && key.is_some_and(|rest| rest.starts_with('=')) {
+            lines.push(&quoted);
+            done = true;
+        } else {
+            lines.push(line);
+        }
+    }
+    if !done {
+        lines.insert(0, &quoted);
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+/// A map's YAML text with its image `from` called `to`.
+fn with_image(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let image = line.strip_prefix("image:").unwrap_or_default();
+        if image.trim().trim_matches(['"', '\'']) == from {
+            out.push_str("image: ");
+            out.push_str(to);
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn toml_files(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(folder)
         .into_iter()
@@ -453,6 +545,54 @@ amr = "tcp/192.168.1.20:7447"
         assert_eq!(fs::read_to_string(&scene).unwrap(), "new");
         assert!(map.exists(), "the map still came back");
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn renamed_scenes_keep_their_maps() {
+        let name = format!("robo-sim-rename-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        let mut library = Library::open(Some(folder.clone())).unwrap();
+        let scenes = folder.join("scenes");
+        let scene = scenes.join("mine.toml");
+        let text = "# My test\nname = \"Mine\"\nfloor = [4.0, 4.0]\n\n[[boxes]]\nname = \"box\"\n";
+        fs::write(&scene, text).unwrap();
+        fs::create_dir_all(library.maps_folder()).unwrap();
+        let yaml = library.maps_folder().join("mine.yaml");
+        fs::write(&yaml, "image: mine.pgm\nresolution: 0.05\n").unwrap();
+        fs::write(library.maps_folder().join("mine.pgm"), "P5").unwrap();
+        library.refresh();
+        let new = library.rename_scene(&scene, " My \"big\" room ").unwrap();
+        assert_eq!(new, scenes.join("my__big__room.toml"));
+        assert!(!scene.exists() && !yaml.exists());
+        assert!(library.scenes.contains(&new) && !library.scenes.contains(&scene));
+        let renamed = fs::read_to_string(&new).unwrap();
+        let expected = "# My test\nname = \"My \\\"big\\\" room\"\nfloor = [4.0, 4.0]\n\n\
+                        [[boxes]]\nname = \"box\"\n";
+        assert_eq!(renamed, expected);
+        let maps = library.maps_folder();
+        let map = fs::read_to_string(maps.join("my__big__room.yaml")).unwrap();
+        assert_eq!(map, "image: my__big__room.pgm\nresolution: 0.05\n");
+        assert!(maps.join("my__big__room.pgm").is_file());
+        // Another scene of that name is not written over.
+        let other = scenes.join("other.toml");
+        fs::write(&other, "name = \"Other\"\n").unwrap();
+        assert!(library.rename_scene(&other, "My  big  room").is_err());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "name = \"Other\"\n");
+        // Only the name inside changes when the file keeps its name.
+        let kept = library.rename_scene(&new, "MY \"BIG\" ROOM").unwrap();
+        assert_eq!(kept, new);
+        let inside = fs::read_to_string(&new).unwrap();
+        assert!(inside.contains("name = \"MY \\\"BIG\\\" ROOM\""));
+        assert!(library.rename_scene(&new, " ?! ").is_err(), "no letters");
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn scenes_without_a_name_get_one() {
+        assert_eq!(with_name("floor = 1\n", "A"), "name = \"A\"\nfloor = 1\n");
+        let table = "[x]\nname = \"b\"\n";
+        assert_eq!(with_name(table, "A"), format!("name = \"A\"\n{table}"));
     }
 
     #[test]

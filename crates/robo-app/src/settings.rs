@@ -37,7 +37,7 @@ const WELCOME: &str = "The window with the first steps. It shows at the next sta
                        it there turns this off again. Help > Welcome shows it at any time.";
 
 /// The width of the tree of sections, on the left.
-const TREE_WIDTH: f32 = 120.0;
+const TREE_WIDTH: f32 = 140.0;
 
 /// The groups of the tree, with their sections.
 const GROUPS: [(&str, &[Section]); 4] = [
@@ -104,35 +104,42 @@ pub fn window(
         .show(ctx, |ui| {
             ui.weak(ABOUT);
             ui.separator();
+            // Each side lays out top to bottom: a scroll area inside a row
+            // would lay out its contents in a row too, one over the other.
             ui.horizontal_top(|ui| {
-                tree(ui, &mut page.0);
+                ui.vertical(|ui| {
+                    ui.set_width(TREE_WIDTH);
+                    tree(ui, &mut page.0);
+                });
                 ui.separator();
-                let section = page.0;
-                egui::ScrollArea::vertical()
-                    .id_salt("settings section")
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        heading(ui, section.name());
-                        changed = match section {
-                            Section::Look => look(ui, settings),
-                            Section::Units => units(ui, settings),
-                            Section::Ai => {
-                                ai(ui, settings, &mut show.ai);
-                                false
-                            }
-                            Section::Python => {
-                                python(ui, settings, &mut show.python);
-                                false
-                            }
-                            Section::RealRobots => real_robots(ui, settings, &mut real),
-                            Section::Start => start(ui, settings, &mut welcome_now),
-                            Section::Updates => updates(ui, settings, &mut updater),
-                            Section::Folder => {
-                                folder(ui, library);
-                                false
-                            }
-                        };
-                    });
+                ui.vertical(|ui| {
+                    let section = page.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings section")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            heading(ui, section.name());
+                            changed = match section {
+                                Section::Look => look(ui, settings),
+                                Section::Units => units(ui, settings),
+                                Section::Ai => {
+                                    ai(ui, settings, &mut show.ai);
+                                    false
+                                }
+                                Section::Python => {
+                                    python(ui, settings, &mut show.python);
+                                    false
+                                }
+                                Section::RealRobots => real_robots(ui, settings, &mut real),
+                                Section::Start => start(ui, settings, &mut welcome_now),
+                                Section::Updates => updates(ui, settings, &mut updater),
+                                Section::Folder => {
+                                    folder(ui, library);
+                                    false
+                                }
+                            };
+                        });
+                });
             });
         });
     if changed {
@@ -145,13 +152,14 @@ pub fn window(
     Ok(())
 }
 
-/// The groups and their sections, on the left. A click picks the section.
+/// The groups and their sections, on the left, one under the other. A click
+/// picks the section. Names too long for the column end in "…".
 fn tree(ui: &mut egui::Ui, chosen: &mut Section) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     egui::ScrollArea::vertical()
         .id_salt("settings tree")
-        .auto_shrink([true, false])
+        .auto_shrink(false)
         .show(ui, |ui| {
-            ui.set_width(TREE_WIDTH);
             for (group, sections) in GROUPS {
                 egui::CollapsingHeader::new(group)
                     .default_open(true)
@@ -168,7 +176,7 @@ fn tree(ui: &mut egui::Ui, chosen: &mut Section) {
 fn look(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     let mut changed = false;
     let theme = settings.theme;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Panels").on_hover_text(THEME);
         ui.radio_value(&mut settings.theme, Theme::Dark, "Dark");
         ui.radio_value(&mut settings.theme, Theme::Light, "Light");
@@ -194,7 +202,7 @@ fn look(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
 /// The units of angles.
 fn units(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     let angles = settings.angles;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Angles").on_hover_text(ANGLES);
         ui.radio_value(&mut settings.angles, Angles::Degrees, "Degrees");
         ui.radio_value(&mut settings.angles, Angles::Radians, "Radians");
@@ -206,7 +214,7 @@ fn units(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
 fn updates(ui: &mut egui::Ui, settings: &mut Settings, updater: &mut Updater) -> bool {
     let mut changed = false;
     if update::enabled() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let text = "Check for updates";
             let check = ui.checkbox(&mut settings.check_for_updates, text);
             changed |= check.on_hover_text(UPDATES).changed();
@@ -229,17 +237,18 @@ fn updates(ui: &mut egui::Ui, settings: &mut Settings, updater: &mut Updater) ->
 
 /// The chosen AI, and a button that opens the AI settings.
 fn ai(ui: &mut egui::Ui, settings: &Settings, open: &mut bool) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(format!("Chosen: {}", settings.ai.label()));
         if ui.button("AI settings…").on_hover_text(AI).clicked() {
             *open = true;
+            crate::dock::bring_to_front(ui.ctx(), "AI settings");
         }
     });
 }
 
 /// The chosen Python, and a button that opens the Python setup.
 fn python(ui: &mut egui::Ui, settings: &Settings, open: &mut bool) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let chosen = match settings.python {
             WhichPython::Own => "Robo-Sim's own",
             WhichPython::Computer => "this computer's",
@@ -247,6 +256,7 @@ fn python(ui: &mut egui::Ui, settings: &Settings, open: &mut bool) {
         ui.label(format!("Chosen: {chosen}"));
         if ui.button("Python setup…").on_hover_text(PYTHON).clicked() {
             *open = true;
+            crate::dock::bring_to_front(ui.ctx(), "Python setup");
         }
     });
 }
@@ -265,7 +275,7 @@ fn folder(ui: &mut egui::Ui, library: &Library) {
 /// The namespace of topics and the addresses kept for real robots.
 fn real_robots(ui: &mut egui::Ui, settings: &mut Settings, real: &mut RealWindow) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Namespace").on_hover_text(NAMESPACE);
         let field = egui::TextEdit::singleline(&mut settings.namespace);
         let field = field.hint_text("none");
@@ -306,7 +316,7 @@ fn real_robots(ui: &mut egui::Ui, settings: &mut Settings, real: &mut RealWindow
 fn start(ui: &mut egui::Ui, settings: &mut Settings, welcome_now: &mut bool) -> bool {
     let mut changed = false;
     let mut welcome = !settings.welcomed;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let at_start = "Show the welcome window at start";
         let check = ui.checkbox(&mut welcome, at_start);
         if check.on_hover_text(WELCOME).changed() {

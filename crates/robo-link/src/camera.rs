@@ -246,6 +246,51 @@ impl Cloud {
         }
         Ok(Self { points, frame })
     }
+
+    /// A laser scan of the points between `band` metres below and above the
+    /// sensor, as pointcloud_to_laserscan makes one, for a 3D lidar that
+    /// serves as the robot's scanner. `lidar` has the rays, all the way
+    /// around, as the robot file makes them of the 3D lidar: each keeps the
+    /// nearest point in its direction, and reads infinity without one.
+    pub fn scan(
+        &self,
+        lidar: &robo_msgs::Lidar,
+        band: [f32; 2],
+        header: robo_msgs::Header,
+    ) -> LaserScan {
+        let rays = lidar.rays.max(1);
+        let step = std::f32::consts::TAU / rays as f32;
+        let start = -std::f32::consts::PI;
+        let (near, far) = (lidar.min_range as f32, lidar.range as f32);
+        let mut ranges = vec![f32::INFINITY; rays];
+        for &[x, y, z] in &self.points {
+            let range = x.hypot(y);
+            if !(band[0]..=band[1]).contains(&z) || !(near..=far).contains(&range) {
+                continue;
+            }
+            // The ray nearest its direction: past the last is the first.
+            let ray = ((y.atan2(x) - start) / step).round() as usize % rays;
+            ranges[ray] = ranges[ray].min(range);
+        }
+        LaserScan {
+            header,
+            angle_min: start,
+            angle_max: start + step * (rays - 1) as f32,
+            angle_increment: step,
+            range_min: near,
+            range_max: far,
+            ranges,
+            ..Default::default()
+        }
+    }
+}
+
+/// How far below and above a 3D lidar `height` metres above the floor the
+/// points that make its scan may be: from 10 cm above the floor, so that the
+/// floor is not taken for a wall, to 30 cm above the lidar.
+pub(crate) fn scan_band(height: f64) -> [f32; 2] {
+    let below = (height - 0.1).clamp(0.05, 1.0);
+    [-below as f32, 0.3]
 }
 
 /// Pixels of `size` bytes, grey or red, green and blue, made fully opaque.
@@ -344,6 +389,41 @@ mod tests {
         let many = vec![[1.0, 0.0, 0.0]; MOST_POINTS * 2 + 1];
         let msg = PointCloud2::from_points(robo_msgs::Header::default(), &many);
         assert!(Cloud::from_msg(&msg).unwrap().points.len() <= MOST_POINTS);
+    }
+
+    #[test]
+    fn clouds_make_laser_scans() {
+        // A wall 2 m ahead, the floor, a lamp high up on the left, and a box
+        // too near on the right.
+        let mut points = Vec::new();
+        for i in -10..=10 {
+            let y = i as f32 * 0.1;
+            points.extend([[2.0, y, -0.2], [2.0, y, 0.0], [2.0, y, 0.2]]);
+        }
+        points.extend([[1.0, 0.0, -0.5], [0.0, 1.0, 1.5], [0.0, -0.05, 0.0]]);
+        let cloud = Cloud {
+            points,
+            frame: "lidar_3d".into(),
+        };
+        let mut lidar_3d = robo_msgs::Lidar3d::at([0.0, 0.0, 0.5]);
+        lidar_3d.rays = 360;
+        let lidar = robo_msgs::Lidar::from_lidar_3d(&lidar_3d);
+        let band = scan_band(lidar.position[2]);
+        assert!((band[0] + 0.4).abs() < 1e-6 && band[1] == 0.3, "{band:?}");
+        let scan = cloud.scan(&lidar, band, Default::default());
+        assert_eq!(scan.ranges.len(), 360);
+        // Ahead is the middle ray, as in the simulation's scans.
+        let ahead = scan.ranges[180];
+        assert!((ahead - 2.0).abs() < 1e-4, "ahead: {ahead}");
+        let edge = scan.ranges[180 + 27];
+        assert!((edge - 2.0f32.hypot(1.0)).abs() < 0.05, "edge: {edge}");
+        // The floor, the lamp and the box nearer than min_range are left out.
+        assert!(scan.ranges[270].is_infinite());
+        assert!(scan.ranges[90].is_infinite());
+        assert_eq!(scan.ranges.iter().filter(|r| r.is_finite()).count(), 21);
+        // Low on the robot, it still keeps above the floor.
+        let low = scan_band(0.1);
+        assert!((low[0] + 0.05).abs() < 1e-6, "{low:?}");
     }
 
     #[test]

@@ -876,6 +876,11 @@ pub struct Lidar {
     /// Its topic on a real robot, instead of the one that [topics] gives it.
     #[serde(default)]
     pub topic: String,
+    /// For a scanner that is not in the robot's file: the kind of sensor it
+    /// is made of, a depth camera or a 3D lidar, which has its name. Such a
+    /// scanner is never written back into the file.
+    #[serde(skip)]
+    pub made_from: Option<SensorKind>,
 }
 
 /// The most rays a 2D laser scanner may have.
@@ -904,7 +909,32 @@ impl Lidar {
             name: camera.name.clone(),
             connected: camera.connected,
             topic: String::new(),
+            made_from: Some(SensorKind::Camera),
         }
+    }
+
+    /// The scanner that a 3D lidar makes of what it measures around its own
+    /// height, as pointcloud_to_laserscan does in ROS: all the way around,
+    /// with as many rays as it has on each line.
+    pub fn from_lidar_3d(lidar: &Lidar3d) -> Self {
+        Self {
+            position: lidar.position,
+            rays: lidar.rays.clamp(8, MAX_RAYS),
+            min_range: lidar.min_range,
+            range: lidar.range,
+            noise: lidar.noise,
+            spinning: true,
+            fov: 360.0,
+            name: lidar.name.clone(),
+            connected: lidar.connected,
+            topic: String::new(),
+            made_from: Some(SensorKind::Lidar3d),
+        }
+    }
+
+    /// Whether it is made of another sensor, and is not in the robot's file.
+    pub fn is_made(&self) -> bool {
+        self.made_from.is_some()
     }
 }
 
@@ -1113,6 +1143,13 @@ pub struct Lidar3d {
     /// [topics] gives it.
     #[serde(default)]
     pub topic: String,
+    /// What it measures around its own height also serves as the laser
+    /// scanner, for a robot without one, as pointcloud_to_laserscan makes one
+    /// in ROS. The robot then avoids obstacles and draws maps with it. Without
+    /// a scanner or a depth camera that scans, the first connected 3D lidar
+    /// serves anyway; this picks it, and puts it before such a camera.
+    #[serde(default)]
+    pub scan: bool,
 }
 
 impl Lidar3d {
@@ -1154,12 +1191,24 @@ impl Lidar3d {
             name: "lidar_3d".into(),
             connected: true,
             topic: String::new(),
+            scan: false,
         }
     }
 }
 
 fn connected() -> bool {
     true
+}
+
+/// The scanner that a 3D lidar makes, unless its values could not make one:
+/// then the robot is as without a scanner, rather than its file wrong.
+fn made_scanner(lidar: &Lidar3d) -> Option<Lidar> {
+    let made = Lidar::from_lidar_3d(lidar);
+    let fits = made.noise >= 0.0
+        && made.min_range.is_finite()
+        && made.range.is_finite()
+        && made.range > made.min_range.max(0.0);
+    fits.then_some(made)
 }
 
 /// Reads one table, or a list of them, as a list: so that robot files can
@@ -1662,11 +1711,18 @@ impl RobotConfig {
             name_sensors(lidars, SensorKind::Lidar);
             name_sensors(lidars_3d, SensorKind::Lidar3d);
             name_sensors(ranges, SensorKind::Range);
-            // A depth camera that serves as a scanner is the robot's scanner.
-            if lidars.is_empty()
-                && let Some(camera) = cameras.iter().find(|c| c.scan)
-            {
-                lidars.push(Lidar::from_camera(camera));
+            // Without a scanner of its own, a 3D lidar or a depth camera that
+            // is told to scan serves as the robot's scanner, else the first
+            // connected 3D lidar.
+            if lidars.is_empty() {
+                let lidar_3d = lidars_3d.iter().find(|l| l.scan);
+                let first = first_connected(lidars_3d.as_slice());
+                let made = match (lidar_3d, cameras.iter().find(|c| c.scan)) {
+                    (Some(l), _) => made_scanner(l),
+                    (None, Some(camera)) => Some(Lidar::from_camera(camera)),
+                    (None, None) => first.and_then(made_scanner),
+                };
+                lidars.extend(made);
             }
         }
         // After that, so that the scanner it makes is checked too.
@@ -2170,6 +2226,38 @@ mod tests {
         let near = "{ position = [0.3, 0.0, 0.3], range = 0.1, scan = true }";
         let scans = RobotConfig::change(&blind, "type.mobile", "camera", near);
         assert!(scans.is_err());
+    }
+
+    #[test]
+    fn a_3d_lidar_serves_as_the_scanner() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let blind = RobotConfig::remove(amr, "type.mobile", "lidar")?;
+        let top = "{ position = [0.0, 0.0, 0.4], rays = 900, range = 15.0 }";
+        let with = RobotConfig::change(&blind, "type.mobile", "lidar_3d", top)?;
+        let cfg = RobotConfig::parse(&with)?;
+        let lidar = cfg.lidar().expect("the 3D lidar's scanner");
+        assert_eq!(lidar.made_from, Some(SensorKind::Lidar3d));
+        assert!(lidar.is_made() && lidar.spinning && lidar.fov == 360.0);
+        assert_eq!((lidar.rays, lidar.range), (900, 15.0));
+        assert_eq!(lidar.name, "lidar_3d");
+        assert_eq!(lidar.position, [0.0, 0.0, 0.4]);
+        // A depth camera told to scan goes before it, unless it is told too.
+        let made = |text: &str| RobotConfig::parse(text).ok()?.lidar()?.made_from;
+        let camera = "{ position = [0.3, 0.0, 0.3], scan = true }";
+        let both = RobotConfig::change(&with, "type.mobile", "camera", camera)?;
+        assert_eq!(made(&both), Some(SensorKind::Camera));
+        let told = "{ position = [0.0, 0.0, 0.4], scan = true }";
+        let both = RobotConfig::change(&both, "type.mobile", "lidar_3d", told)?;
+        assert_eq!(made(&both), Some(SensorKind::Lidar3d));
+        // Not connected, it does not serve; a scanner of the file's own does.
+        let off = "{ position = [0.0, 0.0, 0.4], connected = false }";
+        let off = RobotConfig::change(&blind, "type.mobile", "lidar_3d", off)?;
+        assert!(RobotConfig::parse(&off)?.lidar().is_none());
+        let own = RobotConfig::change(amr, "type.mobile", "lidar_3d", top)?;
+        let own = RobotConfig::parse(&own)?;
+        assert_eq!(own.lidars().len(), 1);
+        assert!(own.lidar().is_some_and(|l| !l.is_made()));
+        Ok(())
     }
 
     #[test]

@@ -24,7 +24,7 @@ const UNDO: &str = "Puts back the values that the robot's file has.";
 const REDO: &str = "Brings back the changes that Undo changes took away.";
 const STALE: &str = "The changes made here earlier were left out: the robot's file changed since.";
 const SENSORS: &str = "To add or take away sensors, use Robot > Choose sensors… instead.";
-const SEVERAL: &str = "It has several of these. Edit the robot's file to change them.";
+const SEVERAL: &str = "It has several of these. Move them in Robot > Choose sensors….";
 const IN_FILE: &str =
     "This is only in the robot's file. Change it in any text editor, then load the robot again.";
 const NAME: &str = "What the app calls this robot.";
@@ -453,30 +453,14 @@ fn read(path: &Path, modified: Option<SystemTime>) -> anyhow::Result<Values> {
     })
 }
 
-/// Takes away the laser scanner that a camera makes, which is not in the
-/// robot's file.
+/// Takes away the laser scanner that a camera or a 3D lidar makes, which is
+/// not in the robot's file.
 fn forget_made_lidar(cfg: &mut RobotConfig) {
-    let (lidars, cameras) = match &mut cfg.kind {
-        RobotKind::Mobile(m) => (&mut m.lidars, &m.cameras),
-        RobotKind::Drone(d) => (&mut d.lidars, &d.cameras),
-        RobotKind::Legged(l) => (&mut l.lidars, &l.cameras),
-        RobotKind::Arm(_) => return,
-    };
-    // Only one that is just as the camera makes it: a scanner of the file's
-    // own at the camera's place stays.
-    let made = match (lidars.as_slice(), cameras.iter().find(|c| c.scan)) {
-        ([l], Some(c)) if c.scan => {
-            let m = Lidar::from_camera(c);
-            let numbers = [l.range, l.min_range, l.noise, l.fov];
-            l.position == m.position
-                && l.rays == m.rays
-                && !l.spinning
-                && numbers == [m.range, m.min_range, m.noise, m.fov]
-        }
-        _ => false,
-    };
-    if made {
-        lidars.clear();
+    match &mut cfg.kind {
+        RobotKind::Mobile(m) => m.lidars.retain(|l| !l.is_made()),
+        RobotKind::Drone(d) => d.lidars.retain(|l| !l.is_made()),
+        RobotKind::Legged(l) => l.lidars.retain(|s| !s.is_made()),
+        RobotKind::Arm(_) => {}
     }
 }
 
@@ -1281,6 +1265,9 @@ fn lidar_3d_text(l: &Lidar3d) -> String {
         format!("range = {}", num(l.range)),
         format!("noise = {}", num(l.noise)),
     ];
+    if l.scan {
+        parts.push("scan = true".to_owned());
+    }
     parts.extend(told_apart(l, "lidar_3d"));
     format!("{{ {} }}", parts.join(", "))
 }

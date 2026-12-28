@@ -31,13 +31,37 @@ pub const PANEL_WIDTH: f32 = 310.0;
 /// Of the side panel when it is hidden: a strip with the button that shows
 /// it again.
 const STRIP_WIDTH: f32 = 26.0;
-const PUT_AWAY: &str = "Delete this scene. It goes to the Deleted folder in Robo-Sim Data, \
-                        where you can still find it.";
+/// Around the strip's button, so that the button keeps clear of the strip's
+/// edge, which is dragged.
+const STRIP_MARGIN: egui::Margin = egui::Margin::symmetric(2, 2);
+/// How narrow and how wide the side panel can be dragged. Narrower folds it.
+const PANEL_MIN: f32 = 240.0;
+const PANEL_MAX: f32 = 640.0;
+/// Of the buttons that fold the side panel and bring it back.
+const FOLD_BUTTON: f32 = 20.0;
 const SIDE: &str = "The panel on the left. Hidden, a strip with » brings it back.";
 /// Where the side panel ends, for the windows right of it.
 const PANEL_EDGE: &str = "side panel edge";
 const HIDE_PANEL: &str = "Hide the side panel, for more room. Drag its edge to make it wider \
-                          or narrower.";
+                          or narrower: past the narrowest, it folds away.";
+const SHOW_PANEL: &str = "Show the side panel. Dragging this edge to the right shows it too.";
+
+/// The button that folds the side panel away, or brings it back. It keeps
+/// its size and place, so that the pointer on it moves nothing else.
+fn fold_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
+    let size = egui::vec2(FOLD_BUTTON, FOLD_BUTTON);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let look = ui.style().interact(&response);
+    let (fill, radius, colour) = (look.weak_bg_fill, look.corner_radius, look.text_color());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, radius, fill);
+    }
+    let font = egui::FontId::proportional(15.0);
+    let middle = egui::Align2::CENTER_CENTER;
+    let painter = ui.painter();
+    painter.text(rect.center(), middle, glyph, font, colour);
+    response.on_hover_text(tip).clicked()
+}
 
 /// Where the side panel ends on the left, in points.
 pub fn panel_edge(ctx: &egui::Context) -> f32 {
@@ -158,64 +182,74 @@ pub fn panel(
         .show(&mut root, |ui| status_bar(ui, &session, files.1.angles));
     click_hint(ctx, &show);
     let mut fold = false;
-    let edge = if files.1.panel_hidden {
-        let strip = egui::Panel::left("folded panel")
-            .exact_size(STRIP_WIDTH)
-            .resizable(false)
-            .show(&mut root, |ui| {
-                ui.add_space(6.0);
-                let button = ui.small_button("»").on_hover_text("Show the side panel");
-                fold = button.clicked();
+    // Dragging the panel's edge past its narrowest, to the window's left
+    // edge, folds it into the strip, and dragging the strip's edge, or a
+    // double click on either, brings it back as wide as it was.
+    let mut expanded = !files.1.panel_hidden;
+    let look = ctx.global_style();
+    let strip_frame = egui::Frame::side_top_panel(&look);
+    let strip = egui::Panel::left("folded panel")
+        .exact_size(STRIP_WIDTH)
+        .frame(strip_frame.inner_margin(STRIP_MARGIN))
+        .resizable(true);
+    let width = files.1.panel_width.clamp(PANEL_MIN, PANEL_MAX);
+    let full = egui::Panel::left("panel")
+        .default_size(width)
+        .size_range(PANEL_MIN..=PANEL_MAX)
+        .resizable(true);
+    let shown = egui::Panel::show_switched(&mut root, &mut expanded, strip, full, |ui, open| {
+        if !open {
+            ui.vertical_centered(|ui| {
+                ui.add_space(4.0);
+                fold = fold_button(ui, "»", SHOW_PANEL);
             });
-        strip.response.rect.right()
-    } else {
-        let width = files.1.panel_width.clamp(240.0, 640.0);
-        let shown = egui::Panel::left("panel")
-            .default_size(width)
-            .size_range(240.0..=640.0)
-            .resizable(true)
-            .show(&mut root, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    fold = ui.small_button("«").on_hover_text(HIDE_PANEL).clicked();
-                });
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    update_banner(ui, &mut updater, &files.0, &mut exit);
-                    ui.add_enabled_ui(!editor.open, |ui| {
-                        where_it_runs(ui, &mut session, &options, &mut real);
-                    })
-                    .response
-                    .on_disabled_hover_text(NOT_EDITING);
-                    ui.add_space(4.0);
-                    what(ui, &mut session, &mut options, &mut files, messages);
-                    ui.separator();
-                    let can_undo = messages.can_undo();
-                    let editing = editor.open;
-                    undo = controls(ui, &mut session, &mut show, editing, can_undo);
-                    if !editor.open {
-                        goal(ui, &mut session, &mut options, &mut show);
-                        if session.can_move() {
-                            voice::panel_ui(ui, &mut voice, &session);
-                        }
-                    }
-                    ui.separator();
-                    status(ui, &session, files.1.angles);
-                    ui.separator();
-                    ui.add_enabled_ui(!editor.open, |ui| {
-                        real_robot(ui, &mut session, &mut options, &mut real);
-                    })
-                    .response
-                    .on_disabled_hover_text(NOT_EDITING);
-                });
-            });
-        if !fold && ctx.input(|i| !i.pointer.any_down()) {
-            let now = shown.response.rect.width();
-            if (now - files.1.panel_width).abs() > 1.0 {
-                files.1.panel_width = now;
-                files.0.save_settings(&files.1);
-            }
+            return;
         }
-        shown.response.rect.right()
-    };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            fold = fold_button(ui, "«", HIDE_PANEL);
+        });
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            update_banner(ui, &mut updater, &files.0, &mut exit);
+            ui.add_enabled_ui(!editor.open, |ui| {
+                where_it_runs(ui, &mut session, &options, &mut real);
+            })
+            .response
+            .on_disabled_hover_text(NOT_EDITING);
+            ui.add_space(4.0);
+            what(ui, &mut session, &mut options, &mut files, &mut show);
+            ui.separator();
+            let can_undo = messages.can_undo();
+            let editing = editor.open;
+            undo = controls(ui, &mut session, &mut show, editing, can_undo);
+            if !editor.open {
+                goal(ui, &mut session, &mut options, &mut show);
+                if session.can_move() {
+                    voice::panel_ui(ui, &mut voice, &session);
+                }
+            }
+            ui.separator();
+            status(ui, &session, files.1.angles);
+            ui.separator();
+            ui.add_enabled_ui(!editor.open, |ui| {
+                real_robot(ui, &mut session, &mut options, &mut real);
+            })
+            .response
+            .on_disabled_hover_text(NOT_EDITING);
+        });
+    });
+    if expanded == files.1.panel_hidden {
+        // Folded or brought back by its edge.
+        files.1.panel_hidden = !expanded;
+        files.0.save_settings(&files.1);
+    }
+    let now = shown.response.rect.width();
+    let still = ctx.input(|i| !i.pointer.any_down());
+    let resized = (now - files.1.panel_width).abs() > 1.0;
+    if !fold && still && expanded && resized && (PANEL_MIN..=PANEL_MAX).contains(&now) {
+        files.1.panel_width = now;
+        files.0.save_settings(&files.1);
+    }
+    let edge = shown.response.rect.right();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_EDGE), edge));
     // With the panel hidden, its messages show over the 3D view.
     if files.1.panel_hidden {
@@ -251,17 +285,64 @@ pub fn panel(
             });
         show.about = open;
     }
-    if show.delete_scenes {
+    if show.scenes {
         let mut open = true;
-        egui::Window::new("Delete scenes")
+        let mut asked = None;
+        let edited = options.edited.is_some().then_some(SCENE_CHANGED);
+        let real_now = session.is_real().then_some(NOT_REAL);
+        let limits = SceneLimits {
+            switch: real_now.or(editor.open.then_some(NOT_EDITING)).or(edited),
+            change: real_now,
+        };
+        let can_undo = messages.can_undo();
+        let state = &mut messages.scenes;
+        egui::Window::new(SCENES_TITLE)
             .open(&mut open)
             .collapsible(false)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(middle)
+            .default_width(420.0)
             .show(ctx, |ui| {
-                delete_scenes(ui, &mut session, &options, &mut files, messages)
+                let scenes = &files.0.scenes;
+                let in_use = &options.scene;
+                asked = scenes_window(ui, state, scenes, in_use, &limits, can_undo);
             });
-        show.delete_scenes = open;
+        if !open {
+            messages.scenes.renaming = None;
+            messages.scenes.error = None;
+        }
+        show.scenes = open;
+        match asked {
+            Some(SceneAsk::Use(file)) => {
+                let robot = options.robot.clone();
+                if let Err(e) = use_pair(robot, file, &mut session, &mut options, &mut files) {
+                    session.error = Some(format!("{e:#}"));
+                }
+            }
+            Some(SceneAsk::Edit(file)) => {
+                let robot = options.robot.clone();
+                let switched = if file == options.scene {
+                    Ok(())
+                } else {
+                    use_pair(robot, file, &mut session, &mut options, &mut files)
+                };
+                match switched {
+                    Ok(()) => {
+                        editor.start(&mut session, &mut options);
+                        show.scenes = false;
+                    }
+                    Err(e) => session.error = Some(format!("{e:#}")),
+                }
+            }
+            Some(SceneAsk::Rename(file, name)) => {
+                rename(&file, &name, &mut session, &mut files, &mut messages.scenes);
+            }
+            Some(SceneAsk::Delete(scenes)) => {
+                delete(&scenes, &mut session, &mut files, messages);
+            }
+            Some(SceneAsk::Undo) => undo = true,
+            None => {}
+        }
     }
     if undo {
         bring_back(&mut session, &mut files, messages);
@@ -614,6 +695,12 @@ fn item(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str, hover: 
     clicked
 }
 
+/// Brings the window of this title to the front, and its tab, when a menu
+/// entry opens it: as it opens, and when it is open already behind others.
+fn front(ui: &egui::Ui, title: &'static str) {
+    crate::dock::bring_to_front(ui.ctx(), title);
+}
+
 /// A menu entry with its key.
 fn entry(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str) -> bool {
     item(ui, why_not, text, key, "")
@@ -630,7 +717,8 @@ const NOT_EDITING: &str = "Close the scene editor first";
 const SCENE_CHANGED: &str = "Save or discard the scene's changes in the scene editor first";
 const NOT_PAUSED: &str = "Pause first";
 const ARM_STAYS: &str = "An arm stays where the scene puts it";
-const NO_LASER: &str = "It needs a laser scanner to map. Add one in Robot > Choose sensors…";
+const NO_LASER: &str = "It needs a laser scanner, a 3D lidar, or a depth camera used as a \
+                        scanner to map. Add one in Robot > Choose sensors…";
 const SHOP_BUSY: &str = "Wait until Get robots has finished";
 /// The open project in the menu bar.
 const PROJECT: &str = "The project open now: File > Open project… and Save project. A • means \
@@ -641,8 +729,6 @@ const START_AGAIN: &str = "Back to the start: the robot where the scene puts it,
                            at 0";
 const STOP: &str = "Stops the robot at once: driving, the mission and the arm";
 
-const DELETE_SCENES: &str = "Delete scenes of your own, such as those made while trying out \
-                             mapping. They go to the Deleted folder in Robo-Sim Data.";
 const OPEN_PROJECT: &str = "Take up a project again: its robot, scene, program and task, and \
                             where its real robot is";
 const SAVE_PROJECT: &str = "Keep the robot, the scene, the program and its task, and where the \
@@ -692,6 +778,7 @@ impl Menus<'_> {
         let why_not = self.session.is_real().then_some(NOT_REAL);
         if tip(ui, why_not, "Add a 3D model…", ADD_MODEL) {
             self.editor.add_model(self.session, self.options);
+            front(ui, "Add a 3D model");
         }
     }
 
@@ -729,7 +816,9 @@ impl Menus<'_> {
             (&mut self.voice.open, "Voice"),
         ];
         for (open, name) in windows {
-            ui.checkbox(open, name);
+            if ui.checkbox(open, name).changed() && *open {
+                crate::dock::bring_to_front(&ctx, name);
+            }
         }
         let faults = egui::Checkbox::new(&mut show.faults, "Faults");
         ui.add_enabled(!real, faults)
@@ -771,6 +860,7 @@ impl Menus<'_> {
             ui.separator();
             if tip(ui, None, "Import…", IMPORT) {
                 self.importer.open = true;
+                front(ui, "Import");
             }
             ui.add_enabled_ui(!self.shop.busy(), |ui| {
                 ui.menu_button("Export", |ui| {
@@ -815,19 +905,24 @@ impl Menus<'_> {
             .on_disabled_hover_text(free.unwrap_or_default());
             if tip(ui, None, "Get robots…", GET_ROBOTS) {
                 self.shop.open = true;
+                front(ui, "Get robots");
             }
             ui.separator();
             if tip(ui, not_editing, "Connect to a real robot…", WATCH) {
                 self.real.show(Purpose::Watch);
+                front(ui, "real robot");
             }
             if tip(ui, not_editing, "Run on the real robot…", DRIVE) {
                 self.real.show(Purpose::Drive);
+                front(ui, "real robot");
             }
             if tip(ui, not_real, "Read from a real robot…", READ) {
                 self.importer.read_robot();
+                front(ui, "Import");
             }
             if tip(ui, not_editing, "Map a real place…", MAP_PLACE) {
                 self.show.mapping = true;
+                front(ui, "Map a real place");
             }
             if real && tip(ui, None, "Disconnect", "Back to the simulation") {
                 restart(self.session, self.options);
@@ -844,22 +939,28 @@ impl Menus<'_> {
             }
             if tip(ui, None, "Navigation…", NAVIGATION) {
                 self.show.navigation = true;
+                front(ui, "Navigation");
             }
             if tip(ui, None, "Sensors…", "See what its sensors sense now") {
                 self.show.sensors = true;
+                front(ui, "Sensors");
             }
             if tip(ui, not_real, "Choose sensors…", "Add or remove sensors") {
                 self.show.fit = true;
+                front(ui, "Choose sensors");
             }
             let hover = "Size, speeds and where its sensors are, without editing its file";
             if tip(ui, not_real, "Robot properties…", hover) {
                 self.show.properties = true;
+                front(ui, "Robot properties");
             }
             if tip(ui, not_real, "Faults…", FAULTS_TIP) {
                 self.show.faults = true;
+                front(ui, "Faults");
             }
             if tip(ui, None, "Graphs…", "Live graphs of what the robot does") {
                 self.graphs.open = true;
+                front(ui, "Graphs");
             }
         });
         ui.menu_button("Scene", |ui| {
@@ -886,6 +987,11 @@ impl Menus<'_> {
             })
             .response
             .on_disabled_hover_text(choose.unwrap_or_default());
+            if tip(ui, None, "Scenes…", SCENES) {
+                self.show.scenes = true;
+                front(ui, SCENES_TITLE);
+            }
+            ui.separator();
             let open = editing.then_some("The scene editor is open already");
             if tip(ui, not_real.or(open), "Scene editor…", EDIT_SCENE) {
                 self.editor.start(self.session, self.options);
@@ -902,9 +1008,7 @@ impl Menus<'_> {
                 self.show.laser = true;
                 self.show.open_map = true;
                 self.show.navigation = true;
-            }
-            if tip(ui, not_real, "Delete scenes…", DELETE_SCENES) {
-                self.show.delete_scenes = true;
+                front(ui, "Navigation");
             }
         });
         ui.menu_button("Run", |ui| {
@@ -948,30 +1052,37 @@ impl Menus<'_> {
         ui.menu_button("Program", |ui| {
             if tip(ui, None, "Program…", PROGRAM) {
                 self.show.program = true;
+                front(ui, "Program");
             }
             if tip(ui, None, "Voice…", VOICE) {
                 self.voice.open = true;
+                front(ui, "Voice");
             }
             if tip(ui, None, "AI settings…", AI_SETTINGS) {
                 self.show.ai = true;
+                front(ui, "AI settings");
             }
             let missions = "The robot plans a task in steps and does it, with photos and tests";
             if tip(ui, None, "AI missions…", missions) {
                 self.show.missions = true;
+                front(ui, "AI missions");
             }
             ui.separator();
             let python = "Robo-Sim's own Python, its extras, or this computer's Python";
             if tip(ui, None, "Python setup…", python) {
                 self.show.python = true;
+                front(ui, "Python setup");
             }
             let terminal = "Run commands, such as pip install, with the chosen Python";
             if tip(ui, None, "Terminal…", terminal) {
                 self.show.terminal = true;
+                front(ui, "Terminal");
             }
         });
         ui.menu_button("View", |ui| {
             if entry(ui, None, "Displays…", "") {
                 self.show.displays = true;
+                front(ui, "Displays");
             }
             ui.checkbox(&mut self.show.laser, "Laser")
                 .on_hover_text("What the laser scanner measures");
@@ -1036,6 +1147,7 @@ impl Menus<'_> {
             ui.separator();
             if tip(ui, None, "Settings…", SETTINGS) {
                 self.show.settings = true;
+                front(ui, "Settings");
             }
         });
         ui.menu_button("Help", |ui| {
@@ -1044,13 +1156,16 @@ impl Menus<'_> {
             }
             if entry(ui, None, "Welcome", "") {
                 self.show.welcome = true;
+                front(ui, "Welcome to Robo-Sim");
             }
             if entry(ui, None, "Keyboard shortcuts", "") {
                 self.show.keys = true;
+                front(ui, "Keyboard shortcuts");
             }
             ui.separator();
             if entry(ui, None, "About Robo-Sim", "") {
                 self.show.about = true;
+                front(ui, "About Robo-Sim");
             }
         });
         quit
@@ -1075,6 +1190,7 @@ fn shortcuts(ui: &mut egui::Ui) {
         ("Wheel", "Zoom"),
         ("Left drag", "Turn the view"),
         ("Shift+left drag", "Move the view"),
+        ("Double-click", "Show the whole scene again"),
         ("Ctrl+O", "Open a project"),
         ("Ctrl+S", "Save the project"),
         ("F1", "The user guide"),
@@ -1145,87 +1261,234 @@ fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
     });
 }
 
-/// The scenes of one's own, to tick and delete: into the Deleted folder,
-/// with their maps. The samples and the scene in use stay.
-fn delete_scenes(
+/// The title of the window that manages the scenes.
+const SCENES_TITLE: &str = "Scenes";
+const SCENES: &str = "Your scenes and the samples: use, rename, edit or delete them";
+const SCENES_ABOUT: &str = "Click a scene to use it. Your own can be renamed, or ticked and \
+                            deleted: they go to the Deleted folder in Robo-Sim Data.";
+const SAMPLES_TIP: &str = "They come with the app and stay as they are. Edit one to save a copy \
+                           of your own.";
+const IN_USE: &str = "In use now, so it stays: the simulation runs in it. Choose another scene \
+                      first.";
+const RENAME: &str = "Give it a new name. Its file and its map are renamed too. A project saved \
+                      with it looks for the old name.";
+const EDIT_IT: &str = "Open it in the scene editor";
+const NO_TICK: &str = "Tick scenes first";
+
+/// What the scenes window keeps from frame to frame.
+#[derive(Default)]
+struct ScenesWindow {
+    /// Only the scenes whose names have this in them show.
+    filter: String,
+    /// The scenes ticked to delete.
+    ticked: Vec<PathBuf>,
+    /// The scene being renamed, and its new name as typed so far.
+    renaming: Option<(PathBuf, String)>,
+    /// The name field wants the keyboard, as renaming starts.
+    focus: bool,
+    /// Why the last rename did not work.
+    error: Option<String>,
+}
+
+/// What the scenes window was asked for.
+enum SceneAsk {
+    Use(PathBuf),
+    Edit(PathBuf),
+    Rename(PathBuf, String),
+    Delete(Vec<PathBuf>),
+    Undo,
+}
+
+/// Why scenes cannot be switched, or changed, now.
+struct SceneLimits<'a> {
+    switch: Option<&'a str>,
+    change: Option<&'a str>,
+}
+
+/// The window that lists the scenes: a click uses one, and one's own can be
+/// renamed, edited, or ticked and deleted. Returns what was asked.
+fn scenes_window(
     ui: &mut egui::Ui,
-    session: &mut Session,
-    options: &Options,
-    files: &mut Files,
-    messages: &mut Messages,
-) {
-    let key = egui::Id::new("scenes to delete");
-    let mut ticked: Vec<PathBuf> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
-    let own: Vec<PathBuf> = (files.0.scenes.iter())
-        .filter(|f| !SAMPLES.contains(&id(f).as_str()))
-        .cloned()
-        .collect();
-    ticked.retain(|f| own.contains(f) && *f != options.scene);
-    if own.is_empty() {
-        ui.label("You have no scenes of your own. The samples cannot be deleted.");
-        return;
-    }
-    ui.label("Tick the scenes to delete. They go to the Deleted folder in Robo-Sim Data.");
+    state: &mut ScenesWindow,
+    scenes: &[PathBuf],
+    in_use: &Path,
+    limits: &SceneLimits,
+    can_undo: bool,
+) -> Option<SceneAsk> {
+    let mut asked = None;
+    state.ticked.retain(|f| scenes.contains(f) && f != in_use);
+    ui.weak(SCENES_ABOUT);
+    let search = egui::TextEdit::singleline(&mut state.filter);
+    let search = search.hint_text("Search by name");
+    let search = ui.add(search.desired_width(f32::INFINITY));
+    crate::text_menu::menu(&search, true);
+    let filter = state.filter.trim().to_lowercase();
+    let found = |f: &&PathBuf| label(f).to_lowercase().contains(&filter);
+    let shown = scenes.iter().filter(found);
+    let (samples, own): (Vec<&PathBuf>, Vec<&PathBuf>) = shown.partition(|f| is_sample(f));
     egui::ScrollArea::vertical()
-        .max_height(320.0)
+        .max_height(340.0)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for file in &own {
-                let used = *file == options.scene;
-                let mut on = ticked.contains(file);
-                let name = if used {
-                    format!("{}  (in use)", label(file))
-                } else {
-                    label(file)
-                };
-                let item = ui.add_enabled(!used, egui::Checkbox::new(&mut on, name));
-                let item = item.on_disabled_hover_text("In use now. Choose another scene first.");
-                if item.changed() {
-                    ticked.retain(|f| f != file);
-                    if on {
-                        ticked.push(file.clone());
+            let mut rows = |ui: &mut egui::Ui, files: &[&PathBuf]| {
+                for file in files {
+                    let used = file.as_path() == in_use;
+                    if let Some(ask) = scene_row(ui, state, file, used, limits) {
+                        asked = Some(ask);
                     }
+                }
+            };
+            ui.strong("Your scenes");
+            if own.is_empty() {
+                ui.weak("None here. Scenes that you save, or make from maps, show here.");
+            }
+            rows(ui, &own);
+            ui.add_space(4.0);
+            ui.strong("Samples").on_hover_text(SAMPLES_TIP);
+            rows(ui, &samples);
+        });
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        let free = limits.change.is_none();
+        let all = ui.add_enabled(free, egui::Button::new("Tick all"));
+        if all.clicked() {
+            let all = own.iter().filter(|f| f.as_path() != in_use);
+            state.ticked = all.map(|f| f.to_path_buf()).collect();
+        }
+        let none = ui.add_enabled(free, egui::Button::new("Tick none"));
+        if none.clicked() {
+            state.ticked.clear();
+        }
+        let text = match state.ticked.len() {
+            1 => "Delete 1 scene".to_owned(),
+            n => format!("Delete {n} scenes"),
+        };
+        let why = limits.change.or(state.ticked.is_empty().then_some(NO_TICK));
+        let reason = why.unwrap_or_default();
+        let delete = ui.add_enabled(why.is_none(), egui::Button::new(text));
+        if delete.on_disabled_hover_text(reason).clicked() {
+            asked = Some(SceneAsk::Delete(std::mem::take(&mut state.ticked)));
+        }
+        if can_undo && ui.button("Undo").on_hover_text(UNDO).clicked() {
+            asked = Some(SceneAsk::Undo);
+        }
+    });
+    if let Some(error) = &state.error {
+        ui.colored_label(red(), error);
+    }
+    asked
+}
+
+/// One scene in the scenes window: a box to tick it, its name to use it, and
+/// buttons to rename and edit it. Being renamed, a field for its new name.
+fn scene_row(
+    ui: &mut egui::Ui,
+    state: &mut ScenesWindow,
+    file: &Path,
+    used: bool,
+    limits: &SceneLimits,
+) -> Option<SceneAsk> {
+    let mut asked = None;
+    let own = !is_sample(file);
+    let renaming = state.renaming.as_ref().is_some_and(|(f, _)| f == file);
+    let switch = limits.switch.unwrap_or_default();
+    // Why it cannot be deleted or renamed.
+    let why = limits.change.or(used.then_some(IN_USE));
+    let reason = why.unwrap_or_default();
+    ui.horizontal(|ui| {
+        if renaming {
+            asked = rename_row(ui, state, file);
+            return;
+        }
+        if own {
+            let mut on = state.ticked.iter().any(|f| f == file);
+            let tick = ui.add_enabled(why.is_none(), egui::Checkbox::without_text(&mut on));
+            let tick = tick.on_hover_text("Tick it to delete it");
+            if tick.on_disabled_hover_text(reason).changed() {
+                state.ticked.retain(|f| f != file);
+                if on {
+                    state.ticked.push(file.to_owned());
+                }
+            }
+        }
+        let name = egui::Button::selectable(used, label(file));
+        let name = ui.add_enabled(used || limits.switch.is_none(), name);
+        let hover = if used { "In use" } else { "Use this scene" };
+        let name = name.on_hover_text(hover);
+        if name.on_disabled_hover_text(switch).clicked() && !used {
+            asked = Some(SceneAsk::Use(file.to_owned()));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let edit = ui.add_enabled(limits.switch.is_none(), egui::Button::new("Edit"));
+            let edit = edit.on_hover_text(EDIT_IT);
+            if edit.on_disabled_hover_text(switch).clicked() {
+                asked = Some(SceneAsk::Edit(file.to_owned()));
+            }
+            if own {
+                let rename = ui.add_enabled(why.is_none(), egui::Button::new("Rename"));
+                let rename = rename.on_hover_text(RENAME);
+                if rename.on_disabled_hover_text(reason).clicked() {
+                    state.renaming = Some((file.to_owned(), label(file)));
+                    state.focus = true;
+                    state.error = None;
                 }
             }
         });
-    ui.horizontal(|ui| {
-        if ui.button("Tick all").clicked() {
-            let all = own.iter().filter(|f| **f != options.scene);
-            ticked = all.cloned().collect();
-        }
-        if ui.button("Tick none").clicked() {
-            ticked.clear();
-        }
     });
-    let text = match ticked.len() {
-        1 => "Delete 1 scene".to_owned(),
-        n => format!("Delete {n} scenes"),
-    };
-    let button = ui.add_enabled(!ticked.is_empty(), egui::Button::new(text));
-    let button = button.on_disabled_hover_text("Tick a scene first");
-    if button.clicked() {
-        delete(&ticked, session, files, messages);
-        ticked.clear();
-    }
-    ui.data_mut(|d| d.insert_temp(key, ticked));
+    asked
 }
 
+/// The field for a scene's new name. Enter or Rename asks to rename it, and
+/// Esc or Cancel leaves it as it was.
+fn rename_row(ui: &mut egui::Ui, state: &mut ScenesWindow, file: &Path) -> Option<SceneAsk> {
+    let (_, name) = state.renaming.as_mut()?;
+    let field = egui::TextEdit::singleline(name)
+        .desired_width(200.0)
+        .char_limit(60);
+    let field = ui.add(field);
+    crate::text_menu::menu(&field, true);
+    if std::mem::take(&mut state.focus) {
+        field.request_focus();
+    }
+    let pressed = |key| ui.input(|i| i.key_pressed(key));
+    let done = field.lost_focus() && pressed(egui::Key::Enter);
+    let escaped = field.lost_focus() && pressed(egui::Key::Escape);
+    let rename = ui.button("Rename").clicked();
+    if ui.button("Cancel").clicked() || escaped {
+        state.renaming = None;
+        state.error = None;
+        return None;
+    }
+    let (_, name) = state.renaming.as_ref()?;
+    (done || rename).then(|| SceneAsk::Rename(file.to_owned(), name.trim().to_owned()))
+}
+
+/// Whether a scene came with the app: the samples and the empty floor. They
+/// are kept as they are.
+fn is_sample(file: &Path) -> bool {
+    let id = id(file);
+    id == "empty" || SAMPLES.contains(&id.as_str())
+}
+
+/// The robot and the scene, to switch, and a button that opens the window
+/// that manages the scenes.
 fn what(
     ui: &mut egui::Ui,
     session: &mut Session,
     options: &mut Options,
     files: &mut Files,
-    messages: &mut Messages,
+    show: &mut Show,
 ) {
-    let (mut robot, mut scene, mut gone) = (None, None, None);
-    // `bin`: one's own files, but the chosen one, can be put away.
-    let choose = |ui: &mut egui::Ui, all: &[PathBuf], chosen: &Path, bin: bool| {
-        let (mut new, mut gone) = (None, None);
+    let (mut robot, mut scene) = (None, None);
+    // Room for the names on the left and the scenes button on the right.
+    let width = (ui.available_width() - 100.0).clamp(110.0, 200.0);
+    let choose = |ui: &mut egui::Ui, all: &[PathBuf], chosen: &Path| {
+        let mut new = None;
         egui::ComboBox::from_id_salt(all.first())
-            .width(200.0)
+            .width(width)
             .selected_text(label(chosen))
             .show_ui(ui, |ui| {
-                let sample = |f: &&PathBuf| SAMPLES.contains(&id(f).as_str());
-                let (samples, own): (Vec<_>, Vec<_>) = all.iter().partition(sample);
+                let (samples, own): (Vec<_>, Vec<_>) = all.iter().partition(|f| is_sample(f));
                 for (group, files) in [("", own), ("Samples", samples)] {
                     if files.is_empty() {
                         continue;
@@ -1235,43 +1498,36 @@ fn what(
                         ui.weak(group);
                     }
                     for file in files {
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(file == chosen, label(file)).clicked() {
-                                new = Some(file.clone());
-                            }
-                            if bin && group.is_empty() && file != chosen {
-                                let button = ui.small_button("×").on_hover_text(PUT_AWAY);
-                                if button.clicked() {
-                                    gone = Some(file.clone());
-                                }
-                            }
-                        });
+                        if ui.selectable_label(file == chosen, label(file)).clicked() {
+                            new = Some(file.clone());
+                        }
                     }
                 }
             });
-        (new, gone)
+        new
     };
     ui.add_enabled_ui(!session.is_real(), |ui| {
         egui::Grid::new("what").show(ui, |ui| {
             ui.label("Robot");
-            robot = choose(ui, &files.0.robots, &options.robot, false).0;
+            robot = choose(ui, &files.0.robots, &options.robot);
             ui.end_row();
             let saved = options.edited.is_none();
             ui.add_enabled_ui(saved, |ui| ui.label("Scene"));
             let hint = "The scene has changes. Save or discard them in the scene editor.";
             ui.add_enabled_ui(saved, |ui| {
-                (scene, gone) = choose(ui, &files.0.scenes, &options.scene, true);
+                scene = choose(ui, &files.0.scenes, &options.scene);
             })
             .response
             .on_disabled_hover_text(hint);
+            if ui.small_button("…").on_hover_text(SCENES).clicked() {
+                show.scenes = true;
+                crate::dock::bring_to_front(ui.ctx(), SCENES_TITLE);
+            }
             ui.end_row();
         });
     })
     .response
     .on_disabled_hover_text(NOT_REAL);
-    if let Some(file) = gone {
-        delete(&[file], session, files, messages);
-    }
     if let Some((suite, seed)) = &options.replay {
         ui.weak(format!("Run {seed} of '{}'", suite.name));
     }
@@ -1563,6 +1819,8 @@ pub struct Messages {
     title: String,
     /// The title shows changes that are not saved.
     unsaved: bool,
+    /// The scenes window's search, ticks and renaming.
+    scenes: ScenesWindow,
 }
 
 impl Messages {
@@ -1665,6 +1923,31 @@ fn toast(ui: &mut egui::Ui, text: &str, colour: Color32, undo: bool) -> (bool, b
         });
     });
     (close, back)
+}
+
+/// Gives a scene a new name, and keeps the recent robots and scenes pointing
+/// at it. Says in the scenes window why when it cannot.
+fn rename(
+    file: &Path,
+    name: &str,
+    session: &mut Session,
+    files: &mut Files,
+    state: &mut ScenesWindow,
+) {
+    match files.0.rename_scene(file, name) {
+        Ok(new) => {
+            for pair in &mut files.1.recent {
+                if pair.1 == file {
+                    pair.1 = new.clone();
+                }
+            }
+            files.0.save_settings(&files.1);
+            state.renaming = None;
+            state.error = None;
+            session.notice = Some(format!("The scene is now called '{name}'."));
+        }
+        Err(e) => state.error = Some(format!("It was not renamed: {e:#}")),
+    }
 }
 
 /// Puts `scenes` away in the Deleted folder, with their maps, and offers to

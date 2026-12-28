@@ -41,7 +41,8 @@ const TWO: &str = "Tick two places or more.";
 const DONE: &str = "The patrol is done.";
 const STOPPED: &str = "The patrol stopped, as the robot was stopped.";
 const RESTARTED: &str = "The patrol stopped, as the simulation started again.";
-const NO_LASER: &str = "This robot has no laser scanner, so it draws no map.";
+const NO_LASER: &str = "This robot draws no map: it needs a laser scanner, a 3D lidar, or a \
+                        depth camera used as a scanner.";
 const NO_MAP: &str = "No map yet. It grows from what the laser scanner sees as the robot drives.";
 const SAVE_MAP: &str = "In the format of ROS, so that the real robot can start from it and find \
                         where it stands";

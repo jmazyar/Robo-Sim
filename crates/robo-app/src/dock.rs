@@ -342,7 +342,8 @@ pub fn reset_layout() {
     RESET.store(true, Ordering::Relaxed);
 }
 
-/// Where the 3D view showed last, for the buttons over it.
+/// Where the 3D view shows, for the buttons over it. None while another tab
+/// is in front of it.
 pub fn view_rect(ctx: &egui::Context) -> Option<egui::Rect> {
     ctx.data(|d| d.get_temp(egui::Id::new(VIEW)))
 }
@@ -359,9 +360,21 @@ pub fn open_windows(ctx: &egui::Context) -> Vec<&'static str> {
     open.unwrap_or_default()
 }
 
-/// Brings the open window of this title to the front, at the next frame.
+/// Brings the window of this title to the front, at the next frame: a
+/// docked one's tab above the others in its place, with the focus, and a
+/// floating one above the other windows. Windows that do not dock, such as
+/// Settings, come to the front by their title, or the id they were given
+/// instead. A window that opens in the same frame comes to the front too.
 pub fn bring_to_front(ctx: &egui::Context, title: &'static str) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(FRONT), title));
+}
+
+/// Shows the window that does not dock, of this title or id, above the
+/// others. egui names a window by its title, as `Id::new(title)`, unless it
+/// was given an id.
+fn window_to_front(ctx: &egui::Context, title: &str) {
+    let id = egui::Id::new(title);
+    ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, id));
 }
 
 #[derive(Resource)]
@@ -376,7 +389,8 @@ pub struct Dock {
     checked: Instant,
     /// The windows of the layout were opened, at the start.
     started: bool,
-    /// Where the 3D view showed last, in points.
+    /// Where the 3D view shows, in points. None while another tab is in
+    /// front of it.
     view: Option<egui::Rect>,
 }
 
@@ -526,6 +540,7 @@ pub fn dock(world: &mut World) {
         return;
     };
     let area = area(&ctx);
+    let front = ctx.data_mut(|d| d.remove_temp::<&'static str>(egui::Id::new(FRONT)));
     if dock.file.is_none() {
         // Pictures: the windows float, and the view has all the room.
         float(world, &ctx, area);
@@ -541,16 +556,20 @@ pub fn dock(world: &mut World) {
             }
         }
         dock.sync(world, area);
-        let front = ctx.data_mut(|d| d.remove_temp::<&'static str>(egui::Id::new(FRONT)));
         let all = std::iter::once(Tab::View).chain(Tab::TOOLS);
-        if let Some(tab) = front.and_then(|title| all.clone().find(|t| t.title() == title)) {
-            dock.front(tab, Some(&ctx));
+        if let Some(title) = front {
+            match all.clone().find(|t| t.title() == title) {
+                Some(tab) => dock.front(tab, Some(&ctx)),
+                None => window_to_front(&ctx, title),
+            }
         }
-        if area.is_positive()
-            && let Some(view) = dock.show(world, &ctx, area)
-        {
-            dock.view = Some(view);
-        }
+        // None while another tab is in front of the 3D view, so that the
+        // mouse over that tab does not reach the view.
+        dock.view = if area.is_positive() {
+            dock.show(world, &ctx, area)
+        } else {
+            None
+        };
         let open = open_tabs(&dock.layout.dock);
         let titles: Vec<&'static str> = all.filter(|t| open.contains(t)).map(Tab::title).collect();
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(OPEN), titles));
@@ -560,10 +579,12 @@ pub fn dock(world: &mut World) {
             dock.write();
         }
     }
-    if let Some(view) = dock.view {
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(VIEW), view));
-        place_camera(world, view, ctx.pixels_per_point());
-    }
+    let key = egui::Id::new(VIEW);
+    ctx.data_mut(|d| match dock.view {
+        Some(view) => d.insert_temp(key, view),
+        None => d.remove::<egui::Rect>(key),
+    });
+    place_camera(world, dock.view, ctx.pixels_per_point());
     world.insert_resource(dock);
 }
 
@@ -594,24 +615,37 @@ fn float(world: &mut World, ctx: &egui::Context, area: egui::Rect) {
     }
 }
 
-/// Draws the 3D view in `rect`, in points of `scale` pixels.
-fn place_camera(world: &mut World, rect: egui::Rect, scale: f32) {
+/// Draws the 3D view in `rect`, in points of `scale` pixels. Without a rect,
+/// another tab is in front of the view: the camera stops drawing, and its
+/// viewport shrinks to one pixel in the window's corner, under the menu bar,
+/// so that clicks, drags and the wheel over the tab in front do not reach the
+/// view.
+fn place_camera(world: &mut World, rect: Option<egui::Rect>, scale: f32) {
     let mut windows = world.query_filtered::<&Window, With<PrimaryWindow>>();
     let Ok(window) = windows.single(world) else {
         return;
     };
     let size = UVec2::new(window.physical_width(), window.physical_height());
     let pixels = |p: egui::Pos2| (Vec2::new(p.x, p.y) * scale).round().as_uvec2().min(size);
-    let (corner, end) = (pixels(rect.min), pixels(rect.max));
-    let area = if end.x > corner.x + 8 && end.y > corner.y + 8 {
-        Some((corner, end - corner))
-    } else {
-        None
+    let area = match rect {
+        Some(rect) => {
+            let (corner, end) = (pixels(rect.min), pixels(rect.max));
+            if end.x > corner.x + 8 && end.y > corner.y + 8 {
+                Some((corner, end - corner))
+            } else {
+                None
+            }
+        }
+        None => Some((UVec2::ZERO, UVec2::ONE)),
     };
+    let active = rect.is_some();
     let mut cameras = world.query_filtered::<&mut Camera, With<Camera3d>>();
     let Ok(mut camera) = cameras.single_mut(world) else {
         return;
     };
+    if camera.is_active != active {
+        camera.is_active = active;
+    }
     let shown = camera.viewport.as_ref();
     if shown.map(|v| (v.physical_position, v.physical_size)) != area {
         camera.viewport = area.map(|(corner, size)| Viewport {

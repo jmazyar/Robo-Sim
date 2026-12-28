@@ -285,27 +285,32 @@ pub fn rebuild(
     let reach = session.arm.map(|a| a.reach);
     if shapes.view != Some(reach) {
         shapes.view = Some(reach);
-        **orbit = match reach {
-            Some(reach) => {
-                let r = reach as f32;
-                Orbit {
-                    target: point(session.sim().truth().pose.position)
-                        + Vec3::new(0.2, 0.25, 0.0) * r,
-                    yaw: 0.7,
-                    pitch: 0.35,
-                    distance: 2.0 * r,
-                }
-            }
-            None => Orbit {
-                target: Vec3::ZERO,
-                yaw: 0.0,
-                pitch: 0.95,
-                distance: 21.0,
-            },
-        };
+        **orbit = home(&session);
     }
     shapes.generation = Some(session.generation);
     shapes.graphics = Some(graphics);
+}
+
+/// The view of the whole scene, or of an arm's reach: where the camera
+/// starts, and where a double-click on the view takes it back.
+fn home(session: &Session) -> Orbit {
+    match session.arm.map(|a| a.reach) {
+        Some(reach) => {
+            let r = reach as f32;
+            Orbit {
+                target: point(session.sim().truth().pose.position) + Vec3::new(0.2, 0.25, 0.0) * r,
+                yaw: 0.7,
+                pitch: 0.35,
+                distance: 2.0 * r,
+            }
+        }
+        None => Orbit {
+            target: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.95,
+            distance: 21.0,
+        },
+    }
 }
 
 /// Triangles with flat shading, which suits technical shapes.
@@ -396,6 +401,9 @@ pub fn follow(
 /// How far the mouse moves, in pixels, before a click becomes a drag.
 const DRAG: f32 = 5.0;
 
+/// Two clicks closer in time than this are a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 /// The click that sends the robot somewhere, and the one that adds a stop.
 #[cfg(target_os = "macos")]
 pub const SEND: &str = "Cmd+click";
@@ -412,7 +420,8 @@ pub const ADD_STOP: &str = "Ctrl+Shift+click";
 
 /// Right button turns, middle button moves, wheel zooms. A drag with the left
 /// button turns too, and moves with Shift: easier on a touchpad. A click
-/// without a drag is left to [`click_goal`].
+/// without a drag is left to [`click_goal`]; a double-click shows the whole
+/// scene again, as at the start.
 #[allow(clippy::too_many_arguments)]
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &Camera), With<Camera3d>>,
@@ -424,14 +433,33 @@ pub fn move_camera(
     scroll: Res<AccumulatedMouseScroll>,
     egui: Res<EguiWantsInput>,
     options: Res<Options>,
+    seen: Res<Seen>,
+    session: Res<Session>,
     mut pressed: Local<Option<(Vec2, bool)>>,
+    mut clicked: Local<Option<(Instant, Vec2)>>,
 ) {
     let (mut orbit, mut at, camera) = camera.into_inner();
-    let over = over_view(camera, &window, &egui);
+    // The Sensors window may be docked in front of the view: its wheel and
+    // drags are its own.
+    let over = over_view(camera, &window, &egui) && !seen.has_mouse();
     // Where the left button went down, and whether it was dragged since.
     let free = !editor.open && !options.place_robot;
     // A drag with Ctrl (Cmd on a Mac) is for the goal, in [`click_goal`].
     let command = keys.any_pressed(COMMAND);
+    // A click without a drag, as the button comes up: two of them close
+    // together, at about the same place, show the whole scene again.
+    let click = buttons.just_released(MouseButton::Left) && over;
+    if click && let Some((from, false)) = *pressed {
+        let again = clicked.is_some_and(|(when, at)| {
+            when.elapsed() < DOUBLE_CLICK && at.distance(from) < DRAG * 2.0
+        });
+        if again {
+            *orbit = home(&session);
+            *clicked = None;
+        } else {
+            *clicked = Some((Instant::now(), from));
+        }
+    }
     if !free || !buttons.pressed(MouseButton::Left) {
         *pressed = None;
     } else if buttons.just_pressed(MouseButton::Left) && over && !command {
@@ -473,7 +501,7 @@ pub fn over_view(camera: &Camera, window: &Window, egui: &EguiWantsInput) -> boo
     let view = camera.logical_viewport_rect();
     let at = window.cursor_position();
     let inside = at.zip(view).is_some_and(|(at, view)| view.contains(at));
-    inside && !egui.wants_any_pointer_input()
+    inside && camera.is_active && !egui.wants_any_pointer_input()
 }
 
 /// A left click on the floor with Ctrl (Cmd on a Mac) sends a wheeled robot or
@@ -491,11 +519,14 @@ pub fn click_goal(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
+    seen: Res<Seen>,
     mut pressed: Local<Option<Vec3>>,
     mut click: Local<Option<Vec2>>,
     mut gizmos: Gizmos,
 ) {
     let (camera, at) = *camera;
+    // Not through the Sensors window, which may be docked in front of it.
+    let over = over_view(camera, &window, &egui) && !seen.has_mouse();
     // Where the mouse points on the plane at `level`, in robot coordinates.
     let under_mouse = |level: f32| {
         let cursor = window.cursor_position()?;
@@ -505,7 +536,7 @@ pub fn click_goal(
         Some(to_bevy().inverse() * hit)
     };
     if options.place_robot && !editor.open {
-        if buttons.just_pressed(MouseButton::Left) && over_view(camera, &window, &egui) {
+        if buttons.just_pressed(MouseButton::Left) && over {
             *pressed = under_mouse(0.0);
         } else if buttons.just_released(MouseButton::Left)
             && let Some(from) = pressed.take()
@@ -547,7 +578,7 @@ pub fn click_goal(
         _ => 0.0,
     };
     let level = if session.is_arm() { height as f32 } else { 0.0 };
-    if buttons.just_pressed(MouseButton::Left) && over_view(camera, &window, &egui) {
+    if buttons.just_pressed(MouseButton::Left) && over {
         *click = window.cursor_position();
         *pressed = under_mouse(level);
     }
@@ -880,6 +911,10 @@ pub fn name_marks(
     }
     let ctx = contexts.ctx_mut()?;
     let (camera, at) = *camera;
+    // While another tab hides the view, it draws nothing.
+    if !camera.is_active {
+        return Ok(());
+    }
     let Some(shown) = camera.logical_viewport_rect() else {
         return Ok(());
     };

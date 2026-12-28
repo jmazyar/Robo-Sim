@@ -1032,6 +1032,34 @@ fn range_sensors_depth_scanners_and_thermal_cameras() {
     assert!(warmest > 30.0, "the person is {warmest} °C");
 }
 
+/// A robot whose only scanner is a 3D lidar scans all around with it, at the
+/// lidar's height, so that it maps and avoids obstacles.
+#[test]
+fn a_3d_lidar_scans_for_a_robot_without_a_scanner() {
+    let text = "name = \"Rover\"\n[type.mobile]\ndrive = \"differential\"\n\
+        size = [0.7, 0.5, 0.25]\nmass = 45.0\nwheel_radius = 0.09\ntrack = 0.44\n\
+        max_speed = 1.2\nmax_accel = 0.8\nmax_turn = 1.5\n\
+        lidar_3d = { position = [0.0, 0.0, 0.4], rays = 360 }\n";
+    let cfg = RobotConfig::parse(text).unwrap();
+    assert!(cfg.lidar().is_some_and(|l| l.is_made()));
+    let (_, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    scene.boxes = vec![plain_box([2.0, 0.0, 1.0], [0.1, 3.0, 2.0])];
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    let mut scan = None;
+    for _ in 0..STEPS_PER_SECOND {
+        if let Some(s) = sim.step() {
+            scan = s.scan.or(scan);
+        }
+    }
+    let scan = scan.expect("a scan from the 3D lidar");
+    assert_eq!(scan.ranges.len(), 360);
+    // The wall's near side is 1.95 m ahead; behind is nothing.
+    let ahead = scan.ranges[180];
+    assert!((1.85..2.05).contains(&ahead), "ahead: {ahead} m");
+    assert!(scan.ranges[0].is_infinite());
+}
+
 /// Each connected laser scanner scans: the first one for the brain, the
 /// others by name. One that is not connected sends nothing.
 #[test]

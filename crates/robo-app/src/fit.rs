@@ -1,93 +1,136 @@
-//! The window that fits sensors to the robot: which it has, where they sit,
-//! and where a real robot sends what they measure. It writes the robot's file,
-//! so nobody has to edit it by hand.
+//! The window that mounts sensors on the robot: any number, of any kind and
+//! model, each with a name of its own, the place where it sits, and whether
+//! it is connected. It writes the robot's file, so nobody has to edit it by
+//! hand.
 
 use crate::files::write_atomic;
-use crate::properties::{only, told_apart};
+use crate::properties::told_apart;
 use crate::session::Session;
 use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
-use robo_msgs::{Camera, Lidar, Lidar3d, RangeKind, RangeSensor, RobotConfig, RobotKind, Sensor};
+use egui::collapsing_header::CollapsingState;
+use robo_msgs::{
+    Camera, Inertial, Lidar, Lidar3d, RangeKind, RangeSensor, RobotConfig, RobotKind, Sensor,
+};
 use std::path::{Path, PathBuf};
 
 /// A sensor that a robot can have, by its key in the robot's file.
 struct Kind {
     key: &'static str,
     name: &'static str,
+    /// What the list of sensors calls it.
+    short: &'static str,
     about: &'static str,
     /// Its message and usual topics in ROS 2, and how it comes elsewhere.
     ros: &'static str,
     other: &'static str,
 }
 
-const KINDS: [Kind; 6] = [
-    Kind {
-        key: "lidar",
-        name: "Laser scanner (2D lidar)",
-        about: "Sees walls and obstacles all around, at one height. The robot avoids obstacles and draws maps with it.",
-        ros: "sensor_msgs/LaserScan, usually on /scan.",
-        other: "MAVLink drones: OBSTACLE_DISTANCE. Unitree's L1 lidar sends 3D points: see 3D lidar.",
-    },
+/// In the order that the window lists them.
+static KINDS: [Kind; 7] = [
     Kind {
         key: "camera",
         name: "Camera with depth (RGB-D or stereo)",
+        short: "Camera",
         about: "Sees colours and how far everything is. Python programs find things with it, and its depth can serve as the laser scanner.",
-        ros: "sensor_msgs/Image: /camera/camera/color/image_raw and /camera/camera/depth/image_rect_raw (RealSense), /zed/zed_node/depth/depth_registered (ZED), /oak/stereo/image_raw (OAK-D).",
-        other: "Unitree: the front camera through the SDK's VideoClient. MAVLink drones: a video stream.",
-    },
-    Kind {
-        key: "lidar_3d",
-        name: "3D lidar",
-        about: "Measures the place in 3D, with laser lines above each other.",
-        ros: "sensor_msgs/PointCloud2: /velodyne_points, /ouster/points, /livox/lidar, /utlidar/cloud (Unitree Go2).",
-        other: "Unitree SDK: rt/utlidar/cloud.",
-    },
-    Kind {
-        key: "imu",
-        name: "IMU",
-        about: "Feels turns and accelerations. The robot then takes its turns from the gyro, not its wheels or feet.",
-        ros: "sensor_msgs/Imu, usually on /imu or /imu/data.",
-        other: "MAVLink: HIGHRES_IMU and ATTITUDE. Unitree SDK: imu_state in rt/lowstate.",
-    },
-    Kind {
-        key: "bumper",
-        name: "Bumper",
-        about: "Finds obstacles by touching them, for robots without a scanner.",
-        ros: "No common message. iRobot Create 3: irobot_create_msgs/HazardDetectionVector on /hazard_detection.",
-        other: "Usually a switch on the robot's own board.",
+        ros: "ROS 2: sensor_msgs/Image: /camera/camera/color/image_raw and /camera/camera/depth/image_rect_raw (RealSense), /zed/zed_node/depth/depth_registered (ZED), /oak/stereo/image_raw (OAK-D).",
+        other: "Elsewhere: Unitree: the front camera through the SDK's VideoClient. MAVLink drones: a video stream.",
     },
     Kind {
         key: "thermal",
         name: "Thermal camera",
+        short: "Thermal camera",
         about: "Feels warmth: people stand out, also in the dark. Glass stops it.",
-        ros: "sensor_msgs/Image: /thermal/image_raw, /flir_boson/image_raw (FLIR Boson), /lepton/image_raw (FLIR Lepton).",
-        other: "MAVLink drones: a thermal video stream, as on DJI and Skydio drones.",
+        ros: "ROS 2: sensor_msgs/Image: /thermal/image_raw, /flir_boson/image_raw (FLIR Boson), /lepton/image_raw (FLIR Lepton).",
+        other: "Elsewhere: MAVLink drones: a thermal video stream, as on DJI and Skydio drones.",
+    },
+    Kind {
+        key: "lidar",
+        name: "Laser scanner (2D lidar)",
+        short: "Laser scanner",
+        about: "Sees walls and obstacles all around, at one height. The robot avoids obstacles and draws maps with it.",
+        ros: "ROS 2: sensor_msgs/LaserScan, usually on /scan.",
+        other: "Elsewhere: MAVLink drones: OBSTACLE_DISTANCE. Unitree's L1 lidar sends 3D points: see 3D lidar.",
+    },
+    Kind {
+        key: "lidar_3d",
+        name: "3D lidar",
+        short: "3D lidar",
+        about: "Measures the place in 3D, with laser lines above each other. Without a laser scanner, the robot maps with it too.",
+        ros: "ROS 2: sensor_msgs/PointCloud2: /velodyne_points, /ouster/points, /livox/lidar, /utlidar/cloud (Unitree Go2).",
+        other: "Elsewhere: Unitree SDK: rt/utlidar/cloud.",
+    },
+    Kind {
+        key: "ranges",
+        name: "Range sensor (infrared, ultrasonic, time-of-flight)",
+        short: "Range sensor",
+        about: "Measures one distance, to the nearest thing in a narrow cone. The robot brakes for what it finds. Sound comes back from glass and dark things; infrared light does not.",
+        ros: "ROS 2: sensor_msgs/Range, such as /range/front or /sonar/front. iRobot Create 3: /ir_intensity.",
+        other: "Elsewhere: MAVLink drones: DISTANCE_SENSOR.",
+    },
+    Kind {
+        key: "imu",
+        name: "IMU",
+        short: "IMU",
+        about: "Feels turns and accelerations. The robot then takes its turns from the gyro, not its wheels or feet.",
+        ros: "ROS 2: sensor_msgs/Imu, usually on /imu or /imu/data.",
+        other: "Elsewhere: MAVLink: HIGHRES_IMU and ATTITUDE. Unitree SDK: imu_state in rt/lowstate.",
+    },
+    Kind {
+        key: "bumper",
+        name: "Bumper",
+        short: "Bumper",
+        about: "Finds obstacles by touching them, for robots without a scanner.",
+        ros: "ROS 2: no common message. iRobot Create 3: irobot_create_msgs/HazardDetectionVector on /hazard_detection.",
+        other: "Elsewhere: usually a switch on the robot's own board.",
     },
 ];
 
-const TICK: &str =
-    "Tick what the robot has. The app writes it into the robot's file and starts again.";
+const ABOUT: &str = "Mount any sensors on the robot, as many of a kind as it has. The app \
+                     writes them into the robot's file and starts the robot again.";
+const KIND: &str = "What sort of sensor to add";
+const ADD: &str = "Puts it on the robot, at a free place, and starts the robot again. Name it \
+                   and move it in the list below.";
+const NONE: &str = "The robot has no sensors yet. Add one above.";
 const REAL: &str = "On a real robot, choose where each comes from in Robot > Run on the real \
                     robot…, on the Check page.";
-const SCAN: &str = "Its row that looks level serves as a laser scan as wide as it sees, as \
-                    depthimage_to_laserscan makes one in ROS. On a real robot, the app makes \
-                    the scans of its depth pictures itself.";
+const RENAME: &str = "Click to rename it. Programs ask for it by this name, such as \
+                      robot.camera(\"rear\"): renaming it changes the name they must use. On a \
+                      real robot, all but the first of a kind get topics under their name.";
+const NAMING: &str = "Letters, digits and _. Enter keeps it; Esc leaves the name as it was.";
+const CONNECTED: &str = "Not connected, it stays on the robot but sends nothing: the robot is \
+                         as without it.";
+const REMOVE: &str = "Takes it off the robot. Undo, or Put back below, brings it back with its \
+                      settings.";
+const BACK: &str = "Sensors taken off while the app runs. Put back brings one back with its \
+                    settings.";
+const UNDO: &str = "Takes back the last change, with the settings it had";
+const AT: &str = "Where it sits, in metres: ahead, to the left and up, from the floor below \
+                  the robot's centre (a drone's or an arm's: from its centre or base).";
+const YAW: &str = "Which way it looks, in degrees: 0 ahead, 90 to the left, 180 back.";
+const TILT: &str = "How far it looks down, in degrees.";
+const IMU_AT: &str = "At the robot's centre; its axes are the robot's.";
+const MOVE: &str = "Writes the new place into the robot's file and starts the robot again.";
+const CAMERA_SCAN: &str = "Its row that looks level serves as a laser scan as wide as it sees, \
+                           as depthimage_to_laserscan makes one in ROS. On a real robot, the \
+                           app makes the scans of its depth pictures itself.";
+const LIDAR_SCAN: &str = "Without a laser scanner, the robot maps and avoids obstacles with \
+                          this one's ring of points at its own height. Without any ticked, the \
+                          first 3D lidar serves anyway.";
 const LOOKS: &str = "Which way it looks. It moves to the robot's edge on that side.";
-const SITS: &str = "Where it sits: on the robot's edge on that side, as high as it was.";
+const SITS: &str = "Where it sits: in the middle, or on the robot's edge on that side, as high \
+                    as it was.";
 const FIRST_CAMERA: &str = "The first one is what programs get without a name, and what the \
                             robot scans with.";
 const FIRST_SCANNER: &str = "The first one is what the robot avoids obstacles and maps with, \
                              and what programs get without a name.";
 const FIRST_OTHER: &str = "The first one is what programs get without a name.";
-const RANGES: &str = "Each measures one distance, to the nearest thing in a narrow cone. The \
-                      robot brakes for what they find. Sound comes back from glass and dark \
-                      things; infrared light does not.";
-const RANGES_ROS: &str = "ROS 2: sensor_msgs/Range, such as /range/front or /sonar/front. \
-                          iRobot Create 3: /ir_intensity. MAVLink drones: DISTANCE_SENSOR.";
+const MODELS: &str = "Measures from the makers' data sheets. Simulated cameras make smaller \
+                      pictures than real ones, to stay light.";
 
-/// Which way a range sensor looks, in degrees, and what that is called.
+/// Which way a sensor looks, in degrees, and what that is called.
 const DIRECTIONS: [(f64, &str); 8] = [
     (0.0, "Ahead"),
     (45.0, "Front left"),
@@ -99,12 +142,12 @@ const DIRECTIONS: [(f64, &str); 8] = [
     (-45.0, "Front right"),
 ];
 
-const MODELS: &str = "Measures from the makers' data sheets. Simulated cameras make smaller \
-                      pictures than real ones, to stay light.";
-
 /// Laser scanners: how wide they see in degrees, rays, nearest and farthest
-/// in metres, and noise.
-const SCANNERS: [(&str, f64, usize, f64, f64, f64); 7] = [
+/// in metres, and noise. The first is no model in particular.
+type ScannerModel = (&'static str, f64, usize, f64, f64, f64);
+
+const SCANNERS: [ScannerModel; 8] = [
+    ("Generic laser scanner", 360.0, 360, 0.12, 10.0, 0.01),
     ("Slamtec RPLIDAR A1", 360.0, 360, 0.15, 12.0, 0.01),
     ("Slamtec RPLIDAR A2M8", 360.0, 400, 0.15, 12.0, 0.01),
     ("Slamtec RPLIDAR S2", 360.0, 3200, 0.05, 30.0, 0.03),
@@ -118,8 +161,9 @@ type Lidar3dModel = (&'static str, usize, usize, [f64; 2], f64, f64);
 
 /// 3D lidars: lines, rays on each, how far down and up in degrees, and
 /// nearest and farthest in metres. Lines times rays is about how many points
-/// one turn gives.
-const LIDARS_3D: [Lidar3dModel; 6] = [
+/// one turn gives. The first is no model in particular.
+const LIDARS_3D: [Lidar3dModel; 7] = [
+    ("Generic 3D lidar", 16, 720, [15.0, 15.0], 0.3, 20.0),
     ("Velodyne VLP-16", 16, 1800, [15.0, 15.0], 0.5, 100.0),
     ("Ouster OS1-32", 32, 1024, [22.5, 22.5], 0.5, 90.0),
     ("Ouster OS1-64", 64, 1024, [22.5, 22.5], 0.5, 90.0),
@@ -128,25 +172,80 @@ const LIDARS_3D: [Lidar3dModel; 6] = [
     ("Unitree L1 (Go2)", 18, 120, [30.0, 60.0], 0.05, 30.0),
 ];
 
-/// Depth cameras: how wide they see, pixels as simulated, and farthest.
-const CAMERAS: [(&str, f64, [usize; 2], f64); 6] = [
+/// Depth cameras: how wide they see, pixels as simulated, and farthest. The
+/// first is no model in particular.
+const CAMERAS: [(&str, f64, [usize; 2], f64); 8] = [
+    ("Generic depth camera", 70.0, [160, 120], 8.0),
     ("Intel RealSense D435", 87.0, [212, 120], 10.0),
     ("Intel RealSense D455", 87.0, [192, 108], 20.0),
+    ("Orbbec Gemini 2", 91.0, [160, 100], 10.0),
     ("Stereolabs ZED 2i", 110.0, [192, 108], 20.0),
     ("Luxonis OAK-D Pro", 72.0, [160, 100], 12.0),
     ("Orbbec Astra", 60.0, [160, 120], 8.0),
     ("Azure Kinect", 75.0, [160, 144], 5.5),
 ];
 
-/// Thermal cameras: how wide they see, and pixels.
-const THERMALS: [(&str, f64, [usize; 2]); 4] = [
+/// Thermal cameras: how wide they see, and pixels. The first is no model in
+/// particular.
+const THERMALS: [(&str, f64, [usize; 2]); 5] = [
+    ("Generic thermal camera", 56.0, [160, 120]),
     ("FLIR Lepton 3.5", 57.0, [160, 120]),
     ("FLIR Boson 320", 50.0, [320, 256]),
     ("InfiRay P2 Pro", 56.0, [256, 192]),
     ("Seek Mosaic Core", 56.0, [320, 240]),
 ];
 
-const UNDO: &str = "Puts it back as it was, with its settings";
+/// Range sensors, in the order of `RangeKind::ALL`.
+const RANGE_MODELS: [&str; 3] = [
+    "Infrared, as Sharp GP2Y0A21",
+    "Ultrasonic, as HC-SR04",
+    "Time-of-flight, as VL53L1X",
+];
+
+/// Where a sensor sits, in metres, which way it looks and how far down, in
+/// degrees.
+type Place = [f64; 5];
+
+/// A sensor as the window keeps it when it is taken off, or adds it.
+#[derive(Clone)]
+enum Part {
+    Camera(Camera),
+    Thermal(Camera),
+    Lidar(Lidar),
+    Lidar3d(Lidar3d),
+    Range(RangeSensor),
+    Imu(Inertial),
+    Bumper,
+}
+
+impl Part {
+    /// Its kind's key in the robot's file.
+    fn key(&self) -> &'static str {
+        match self {
+            Part::Camera(_) => "camera",
+            Part::Thermal(_) => "thermal",
+            Part::Lidar(_) => "lidar",
+            Part::Lidar3d(_) => "lidar_3d",
+            Part::Range(_) => "ranges",
+            Part::Imu(_) => "imu",
+            Part::Bumper => "bumper",
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Part::Camera(c) | Part::Thermal(c) => &c.name,
+            Part::Lidar(l) => &l.name,
+            Part::Lidar3d(l) => &l.name,
+            Part::Range(r) => &r.name,
+            Part::Imu(_) => "IMU",
+            Part::Bumper => "Bumper",
+        }
+    }
+}
+
+/// A sensor taken off, by the robot's file.
+type Gone = (PathBuf, Part);
 
 /// The last change, while it can be undone.
 struct Undo {
@@ -154,36 +253,98 @@ struct Undo {
     key: &'static str,
     /// Its value before, or none when it was not in the file.
     before: Option<String>,
+    /// The sensors taken off before.
+    gone: Vec<Gone>,
 }
 
-/// What the window remembers while the app runs: the settings of sensors
-/// that were taken off, to put them back, and the last change, to undo it.
+/// A name that is being changed.
+struct Naming {
+    key: &'static str,
+    i: usize,
+    text: String,
+    /// It wants the keyboard: it was just opened.
+    focus: bool,
+}
+
+/// What the window remembers while the app runs.
 #[derive(Default)]
 pub struct Kept {
-    /// By the robot's file and the key in it.
-    gone: Vec<(PathBuf, &'static str, String)>,
+    /// Sensors taken off, to put them back.
+    gone: Vec<Gone>,
     undo: Option<Undo>,
+    /// The robot's file that the rest is about.
+    robot: PathBuf,
+    /// What to add: the kind, by its place in `KINDS`, and the model.
+    kind: usize,
+    model: usize,
+    naming: Option<Naming>,
+    /// A sensor's new place, before it is written.
+    moving: Option<(&'static str, usize, Place)>,
+    /// A sensor to show open: the one just added.
+    open: Option<(&'static str, usize)>,
 }
 
 impl Kept {
-    /// The key whose last change can be undone, for this robot's file.
-    fn undo_key(&self, robot: &Path) -> Option<&'static str> {
-        (self.undo.as_ref())
-            .filter(|u| u.robot == robot)
-            .map(|u| u.key)
+    fn keep(&mut self, robot: &Path, part: Part) {
+        if self.gone.len() >= 20 {
+            self.gone.remove(0);
+        }
+        self.gone.push((robot.to_owned(), part));
     }
+}
 
-    /// The settings that a sensor had when it was taken off.
-    fn settings(&self, robot: &Path, key: &str) -> Option<String> {
-        (self.gone.iter())
-            .find(|g| g.0 == robot && g.1 == key)
-            .map(|g| g.2.clone())
-    }
+/// A change to the robot's file: one key of the robot's table and its new
+/// value, none to take it out.
+struct Change {
+    key: &'static str,
+    value: Option<String>,
+    /// A sensor taken off, to keep.
+    gone: Option<Part>,
+    /// The kept sensor that it puts back, by its place among them.
+    back: Option<usize>,
+    /// It undoes the last change: the sensors taken off before that one.
+    undone: Option<Vec<Gone>>,
+    /// A sensor to show open after it.
+    open: Option<(&'static str, usize)>,
+}
 
-    fn keep(&mut self, robot: &Path, key: &'static str, value: String) {
-        self.gone.retain(|g| g.0 != robot || g.1 != key);
-        self.gone.push((robot.to_owned(), key, value));
+impl Change {
+    fn new(key: &'static str, value: Option<String>) -> Self {
+        Self {
+            key,
+            value,
+            gone: None,
+            back: None,
+            undone: None,
+            open: None,
+        }
     }
+}
+
+/// What one change in the list of sensors does.
+enum Edit {
+    Name(String),
+    Connected(bool),
+    Remove,
+    /// Makes it the first of its kind.
+    First,
+    Place(Place),
+    /// Gives it the measures of a model, by its place in the kind's list.
+    Model(usize),
+    Scan(bool),
+}
+
+/// What the parts of the window share while it is drawn.
+struct Window<'a> {
+    robot: &'a Path,
+    body: Option<[f64; 3]>,
+    /// The robot has no laser scanner of its own, so another sensor may
+    /// serve as one.
+    may_scan: bool,
+    /// One is ticked to serve as the scanner.
+    scanning: bool,
+    kept: &'a mut Kept,
+    change: Option<Change>,
 }
 
 /// The inside of the Choose sensors window, which docks.
@@ -197,198 +358,958 @@ pub fn tab(
 }
 
 fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, kept: &mut Kept) {
-    let cfg = session.cfg.clone();
-    let (Some(body), Some(table)) = (body(&cfg), table(&cfg)) else {
-        ui.label("An arm has only a camera. Its place is in the robot's file.");
-        return;
-    };
     if session.is_real() {
         ui.label("Disconnect the real robot first: this changes the robot's file.");
         return;
     }
-    ui.label(TICK);
+    if kept.robot != options.robot {
+        kept.robot.clone_from(&options.robot);
+        (kept.naming, kept.moving, kept.open) = (None, None, None);
+    }
+    let cfg = &session.cfg;
+    let mut w = Window {
+        robot: &options.robot,
+        body: body(cfg),
+        may_scan: !matches!(cfg.kind, RobotKind::Arm(_)) && file_lidars(cfg).is_empty(),
+        scanning: scanning(cfg),
+        kept,
+        change: None,
+    };
+    ui.label(ABOUT);
     ui.add_space(4.0);
-    let mut change: Option<(&'static str, Option<String>)> = None;
-    let undo_key = kept.undo_key(&options.robot);
-    let mut undo = false;
-    for kind in &KINDS {
-        if kind.key == "bumper" && !matches!(cfg.kind, RobotKind::Mobile(_)) {
-            continue;
-        }
-        let fits = matches!(kind.key, "camera" | "thermal" | "lidar" | "lidar_3d");
-        let many = several(&cfg, kind.key);
-        let had = has(&cfg, kind.key);
-        let (mut ticked, mut more) = (had, false);
-        ui.horizontal(|ui| {
-            let name = RichText::new(kind.name).strong();
-            if many {
-                ui.label(name);
-            } else {
-                ui.checkbox(&mut ticked, name);
-            }
-            if fits && had {
-                let plus = ui.small_button("+").on_hover_text(another_tip(kind.key));
-                more = plus.clicked();
-            }
-            if undo_key == Some(kind.key) {
-                undo |= ui.small_button("Undo").on_hover_text(UNDO).clicked();
-            }
-        });
-        if ticked != had {
-            // Ticked again, it gets the settings it had.
-            let settings = kept.settings(&options.robot, kind.key);
-            let value = ticked.then(|| settings.unwrap_or_else(|| added(kind.key, body)));
-            change = Some((kind.key, value));
-        }
-        if more {
-            change = Some((kind.key, several_rows(ui, &cfg, kind.key, body, true)));
-        }
-        ui.indent(kind.key, |ui| {
-            ui.label(kind.about);
-            ui.weak(format!("ROS 2: {}", kind.ros));
-            ui.weak(format!("Elsewhere: {}", kind.other));
-            if many && let Some(value) = several_rows(ui, &cfg, kind.key, body, false) {
-                change = Some((kind.key, Some(value)));
-            }
-            if had && let Some(value) = model(ui, &cfg, kind.key) {
-                change = Some((kind.key, Some(value)));
-            }
-            if kind.key == "camera"
-                && !has(&cfg, "lidar")
-                && let Some(camera) = only(cfg.cameras())
-            {
-                let mut camera = camera.clone();
-                let scan = ui.checkbox(&mut camera.scan, "Use its depth as the laser scanner");
-                if scan.on_hover_text(SCAN).changed() {
-                    change = Some(("camera", Some(camera_text(&camera, "camera"))));
-                }
-            }
-        });
-        ui.add_space(4.0);
-    }
+    adder(ui, cfg, &mut w);
     ui.separator();
-    ui.label(RichText::new("Range sensors: infrared, ultrasonic, time-of-flight").strong());
-    ui.label(RANGES);
-    ui.weak(RANGES_ROS);
-    let mut ranges = cfg.ranges().to_vec();
-    let (mut edited, mut gone) = (false, None);
-    for (i, r) in ranges.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(kind_names(r.kind).1);
-            let now = (DIRECTIONS.iter())
-                .find(|d| (d.0 - r.yaw).abs() < 1.0)
-                .map_or("Other", |d| d.1);
-            egui::ComboBox::from_id_salt(("range", i))
-                .selected_text(now)
-                .show_ui(ui, |ui| {
-                    for (yaw, name) in DIRECTIONS {
-                        if ui.selectable_label(now == name, name).clicked() {
-                            r.yaw = yaw;
-                            r.position = place(body, yaw);
-                            edited = true;
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("Which way it points on the robot");
-            if ui.small_button("Remove").clicked() {
-                gone = Some(i);
-            }
+    // Only the list scrolls: adding stays in sight.
+    egui::ScrollArea::vertical()
+        .id_salt("fit_sensors")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            mounted(ui, cfg, &mut w);
+            taken_off(ui, cfg, &mut w);
+            ui.add_space(6.0);
+            ui.weak(REAL);
         });
+    if let Some(change) = w.change {
+        commit(session, options, w.kept, change);
     }
-    if let Some(i) = gone {
-        ranges.remove(i);
-        edited = true;
+}
+
+/// Writes a change into the robot's file and starts the robot again.
+fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Change) {
+    let key = change.key;
+    let before = now_text(&session.cfg, key);
+    let table = table(&session.cfg);
+    if let Err(e) = write(options, table, key, change.value.as_deref()) {
+        session.error = Some(format!("The robot's file was not changed: {e:#}"));
+        return;
     }
-    ui.horizontal(|ui| {
-        ui.label("Add");
-        for kind in RangeKind::ALL {
-            if ui.button(kind_names(kind).1).clicked() {
-                ranges.push(RangeSensor {
-                    kind,
-                    position: place(body, 0.0),
-                    yaw: 0.0,
-                    tilt: 0.0,
-                    fov: None,
-                    min_range: None,
-                    range: None,
-                    // Its file names it, by its place in the list.
-                    name: String::new(),
-                    connected: true,
-                });
-                edited = true;
-            }
+    let gone = kept.gone.clone();
+    if let Some(i) = change.back.filter(|&i| i < kept.gone.len()) {
+        kept.gone.remove(i);
+    }
+    if let Some(part) = change.gone {
+        kept.keep(&options.robot, part);
+    }
+    match change.undone {
+        Some(was) => kept.gone = was,
+        None => {
+            let robot = options.robot.clone();
+            kept.undo = Some(Undo {
+                robot,
+                key,
+                before,
+                gone,
+            });
         }
-        if undo_key == Some("ranges") {
-            undo |= ui.small_button("Undo").on_hover_text(UNDO).clicked();
+    }
+    (kept.naming, kept.moving, kept.open) = (None, None, change.open);
+    restart(session, options);
+}
+
+/// The row at the top: which kind of sensor to add and which model, and
+/// Undo.
+fn adder(ui: &mut egui::Ui, cfg: &RobotConfig, w: &mut Window<'_>) {
+    let chosen = KINDS.get(w.kept.kind);
+    if !chosen.is_some_and(|k| can_add(cfg, k.key)) {
+        let first = KINDS.iter().position(|k| can_add(cfg, k.key));
+        (w.kept.kind, w.kept.model) = (first.unwrap_or(0), 0);
+    }
+    let kind = &KINDS[w.kept.kind];
+    let can_undo = w.kept.undo.as_ref().is_some_and(|u| u.robot == w.robot);
+    let (mut add, mut undo) = (false, false);
+    ui.label(RichText::new("Add a sensor").strong());
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("fit_kind")
+            .width(220.0)
+            .selected_text(kind.name)
+            .show_ui(ui, |ui| {
+                for (i, k) in KINDS.iter().enumerate() {
+                    if !can_add(cfg, k.key) {
+                        continue;
+                    }
+                    let item = ui.selectable_label(i == w.kept.kind, k.name);
+                    if item.on_hover_text(k.about).clicked() {
+                        (w.kept.kind, w.kept.model) = (i, 0);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(KIND);
+        if model_name(kind.key, 0).is_some()
+            && let Some(m) = like(ui, ("fit_add", kind.key, 0), kind.key, Some(w.kept.model))
+        {
+            w.kept.model = m;
+        }
+        add = ui.button("Add").on_hover_text(ADD).clicked();
+        if can_undo {
+            undo = ui.button("Undo").on_hover_text(UNDO).clicked();
         }
     });
-    if edited {
-        let value = (!ranges.is_empty()).then(|| ranges_text(&ranges));
-        change = Some(("ranges", value));
+    ui.weak(kind.about);
+    if undo && let Some(u) = w.kept.undo.take() {
+        let mut change = Change::new(u.key, u.before);
+        change.undone = Some(u.gone);
+        w.change = Some(change);
     }
-    ui.add_space(6.0);
-    ui.weak(REAL);
-    if undo && let Some(u) = kept.undo.take() {
-        change = Some((u.key, u.before));
+    if add && let Some(part) = new_part(cfg, kind.key, w.kept.model) {
+        w.change = Some(add_change(cfg, part));
     }
-    if let Some((key, value)) = change {
-        let before = now_text(&cfg, key);
-        match write(options, table, key, value.as_deref()) {
-            Ok(()) => {
-                let robot = &options.robot;
-                if value.is_none()
-                    && let Some(before) = &before
-                {
-                    kept.keep(robot, key, before.clone());
-                }
-                if !undo {
-                    let robot = robot.clone();
-                    kept.undo = Some(Undo { robot, key, before });
-                }
-                restart(session, options);
-            }
-            Err(e) => session.error = Some(format!("The robot's file was not changed: {e:#}")),
+}
+
+/// The sensors on the robot, kind by kind, each in its file's order.
+fn mounted(ui: &mut egui::Ui, cfg: &RobotConfig, w: &mut Window<'_>) {
+    if KINDS.iter().all(|k| count(cfg, k.key) == 0) {
+        ui.label(NONE);
+    }
+    rows(ui, w, "camera", cfg.cameras());
+    rows(ui, w, "thermal", cfg.thermals());
+    rows(ui, w, "lidar", file_lidars(cfg));
+    rows(ui, w, "lidar_3d", cfg.lidars_3d());
+    rows(ui, w, "ranges", cfg.ranges());
+    if let Some(imu) = cfg.imu() {
+        single(ui, w, Part::Imu(imu), IMU_AT);
+    }
+    if has_bumper(cfg) {
+        single(ui, w, Part::Bumper, "Around the robot's body.");
+    }
+}
+
+fn rows<T: Fitted>(ui: &mut egui::Ui, w: &mut Window<'_>, key: &'static str, all: &[T]) {
+    for i in 0..all.len() {
+        if let Some(edit) = row(ui, w, key, all, i) {
+            w.change = Some(edited(all, key, i, edit));
         }
+    }
+}
+
+/// A sensor that the robot has only once, and that has no name or place.
+fn single(ui: &mut egui::Ui, w: &mut Window<'_>, part: Part, about: &str) {
+    ui.horizontal(|ui| {
+        let key = part.key();
+        let name = ui.label(RichText::new(part.name()).strong());
+        name.on_hover_text(kind(key).about);
+        ui.weak(about);
+        if ui.small_button("Remove").on_hover_text(REMOVE).clicked() {
+            w.change = Some(Change {
+                gone: Some(part.clone()),
+                ..Change::new(key, None)
+            });
+        }
+    });
+}
+
+/// One sensor: its name, kind and model, whether it is connected, and when
+/// open, where it sits and more. Returns what was changed.
+fn row<T: Fitted>(
+    ui: &mut egui::Ui,
+    w: &mut Window<'_>,
+    key: &'static str,
+    all: &[T],
+    i: usize,
+) -> Option<Edit> {
+    let s = &all[i];
+    let id = ui.make_persistent_id(("fit", key, i));
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    if w.kept.open == Some((key, i)) {
+        state.set_open(true);
+        w.kept.open = None;
+    }
+    let mut edit = None;
+    let header = state.show_header(ui, |ui| {
+        name(ui, w.kept, key, all, i, &mut edit);
+        ui.weak(kind(key).short);
+        let model = s.model(key).and_then(|m| model_name(key, m));
+        ui.weak(model.unwrap_or("own measures"));
+        let mut on = s.connected();
+        let connected = ui.checkbox(&mut on, "Connected").on_hover_text(CONNECTED);
+        if connected.changed() {
+            edit = Some(Edit::Connected(on));
+        }
+        if ui.small_button("Remove").on_hover_text(REMOVE).clicked() {
+            edit = Some(Edit::Remove);
+        }
+    });
+    header.body(|ui| details(ui, w, key, all, i, &mut edit));
+    edit
+}
+
+/// The sensor's name, which a click lets one change.
+fn name<T: Sensor>(
+    ui: &mut egui::Ui,
+    kept: &mut Kept,
+    key: &'static str,
+    all: &[T],
+    i: usize,
+    edit: &mut Option<Edit>,
+) {
+    let now = all[i].name();
+    let mine = matches!(&kept.naming, Some(n) if n.key == key && n.i == i);
+    if !mine {
+        let text = RichText::new(now).strong();
+        let label = egui::Label::new(text).sense(egui::Sense::click());
+        if ui.add(label).on_hover_text(RENAME).clicked() {
+            kept.naming = Some(Naming {
+                key,
+                i,
+                text: now.to_owned(),
+                focus: true,
+            });
+        }
+        return;
+    }
+    let Some(naming) = kept.naming.as_mut() else {
+        return;
+    };
+    let field = egui::TextEdit::singleline(&mut naming.text)
+        .desired_width(110.0)
+        .char_limit(40);
+    let field = ui.add(field).on_hover_text(NAMING);
+    if naming.focus {
+        field.request_focus();
+        naming.focus = false;
+    }
+    let problem = name_problem(&naming.text, all, i);
+    if let Some(problem) = problem {
+        let red = ui.visuals().error_fg_color;
+        ui.colored_label(red, problem);
+    }
+    if !field.lost_focus() {
+        return;
+    }
+    let escaped = ui.input(|input| input.key_pressed(egui::Key::Escape));
+    let done = escaped || naming.text == now;
+    let new = (!done && problem.is_none()).then(|| naming.text.clone());
+    if done {
+        kept.naming = None;
+    }
+    if let Some(new) = new {
+        *edit = Some(Edit::Name(new));
+    }
+}
+
+/// What is wrong with a new name of sensor `i`, if anything. The robot's file
+/// needs names that ROS topics can have, each once among its kind.
+fn name_problem<T: Sensor>(name: &str, all: &[T], i: usize) -> Option<&'static str> {
+    let taken = all
+        .iter()
+        .enumerate()
+        .any(|(j, s)| j != i && s.name() == name);
+    if name.is_empty() {
+        Some("It needs a name.")
+    } else if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some("Only letters, digits and _, please.")
+    } else if taken {
+        Some("Another of its kind has this name.")
+    } else {
+        None
+    }
+}
+
+/// What an open sensor shows: what it is, which model it is like, where it
+/// sits, and more.
+fn details<T: Fitted>(
+    ui: &mut egui::Ui,
+    w: &mut Window<'_>,
+    key: &'static str,
+    all: &[T],
+    i: usize,
+    edit: &mut Option<Edit>,
+) {
+    let s = &all[i];
+    let kind = kind(key);
+    ui.label(kind.about);
+    ui.weak(kind.ros);
+    ui.weak(kind.other);
+    ui.horizontal(|ui| {
+        ui.label("Like");
+        if let Some(m) = like(ui, ("fit_like", key, i), key, s.model(key)) {
+            *edit = Some(Edit::Model(m));
+        }
+    });
+    let now = s.place();
+    if let Some(body) = w.body {
+        let salt = ("fit_put", key, i);
+        if let Some(place) = put(ui, salt, T::LOOKS, now, body) {
+            *edit = Some(Edit::Place(place));
+        }
+    }
+    place(ui, w.kept, key, i, now, T::LOOKS, edit);
+    let offered = w.may_scan && now[3] == 0.0;
+    if let Some(mut on) = s.scan(key)
+        && offered
+        && (on || !w.scanning)
+    {
+        let (words, help) = match key {
+            "camera" => ("Use its depth as the laser scanner", CAMERA_SCAN),
+            _ => ("Use it as the scanner, to map", LIDAR_SCAN),
+        };
+        let tick = ui.checkbox(&mut on, words);
+        if tick.on_hover_text(help).changed() {
+            *edit = Some(Edit::Scan(on));
+        }
+    }
+    // Range sensors' topics go by their place in the list: none comes first.
+    if key == "ranges" {
+        return;
+    }
+    let first = match key {
+        "camera" => FIRST_CAMERA,
+        "lidar" => FIRST_SCANNER,
+        _ => FIRST_OTHER,
+    };
+    if i > 0 {
+        let button = ui.small_button("Make it the first");
+        if button.on_hover_text(first).clicked() {
+            *edit = Some(Edit::First);
+        }
+    } else if all.len() > 1 {
+        ui.weak(first);
+    }
+}
+
+/// Real sensors of `key` to choose from. Returns the one chosen.
+fn like(
+    ui: &mut egui::Ui,
+    salt: (&str, &str, usize),
+    key: &str,
+    now: Option<usize>,
+) -> Option<usize> {
+    let shown = now.and_then(|m| model_name(key, m));
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(salt)
+        .width(220.0)
+        .selected_text(shown.unwrap_or("its own measures"))
+        .show_ui(ui, |ui| {
+            let mut m = 0;
+            while let Some(name) = model_name(key, m) {
+                let item = ui.selectable_label(now == Some(m), name);
+                if item.clicked() && now != Some(m) {
+                    chosen = Some(m);
+                }
+                m += 1;
+            }
+        })
+        .response
+        .on_hover_text(MODELS);
+    chosen
+}
+
+/// Quick places on the robot's edge: which way it looks, or for a scanner,
+/// on which side it sits. Returns the place chosen; the height stays.
+fn put(
+    ui: &mut egui::Ui,
+    salt: (&str, &str, usize),
+    looks: bool,
+    now: Place,
+    body: [f64; 3],
+) -> Option<Place> {
+    let [x, y, ..] = now;
+    let shown = if !looks && x.hypot(y) < 0.05 {
+        "Middle"
+    } else {
+        let way = y.atan2(x).to_degrees();
+        let way = if looks { now[3] } else { way };
+        (DIRECTIONS.iter())
+            .find(|d| same_way(d.0, way))
+            .map_or("Elsewhere", |d| d.1)
+    };
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.label(if looks { "Looks" } else { "Sits" });
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                if !looks && ui.selectable_label(shown == "Middle", "Middle").clicked() {
+                    chosen = Some([0.0, 0.0, now[2], now[3], now[4]]);
+                }
+                for (yaw, name) in DIRECTIONS {
+                    if ui.selectable_label(shown == name, name).clicked() {
+                        chosen = Some(aimed(now, body, yaw, looks));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(if looks { LOOKS } else { SITS });
+    });
+    chosen
+}
+
+/// The numbers of where a sensor sits, which change only when Move it is
+/// pressed.
+fn place(
+    ui: &mut egui::Ui,
+    kept: &mut Kept,
+    key: &'static str,
+    i: usize,
+    now: Place,
+    looks: bool,
+    edit: &mut Option<Edit>,
+) {
+    let moving = kept.moving.filter(|m| m.0 == key && m.1 == i);
+    let mut place = moving.map_or(now, |m| m.2);
+    ui.horizontal(|ui| {
+        ui.label("At").on_hover_text(AT);
+        for v in &mut place[..3] {
+            let drag = egui::DragValue::new(v).speed(0.01).suffix(" m");
+            ui.add(drag).on_hover_text(AT);
+        }
+    });
+    if looks {
+        ui.horizontal(|ui| {
+            ui.label("Turned");
+            let yaw = egui::DragValue::new(&mut place[3]).suffix("°");
+            ui.add(yaw.range(-180.0..=180.0)).on_hover_text(YAW);
+            ui.label("down");
+            let tilt = egui::DragValue::new(&mut place[4]).suffix("°");
+            ui.add(tilt.range(-90.0..=90.0)).on_hover_text(TILT);
+        });
+    }
+    if place == now {
+        if moving.is_some() {
+            kept.moving = None;
+        }
+        return;
+    }
+    kept.moving = Some((key, i, place));
+    ui.horizontal(|ui| {
+        if ui.button("Move it").on_hover_text(MOVE).clicked() {
+            *edit = Some(Edit::Place(place));
+        }
+        if ui.button("Cancel").clicked() {
+            kept.moving = None;
+        }
+    });
+}
+
+/// Sensors taken off while the app runs, to put them back.
+fn taken_off(ui: &mut egui::Ui, cfg: &RobotConfig, w: &mut Window<'_>) {
+    let (mut back, mut first) = (None, true);
+    for (i, (robot, part)) in w.kept.gone.iter().enumerate() {
+        if robot != w.robot || !can_add(cfg, part.key()) {
+            continue;
+        }
+        if first {
+            ui.add_space(6.0);
+            let title = RichText::new("Taken off").strong();
+            ui.label(title).on_hover_text(BACK);
+            first = false;
+        }
+        ui.horizontal(|ui| {
+            ui.label(part.name());
+            ui.weak(kind(part.key()).short);
+            if ui.small_button("Put back").on_hover_text(BACK).clicked() {
+                back = Some(i);
+            }
+        });
+    }
+    if let Some(i) = back {
+        let part = w.kept.gone[i].1.clone();
+        let mut change = add_change(cfg, part);
+        change.back = Some(i);
+        w.change = Some(change);
+    }
+}
+
+/// The kind with this key.
+fn kind(key: &str) -> &'static Kind {
+    KINDS.iter().find(|k| k.key == key).unwrap_or(&KINDS[0])
+}
+
+/// Whether the robot can carry a sensor of this kind and has room for one
+/// more: an arm only cameras, and any robot only one IMU and one bumper.
+fn can_add(cfg: &RobotConfig, key: &str) -> bool {
+    match (&cfg.kind, key) {
+        (RobotKind::Arm(_), key) => key == "camera",
+        (_, "imu") => cfg.imu().is_none(),
+        (RobotKind::Mobile(m), "bumper") => !m.bumper,
+        (_, "bumper") => false,
+        _ => true,
+    }
+}
+
+fn has_bumper(cfg: &RobotConfig) -> bool {
+    matches!(&cfg.kind, RobotKind::Mobile(m) if m.bumper)
+}
+
+/// How many sensors of this kind the robot's file has.
+fn count(cfg: &RobotConfig, key: &str) -> usize {
+    match key {
+        "camera" => cfg.cameras().len(),
+        "thermal" => cfg.thermals().len(),
+        "lidar" => file_lidars(cfg).len(),
+        "lidar_3d" => cfg.lidars_3d().len(),
+        "ranges" => cfg.ranges().len(),
+        "imu" => usize::from(cfg.imu().is_some()),
+        "bumper" => usize::from(has_bumper(cfg)),
+        _ => 0,
+    }
+}
+
+/// The robot's laser scanners that its file has: not one that a camera or a
+/// 3D lidar makes.
+fn file_lidars(cfg: &RobotConfig) -> &[Lidar] {
+    let all = cfg.lidars();
+    if all.iter().any(Lidar::is_made) {
+        &[]
+    } else {
+        all
+    }
+}
+
+/// Whether a camera or a 3D lidar is ticked to serve as the scanner.
+fn scanning(cfg: &RobotConfig) -> bool {
+    cfg.cameras().iter().any(|c| c.scan) || cfg.lidars_3d().iter().any(|l| l.scan)
+}
+
+/// The name of model `i` of a kind, or none past the last.
+fn model_name(key: &str, i: usize) -> Option<&'static str> {
+    match key {
+        "camera" => CAMERAS.get(i).map(|m| m.0),
+        "thermal" => THERMALS.get(i).map(|m| m.0),
+        "lidar" => SCANNERS.get(i).map(|m| m.0),
+        "lidar_3d" => LIDARS_3D.get(i).map(|m| m.0),
+        "ranges" => RANGE_MODELS.get(i).copied(),
+        _ => None,
+    }
+}
+
+/// What a new sensor of this model is called, until one renames it.
+fn short_name(model: &str) -> &'static str {
+    match model {
+        "Generic depth camera" => "camera",
+        "Generic thermal camera" => "thermal",
+        "Generic laser scanner" => "lidar",
+        "Generic 3D lidar" => "lidar_3d",
+        m if m.starts_with("Intel RealSense") => "realsense",
+        m if m.starts_with("Slamtec") => "rplidar",
+        m if m.starts_with("Ouster") => "ouster",
+        m if m.starts_with("FLIR") => "flir",
+        "Orbbec Gemini 2" => "gemini",
+        "Orbbec Astra" => "astra",
+        "Stereolabs ZED 2i" => "zed",
+        "Luxonis OAK-D Pro" => "oak",
+        "Azure Kinect" => "kinect",
+        "InfiRay P2 Pro" => "infiray",
+        "Seek Mosaic Core" => "seek",
+        "LDS-01 (TurtleBot3)" => "lds",
+        "LDRobot LD19" => "ld19",
+        "Hokuyo UST-10LX" => "hokuyo",
+        "SICK TiM571" => "sick",
+        "Velodyne VLP-16" => "velodyne",
+        "Hesai PandarXT-32" => "hesai",
+        "Livox Mid-360" => "livox",
+        "Unitree L1 (Go2)" => "unitree_l1",
+        "Infrared, as Sharp GP2Y0A21" => "infrared",
+        "Ultrasonic, as HC-SR04" => "sonar",
+        "Time-of-flight, as VL53L1X" => "tof",
+        _ => "sensor",
+    }
+}
+
+/// A new sensor of `key`, like model `model`, at a free place on the robot.
+/// None for a kind that the robot cannot carry.
+fn new_part(cfg: &RobotConfig, key: &'static str, model: usize) -> Option<Part> {
+    let taken = positions(cfg);
+    let name = model_name(key, model).map_or(key, short_name).to_owned();
+    let part = match (key, body(cfg)) {
+        ("camera" | "thermal", Some([front, top, _])) => {
+            let tilt = if key == "camera" { 10.0 } else { 0.0 };
+            let at = free([round(front), 0.0, round(top)], &taken, 0.06);
+            camera(key, at, tilt, model, name)
+        }
+        // An arm's looks at its work from behind it.
+        ("camera", None) => {
+            let at = free([-0.6, 0.0, 1.0], &taken, 0.06);
+            camera(key, at, 40.0, model, name)
+        }
+        ("lidar", Some([_, top, _])) => {
+            let mut l = Lidar {
+                position: free([0.0, 0.0, round(top + 0.08)], &taken, 0.12),
+                rays: 360,
+                min_range: 0.12,
+                range: 10.0,
+                noise: 0.01,
+                spinning: true,
+                fov: 360.0,
+                name,
+                connected: true,
+                topic: String::new(),
+                made_from: None,
+            };
+            l.take_model(key, model);
+            Part::Lidar(l)
+        }
+        ("lidar_3d", Some([_, top, _])) => {
+            let mut l = Lidar3d::at(free([0.0, 0.0, round(top + 0.1)], &taken, 0.12));
+            l.take_model(key, model);
+            l.name = name;
+            Part::Lidar3d(l)
+        }
+        ("ranges", Some(body)) => Part::Range(RangeSensor {
+            kind: RangeKind::ALL[model.min(2)],
+            position: free(edge(body, 0.0), &taken, 0.06),
+            yaw: 0.0,
+            tilt: 0.0,
+            fov: None,
+            min_range: None,
+            range: None,
+            name,
+            connected: true,
+        }),
+        ("imu", _) => Part::Imu(Inertial::default()),
+        ("bumper", _) => Part::Bumper,
+        _ => return None,
+    };
+    Some(part)
+}
+
+/// A new camera of `key`, like model `model`.
+fn camera(key: &str, at: [f64; 3], tilt: f64, model: usize, name: String) -> Part {
+    let mut c = Camera::at(at, tilt);
+    c.take_model(key, model);
+    c.name = name;
+    if key == "thermal" {
+        Part::Thermal(c)
+    } else {
+        Part::Camera(c)
+    }
+}
+
+/// Where the robot's sensors sit.
+fn positions(cfg: &RobotConfig) -> Vec<[f64; 3]> {
+    let mut all: Vec<[f64; 3]> = cfg.cameras().iter().map(|c| c.position).collect();
+    all.extend(cfg.thermals().iter().map(|c| c.position));
+    all.extend(file_lidars(cfg).iter().map(|l| l.position));
+    all.extend(cfg.lidars_3d().iter().map(|l| l.position));
+    all.extend(cfg.ranges().iter().map(|r| r.position));
+    all
+}
+
+/// `at`, or a place beside it, `step` metres at a time to the right and the
+/// left, where no sensor sits yet: so that a new one does not sit inside
+/// another.
+fn free(at: [f64; 3], taken: &[[f64; 3]], step: f64) -> [f64; 3] {
+    let used = |p: [f64; 3]| taken.iter().any(|&t| close(t, p));
+    for n in 0..16_i32 {
+        let side = if n % 2 == 0 { 1 } else { -1 };
+        let y = round(at[1] + f64::from((n + 1) / 2 * side) * step);
+        let p = [at[0], y, at[2]];
+        if !used(p) {
+            return p;
+        }
+    }
+    at
+}
+
+fn close(a: [f64; 3], b: [f64; 3]) -> bool {
+    (0..3).all(|i| (a[i] - b[i]).abs() < 0.03)
+}
+
+/// To the centimetre.
+fn round(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.01
+}
+
+/// The change that puts `part` on the robot, after the others of its kind,
+/// with a name that none of them has.
+fn add_change(cfg: &RobotConfig, part: Part) -> Change {
+    let key = part.key();
+    // One is the robot's scanner at most.
+    let busy = scanning(cfg) || !file_lidars(cfg).is_empty();
+    let value = match part {
+        Part::Camera(c) => grown(cfg.cameras(), c, key, busy),
+        Part::Thermal(c) => grown(cfg.thermals(), c, key, busy),
+        Part::Lidar(l) => grown(file_lidars(cfg), l, key, busy),
+        Part::Lidar3d(l) => grown(cfg.lidars_3d(), l, key, busy),
+        Part::Range(r) => grown(cfg.ranges(), r, key, busy),
+        Part::Imu(i) => imu_text(i),
+        Part::Bumper => "true".to_owned(),
+    };
+    Change {
+        open: Some((key, count(cfg, key))),
+        ..Change::new(key, Some(value))
+    }
+}
+
+/// The robot file's value of a kind with `new` after `all`.
+fn grown<T: Fitted>(all: &[T], mut new: T, key: &str, busy: bool) -> String {
+    let name = unique(new.name(), all);
+    *new.name_mut() = name;
+    if busy {
+        new.set_scan(false);
+    }
+    let mut all = all.to_vec();
+    all.push(new);
+    T::all_text(&all, key)
+}
+
+/// `base`, or base2, base3 and so on, whichever none of `all` is called.
+fn unique<T: Sensor>(base: &str, all: &[T]) -> String {
+    let base = if base.is_empty() { "sensor" } else { base };
+    let taken = |name: &str| all.iter().any(|s| s.name() == name);
+    if !taken(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{base}{n}"))
+        .find(|name| !taken(name.as_str()))
+        .unwrap_or_default()
+}
+
+/// The change that one edit of sensor `i` makes to its kind in the robot's
+/// file.
+fn edited<T: Fitted>(all: &[T], key: &'static str, i: usize, edit: Edit) -> Change {
+    let mut all = all.to_vec();
+    let mut gone = None;
+    match edit {
+        Edit::Name(name) => *all[i].name_mut() = name,
+        Edit::Connected(on) => *all[i].connected_mut() = on,
+        Edit::Remove => gone = Some(all.remove(i).part(key)),
+        Edit::First => {
+            let s = all.remove(i);
+            all.insert(0, s);
+        }
+        Edit::Place(place) => all[i].set_place(place),
+        Edit::Model(m) => all[i].take_model(key, m),
+        Edit::Scan(on) => all[i].set_scan(on),
+    }
+    let value = (!all.is_empty()).then(|| T::all_text(&all, key));
+    Change {
+        gone,
+        ..Change::new(key, value)
+    }
+}
+
+/// A sensor that a robot can have several of, which the window adds, names,
+/// moves and takes off.
+trait Fitted: Clone + Sensor {
+    /// It looks one way, and down, as cameras do. Scanners see all around.
+    const LOOKS: bool;
+    fn place(&self) -> Place;
+    fn set_place(&mut self, place: Place);
+    fn connected_mut(&mut self) -> &mut bool;
+    /// Which model of its kind it is, by its measures.
+    fn model(&self, key: &str) -> Option<usize>;
+    /// Takes the measures of model `i` of its kind. Where it sits stays.
+    fn take_model(&mut self, key: &str, i: usize);
+    /// Whether it serves as the robot's scanner, for one that can.
+    fn scan(&self, _key: &str) -> Option<bool> {
+        None
+    }
+    fn set_scan(&mut self, _on: bool) {}
+    /// It as kept when it is taken off.
+    fn part(self, key: &str) -> Part;
+    /// All of a kind, as the robot's file has them.
+    fn all_text(all: &[Self], key: &str) -> String;
+}
+
+impl Fitted for Camera {
+    const LOOKS: bool = true;
+    fn place(&self) -> Place {
+        let [x, y, z] = self.position;
+        [x, y, z, self.yaw, self.tilt]
+    }
+    fn set_place(&mut self, [x, y, z, yaw, tilt]: Place) {
+        (self.position, self.yaw, self.tilt) = ([x, y, z], yaw, tilt);
+        // Only one that looks ahead serves as a scanner.
+        self.scan &= yaw == 0.0;
+    }
+    fn connected_mut(&mut self) -> &mut bool {
+        &mut self.connected
+    }
+    fn model(&self, key: &str) -> Option<usize> {
+        let (fov, size) = (self.fov, self.size);
+        if key == "thermal" {
+            (THERMALS.iter()).position(|m| near(m.1, fov) && m.2 == size)
+        } else {
+            (CAMERAS.iter()).position(|m| near(m.1, fov) && m.2 == size)
+        }
+    }
+    fn take_model(&mut self, key: &str, i: usize) {
+        if key == "thermal" {
+            if let Some(&(_, fov, size)) = THERMALS.get(i) {
+                (self.fov, self.size, self.range) = (fov, size, 30.0);
+            }
+        } else if let Some(&(_, fov, size, range)) = CAMERAS.get(i) {
+            (self.fov, self.size, self.range) = (fov, size, range);
+        }
+    }
+    fn scan(&self, key: &str) -> Option<bool> {
+        (key == "camera").then_some(self.scan)
+    }
+    fn set_scan(&mut self, on: bool) {
+        self.scan = on;
+    }
+    fn part(self, key: &str) -> Part {
+        if key == "thermal" {
+            Part::Thermal(self)
+        } else {
+            Part::Camera(self)
+        }
+    }
+    fn all_text(all: &[Self], key: &str) -> String {
+        list_text(all, key, camera_text)
+    }
+}
+
+impl Fitted for Lidar {
+    const LOOKS: bool = false;
+    fn place(&self) -> Place {
+        let [x, y, z] = self.position;
+        [x, y, z, 0.0, 0.0]
+    }
+    fn set_place(&mut self, [x, y, z, ..]: Place) {
+        self.position = [x, y, z];
+    }
+    fn connected_mut(&mut self) -> &mut bool {
+        &mut self.connected
+    }
+    fn model(&self, _key: &str) -> Option<usize> {
+        let (fov, rays, range) = (self.fov, self.rays, self.range);
+        (SCANNERS.iter()).position(|m| m.2 == rays && near(m.1, fov) && near(m.4, range))
+    }
+    fn take_model(&mut self, _key: &str, i: usize) {
+        if let Some(&(_, fov, rays, nearest, range, noise)) = SCANNERS.get(i) {
+            (self.fov, self.rays, self.noise) = (fov, rays, noise);
+            (self.min_range, self.range) = (nearest, range);
+        }
+    }
+    fn part(self, _key: &str) -> Part {
+        Part::Lidar(self)
+    }
+    fn all_text(all: &[Self], key: &str) -> String {
+        list_text(all, key, lidar_text)
+    }
+}
+
+impl Fitted for Lidar3d {
+    const LOOKS: bool = false;
+    fn place(&self) -> Place {
+        let [x, y, z] = self.position;
+        [x, y, z, 0.0, 0.0]
+    }
+    fn set_place(&mut self, [x, y, z, ..]: Place) {
+        self.position = [x, y, z];
+    }
+    fn connected_mut(&mut self) -> &mut bool {
+        &mut self.connected
+    }
+    fn model(&self, _key: &str) -> Option<usize> {
+        let (channels, rays, range) = (self.channels, self.rays, self.range);
+        (LIDARS_3D.iter()).position(|m| m.1 == channels && m.2 == rays && near(m.5, range))
+    }
+    fn take_model(&mut self, _key: &str, i: usize) {
+        if let Some(&(_, channels, rays, spread, nearest, range)) = LIDARS_3D.get(i) {
+            (self.channels, self.rays, self.spread) = (channels, rays, spread);
+            (self.min_range, self.range) = (nearest, range);
+        }
+    }
+    fn scan(&self, _key: &str) -> Option<bool> {
+        Some(self.scan)
+    }
+    fn set_scan(&mut self, on: bool) {
+        self.scan = on;
+    }
+    fn part(self, _key: &str) -> Part {
+        Part::Lidar3d(self)
+    }
+    fn all_text(all: &[Self], key: &str) -> String {
+        list_text(all, key, lidar_3d_text)
+    }
+}
+
+impl Fitted for RangeSensor {
+    const LOOKS: bool = true;
+    fn place(&self) -> Place {
+        let [x, y, z] = self.position;
+        [x, y, z, self.yaw, self.tilt]
+    }
+    fn set_place(&mut self, [x, y, z, yaw, tilt]: Place) {
+        (self.position, self.yaw, self.tilt) = ([x, y, z], yaw, tilt);
+    }
+    fn connected_mut(&mut self) -> &mut bool {
+        &mut self.connected
+    }
+    fn model(&self, _key: &str) -> Option<usize> {
+        RangeKind::ALL.iter().position(|k| *k == self.kind)
+    }
+    /// Another kind measures as a usual one of its kind.
+    fn take_model(&mut self, _key: &str, i: usize) {
+        if let Some(&kind) = RangeKind::ALL.get(i) {
+            self.kind = kind;
+            (self.fov, self.min_range, self.range) = (None, None, None);
+        }
+    }
+    fn part(self, _key: &str) -> Part {
+        Part::Range(self)
+    }
+    fn all_text(all: &[Self], _key: &str) -> String {
+        ranges_text(all)
     }
 }
 
 /// The value of `key` in the robot's file, as this window writes it, or none
 /// when the robot has none.
 fn now_text(cfg: &RobotConfig, key: &str) -> Option<String> {
-    if key == "ranges" {
-        return (!cfg.ranges().is_empty()).then(|| ranges_text(cfg.ranges()));
-    }
-    if !has(cfg, key) {
-        return None;
-    }
     let text = match key {
-        "lidar" => list_text(&mut cfg.lidars().to_vec(), key),
-        "camera" => list_text(&mut cfg.cameras().to_vec(), key),
-        "lidar_3d" => list_text(&mut cfg.lidars_3d().to_vec(), key),
-        "thermal" => list_text(&mut cfg.thermals().to_vec(), key),
-        "imu" => {
-            let i = cfg.imu()?;
-            let (noise, drift, accel) = (i.noise, i.drift, i.accel_noise);
-            format!("{{ noise = {noise:?}, drift = {drift:?}, accel_noise = {accel:?} }}")
-        }
-        _ => "true".to_owned(),
+        "camera" => some_text(cfg.cameras(), key)?,
+        "thermal" => some_text(cfg.thermals(), key)?,
+        "lidar" => some_text(file_lidars(cfg), key)?,
+        "lidar_3d" => some_text(cfg.lidars_3d(), key)?,
+        "ranges" => some_text(cfg.ranges(), key)?,
+        "imu" => imu_text(cfg.imu()?),
+        "bumper" if has_bumper(cfg) => "true".to_owned(),
+        _ => return None,
     };
     Some(text)
 }
 
+fn some_text<T: Fitted>(all: &[T], key: &str) -> Option<String> {
+    (!all.is_empty()).then(|| T::all_text(all, key))
+}
+
+fn imu_text(i: Inertial) -> String {
+    let (noise, drift, accel) = (i.noise, i.drift, i.accel_noise);
+    format!("{{ noise = {noise:?}, drift = {drift:?}, accel_noise = {accel:?} }}")
+}
+
 /// The robot's table in its file.
-fn table(cfg: &RobotConfig) -> Option<&'static str> {
+fn table(cfg: &RobotConfig) -> &'static str {
     match cfg.kind {
-        RobotKind::Mobile(_) => Some("type.mobile"),
-        RobotKind::Legged(_) => Some("type.legged"),
-        RobotKind::Drone(_) => Some("type.drone"),
-        RobotKind::Arm(_) => None,
+        RobotKind::Mobile(_) => "type.mobile",
+        RobotKind::Legged(_) => "type.legged",
+        RobotKind::Drone(_) => "type.drone",
+        RobotKind::Arm(_) => "type.arm",
     }
 }
 
 /// How far the robot's front is from its centre, how high its top is, and
-/// half its width, in metres, as positions in its file count them.
+/// half its width, in metres, as positions in its file count them. None for
+/// an arm.
 fn body(cfg: &RobotConfig) -> Option<[f64; 3]> {
     match &cfg.kind {
         RobotKind::Mobile(m) => {
@@ -401,280 +1322,12 @@ fn body(cfg: &RobotConfig) -> Option<[f64; 3]> {
     }
 }
 
-/// Whether the robot's file has this sensor. A scanner that its camera
-/// makes does not count as a laser scanner.
-fn has(cfg: &RobotConfig, key: &str) -> bool {
-    match key {
-        "lidar" => match (cfg.lidars(), cfg.cameras().iter().find(|c| c.scan)) {
-            ([l], Some(camera)) => l.position != camera.position,
-            (all, _) => !all.is_empty(),
-        },
-        "camera" => !cfg.cameras().is_empty(),
-        "lidar_3d" => !cfg.lidars_3d().is_empty(),
-        "imu" => cfg.imu().is_some(),
-        "bumper" => matches!(&cfg.kind, RobotKind::Mobile(m) if m.bumper),
-        "thermal" => !cfg.thermals().is_empty(),
-        _ => false,
-    }
-}
-
-/// Whether the robot's file has several sensors of this kind, which only
-/// the file changes.
-fn several(cfg: &RobotConfig, key: &str) -> bool {
-    let count = match key {
-        "lidar" => cfg.lidars().len(),
-        "camera" => cfg.cameras().len(),
-        "lidar_3d" => cfg.lidars_3d().len(),
-        "thermal" => cfg.thermals().len(),
-        _ => 0,
-    };
-    count > 1
-}
-
-fn another_tip(key: &str) -> &'static str {
-    match key {
-        "camera" => "Add another camera, such as one that looks back",
-        "thermal" => "Add another thermal camera, such as one that looks back",
-        "lidar" => "Add another laser scanner, such as one at the back",
-        _ => "Add another 3D lidar",
-    }
-}
-
-/// A sensor that a robot can have several of, which the window adds, puts
-/// on the robot's edge and removes.
-trait Fitted: Clone + Sensor {
-    /// It looks one way, as cameras do. Scanners see all around: they only
-    /// sit on one side.
-    const LOOKS: bool;
-    fn position(&self) -> [f64; 3];
-    fn position_mut(&mut self) -> &mut [f64; 3];
-    /// Which way it looks, or for a scanner, on which side it sits, in
-    /// degrees.
-    fn way(&self) -> f64 {
-        let [x, y, _] = self.position();
-        y.atan2(x).to_degrees()
-    }
-    fn turn(&mut self, _yaw: f64) {}
-    /// Like a new one: connected, with no name or topic of its own.
-    fn fresh(&mut self);
-    /// Its table in the robot's file. `usual`: the name of one alone of its
-    /// kind.
-    fn text(&self, usual: &str) -> String;
-}
-
-impl Fitted for Camera {
-    const LOOKS: bool = true;
-    fn position(&self) -> [f64; 3] {
-        self.position
-    }
-    fn position_mut(&mut self) -> &mut [f64; 3] {
-        &mut self.position
-    }
-    fn way(&self) -> f64 {
-        self.yaw
-    }
-    /// Only one that looks ahead serves as a scanner.
-    fn turn(&mut self, yaw: f64) {
-        self.yaw = yaw;
-        self.scan &= yaw == 0.0;
-    }
-    fn fresh(&mut self) {
-        self.scan = false;
-        self.connected = true;
-        self.topic.clear();
-        self.name.clear();
-    }
-    fn text(&self, usual: &str) -> String {
-        camera_text(self, usual)
-    }
-}
-
-impl Fitted for Lidar {
-    const LOOKS: bool = false;
-    fn position(&self) -> [f64; 3] {
-        self.position
-    }
-    fn position_mut(&mut self) -> &mut [f64; 3] {
-        &mut self.position
-    }
-    fn fresh(&mut self) {
-        self.connected = true;
-        self.topic.clear();
-        self.name.clear();
-    }
-    fn text(&self, usual: &str) -> String {
-        let [x, y, z] = self.position;
-        let (rays, near, far) = (self.rays, self.min_range, self.range);
-        let (noise, fov, spinning) = (self.noise, self.fov, self.spinning);
-        let mut parts = vec![
-            format!("position = [{x:?}, {y:?}, {z:?}]"),
-            format!("rays = {rays}, min_range = {near:?}, range = {far:?}"),
-            format!("noise = {noise:?}, fov = {fov:?}, spinning = {spinning}"),
-        ];
-        parts.extend(told_apart(self, usual));
-        format!("{{ {} }}", parts.join(", "))
-    }
-}
-
-impl Fitted for Lidar3d {
-    const LOOKS: bool = false;
-    fn position(&self) -> [f64; 3] {
-        self.position
-    }
-    fn position_mut(&mut self) -> &mut [f64; 3] {
-        &mut self.position
-    }
-    fn fresh(&mut self) {
-        self.connected = true;
-        self.topic.clear();
-        self.name.clear();
-    }
-    fn text(&self, usual: &str) -> String {
-        let ([x, y, z], [down, up]) = (self.position, self.spread);
-        let (channels, rays) = (self.channels, self.rays);
-        let (near, far, noise) = (self.min_range, self.range, self.noise);
-        let mut parts = vec![
-            format!("position = [{x:?}, {y:?}, {z:?}]"),
-            format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
-            format!("min_range = {near:?}, range = {far:?}, noise = {noise:?}"),
-        ];
-        parts.extend(told_apart(self, usual));
-        format!("{{ {} }}", parts.join(", "))
-    }
-}
-
-/// Whether a scanner sits in the middle of the robot, on no side.
-fn centred(s: &impl Fitted) -> bool {
-    let [x, y, _] = s.position();
-    x.hypot(y) < 0.05
-}
-
-/// The sensors of a kind that the robot can have several of: a row for each
-/// when it has several, and one more when `more`. Returns the robot file's
-/// new value when they change.
-fn several_rows(
-    ui: &mut egui::Ui,
-    cfg: &RobotConfig,
-    key: &str,
-    body: [f64; 3],
-    more: bool,
-) -> Option<String> {
-    match key {
-        "camera" => rows(ui, cfg.cameras(), key, body, more),
-        "thermal" => rows(ui, cfg.thermals(), key, body, more),
-        "lidar" => rows(ui, cfg.lidars(), key, body, more),
-        _ => rows(ui, cfg.lidars_3d(), key, body, more),
-    }
-}
-
-fn rows<T: Fitted>(
-    ui: &mut egui::Ui,
-    all: &[T],
-    key: &str,
-    body: [f64; 3],
-    more: bool,
-) -> Option<String> {
-    let mut all = all.to_vec();
-    let edited = if more {
-        let new = another(&all, body);
-        all.push(new);
-        true
-    } else {
-        each(ui, &mut all, key, body)
-    };
-    edited.then(|| list_text(&mut all, key))
-}
-
-/// Each of several sensors of a kind: which way it looks or where it sits,
-/// or that it goes. Returns whether one changed.
-fn each<T: Fitted>(ui: &mut egui::Ui, all: &mut Vec<T>, key: &str, body: [f64; 3]) -> bool {
-    let (mut edited, mut gone) = (false, None);
-    let (verb, help) = if T::LOOKS {
-        ("looks", LOOKS)
-    } else {
-        ("sits at the", SITS)
-    };
-    for (i, s) in all.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(s.name());
-            ui.label(verb);
-            let now = if !T::LOOKS && centred(s) {
-                "middle"
-            } else {
-                (ways(T::LOOKS).iter())
-                    .find(|d| same_way(d.0, s.way()))
-                    .map_or("other", |d| d.1)
-            };
-            egui::ComboBox::from_id_salt((key, i))
-                .selected_text(now)
-                .show_ui(ui, |ui| {
-                    for &(yaw, name) in ways(T::LOOKS) {
-                        if ui.selectable_label(now == name, name).clicked() {
-                            aim(s, body, yaw);
-                            edited = true;
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(help);
-            if ui.small_button("Remove").clicked() {
-                gone = Some(i);
-            }
-        });
-    }
-    ui.weak(match key {
-        "camera" => FIRST_CAMERA,
-        "lidar" => FIRST_SCANNER,
-        _ => FIRST_OTHER,
-    });
-    if let Some(i) = gone {
-        all.remove(i);
-        edited = true;
-    }
-    edited
-}
-
-/// The ways a camera looks, or the sides where a scanner sits.
-fn ways(looks: bool) -> &'static [(f64, &'static str); 8] {
-    const SIDES: [(f64, &str); 8] = [
-        (0.0, "front"),
-        (45.0, "front left"),
-        (90.0, "left"),
-        (135.0, "back left"),
-        (180.0, "back"),
-        (-135.0, "back right"),
-        (-90.0, "right"),
-        (-45.0, "front right"),
-    ];
-    if looks { &DIRECTIONS } else { &SIDES }
-}
-
-/// Another sensor like the first, the first way that none looks or sits yet.
-fn another<T: Fitted>(all: &[T], body: [f64; 3]) -> T {
-    let ways = [180.0, 90.0, -90.0, 0.0, 45.0, -45.0, 135.0, -135.0];
-    let used = |w: f64| {
-        let there = |s: &T| !centred_scanner(s) && same_way(s.way(), w);
-        all.iter().any(there)
-    };
-    let free = ways.into_iter().find(|&w| !used(w));
-    let mut new = all[0].clone();
-    new.fresh();
-    aim(&mut new, body, free.unwrap_or(180.0));
-    new
-}
-
-/// A scanner in the middle, which is on no side.
-fn centred_scanner<T: Fitted>(s: &T) -> bool {
-    !T::LOOKS && centred(s)
-}
-
-/// Turns a sensor `yaw` degrees and puts it on the robot's edge that way,
-/// as high as it was.
-fn aim<T: Fitted>(s: &mut T, body: [f64; 3], yaw: f64) {
-    let [x, y, _] = place(body, yaw);
-    let at = s.position_mut();
-    (at[0], at[1]) = (x, y);
-    s.turn(yaw);
+/// `now` moved to the robot's edge `yaw` degrees round, as high as it was.
+/// One that looks one way then looks that way.
+fn aimed(now: Place, body: [f64; 3], yaw: f64, looks: bool) -> Place {
+    let [x, y, _] = edge(body, yaw);
+    let turn = if looks { yaw } else { now[3] };
+    [x, y, now[2], turn, now[4]]
 }
 
 fn same_way(a: f64, b: f64) -> bool {
@@ -682,80 +1335,9 @@ fn same_way(a: f64, b: f64) -> bool {
     off.min(360.0 - off) < 1.0
 }
 
-/// A name for a sensor that looks `yaw` degrees, or sits on that side.
-fn way_name(yaw: f64) -> &'static str {
-    let names = [
-        (0.0, "front"),
-        (45.0, "front_left"),
-        (90.0, "left"),
-        (135.0, "rear_left"),
-        (180.0, "rear"),
-        (-135.0, "rear_right"),
-        (-90.0, "right"),
-        (-45.0, "front_right"),
-    ];
-    (names.iter())
-        .find(|n| same_way(n.0, yaw))
-        .map_or("other", |n| n.1)
-}
-
-/// Sensors of one kind in the robot's file: one alone as its table, several
-/// as a list, each with a name of its own. Those without one are named by
-/// where they look or sit. `usual`: the name of one alone of its kind.
-fn list_text<T: Fitted>(all: &mut [T], usual: &str) -> String {
-    if let [one] = all {
-        return one.text(usual);
-    }
-    let named = |s: &T| !s.name().is_empty() && s.name() != usual;
-    let mut taken = Vec::new();
-    for s in all.iter().filter(|s| named(s)) {
-        taken.push(s.name().to_owned());
-    }
-    let mut kept: Vec<String> = Vec::new();
-    for s in all.iter_mut() {
-        if named(s) && !kept.iter().any(|k| k == s.name()) {
-            kept.push(s.name().to_owned());
-            continue;
-        }
-        let base = if centred_scanner(s) {
-            "middle"
-        } else {
-            way_name(s.way())
-        };
-        let (mut name, mut n) = (base.to_owned(), 2);
-        while taken.contains(&name) {
-            name = format!("{base}{n}");
-            n += 1;
-        }
-        taken.push(name.clone());
-        kept.push(name.clone());
-        *s.name_mut() = name;
-    }
-    let all: Vec<String> = all.iter().map(|s| s.text("")).collect();
-    format!("[\n    {},\n]", all.join(",\n    "))
-}
-
-/// A usual sensor of this kind, in the robot's file.
-fn added(key: &str, [front, top, _]: [f64; 3]) -> String {
-    let high = |more: f64| ((top + more) * 100.0).round() / 100.0;
-    let (h, scanner, above) = (high(0.0), high(0.08), high(0.1));
-    match key {
-        "lidar" => format!(
-            "{{ position = [0.0, 0.0, {scanner:?}], rays = 360, min_range = 0.12, range = 12.0, noise = 0.01 }}"
-        ),
-        "camera" => format!("{{ position = [{front:.2}, 0.0, {h:?}], tilt = 10.0 }}"),
-        "lidar_3d" => format!("{{ position = [0.0, 0.0, {above:?}] }}"),
-        "imu" => "{}".to_owned(),
-        "bumper" => "true".to_owned(),
-        _ => format!("{{ position = [{front:.2}, 0.0, {h:?}], fov = 56.0 }}"),
-    }
-}
-
-/// Where a range sensor that looks `yaw` degrees sits: on the robot's edge,
-/// a little below its top.
-fn place([front, top, half]: [f64; 3], yaw: f64) -> [f64; 3] {
+/// A place on the robot's edge `yaw` degrees round, a little below its top.
+fn edge([front, top, half]: [f64; 3], yaw: f64) -> [f64; 3] {
     let a = yaw.to_radians();
-    let round = |v: f64| (v * 100.0).round() / 100.0;
     [
         round(front * a.cos()),
         round(half * a.sin()),
@@ -763,105 +1345,14 @@ fn place([front, top, half]: [f64; 3], yaw: f64) -> [f64; 3] {
     ]
 }
 
-/// The name of a range sensor's kind in the robot's file, and for people.
-fn kind_names(kind: RangeKind) -> (&'static str, &'static str) {
-    match kind {
-        RangeKind::Infrared => ("infrared", "Infrared"),
-        RangeKind::Ultrasonic => ("ultrasonic", "Ultrasonic (sonar)"),
-        RangeKind::TimeOfFlight => ("time_of_flight", "Time-of-flight"),
+/// Sensors of one kind in the robot's file: one alone as its table, several
+/// as a list, each with its name. `usual`: the name of one alone of its kind.
+fn list_text<T>(all: &[T], usual: &str, text: fn(&T, &str) -> String) -> String {
+    if let [one] = all {
+        return text(one, usual);
     }
-}
-
-/// Real sensors of this kind to choose from. Returns the robot file's new
-/// value when one is chosen. The one in the file now is found by its
-/// measures; where it sits stays.
-fn model(ui: &mut egui::Ui, cfg: &RobotConfig, key: &str) -> Option<String> {
-    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
-    let (names, now): (Vec<&str>, Option<usize>) = match key {
-        "lidar" => {
-            let l = only(cfg.lidars())?;
-            let now = (SCANNERS.iter())
-                .position(|m| m.2 == l.rays && near(m.1, l.fov) && near(m.4, l.range));
-            (SCANNERS.iter().map(|m| m.0).collect(), now)
-        }
-        "lidar_3d" => {
-            let l = only(cfg.lidars_3d())?;
-            let now = (LIDARS_3D.iter())
-                .position(|m| m.1 == l.channels && m.2 == l.rays && near(m.5, l.range));
-            (LIDARS_3D.iter().map(|m| m.0).collect(), now)
-        }
-        "camera" => {
-            let c = only(cfg.cameras())?;
-            let now = (CAMERAS.iter()).position(|m| near(m.1, c.fov) && m.2 == c.size);
-            (CAMERAS.iter().map(|m| m.0).collect(), now)
-        }
-        "thermal" => {
-            let c = only(cfg.thermals())?;
-            let now = (THERMALS.iter()).position(|m| near(m.1, c.fov) && m.2 == c.size);
-            (THERMALS.iter().map(|m| m.0).collect(), now)
-        }
-        _ => return None,
-    };
-    let mut chosen = None;
-    ui.horizontal(|ui| {
-        ui.label("Like");
-        let shown = now.map_or("its own measures", |i| names[i]);
-        egui::ComboBox::from_id_salt(("model", key))
-            .width(220.0)
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                for (i, name) in names.iter().enumerate() {
-                    let item = ui.selectable_label(now == Some(i), *name);
-                    if item.clicked() && now != Some(i) {
-                        chosen = Some(i);
-                    }
-                }
-            })
-            .response
-            .on_hover_text(MODELS);
-    });
-    let i = chosen?;
-    let text = match key {
-        "lidar" => {
-            let l = only(cfg.lidars())?;
-            let (_, fov, rays, nearest, range, noise) = SCANNERS[i];
-            let [x, y, z] = l.position;
-            let mut parts = vec![
-                format!("position = [{x:?}, {y:?}, {z:?}]"),
-                format!("rays = {rays}, min_range = {nearest:?}, range = {range:?}"),
-                format!(
-                    "noise = {noise:?}, fov = {fov:?}, spinning = {}",
-                    l.spinning
-                ),
-            ];
-            parts.extend(told_apart(l, "lidar"));
-            format!("{{ {} }}", parts.join(", "))
-        }
-        "lidar_3d" => {
-            let l = only(cfg.lidars_3d())?;
-            let (_, channels, rays, [down, up], nearest, range) = LIDARS_3D[i];
-            let [x, y, z] = l.position;
-            let mut parts = vec![
-                format!("position = [{x:?}, {y:?}, {z:?}]"),
-                format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
-                format!("min_range = {nearest:?}, range = {range:?}"),
-            ];
-            parts.extend(told_apart(l, "lidar_3d"));
-            format!("{{ {} }}", parts.join(", "))
-        }
-        "camera" => {
-            let mut c = only(cfg.cameras())?.clone();
-            (_, c.fov, c.size, c.range) = CAMERAS[i];
-            camera_text(&c, "camera")
-        }
-        _ => {
-            let mut c = only(cfg.thermals())?.clone();
-            (_, c.fov, c.size) = THERMALS[i];
-            c.range = 30.0;
-            camera_text(&c, "thermal")
-        }
-    };
-    Some(text)
+    let all: Vec<String> = all.iter().map(|s| text(s, "")).collect();
+    format!("[\n    {},\n]", all.join(",\n    "))
 }
 
 /// `usual`: the name of one alone of its kind.
@@ -879,10 +1370,48 @@ fn camera_text(c: &Camera, usual: &str) -> String {
     format!("{{ {} }}", parts.join(", "))
 }
 
+fn lidar_text(l: &Lidar, usual: &str) -> String {
+    let [x, y, z] = l.position;
+    let (rays, near, far) = (l.rays, l.min_range, l.range);
+    let (noise, fov, spinning) = (l.noise, l.fov, l.spinning);
+    let mut parts = vec![
+        format!("position = [{x:?}, {y:?}, {z:?}]"),
+        format!("rays = {rays}, min_range = {near:?}, range = {far:?}"),
+        format!("noise = {noise:?}, fov = {fov:?}, spinning = {spinning}"),
+    ];
+    parts.extend(told_apart(l, usual));
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn lidar_3d_text(l: &Lidar3d, usual: &str) -> String {
+    let ([x, y, z], [down, up]) = (l.position, l.spread);
+    let (channels, rays) = (l.channels, l.rays);
+    let (near, far, noise) = (l.min_range, l.range, l.noise);
+    let mut parts = vec![
+        format!("position = [{x:?}, {y:?}, {z:?}]"),
+        format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
+        format!("min_range = {near:?}, range = {far:?}, noise = {noise:?}"),
+    ];
+    if l.scan {
+        parts.push("scan = true".to_owned());
+    }
+    parts.extend(told_apart(l, usual));
+    format!("{{ {} }}", parts.join(", "))
+}
+
+/// The name of a range sensor's kind in the robot's file.
+fn kind_name(kind: RangeKind) -> &'static str {
+    match kind {
+        RangeKind::Infrared => "infrared",
+        RangeKind::Ultrasonic => "ultrasonic",
+        RangeKind::TimeOfFlight => "time_of_flight",
+    }
+}
+
 fn ranges_text(all: &[RangeSensor]) -> String {
-    let one = |r: &RangeSensor| {
+    let one = |(i, r): (usize, &RangeSensor)| {
         let [x, y, z] = r.position;
-        let kind = kind_names(r.kind).0;
+        let kind = kind_name(r.kind);
         let mut text = format!("{{ kind = \"{kind}\", position = ");
         text += &format!("[{x:?}, {y:?}, {z:?}]");
         let more = [
@@ -897,9 +1426,9 @@ fn ranges_text(all: &[RangeSensor]) -> String {
                 text += &format!(", {key} = {v:?}");
             }
         }
-        // A name such as range2 is the one its place gives it.
-        let by_place = (r.name.strip_prefix("range"))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        // A name such as range2 for the second is the one its place gives it.
+        let number = r.name.strip_prefix("range").map(str::parse::<usize>);
+        let by_place = matches!(number, Some(Ok(n)) if n == i + 1);
         if !r.name.is_empty() && !by_place {
             text += &format!(", name = {:?}", r.name);
         }
@@ -908,7 +1437,7 @@ fn ranges_text(all: &[RangeSensor]) -> String {
         }
         text + " }"
     };
-    let all: Vec<String> = all.iter().map(one).collect();
+    let all: Vec<String> = all.iter().enumerate().map(one).collect();
     format!("[{}]", all.join(", "))
 }
 
@@ -928,56 +1457,139 @@ fn write(options: &Options, table: &str, key: &str, value: Option<&str>) -> anyh
 mod tests {
     use super::*;
 
+    const AMR: &str = include_str!("../../../robots/amr.toml");
+    const TWO: &str = include_str!("../../../robots/amr_two_cameras.toml");
+
+    /// The robot's file after `change`.
+    fn after(text: &str, change: &Change) -> anyhow::Result<String> {
+        let text = RobotConfig::remove(text, "type.mobile", change.key)?;
+        match &change.value {
+            Some(value) => RobotConfig::change(&text, "type.mobile", change.key, value),
+            None => Ok(text),
+        }
+    }
+
     #[test]
-    fn another_camera_gets_a_name_and_a_way_of_its_own() -> anyhow::Result<()> {
-        let two = include_str!("../../../robots/amr_two_cameras.toml");
-        let cfg = RobotConfig::parse(two)?;
-        let body = body(&cfg).expect("a robot that moves");
-        let mut all = cfg.cameras().to_vec();
-        all.push(another(&all, body));
-        let value = list_text(&mut all, "camera");
-        let text = RobotConfig::change(two, "type.mobile", "camera", &value)?;
+    fn cameras_of_any_model_are_added_with_names_of_their_own() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(AMR)?;
+        let realsense = new_part(&cfg, "camera", 1).expect("a camera");
+        let text = after(AMR, &add_change(&cfg, realsense))?;
+        let cfg = RobotConfig::parse(&text)?;
+        // One alone has a name too, when it is not "camera".
+        assert_eq!(cfg.cameras()[0].name, "realsense");
+        let another = new_part(&cfg, "camera", 1).expect("a camera");
+        let text = after(&text, &add_change(&cfg, another))?;
+        let cfg = RobotConfig::parse(&text)?;
+        let gemini = new_part(&cfg, "camera", 3).expect("a camera");
+        let text = after(&text, &add_change(&cfg, gemini))?;
         let cfg = RobotConfig::parse(&text)?;
         let names: Vec<&str> = cfg.cameras().iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["front", "rear", "left"]);
-        assert_eq!(cfg.cameras()[2].yaw, 90.0);
-        // Down to one, it is a table of its own again.
-        let mut one = vec![cfg.cameras()[0].clone()];
-        let value = list_text(&mut one, "camera");
-        let text = RobotConfig::change(&text, "type.mobile", "camera", &value)?;
-        assert_eq!(RobotConfig::parse(&text)?.cameras().len(), 1);
+        assert_eq!(names, ["realsense", "realsense2", "gemini"]);
+        assert_eq!(cfg.cameras()[2].model("camera"), Some(3));
+        // None sits inside another.
+        let at: Vec<[f64; 3]> = cfg.cameras().iter().map(|c| c.position).collect();
+        assert!(!close(at[0], at[1]) && !close(at[1], at[2]) && !close(at[0], at[2]));
         Ok(())
     }
 
     #[test]
-    fn another_scanner_sits_at_the_back() -> anyhow::Result<()> {
-        let amr = include_str!("../../../robots/amr.toml");
-        let cfg = RobotConfig::parse(amr)?;
-        let body = body(&cfg).expect("a robot that moves");
-        let mut all = cfg.lidars().to_vec();
-        all.push(another(&all, body));
-        let value = list_text(&mut all, "lidar");
-        let text = RobotConfig::change(amr, "type.mobile", "lidar", &value)?;
+    fn a_renamed_sensor_keeps_its_name() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(TWO)?;
+        let change = edited(cfg.cameras(), "camera", 1, Edit::Name("back_cam".into()));
+        let cfg = RobotConfig::parse(&after(TWO, &change)?)?;
+        let names: Vec<&str> = cfg.cameras().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["front", "back_cam"]);
+        // The other one comes first now.
+        let change = edited(cfg.cameras(), "camera", 1, Edit::First);
+        let cfg = RobotConfig::parse(&after(TWO, &change)?)?;
+        assert_eq!(cfg.cameras()[0].name, "back_cam");
+        Ok(())
+    }
+
+    #[test]
+    fn names_are_checked_as_the_robot_file_needs() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(TWO)?;
+        let all = cfg.cameras();
+        assert!(name_problem("rear", all, 0).is_some());
+        assert!(name_problem("", all, 0).is_some());
+        assert!(name_problem("my camera", all, 0).is_some());
+        assert!(name_problem("rear", all, 1).is_none());
+        assert!(name_problem("intel_1", all, 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_sensor_taken_off_comes_back_with_its_settings() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(TWO)?;
+        let change = edited(cfg.lidars(), "lidar", 1, Edit::Remove);
+        let Some(Part::Lidar(gone)) = change.gone.clone() else {
+            panic!("the scanner is kept");
+        };
+        let text = after(TWO, &change)?;
         let cfg = RobotConfig::parse(&text)?;
-        let names: Vec<&str> = cfg.lidars().iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, ["middle", "rear"]);
+        assert_eq!(cfg.lidars().len(), 1);
+        let back = add_change(&cfg, Part::Lidar(gone));
+        let cfg = RobotConfig::parse(&after(&text, &back)?)?;
+        let back = &cfg.lidars()[1];
+        assert_eq!(
+            (back.name.as_str(), back.topic.as_str()),
+            ("back", "scan_back")
+        );
         Ok(())
     }
 
     #[test]
-    fn a_scanner_taken_off_comes_back_with_its_settings() -> anyhow::Result<()> {
-        let amr = include_str!("../../../robots/amr.toml");
-        let cfg = RobotConfig::parse(amr)?;
-        let kept = now_text(&cfg, "lidar").expect("a scanner");
-        let off = RobotConfig::remove(amr, "type.mobile", "lidar")?;
-        assert!(now_text(&RobotConfig::parse(&off)?, "lidar").is_none());
-        let back = RobotConfig::change(&off, "type.mobile", "lidar", &kept)?;
-        let back = RobotConfig::parse(&back)?;
-        let (was, now) = (&cfg.lidars()[0], &back.lidars()[0]);
-        assert_eq!(
-            (was.rays, was.range, was.position),
-            (now.rays, now.range, now.position)
-        );
+    fn the_last_one_taken_off_leaves_none_in_the_file() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(AMR)?;
+        assert!(now_text(&cfg, "lidar").is_some());
+        let change = edited(cfg.lidars(), "lidar", 0, Edit::Remove);
+        assert!(change.value.is_none());
+        let off = RobotConfig::parse(&after(AMR, &change)?)?;
+        assert!(file_lidars(&off).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_moved_camera_that_turns_stops_scanning() {
+        let mut c = Camera::at([0.3, 0.0, 0.3], 10.0);
+        c.scan = true;
+        c.set_place([0.0, 0.2, 0.3, 90.0, 0.0]);
+        assert!(!c.scan);
+        assert_eq!((c.position, c.yaw), ([0.0, 0.2, 0.3], 90.0));
+    }
+
+    #[test]
+    fn every_model_has_a_usable_name() {
+        for key in ["camera", "thermal", "lidar", "lidar_3d", "ranges"] {
+            let mut i = 0;
+            while let Some(model) = model_name(key, i) {
+                let short = short_name(model);
+                assert_ne!(short, "sensor", "{model}");
+                assert!(short.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                i += 1;
+            }
+            assert!(i > 1, "{key}");
+        }
+    }
+
+    #[test]
+    fn range_sensors_keep_names_that_are_not_their_place() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(AMR)?;
+        let sonar = new_part(&cfg, "ranges", 1).expect("a range sensor");
+        let text = after(AMR, &add_change(&cfg, sonar))?;
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.ranges()[0].name, "sonar");
+        assert_eq!(cfg.ranges()[0].kind, RangeKind::Ultrasonic);
+        Ok(())
+    }
+
+    #[test]
+    fn an_arm_carries_only_cameras() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        assert!(can_add(&cfg, "camera"));
+        assert!(!can_add(&cfg, "lidar") && !can_add(&cfg, "imu"));
+        assert!(new_part(&cfg, "lidar", 0).is_none());
+        assert!(matches!(new_part(&cfg, "camera", 0), Some(Part::Camera(_))));
         Ok(())
     }
 }

@@ -17,8 +17,9 @@ const CONNECT: &str = "Connect the app to the robot, in the real robot window. I
                        listens at first, so nothing moves yet.";
 const CONNECT_WHY: &str = "The app draws the map from what the robot's laser scanner sees. No \
                            robot at hand? Choose Practise with a virtual robot there.";
-const NO_LASER: &str = "This robot has no laser scanner in its file, so the app cannot draw a \
-                        map. A map from the robot's own SLAM still works: see the next step.";
+const NO_LASER: &str = "This robot has nothing to map with: it needs a laser scanner, a 3D \
+                        lidar, or a depth camera used as a scanner, in Robot > Choose sensors. A \
+                        map from the robot's own SLAM still works: see the next step.";
 const NO_ARM: &str = "An arm cannot map a place. Choose a robot on wheels or legs first.";
 const LET_IT_DRIVE: &str = "First let the robot move: on the Drive page of the real robot window, \
                             set a low Max. speed, tick that the area is clear, and press Let it \

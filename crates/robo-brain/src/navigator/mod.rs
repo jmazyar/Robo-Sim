@@ -554,6 +554,7 @@ mod tests {
                 name: "lidar".into(),
                 connected: true,
                 topic: String::new(),
+                made_from: None,
             }],
         })
     }

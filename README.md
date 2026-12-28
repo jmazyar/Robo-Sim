@@ -62,7 +62,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 
 - **A library of robots** from Unitree, ABB, KUKA, Universal Robots, DJI, Franka, FANUC, Boston Dynamics, and others. Choose one, and the app downloads its 3D model and sets everything up.
 - **Works with other simulators.** A wizard imports robots and scenes from Gazebo, MuJoCo, and everything that writes URDF, and ROS maps. It can also read a robot from a real ROS 2 robot, from what it tells about itself. You can [export yours](docs/other-simulators.md) to Gazebo, MuJoCo, and everything that reads URDF.
-- **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
+- **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, a 3D lidar or a depth camera, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
 - **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.

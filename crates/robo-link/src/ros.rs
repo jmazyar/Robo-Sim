@@ -465,13 +465,35 @@ fn taken<T, U>(all: &[(String, T)], take: impl Fn(&T) -> Option<U>) -> Vec<(Stri
     new.collect()
 }
 
+/// A 3D lidar's scanner, as the robot file makes it, and the scans that the
+/// app makes of the lidar's points.
+type Scanner = (robo_msgs::Lidar, Latest<robo_msgs::LaserScan>);
+
 /// Listens to the points of a 3D lidar or a depth camera on `topic`, unless
-/// it is empty.
-fn points(link: &Link, topic: &str) -> anyhow::Result<Option<Latest<anyhow::Result<Cloud>>>> {
-    Ok(match topic.trim() {
-        "" => None,
-        topic => Some(link.latest_with(topic, |p: PointCloud2| Cloud::from_msg(&p))?),
-    })
+/// it is empty. With a scanner, it also makes a scan of each cloud for it,
+/// as it arrives, as pointcloud_to_laserscan does.
+fn points(
+    link: &Link,
+    topic: &str,
+    scanner: Option<&Scanner>,
+) -> anyhow::Result<Option<Latest<anyhow::Result<Cloud>>>> {
+    let topic = topic.trim();
+    if topic.is_empty() {
+        return Ok(None);
+    }
+    let made = scanner.map(|(lidar, scans)| {
+        let band = crate::camera::scan_band(lidar.position[2]);
+        (lidar.clone(), band, scans.0.clone())
+    });
+    let turn = move |p: PointCloud2| {
+        let cloud = Cloud::from_msg(&p);
+        if let (Some((lidar, band, scans)), Ok(cloud)) = (&made, &cloud) {
+            let scan = cloud.scan(lidar, *band, p.header.clone());
+            *crate::lock(scans) = Some(scan);
+        }
+        cloud
+    };
+    Ok(Some(link.latest_with(topic, turn)?))
 }
 
 /// The time now, as ROS stamps messages.
@@ -565,6 +587,9 @@ pub struct ToRobot {
     depth_taken: Option<anyhow::Result<Picture>>,
     thermal: Option<Camera>,
     cloud: Option<Latest<anyhow::Result<Cloud>>>,
+    /// For a 3D lidar that serves as the robot's scanner: the scans that the
+    /// app makes of its points, until the robot sends scans of its own.
+    cloud_scan: Option<Latest<robo_msgs::LaserScan>>,
     /// The other connected cameras, thermal cameras and 3D lidars, by name.
     cameras: Named<Camera>,
     thermals: Named<Camera>,
@@ -600,8 +625,20 @@ impl ToRobot {
         let thermals = cfg.sensor_topics(SensorKind::Thermal);
         let clouds = cfg.sensor_topics(SensorKind::Lidar3d);
         let ranges = cfg.sensor_topics(SensorKind::Range);
+        // A 3D lidar that serves as the robot's scanner, and the topic of
+        // its points.
+        let lidar = cfg.lidar();
+        let from_cloud = lidar.filter(|l| l.made_from == Some(SensorKind::Lidar3d));
+        let cloud_scan: Option<Scanner> = from_cloud.map(|l| {
+            let scans = Latest(Arc::new(Mutex::new(None)));
+            (l.clone(), scans)
+        });
+        let scanned = from_cloud.and_then(|l| clouds.iter().find(|(name, _)| *name == l.name));
+        let scanned = scanned.map_or("", |(_, topic)| topic.as_str());
+        // Otherwise, a depth camera may serve.
+        let depth_scans = from_cloud.is_none() && !topics.depth.trim().is_empty();
         let depth_scan = match cfg.camera() {
-            (camera, true) if camera.scan && !topics.depth.trim().is_empty() => {
+            (camera, true) if camera.scan && depth_scans => {
                 let lidar = robo_msgs::Lidar::from_camera(&camera);
                 Some((camera, lidar))
             }
@@ -646,8 +683,16 @@ impl ToRobot {
                 .collect::<anyhow::Result<_>>()?,
             // Nothing is known until something is heard.
             ranges_heard: vec![robo_msgs::Range::default(); ranges.len()],
-            cloud: points(&link, main_topic(&clouds))?,
-            clouds: others(&clouds, |t| points(&link, t))?,
+            cloud: {
+                let main = main_topic(&clouds);
+                let scanner = cloud_scan.as_ref().filter(|_| main == scanned);
+                points(&link, main, scanner)?
+            },
+            clouds: others(&clouds, |t| {
+                let scanner = cloud_scan.as_ref().filter(|_| t == scanned);
+                points(&link, t, scanner)
+            })?,
+            cloud_scan: cloud_scan.map(|(_, scans)| scans),
             microphone: match topics.audio.trim() {
                 "" => None,
                 topic => Some(Microphone::listen(&link, topic)?),
@@ -783,7 +828,8 @@ impl RobotLink for ToRobot {
         let mut scan = self.sensors.1.as_ref().and_then(Latest::take);
         self.scan_heard |= scan.is_some();
         if scan.is_none() && !self.scan_heard {
-            scan = self.scan_from_depth();
+            let made = self.cloud_scan.as_ref().and_then(Latest::take);
+            scan = self.scan_from_depth().or(made);
         }
         let (odom, _, joints) = &self.sensors;
         Sensors {

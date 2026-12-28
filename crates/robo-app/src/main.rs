@@ -249,8 +249,8 @@ pub struct Show {
     python: bool,
     /// The File menu asks to open or save a project.
     project: Option<projects::Ask>,
-    /// The window that deletes one's own scenes.
-    delete_scenes: bool,
+    /// The window that manages the scenes.
+    scenes: bool,
     /// When a plain click on the floor did nothing, to tell how to send the
     /// robot there.
     click_hint: Option<std::time::Instant>,
@@ -443,7 +443,7 @@ fn main() -> anyhow::Result<()> {
             terminal: false,
             python: false,
             project: None,
-            delete_scenes: false,
+            scenes: false,
             navigation: false,
             click_hint: None,
             window: None,
