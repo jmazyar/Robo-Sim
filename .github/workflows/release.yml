@@ -1,10 +1,16 @@
 name: Build/Release
 
 # Started by hand from the Actions tab: pick the branch, the tag and the platforms.
-# It publishes a release, but only of code that passed its Check.
+# It publishes a release, but only of code that passed its Check. With "Build and
+# test only" ticked, it builds without a release, a tag or new screenshots in the
+# branch: the downloads stay on the run's page.
 on:
   workflow_dispatch:
     inputs:
+      no-release:
+        description: Build and test only, without a release or version tag (the downloads are kept on the run's page for 7 days)
+        type: boolean
+        default: false
       tag:
         description: Version tag, such as v0.1, v1.1.0 or v1.1.0-beta.1. Empty for the next patch version after the newest release.
         type: string
@@ -33,9 +39,10 @@ on:
 permissions:
   contents: read
 
-# Releases wait for each other, one at a time.
+# Releases wait for each other, one at a time; builds without a release don't
+# wait for them.
 concurrency:
-  group: release
+  group: ${{ inputs.no-release && format('release-test-{0}', github.run_id) || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -53,6 +60,8 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      # Whether to publish: false for "Build and test only".
+      release: ${{ steps.plan.outputs.release }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -62,11 +71,20 @@ jobs:
       # newest Check that ran, on this commit or one before it, must have
       # passed. Checks that checked nothing, or were cancelled for a newer
       # one, don't count; one stopped because the code did not compile does.
+      # A build without a release may be of code that did not pass: then it only
+      # says so.
       - name: Did the code pass its Check?
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          NO_RELEASE: ${{ inputs.no-release }}
         run: |
+          # In a build without a release, a failure is only a warning.
+          if [[ "$NO_RELEASE" == true ]]; then
+            fail() { echo "::warning title=$1::$2 This build makes no release."; exit 0; }
+          else
+            fail() { echo "::error title=$1::$2"; exit 1; }
+          fi
           # Newest first, from every branch: whether a run counts is decided
           # by its commit, below.
           runs=$(for workflow in check.yml ci.yml; do
@@ -81,8 +99,7 @@ jobs:
             [[ -n "$sha" ]] && git merge-base --is-ancestor "$sha" "$GITHUB_SHA" 2>/dev/null || continue
             if [[ "$status" != completed ]]; then
               if [[ "$sha" == "$GITHUB_SHA" ]]; then
-                echo "::error title=Check still running::Wait until the Check of this commit is done: $url"
-                exit 1
+                fail "Check still running" "Wait until the Check of this commit is done: $url"
               fi
               continue
             fi
@@ -102,19 +119,19 @@ jobs:
                 exit 0
                 ;;
               failure | timed_out | startup_failure)
-                echo "::error title=The Check failed::The last Check, on ${sha::7}, failed: $url. Fix it and check again."
-                exit 1
+                fail "The Check failed" "The last Check, on ${sha::7}, failed: $url. Fix it and check again."
                 ;;
             esac
           done <<< "$runs"
-          echo "::error title=No Check::No Check has run on this code. Start one: Actions, Check, Run workflow."
-          exit 1
+          fail "No Check" "No Check has run on this code. Start one: Actions, Check, Run workflow."
       - name: Plan the run
         id: plan
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
+          NO_RELEASE: ${{ inputs.no-release }}
+          RUN: ${{ github.run_number }}
           WINDOWS_X64: ${{ inputs.windows-x64 }}
           WINDOWS_ARM64: ${{ inputs.windows-arm64 }}
           LINUX_X64: ${{ inputs.linux-x64 }}
@@ -156,12 +173,16 @@ jobs:
             echo "::error::$tag is not a version Cargo accepts. Write numbers without a leading 0, such as v1.2.3 or v1.2.3-beta.1."
             exit 1
           fi
-          if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+          if [[ "$NO_RELEASE" == true ]]; then
+            # The version of the release it would be, marked as a test, such as
+            # 0.0.3-test.12: the app's updater still offers the real 0.0.3.
+            [[ "$version" == *-* ]] || version="$version-test.$RUN"
+          elif [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
             echo "::error::$tag is already published. Choose a new tag."
             exit 1
           fi
           # A tag that already exists must point at the commit being built.
-          tagged=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
+          tagged=$([[ "$NO_RELEASE" == true ]] || git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f 1)
           if [[ -n "$tagged" && "$tagged" != "$GITHUB_SHA" ]]; then
             echo "::error::$tag already exists on another commit (${tagged::7}). Choose a new tag, or run the workflow from that commit."
             exit 1
@@ -185,17 +206,25 @@ jobs:
           fi
           # The latest release must have every download: the README's links and
           # the app's updater look for them there.
-          if [[ "$tag" != *-* && "$(jq '.include | length' <<< "$matrix")" != 5 ]]; then
+          if [[ "$NO_RELEASE" != true && "$tag" != *-* && "$(jq '.include | length' <<< "$matrix")" != 5 ]]; then
             echo "::error::A release that becomes the latest needs every platform. Tick all of them, or use a pre-release tag such as $tag-beta.1."
             exit 1
+          fi
+          release=true
+          title="Release $tag"
+          if [[ "$NO_RELEASE" == true ]]; then
+            release=false
+            title="Build and test only, version $version: no release"
+            tag=''
           fi
           {
             echo "tag=$tag"
             echo "version=${version:-}"
             echo "matrix=$matrix"
+            echo "release=$release"
           } >> "$GITHUB_OUTPUT"
           {
-            echo "### Release $tag"
+            echo "### $title"
             echo "Commit \`${GITHUB_SHA::7}\` on \`$GITHUB_REF_NAME\`. Platforms: $(jq -r '[.include[].name] | join(", ")' <<< "$matrix")."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -355,7 +384,8 @@ jobs:
           path: dist/*
           if-no-files-found: error
           # Only until the release job has them: the release keeps the files.
-          retention-days: 1
+          # Without a release, they are the downloads, for a week.
+          retention-days: ${{ needs.plan.outputs.release == 'true' && 1 || 7 }}
 
   # The README pictures, from the code being released, while the platforms
   # build. They are saved as a commit of their own on the branch; a failure
@@ -392,8 +422,10 @@ jobs:
         with:
           name: screenshots
           path: docs/screenshots/
-      # Pushes made with this run's token start no new runs.
+      # Pushes made with this run's token start no new runs. A build without a
+      # release only keeps them on the run's page.
       - name: Save the screenshots
+        if: needs.plan.outputs.release == 'true'
         env:
           BRANCH: ${{ github.ref_name }}
           # Signed as whoever started the run, with GitHub's no-reply address.
@@ -416,6 +448,7 @@ jobs:
 
   release:
     needs: [plan, build]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
