@@ -985,7 +985,12 @@ impl Simulation {
     /// The tool on an arm: which one, whether it is on, and where it is. Of
     /// an arm robot, or of the arm that a robot carries.
     pub fn tool(&self) -> Option<ToolView> {
-        let arm = self.bodies[0].robot.arm()?;
+        self.tool_of(0)
+    }
+
+    /// The same, for the `i`th robot.
+    pub fn tool_of(&self, i: usize) -> Option<ToolView> {
+        let arm = self.bodies[i].robot.arm()?;
         Some(arm.view(&self.world))
     }
 
@@ -1005,7 +1010,12 @@ impl Simulation {
     /// None without an arm, or when the arm has no such link. Sensors with
     /// `on` sit there.
     pub fn link_place(&self, link: &str) -> Option<([f32; 3], [f32; 4])> {
-        let at = self.bodies[0].robot.arm()?.frame(&self.world, link)?;
+        self.link_place_of(0, link)
+    }
+
+    /// The same, for the `i`th robot.
+    pub fn link_place_of(&self, i: usize, link: &str) -> Option<([f32; 3], [f32; 4])> {
+        let at = self.bodies[i].robot.arm()?.frame(&self.world, link)?;
         Some((at.translation.to_array(), at.rotation.to_array()))
     }
 

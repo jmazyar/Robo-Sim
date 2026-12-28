@@ -37,6 +37,26 @@ pub struct Scene {
     /// the robot to keep out of.
     #[serde(default, rename = "zone", skip_serializing_if = "Vec::is_empty")]
     pub zones: Vec<Zone>,
+    /// More robots, beside the first one, which starts at `start`. Only in a
+    /// simulation.
+    #[serde(default, rename = "robot", skip_serializing_if = "Vec::is_empty")]
+    pub robots: Vec<SceneRobot>,
+}
+
+/// What the app and programs call a scene's first robot.
+pub const MAIN: &str = "main";
+
+/// Another robot in a scene, beside the first one.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneRobot {
+    /// What the app and programs call it, such as "helper".
+    pub name: String,
+    /// Its robot, by its name in the data folder's robots, such as "amr".
+    pub file: String,
+    /// Where it starts: x and y in metres, and the heading in degrees.
+    #[serde(default)]
+    pub start: [f32; 3],
 }
 
 /// A spot with a name, to send the robot to.
@@ -365,6 +385,7 @@ impl Scene {
             meshes: Vec::new(),
             places: Vec::new(),
             zones: Vec::new(),
+            robots: Vec::new(),
         }
     }
 
@@ -491,7 +512,47 @@ impl Scene {
                 list(&z.size)
             );
         }
+        self.check_robots()
+    }
+
+    /// Whether each of the other robots has a name of its own, a file, and a
+    /// start on the floor.
+    fn check_robots(&self) -> anyhow::Result<()> {
+        ensure!(
+            self.robots.len() < crate::MOST_ROBOTS,
+            "a scene takes up to {} robots",
+            crate::MOST_ROBOTS
+        );
+        let [fx, fy] = self.floor;
+        for (i, r) in self.robots.iter().enumerate() {
+            let name = r.name.trim();
+            ensure!(!name.is_empty(), "robot {}: name must not be empty", i + 1);
+            let what = format!("robot '{name}'");
+            ensure!(
+                !name.eq_ignore_ascii_case(MAIN),
+                "{what}: '{MAIN}' is the first robot's name; choose another"
+            );
+            let same = |o: &SceneRobot| o.name.trim().eq_ignore_ascii_case(name);
+            ensure!(
+                !self.robots[..i].iter().any(same),
+                "{what}: two robots have this name"
+            );
+            ensure!(!r.file.trim().is_empty(), "{what}: file must name a robot");
+            numbers(&what, "start", &r.start)?;
+            let [x, y, _] = r.start;
+            ensure!(
+                x.abs() <= fx / 2.0 && y.abs() <= fy / 2.0,
+                "{what}: start {} is not on the floor",
+                list(&r.start)
+            );
+        }
         Ok(())
+    }
+
+    /// The other robot called `name`, if there is one.
+    pub fn robot(&self, name: &str) -> Option<&SceneRobot> {
+        let same = |r: &&SceneRobot| r.name.trim().eq_ignore_ascii_case(name.trim());
+        self.robots.iter().find(same)
     }
 
     /// What the robot's brain may know in advance. That leaves out walking
@@ -863,6 +924,48 @@ Kd 0.0 0.0 1.0
   </scene>
 </COLLADA>
 "##;
+
+    #[test]
+    fn other_robots_are_saved_and_loaded() {
+        let text = "name = \"Two\"\nfloor = [10.0, 10.0]\n\n[[robot]]\nname = \"helper\"\n\
+                    file = \"amr\"\nstart = [2.0, 1.0, 90.0]\n";
+        let scene = Scene::parse(text).unwrap();
+        let helper = SceneRobot {
+            name: "helper".into(),
+            file: "amr".into(),
+            start: [2.0, 1.0, 90.0],
+        };
+        assert_eq!(scene.robots, [helper]);
+        assert!(scene.robot("Helper").is_some());
+        let again = Scene::parse(&toml::to_string(&scene).unwrap()).unwrap();
+        assert_eq!(again, scene);
+        // A scene without them writes none.
+        let alone = Scene {
+            robots: Vec::new(),
+            ..scene
+        };
+        assert!(!toml::to_string(&alone).unwrap().contains("robot"));
+    }
+
+    #[test]
+    fn other_robots_need_names_of_their_own() {
+        let robot = |name: &str, x: f32| SceneRobot {
+            name: name.into(),
+            file: "amr".into(),
+            start: [x, 0.0, 0.0],
+        };
+        let mut scene = Scene::parse("name = \"Two\"\nfloor = [10.0, 10.0]\n").unwrap();
+        scene.robots = vec![robot("helper", 1.0), robot("helper", 2.0)];
+        let why = scene.check().unwrap_err().to_string();
+        assert!(why.contains("two robots have this name"), "{why}");
+        scene.robots = vec![robot("main", 1.0)];
+        assert!(scene.check().is_err());
+        scene.robots = vec![robot("far", 8.0)];
+        let why = scene.check().unwrap_err().to_string();
+        assert!(why.contains("not on the floor"), "{why}");
+        scene.robots = vec![robot("helper", 1.0), robot("other", 2.0)];
+        scene.check().unwrap();
+    }
 
     #[test]
     fn dae_models_keep_their_diffuse_colour() {

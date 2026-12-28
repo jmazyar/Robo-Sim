@@ -234,7 +234,9 @@ fn methods(ui: &mut egui::Ui, nav: &mut Navigation, session: &mut Session, optio
     } else {
         ui.weak(now.arm_planner.about());
     }
-    if let Some((key, value)) = chosen {
+    if chosen.is_some() && session.chosen() != 0 {
+        session.notice = Some(crate::crew::FIRST_ONLY.into());
+    } else if let Some((key, value)) = chosen {
         match set_method(options, key, value) {
             Ok(()) => restart(session, options),
             Err(e) => session.error = Some(format!("{e:#}")),
@@ -296,7 +298,9 @@ fn tell_workings(nav: &mut Navigation, session: &mut Session) {
         return;
     }
     if let Some((run, _)) = session.for_program() {
-        run.lead.brain.show_workings(wanted.1);
+        for i in 0..run.sim.robots() {
+            run.pilot_mut(i).brain.show_workings(wanted.1);
+        }
     }
     nav.told = Some(wanted);
 }

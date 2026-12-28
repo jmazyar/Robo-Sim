@@ -65,6 +65,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, a 3D lidar or a depth camera, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
+- **Several robots in one scene**, each with a brain of its own. They see each other with their sensors, and programs talk to each one by its name.
 - **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.
 - **From the simulation to the real robot** in four steps: test the mission, connect, check the sensors, and drive. Or just connect and watch what the robot senses: its position and speed, its laser, its joints, and its camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
 - **Cameras, depth cameras, and 3D lidars** for every robot: in the simulation, and from a real robot's topics. Pictures, depth, and points in 3D, which are also drawn in the 3D view.
@@ -273,6 +274,7 @@ It exits with 0 only if enough runs succeeded, so it can guard your own project.
 - The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. On a saved map it can find where it stands by itself, but in a room that looks the same from two places it says it cannot tell. It does not recognize a place after a long way around on a new map. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
 - Arms avoid the obstacles in the scene file. Their camera is only for watching, so they don't notice anything else.
 - Robots without a laser scanner know the scene file, and with a bumper also what they bump into.
+- Several robots in one scene see each other only with their sensors: they don't plan around each other's ways, and they work in the simulation only, not with real robots, test suites or exports.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
 - In the simulation, a closed gripper takes what is at its tool point, without the physics of fingers and friction. What it holds is not part of the arm's collision check.
 - Simulated cameras see plain colours, without textures or shadows, and only the shapes used for physics. They and 3D lidars are only for watching: the brain does not use them. There is only one robot at a time.

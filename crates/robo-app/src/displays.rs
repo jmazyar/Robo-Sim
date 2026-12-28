@@ -159,7 +159,7 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
             None if displays.lidar.moment == moment => None,
             None => session.cfg.lidar_3d().map(|(lidar, _)| {
                 displays.lidar.moment = moment.clone();
-                let points = session.sim().sweep(&lidar);
+                let points = session.sweep(&lidar);
                 measured(&session, points)
             }),
         };
@@ -200,14 +200,14 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                 None if displays.depth.moment == moment => None,
                 None => {
                     displays.depth.moment = moment.clone();
-                    let look = session.sim().look(&camera);
+                    let look = session.look(&camera);
                     let picture = Picture {
                         width: look.width,
                         height: look.height,
                         rgba: Vec::new(),
                         metres: look.depth,
                     };
-                    let pose = session.sim().truth().pose;
+                    let pose = session.truth().pose;
                     Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose))
                 }
             },

@@ -6,6 +6,7 @@ mod arm;
 mod browse;
 mod chrome;
 mod code;
+mod crew;
 mod displays;
 mod dock;
 mod editor;
@@ -142,6 +143,8 @@ struct Args {
 pub struct Options {
     robot: PathBuf,
     scene: PathBuf,
+    /// The data folder's robots, for the scene's other robots.
+    robots: PathBuf,
     /// The scene with changes that are not saved yet.
     edited: Option<Scene>,
     /// Show this run of a test suite instead of the robot and scene.
@@ -171,6 +174,8 @@ pub struct Options {
     look: bool,
     /// The next click in the view tells the real robot where it stands.
     place_robot: bool,
+    /// The next click in the view adds this robot to the scene, there.
+    add_robot: Option<PathBuf>,
 }
 
 impl Options {
@@ -191,7 +196,12 @@ impl Options {
         if let Some((suite, seed)) = &self.replay {
             return Session::replay(suite, *seed);
         }
-        let mut session = Session::simulate(&self.robot, &self.scene()?)?;
+        let scene = self.scene()?;
+        let mut session = Session::simulate(&self.robot, &scene)?;
+        // The first robot runs even when another one cannot.
+        if let Err(e) = session.add_crew(&scene, &self.robots) {
+            session.error = Some(format!("{e:#}"));
+        }
         session.set_faults(self.faults);
         Ok(session)
     }
@@ -343,6 +353,7 @@ fn main() -> anyhow::Result<()> {
     let mut options = Options {
         robot: find(&library.robots, &robot)?,
         scene: find(&library.scenes, &scene)?,
+        robots: library.robots_folder(),
         edited: None,
         replay: None,
         faults: Faults::default(),
@@ -356,6 +367,7 @@ fn main() -> anyhow::Result<()> {
         address: Address::default(),
         look: args.close_up,
         place_robot: false,
+        add_robot: None,
         real_speed: 20,
         real_ok: false,
     };
@@ -427,6 +439,7 @@ fn main() -> anyhow::Result<()> {
         .add_plugins(tools::ToolsPlugin)
         .add_plugins(runs::RunsPlugin)
         .add_plugins(reach::ReachPlugin)
+        .add_plugins(crew::CrewPlugin)
         .insert_resource(ClearColor(Color::srgb(0.09, 0.10, 0.12)))
         .insert_resource(GlobalAmbientLight {
             brightness: 450.0,

@@ -12,7 +12,7 @@ use robo_msgs::{
     Camera, Command, JointTrajectory, JointTrajectoryPoint, LaserScan, Pose, RobotConfig,
     RobotKind, SensorKind, Sensors, Step, Time, Twist,
 };
-use robo_sim::scene::Place;
+use robo_sim::scene::{MAIN, Place};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -147,6 +147,8 @@ enum Request {
         #[serde(default)]
         cameras: Vec<String>,
     },
+    /// Nothing but the answer: the state of the robot that it is for.
+    State,
 }
 
 fn one() -> u64 {
@@ -170,8 +172,10 @@ enum Run {
 struct Running {
     runner: Runner,
     guest: Guest,
-    seen: Sensors,
-    touched: bool,
+    /// What each robot's sensors measured last, the first robot first.
+    seen: Vec<Sensors>,
+    /// Whether each robot touched an obstacle during the last step.
+    touched: Vec<bool>,
 }
 
 /// Serves requests until the input ends.
@@ -193,7 +197,7 @@ pub fn serve(data: &Path, input: impl BufRead, mut output: impl Write) -> anyhow
 }
 
 fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<Value> {
-    let request = serde_json::from_str(line).context("not a valid request")?;
+    let (request, robot) = addressed(line)?;
     let [look, feel] = asked_cameras(&request);
     let photo = asked_photos(&request);
     let (say, hear) = talks(&request);
@@ -228,8 +232,11 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             *running = Some(Run::Real(Box::new(run)));
         }
         request => match running.as_mut().context("nothing was started")? {
-            Run::Sim(run) => run.answer(request)?,
-            Run::Real(run) => run.answer(request)?,
+            Run::Sim(run) => run.answer(request, robot.as_deref())?,
+            Run::Real(run) => {
+                robot_index(&[MAIN.to_owned()], robot.as_deref())?;
+                run.answer(request)?;
+            }
         },
     }
     let run = running.as_ref().context("not started")?;
@@ -325,13 +332,49 @@ fn pose_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
     Ok(Step::Pose(robo_msgs::Words::new(name)?))
 }
 
-/// How many steps the runner has yet to do, with the one it does now. The
-/// app forgets the last step once it began, so sitting down, or an arm on
-/// its way to a pose, counts as one too.
-fn steps_left(runner: &Runner) -> usize {
-    let doing = runner.lead.goal.is_some() && !runner.done();
-    let busy = runner.busy() || runner.lead.brain.state() == State::Moving;
-    runner.lead.goals.len() + usize::from(doing || busy)
+/// How many steps the `i`th robot has yet to do, with the one it does now.
+/// The app forgets the last step once it began, so sitting down, or an arm
+/// on its way to a pose, counts as one too.
+fn steps_left(runner: &Runner, i: usize) -> usize {
+    let pilot = runner.pilot(i);
+    let doing = pilot.goal.is_some() && !pilot.done();
+    let busy = pilot.busy() || pilot.brain.state() == State::Moving;
+    pilot.goals.len() + usize::from(doing || busy)
+}
+
+/// A line from a program: the request, and the name of the robot that it is
+/// for, if it names one. `start` and `connect` name a robot file instead.
+fn addressed(line: &str) -> anyhow::Result<(Request, Option<String>)> {
+    let mut value: Value = serde_json::from_str(line).context("not a valid request")?;
+    let what = value.get("do").and_then(Value::as_str);
+    let names_file = matches!(what, Some("start" | "connect"));
+    let robot = match value.as_object_mut() {
+        Some(fields) if !names_file => fields.remove("robot"),
+        _ => None,
+    };
+    let name = match robot {
+        Some(Value::String(name)) => Some(name),
+        Some(_) => bail!("robot must be a robot's name, such as \"{MAIN}\""),
+        None => None,
+    };
+    let request = serde_json::from_value(value).context("not a valid request")?;
+    Ok((request, name))
+}
+
+/// The number of the robot called `name` among `names`, the first one first:
+/// 0 without a name.
+fn robot_index(names: &[String], name: Option<&str>) -> anyhow::Result<usize> {
+    let Some(name) = name else {
+        return Ok(0);
+    };
+    let same = |n: &String| n.eq_ignore_ascii_case(name.trim());
+    match names.iter().position(same) {
+        Some(i) => Ok(i),
+        None => bail!(
+            "There is no robot called '{name}' in this scene. Robots: {}.",
+            names.join(", ")
+        ),
+    }
 }
 
 /// Whether a request is `say`, and whether it is `hear`.
@@ -745,45 +788,76 @@ impl Running {
         let robot = RobotConfig::load(find_robot(data, robot)?)?;
         let scene = load_scene(data, scene)?;
         let mut runner = Runner::new(&robot, &scene)?;
+        let mut guest = Guest::new(robot, scene.clone())?;
+        // The scene's other robots, each with a brain of its own.
+        for other in &scene.robots {
+            let name = other.name.trim();
+            let file = find_robot(data, &other.file)
+                .with_context(|| format!("the scene's robot '{name}'"))?;
+            let cfg = RobotConfig::load(file)?;
+            runner.add_robot(&cfg, &scene, other.start)?;
+            guest.add_robot(name, cfg)?;
+        }
         runner.sim.set_seed(seed);
         runner.sim.set_faults(faults);
+        let robots = runner.sim.robots();
         let mut run = Self {
             runner,
-            guest: Guest::new(robot, scene)?,
-            seen: Sensors::default(),
-            touched: false,
+            guest,
+            seen: vec![Sensors::default(); robots],
+            touched: vec![false; robots],
         };
         // Until every sensor has reported once.
         run.step(0.1 + faults.delay)?;
         Ok(run)
     }
 
+    /// Simulates `seconds`, and keeps what each robot's sensors measure.
     fn step(&mut self, seconds: f64) -> anyhow::Result<()> {
-        self.touched = simulate(&mut self.runner, &mut self.seen, seconds)?;
+        let steps = (seconds * f64::from(STEPS_PER_SECOND)).round().max(1.0) as u64;
+        self.touched.fill(false);
+        for _ in 0..steps {
+            let all = self.runner.step_all()?;
+            for (i, new) in all.into_iter().enumerate() {
+                if let Some(new) = new {
+                    self.seen[i].update(new);
+                }
+                self.touched[i] |= self.runner.sim.robot_touches_obstacle_of(i);
+            }
+        }
         Ok(())
     }
 
-    fn answer(&mut self, request: Request) -> anyhow::Result<()> {
-        if let Some(seconds) = self.guest.act(&mut self.runner, &mut self.seen, request)? {
+    /// Does what the program asks of the robot called `robot`, or of the
+    /// first one.
+    fn answer(&mut self, request: Request, robot: Option<&str>) -> anyhow::Result<()> {
+        let i = self.guest.ask_for(robot)?;
+        let seat = &mut self.guest.seats[i];
+        if let Some(seconds) = seat.act(&mut self.runner, &mut self.seen[i], request)? {
             self.step(seconds)?;
         }
         Ok(())
     }
 
     fn state(&self) -> Value {
-        self.guest.state(&self.runner, &self.seen, self.touched)
+        let i = self.guest.asked;
+        let (seen, touched) = (&self.seen[i], self.touched[i]);
+        self.guest.state(&self.runner, seen, touched)
     }
 
     fn picture(&self, name: Option<&str>) -> anyhow::Result<Value> {
-        self.guest.picture(&self.runner, &self.seen, name)
+        let i = self.guest.asked;
+        self.guest.seats[i].picture(&self.runner, &self.seen[i], name)
     }
 
     fn thermal(&self, name: Option<&str>) -> anyhow::Result<Value> {
-        self.guest.thermal(&self.runner, &self.seen, name)
+        let i = self.guest.asked;
+        self.guest.seats[i].thermal(&self.runner, &self.seen[i], name)
     }
 
     fn photos(&self, names: &[String]) -> anyhow::Result<Value> {
-        self.guest.photos(&self.runner, &self.seen, names)
+        let i = self.guest.asked;
+        self.guest.seats[i].photos(&self.runner, &self.seen[i], names)
     }
 }
 
@@ -797,16 +871,25 @@ fn load_scene(data: &Path, scene: &str) -> anyhow::Result<Scene> {
     Scene::load(file)
 }
 
-/// Simulates `seconds`, and keeps what the sensors measure in `seen`. Returns
-/// whether the robot touched an obstacle meanwhile.
-fn simulate(runner: &mut Runner, seen: &mut Sensors, seconds: f64) -> anyhow::Result<bool> {
+/// Simulates `seconds`, and keeps what the `i`th robot's sensors measure in
+/// `seen`. Returns whether it touched an obstacle meanwhile.
+fn simulate(
+    runner: &mut Runner,
+    seen: &mut Sensors,
+    i: usize,
+    seconds: f64,
+) -> anyhow::Result<bool> {
     let steps = (seconds * f64::from(STEPS_PER_SECOND)).round().max(1.0) as u64;
     let mut touched = false;
     for _ in 0..steps {
-        if let Some(new) = runner.step()? {
+        let new = match i {
+            0 => runner.step()?,
+            _ => runner.step_all()?.swap_remove(i),
+        };
+        if let Some(new) = new {
             seen.update(new);
         }
-        touched |= runner.sim.robot_touches_obstacle();
+        touched |= runner.sim.robot_touches_obstacle_of(i);
     }
     Ok(touched)
 }
@@ -830,8 +913,129 @@ fn failed(error: &anyhow::Error) -> String {
 
 /// Answers a program, such as one with `python/robosim.py`, with a
 /// simulation that the caller owns and runs, as the app does with the one
-/// that it shows.
+/// that it shows. A request may name the robot that it is for, as
+/// `"robot": "helper"`; without, it is for the first one.
 pub struct Guest {
+    /// What it knows of each robot, the first one first.
+    seats: Vec<Seat>,
+    /// Their names: "main", then the scene's other robots.
+    names: Vec<String>,
+    /// The robot that the last request was for.
+    asked: usize,
+}
+
+impl Guest {
+    pub fn new(robot: RobotConfig, scene: Scene) -> anyhow::Result<Self> {
+        Ok(Self {
+            seats: vec![Seat::new(0, robot, scene)?],
+            names: vec![MAIN.to_owned()],
+            asked: 0,
+        })
+    }
+
+    /// Answers for the next robot of the simulation too, called `name`,
+    /// made from `robot`.
+    pub fn add_robot(&mut self, name: &str, robot: RobotConfig) -> anyhow::Result<()> {
+        let first = &self.seats[0];
+        let mut seat = Seat::new(self.seats.len(), robot, first.scene.clone())?;
+        seat.captures.clone_from(&first.captures);
+        self.seats.push(seat);
+        self.names.push(name.to_owned());
+        Ok(())
+    }
+
+    /// Tells the program why a step of the `robot`th robot failed, when the
+    /// app took that from the runner to show it: so the program sees it, as
+    /// it would without the app.
+    pub fn step_failed(&mut self, robot: usize, why: String) {
+        if let Some(seat) = self.seats.get_mut(robot) {
+            seat.failed = Some(why);
+        }
+    }
+
+    /// Adds a pose to the first robot's arm, such as one that the app just
+    /// saved, so that the program can move the arm to it by its name.
+    pub fn add_pose(&mut self, name: &str, angles: &[f64]) {
+        if let Some(arm) = self.seats[0].robot.arm_mut() {
+            arm.poses.insert(name.to_owned(), angles.to_vec());
+        }
+    }
+
+    /// Tells the program to save its photos in the `captures` folder of
+    /// this data folder.
+    pub fn save_photos_in(&mut self, data: &Path) {
+        for seat in &mut self.seats {
+            seat.captures = Some(data.join("captures"));
+        }
+    }
+
+    /// Which robot a line of the program is for: its number, the first one
+    /// 0. Or the answer to send back, such as that there is no robot of the
+    /// name it gives.
+    pub fn robot_for(&self, line: &str) -> Result<usize, String> {
+        let (_, name) = addressed(line).map_err(|e| failed(&e))?;
+        let asked = robot_index(&self.names, name.as_deref());
+        asked.map_err(|e| failed(&e))
+    }
+
+    /// The robot that the last line of the program was for.
+    pub fn asked(&self) -> usize {
+        self.asked
+    }
+
+    /// Takes the robot called `name` for what the program asks now, or the
+    /// first without a name. Returns its number.
+    fn ask_for(&mut self, name: Option<&str>) -> anyhow::Result<usize> {
+        self.asked = robot_index(&self.names, name)?;
+        Ok(self.asked)
+    }
+
+    /// Answers one line of the program. `seen` is what the sensors of the
+    /// robot that it is for measured last: see [`Guest::robot_for`].
+    pub fn answer(&mut self, runner: &mut Runner, seen: &mut Sensors, line: &str) -> Answer {
+        (self.respond(runner, seen, line)).unwrap_or_else(|e| Answer::Now(failed(&e)))
+    }
+
+    /// The answer once the simulation ran as long as [`Answer::After`] said,
+    /// with what the sensors of [`Guest::asked`] measured.
+    pub fn reply(&self, runner: &Runner, seen: &Sensors) -> String {
+        let touched = runner.sim.robot_touches_obstacle_of(self.asked);
+        done(self.state(runner, seen, touched))
+    }
+
+    /// The newest value of everything that the program plotted, by name, if
+    /// it plotted something since the last call. The app draws them.
+    pub fn take_plots(&mut self) -> Option<Vec<(String, f64)>> {
+        let mut all: Option<Vec<(String, f64)>> = None;
+        for seat in &mut self.seats {
+            if let Some(values) = seat.take_plots() {
+                all.get_or_insert_default().extend(values);
+            }
+        }
+        all
+    }
+
+    fn respond(
+        &mut self,
+        runner: &mut Runner,
+        seen: &mut Sensors,
+        line: &str,
+    ) -> anyhow::Result<Answer> {
+        let (request, robot) = addressed(line)?;
+        let i = self.ask_for(robot.as_deref())?;
+        self.seats[i].respond(runner, seen, request, &self.names)
+    }
+
+    /// The state of the robot that the last request was for.
+    fn state(&self, runner: &Runner, seen: &Sensors, touched: bool) -> Value {
+        self.seats[self.asked].state(runner, seen, touched, &self.names)
+    }
+}
+
+/// What a guest knows of one robot of the simulation.
+struct Seat {
+    /// Its number in the simulation: 0 for the first.
+    index: usize,
     robot: RobotConfig,
     /// Where there is room to put a carried robot down.
     scene: Scene,
@@ -840,7 +1044,7 @@ pub struct Guest {
     links: Option<Links>,
     /// The newest value of everything that the program plotted.
     plotted: BTreeMap<String, f64>,
-    /// Whether it plotted something since [`Guest::take_plots`].
+    /// Whether it plotted something since [`Seat::take_plots`].
     fresh: bool,
     /// For the answer to the last request, such as that `drive` was limited.
     note: Option<String>,
@@ -851,11 +1055,12 @@ pub struct Guest {
     failed: Option<String>,
 }
 
-impl Guest {
-    pub fn new(robot: RobotConfig, scene: Scene) -> anyhow::Result<Self> {
+impl Seat {
+    fn new(index: usize, robot: RobotConfig, scene: Scene) -> anyhow::Result<Self> {
         let chain = robot.arm().map(Chain::of).transpose()?;
         let links = Links::of(&robot)?;
         Ok(Self {
+            index,
             robot,
             scene,
             chain,
@@ -868,60 +1073,31 @@ impl Guest {
         })
     }
 
-    /// Tells the program why a step failed, when the app took that from the
-    /// runner to show it: so the program sees it, as it would without the
-    /// app.
-    pub fn step_failed(&mut self, why: String) {
-        self.failed = Some(why);
-    }
-
-    /// Adds a pose to its robot's arm, such as one that the app just saved,
-    /// so that the program can move the arm to it by its name.
-    pub fn add_pose(&mut self, name: &str, angles: &[f64]) {
-        if let Some(arm) = self.robot.arm_mut() {
-            arm.poses.insert(name.to_owned(), angles.to_vec());
-        }
-    }
-
     /// Gives the runner a step to do after those it has, such as sitting
     /// down. A step that failed before is forgotten.
     fn queue(&mut self, runner: &mut Runner, step: Step) {
-        runner.lead.manual = None;
-        (runner.lead.failed, self.failed) = (None, None);
-        runner.lead.goals.push_back(step);
+        let pilot = runner.pilot_mut(self.index);
+        pilot.manual = None;
+        (pilot.failed, self.failed) = (None, None);
+        pilot.goals.push_back(step);
     }
 
-    /// Tells the program to save its photos in the `captures` folder of
-    /// this data folder.
-    pub fn save_photos_in(&mut self, data: &Path) {
-        self.captures = Some(data.join("captures"));
-    }
-
-    /// Answers one line of the program. `seen` is what the sensors measured
-    /// last.
-    pub fn answer(&mut self, runner: &mut Runner, seen: &mut Sensors, line: &str) -> Answer {
-        (self.respond(runner, seen, line)).unwrap_or_else(|e| Answer::Now(failed(&e)))
-    }
-
-    /// The answer once the simulation ran as long as [`Answer::After`] said.
-    pub fn reply(&self, runner: &Runner, seen: &Sensors) -> String {
-        done(self.state(runner, seen, runner.sim.robot_touches_obstacle()))
-    }
-
+    /// Answers a request of the program. `names`: of every robot.
     fn respond(
         &mut self,
         runner: &mut Runner,
         seen: &mut Sensors,
-        line: &str,
+        request: Request,
+        names: &[String],
     ) -> anyhow::Result<Answer> {
-        let request = serde_json::from_str(line).context("not a valid request")?;
         let [look, feel] = asked_cameras(&request);
         let photo = asked_photos(&request);
         let (say, hear) = talks(&request);
         if let Some(seconds) = self.act(runner, seen, request)? {
             return Ok(Answer::After(seconds));
         }
-        let mut state = self.state(runner, seen, runner.sim.robot_touches_obstacle());
+        let touched = runner.sim.robot_touches_obstacle_of(self.index);
+        let mut state = self.state(runner, seen, touched, names);
         if let Some(name) = look {
             state["picture"] = self.picture(runner, seen, name.as_deref())?;
         }
@@ -974,18 +1150,20 @@ impl Guest {
                 straight,
             } => {
                 let goal = goal(to, heading, down)?;
-                runner.lead.manual = None;
+                let pilot = runner.pilot_mut(self.index);
+                pilot.manual = None;
                 if straight {
-                    runner.lead.brain.set_line(goal);
+                    pilot.brain.set_line(goal);
                 } else {
-                    runner.lead.brain.set_goal(goal);
+                    pilot.brain.set_goal(goal);
                 }
             }
             Request::Drive { linear, turn } => {
                 // As a real robot is limited.
                 let (twist, note) = drive(&self.robot, linear, turn)?;
-                runner.lead.brain.cancel();
-                runner.lead.manual = Some(twist);
+                let pilot = runner.pilot_mut(self.index);
+                pilot.brain.cancel();
+                pilot.manual = Some(twist);
                 self.note = note;
             }
             Request::Joints { positions, seconds } => {
@@ -993,27 +1171,29 @@ impl Guest {
             }
             Request::Grip { close } => {
                 ensure!(self.chain.is_some(), "this robot has no arm");
-                runner.lead.brain.grip(close);
+                runner.pilot_mut(self.index).brain.grip(close);
             }
             Request::ToolOn => {
                 ensure!(self.chain.is_some(), "this robot has no arm");
-                runner.lead.brain.grip(true);
+                runner.pilot_mut(self.index).brain.grip(true);
             }
             Request::ToolOff => {
                 ensure!(self.chain.is_some(), "this robot has no arm");
-                runner.lead.brain.grip(false);
+                runner.pilot_mut(self.index).brain.grip(false);
             }
             Request::UseTool { name, .. } => {
                 let tool = tool_of(&self.robot, &name)?;
                 if let Some(chain) = &mut self.chain {
                     chain.set_tool(&tool);
                 }
-                runner.lead.brain.use_tool(robo_msgs::ToolName::new(&name)?);
+                let tool = robo_msgs::ToolName::new(&name)?;
+                runner.pilot_mut(self.index).brain.use_tool(tool);
             }
             Request::Stop => {
-                runner.lead.manual = None;
-                runner.forget_steps();
-                runner.lead.brain.cancel();
+                let pilot = runner.pilot_mut(self.index);
+                pilot.manual = None;
+                pilot.forget_steps();
+                pilot.brain.cancel();
             }
             Request::Faults { faults } => {
                 faults.check()?;
@@ -1026,7 +1206,7 @@ impl Guest {
                     (0.0..=20.0).contains(&far),
                     "far must be between 0 and 20 m"
                 );
-                runner.carry_now(&self.scene, far);
+                runner.carry_now_of(self.index, &self.scene, far);
             }
             Request::Hear { seconds } => check_hearing(seconds)?,
             Request::Plot { values } => self.plot(values)?,
@@ -1037,7 +1217,7 @@ impl Guest {
                 self.queue(runner, step);
             }
             Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
-            Request::Photo { .. } => {}
+            Request::Photo { .. } | Request::State => {}
         }
         Ok(None)
     }
@@ -1058,7 +1238,7 @@ impl Guest {
 
     /// The newest value of everything that the program plotted, by name, if
     /// it plotted something since the last call. The app draws them.
-    pub fn take_plots(&mut self) -> Option<Vec<(String, f64)>> {
+    fn take_plots(&mut self) -> Option<Vec<(String, f64)>> {
         if !std::mem::take(&mut self.fresh) {
             return None;
         }
@@ -1078,7 +1258,7 @@ impl Guest {
     ) -> anyhow::Result<Value> {
         let robot = &self.robot;
         let (camera, _) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
-        let look = runner.sim.look(&camera);
+        let look = runner.sim.look_of(self.index, &camera);
         let size = [look.width, look.height];
         // A colour camera, such as a webcam, measures no depth.
         let depth = camera.depth.then_some(look.depth.as_slice());
@@ -1089,7 +1269,7 @@ impl Guest {
             .collect();
         out["things"] = json!(things);
         // From a webcam or a ROS 2 topic, in the place of the simulated one.
-        if runner.sim.is_live(&camera) {
+        if self.index == 0 && runner.sim.is_live(&camera) {
             out["live"] = json!(true);
         }
         Ok(out)
@@ -1105,7 +1285,7 @@ impl Guest {
     ) -> anyhow::Result<Value> {
         let usual = thermal_camera(&self.robot);
         let (camera, _) = pick(self.robot.thermals(), usual, "thermal camera", name)?;
-        let heat = runner.sim.feel(&camera);
+        let heat = runner.sim.feel_of(self.index, &camera);
         let grey = |c: f32| ((c - 15.0) / 22.0 * 255.0).clamp(0.0, 255.0) as u8;
         let rgba: Vec<u8> = (heat.celsius.iter())
             .flat_map(|c| [grey(*c), grey(*c), grey(*c), 255])
@@ -1155,10 +1335,11 @@ impl Guest {
                 limit.max
             );
         }
-        if runner.lead.brain.state() == State::Moving {
+        let brain = &mut runner.pilot_mut(self.index).brain;
+        if brain.state() == State::Moving {
             // Its own command to stop would come after this one.
-            runner.lead.brain.cancel();
-            simulate(runner, seen, 0.05)?;
+            brain.cancel();
+            simulate(runner, seen, self.index, 0.05)?;
         }
         let (joint_names, positions) = to.into_iter().unzip();
         let trajectory = JointTrajectory {
@@ -1170,25 +1351,29 @@ impl Guest {
             }],
             ..Default::default()
         };
-        runner.sim.command(&Command::Trajectory(trajectory))
+        let command = Command::Trajectory(trajectory);
+        runner.sim.command_to(self.index, &command)
     }
 
-    fn state(&self, runner: &Runner, seen: &Sensors, touched: bool) -> Value {
-        let truth = runner.sim.truth();
+    /// What the program is told of the robot. `names`: of every robot.
+    fn state(&self, runner: &Runner, seen: &Sensors, touched: bool, names: &[String]) -> Value {
+        let truth = runner.sim.truth_of(self.index);
+        let pilot = runner.pilot(self.index);
         // As the brain takes goals.
-        let brain = &runner.lead.brain;
+        let brain = &pilot.brain;
         let believed = brain.pose().or(seen.odom.as_ref().map(|o| o.pose));
         let base = arm_base(&self.robot, believed);
         let [odom, scan, joints, tool, imu, ranges] = readings(seen, self.chain.as_ref(), base);
-        let estimate = (runner.lead.brain.pose())
+        let estimate = (brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         let mut state = json!({
             "robot": self.robot.name,
+            "robots": names,
             "arm": arm_kind(&self.robot),
             "real": false,
             "time": runner.sim.time(),
-            "status": status(runner.lead.brain.state(), runner.lead.manual.is_some()),
-            "reason": runner.lead.brain.reason(),
+            "status": status(brain.state(), pilot.manual.is_some()),
+            "reason": brain.reason(),
             "position": truth.pose.position.map(round),
             "heading": round(truth.pose.yaw()),
             "estimate": estimate,
@@ -1200,12 +1385,12 @@ impl Guest {
             "ranges": ranges,
             "touching": touched,
             "places": self.scene.places,
-            "steps": steps_left(runner),
-            "failed": runner.lead.failed.as_ref().or(self.failed.as_ref()),
+            "steps": steps_left(runner, self.index),
+            "failed": pilot.failed.as_ref().or(self.failed.as_ref()),
         });
         add_sensors(&self.robot, seen, &mut state);
-        add_tools(&self.robot, runner.lead.brain.tool(), &mut state);
-        if let Some(note) = runner.sim.tool().and_then(|t| t.note) {
+        add_tools(&self.robot, brain.tool(), &mut state);
+        if let Some(note) = runner.sim.tool_of(self.index).and_then(|t| t.note) {
             state["tool_note"] = json!(note);
         }
         if let Some(note) = &self.note {
@@ -1390,7 +1575,7 @@ impl Real {
             }
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
             Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
-            Request::Look { .. } | Request::Feel { .. } => {}
+            Request::Look { .. } | Request::Feel { .. } | Request::State => {}
             Request::Say { text } => {
                 if self.report.speaker {
                     self.driver.say(text);
@@ -1942,7 +2127,7 @@ name = "crate"
             panic!("step did not wait");
         };
         assert_eq!(seconds, 2.0);
-        simulate(&mut runner, &mut seen, seconds).unwrap();
+        simulate(&mut runner, &mut seen, 0, seconds).unwrap();
         let reply = guest.reply(&runner, &seen);
         let state: Value = serde_json::from_str(&reply).unwrap();
         let x = state["state"]["position"][0].as_f64().unwrap();
@@ -2256,7 +2441,7 @@ name = "crate"
         let mut seen = Sensors::default();
         let sit = r#"{"do":"sit"}"#;
         assert!(failed(&mut guest, &mut runner, &mut seen, sit).is_null());
-        guest.step_failed("found no 'piano'".to_owned());
+        guest.step_failed(0, "found no 'piano'".to_owned());
         let stop = r#"{"do":"stop"}"#;
         let why = failed(&mut guest, &mut runner, &mut seen, stop);
         assert_eq!(why, "found no 'piano'");
@@ -2298,5 +2483,55 @@ name = "crate"
             let error = reply["error"].as_str().unwrap_or_default();
             assert!(error.contains("has no arm"), "{reply}");
         }
+    }
+    #[test]
+    fn drives_the_robot_that_a_request_names() {
+        let scene = "name = \"Two\"\nfloor = [10.0, 10.0]\n\n[[robot]]\nname = \"helper\"\n\
+                     file = \"amr\"\nstart = [0.0, 2.0, 0.0]\n";
+        let requests = [
+            json!({"do": "start", "robot": "amr", "scene": scene}),
+            json!({"do": "drive", "robot": "helper", "linear": [0.5, 0, 0], "turn": 0}),
+            json!({"do": "step", "seconds": 2}),
+            json!({"do": "state", "robot": "helper"}),
+            json!({"do": "stop", "robot": "nobody"}),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        assert!(replies[..4].iter().all(|r| r["ok"] == true), "{replies:?}");
+        assert_eq!(replies[0]["state"]["robots"], json!(["main", "helper"]));
+        // The first robot stays where it is, and the helper drives.
+        let x = |i: usize| replies[i]["state"]["position"][0].as_f64().unwrap();
+        assert!(x(2).abs() < 0.1, "{}", x(2));
+        assert!(x(3) > 0.4, "{}", x(3));
+        let error = replies[4]["error"].as_str().unwrap_or_default();
+        assert_eq!(
+            error,
+            "There is no robot called 'nobody' in this scene. Robots: main, helper."
+        );
+    }
+
+    /// The same, in the app.
+    #[test]
+    fn a_program_in_the_app_names_its_robot() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        runner.add_robot(&robot, &scene, [0.0, 2.0, 0.0]).unwrap();
+        let mut guest = Guest::new(robot.clone(), scene).unwrap();
+        guest.add_robot("helper", robot).unwrap();
+        let drive = r#"{"do":"drive","robot":"helper","linear":[0.5,0,0],"turn":0}"#;
+        assert_eq!(guest.robot_for(drive), Ok(1));
+        let mut seen = Sensors::default();
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, drive) else {
+            panic!("drive waited");
+        };
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
+        assert_eq!(guest.asked(), 1);
+        assert!(runner.pilot(1).manual.is_some());
+        assert!(runner.pilot(0).manual.is_none());
+        let unknown = r#"{"do":"stop","robot":"nobody"}"#;
+        let why = guest.robot_for(unknown).unwrap_err();
+        assert!(why.contains("Robots: main, helper."), "{why}");
     }
 }

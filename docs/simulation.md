@@ -37,6 +37,10 @@ Without a new command for half a second, robots stop, and drones hover. That is 
 
 A robot's 3D model is only for show. The physics uses simple shapes: a box on wheels, a body with four rotors, and the links of an arm.
 
+### Several robots
+
+A scene can hold up to 8 robots, each with a brain of its own, added with **Scene → Add a robot here…**. They share one physics world: they bump into each other, and see each other with their laser scanners, cameras and other sensors, as they see anything that moves. An arm that a robot carries passes through nothing but its own robot. A robot cannot be put down where another one stands. Each robot more makes the simulation slower.
+
 ## Sensors
 
 | Sensor | How often | How it is made |

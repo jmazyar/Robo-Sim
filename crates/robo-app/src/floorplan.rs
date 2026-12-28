@@ -52,8 +52,7 @@ pub(crate) type Cells = (usize, usize, Vec<bool>);
 
 /// Reads a floor plan's picture, a PNG or a JPEG.
 pub(crate) fn read(path: &Path) -> anyhow::Result<Plan> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     // A JPEG is read as cameras' pictures are, other pictures as PNG.
     let (width, height, rgba) = if bytes.starts_with(&[0xFF, 0xD8]) {
         let jpeg = CompressedImage {
@@ -85,12 +84,12 @@ pub(crate) fn read(path: &Path) -> anyhow::Result<Plan> {
 
 /// Shades of grey of RGBA pixels, on white where they are see-through.
 fn grey_of(rgba: &[u8]) -> Vec<u8> {
-    let shade = |p: &[u8]| {
-        let [r, g, b, a] = [p[0], p[1], p[2], p[3]].map(u32::from);
+    let shade = |p: &[u8; 4]| {
+        let [r, g, b, a] = p.map(u32::from);
         let light = (299 * r + 587 * g + 114 * b) / 1000;
         ((light * a + 255 * (255 - a)) / 255) as u8
     };
-    rgba.chunks_exact(4).map(shade).collect()
+    rgba.as_chunks::<4>().0.iter().map(shade).collect()
 }
 
 /// `grey`, `size` pixels across and down, made at most `most` pixels on a
@@ -116,7 +115,7 @@ fn shrink(grey: Vec<u8>, [w, h]: [usize; 2], most: usize) -> Pixels {
 /// they are too close together, or the length is not above 0.
 pub(crate) fn metres_per_pixel(a: [f32; 2], b: [f32; 2], metres: f64) -> Option<f64> {
     let pixels = f64::from((b[0] - a[0]).hypot(b[1] - a[1]));
-    (pixels >= 1.0 && metres > 0.0).then(|| metres / pixels)
+    (pixels >= 1.0 && metres > 0.0).then_some(metres / pixels)
 }
 
 /// The walls of `plan`, in cells of `CELL` metres, when a pixel is `mpp`
@@ -435,7 +434,8 @@ pub(crate) fn check(
 
 /// Step 1: two clicks and a length give the scale.
 fn scale(ui: &mut egui::Ui, fp: &mut FloorPlan, plan: &Plan, mpp: Option<f64>) {
-    let text = "Click both ends of something whose length you know, such as a wall or the scale bar.";
+    let text =
+        "Click both ends of something whose length you know, such as a wall or the scale bar.";
     ui.label(text);
     let length = egui::DragValue::new(&mut fp.metres)
         .range(0.01..=1000.0)
@@ -514,7 +514,8 @@ fn start(
     let (Some(mpp), Some(walls)) = (fp.scale(), &fp.walls) else {
         return None;
     };
-    let text = "Click where the robot starts. Without a click, it starts in a free place near the middle.";
+    let text =
+        "Click where the robot starts. Without a click, it starts in a free place near the middle.";
     ui.label(text);
     // The click, in cells from the top left corner.
     let clicked = fp.start.map(|p| p.map(|n| f64::from(n) * mpp / CELL));

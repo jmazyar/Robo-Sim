@@ -305,7 +305,7 @@ pub fn home(session: &Session) -> Orbit {
         Some(reach) => {
             let r = reach as f32;
             Orbit {
-                target: point(session.sim().truth().pose.position) + Vec3::new(0.2, 0.25, 0.0) * r,
+                target: point(session.truth().pose.position) + Vec3::new(0.2, 0.25, 0.0) * r,
                 yaw: 0.7,
                 pitch: 0.35,
                 distance: 2.0 * r,
@@ -385,7 +385,7 @@ pub fn look_at_robot(
         RobotKind::Drone(d) => (d.radius(), 0.0),
         RobotKind::Arm(_) => (session.arm.map_or(0.5, |a| 0.5 * a.reach), 0.3),
     };
-    let pose = session.sim().truth().pose;
+    let pose = session.truth().pose;
     orbit.target = point(pose.position) + Vec3::Y * up as f32;
     // From the front left of the robot.
     orbit.yaw = pose.yaw() as f32 + 2.2;
@@ -400,7 +400,7 @@ pub fn follow(
     mut last: Local<Option<(u32, Vec3)>>,
     mut orbit: Single<&mut Orbit>,
 ) {
-    let now = point(session.sim().truth().pose.position);
+    let now = point(session.truth().pose.position);
     let before = last.replace((session.generation, now));
     if let Some((generation, before)) = before
         && show.follow
@@ -939,7 +939,7 @@ pub fn draw_overlays(
         }
     }
     let (p, q) = {
-        let pose = session.sim().truth().pose;
+        let pose = session.truth().pose;
         (
             pose.position,
             Quat::from_array(pose.orientation.map(|v| v as f32)),

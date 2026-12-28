@@ -506,52 +506,70 @@ class Robot:
     """The robot of a simulation or a connection. Commands take effect with
     the next step. Its arm, if it has one, is `robot.arm`."""
 
-    def __init__(self, sim):
+    def __init__(self, sim, name=None):
         self._sim = sim
+        # Its name in the scene; None for the first robot, sim.robot.
+        self._name = name
+
+    def _ask(self, what, **values):
+        if self._name is not None:
+            values["robot"] = self._name
+        return self._sim._ask(what, **values)
+
+    @property
+    def _state(self):
+        """What the last answer for this robot said: asked for again when
+        time passed since, as when another robot stepped."""
+        sim = self._sim
+        state = sim._state if self._name is None else sim._states.get(self._name)
+        if state is None or state["time"] < sim._now:
+            self._ask("state")
+            state = sim._state if self._name is None else sim._states[self._name]
+        return state
 
     @property
     def name(self):
-        return self._sim._state["robot"]
+        return self._state["robot"]
 
     @property
     def position(self):
         """Where it really is: x, y, z. For a real robot, where it believes it
         is, or None before it has said so."""
-        p = self._sim._state["position"]
+        p = self._state["position"]
         return p and tuple(p)
 
     @property
     def heading(self):
-        return self._sim._state["heading"]
+        return self._state["heading"]
 
     @property
     def real(self):
         """Whether this is a real robot."""
-        return self._sim._state["real"]
+        return self._state["real"]
 
     @property
     def estimate(self):
         """Where its own program thinks it is: ((x, y, z), heading), or None."""
-        e = self._sim._state["estimate"]
+        e = self._state["estimate"]
         return e and (tuple(e["position"]), e["heading"])
 
     @property
     def odometry(self):
         """What its wheels or feet measured: ((x, y, z), heading), or None."""
-        o = self._sim._state["odom"]
+        o = self._state["odom"]
         return o and (tuple(o["position"]), o["heading"])
 
     @property
     def speed(self):
         """Forward, left, up, and turning."""
-        o = self._sim._state["odom"]
+        o = self._state["odom"]
         return (*o["linear"], o["turn"]) if o else (0.0, 0.0, 0.0, 0.0)
 
     @property
     def joints(self):
         """The angle of every joint of an arm, by name: also of the arm that a
         robot carries."""
-        return dict(self._sim._state["joints"] or {})
+        return dict(self._state["joints"] or {})
 
     @property
     def tool(self):
@@ -559,7 +577,7 @@ class Robot:
         robots, also for one that carries an arm: its tool is `arm.tool`."""
         if self._carries_arm:
             return None
-        t = self._sim._state["tool"]
+        t = self._state["tool"]
         return t and tuple(t)
 
     @property
@@ -571,7 +589,7 @@ class Robot:
             robot.arm.move_tool(0.6, 0.0, 0.4)
             robot.arm.grip()
         """
-        state = self._sim._state
+        state = self._state
         kind = state.get("arm")
         # From an older Robo-Sim, which tells arms only by their tool.
         if "arm" not in state and state.get("tool") is not None:
@@ -581,41 +599,41 @@ class Robot:
     @property
     def _carries_arm(self):
         """Whether it is a wheeled or legged robot that carries an arm."""
-        return self._sim._state.get("arm") == "carried"
+        return self._state.get("arm") == "carried"
 
     @property
     def tool_name(self):
         """The name of the tool on an arm, also on one that the robot
         carries, such as "gripper" or "suction". None without an arm."""
-        return self._sim._state.get("tool_name")
+        return self._state.get("tool_name")
 
     @property
     def tool_is_on(self):
         """Whether an arm's tool is on: a gripper closed, a suction cup
         sucking, a pen drawing."""
-        return bool(self._sim._state.get("tool_on"))
+        return bool(self._state.get("tool_on"))
 
     @property
     def tools(self):
         """The names of the tools that an arm can use, for `use_tool`."""
-        return list(self._sim._state.get("tools") or [])
+        return list(self._state.get("tools") or [])
 
     @property
     def imu(self):
         """What its IMU measured: turn rates (rad/s) and accelerations (m/s²,
         with gravity), each x, y, z in its own frame. None without an IMU."""
-        i = self._sim._state.get("imu")
+        i = self._state.get("imu")
         return i and (tuple(i["turn"]), tuple(i["accel"]))
 
     @property
     def status(self):
         """idle, moving, reached, blocked, driving, locating, or no sensors."""
-        return self._sim._state["status"]
+        return self._state["status"]
 
     @property
     def reason(self):
         """Why it is blocked, if that is known."""
-        return self._sim._state["reason"]
+        return self._state["reason"]
 
     @property
     def reached(self):
@@ -624,14 +642,14 @@ class Robot:
     @property
     def touching(self):
         """Whether it touched something during the last step."""
-        return self._sim._state["touching"]
+        return self._state["touching"]
 
     @property
     def sensors(self):
         """Its cameras, thermal cameras, 2D and 3D lidars and range sensors:
         a Sensor each, with its kind, its name, and whether it is connected.
         A robot may have several of a kind; their names tell them apart."""
-        listed = self._sim._state.get("sensors") or []
+        listed = self._state.get("sensors") or []
         return [Sensor(s["kind"], s["name"], s["connected"]) for s in listed]
 
     def _sensor(self, kind, name):
@@ -648,23 +666,23 @@ class Robot:
         first one without a name. None without a scanner, or before its
         first scan."""
         if name is None:
-            s = self._sim._state["scan"]
+            s = self._state["scan"]
         else:
             self._sensor("lidar", name)
-            s = (self._sim._state.get("scans") or {}).get(name)
+            s = (self._state.get("scans") or {}).get(name)
         return Scan(s) if s else None
 
     @property
     def ranges(self):
         """What its range sensors measure, in the order of its file's ranges,
         in metres. inf: nothing within reach. nan: not measured."""
-        return [_distance(r) for r in self._sim._state.get("ranges", [])]
+        return [_distance(r) for r in self._state.get("ranges", [])]
 
     def range(self, name=None):
         """What the range sensor called `name` measures, or the first one
         without a name, in metres. inf: nothing within reach. nan: not
         measured. None without range sensors."""
-        readings = self._sim._state.get("ranges") or []
+        readings = self._state.get("ranges") or []
         if name is not None:
             self._sensor("range", name)
             readings = [r for r in readings if r.get("name") == name]
@@ -675,18 +693,18 @@ class Robot:
         name. A simulated robot without a camera in its file gets one at its
         front. A real robot's pictures come from the topic `camera` in
         [topics] of its file, and how far each pixel is from `depth`."""
-        self._sim._ask("look", **_with_name(name))
+        self._ask("look", **_with_name(name))
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
-        return Picture(self._sim._state["picture"], pose, self.real)
+        return Picture(self._state["picture"], pose, self.real)
 
     def thermal(self, name=None):
         """What the thermal camera called `name` feels now, or the first one
         without a name. A simulated robot without one in its file gets one in
         the place of its camera. A real robot's pictures come from the topic
         `thermal` in [topics] of its file."""
-        self._sim._ask("feel", **_with_name(name))
+        self._ask("feel", **_with_name(name))
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
-        return Heat(self._sim._state["thermal"], pose, self.real)
+        return Heat(self._state["thermal"], pose, self.real)
 
     def see(self, detector=None, name=None, camera=None):
         """The things that the camera sees now, the nearest first.
@@ -716,13 +734,13 @@ class Robot:
         detector  as for `see`. In a simulation, things are recognized by
                   their names when none is given. A real robot needs one.
         """
-        return _look_around(self._sim, detector, _without_article(name))
+        return _look_around(self._sim, detector, _without_article(name), self)
 
     @property
     def places(self):
         """The scene's places by name: x, y, z, and the way to face there in
         degrees, or None for any."""
-        places = self._sim._state.get("places") or []
+        places = self._state.get("places") or []
         return {p["name"]: (*p["at"], p.get("heading")) for p in places}
 
     def go_to(self, thing, stop=0.8, above=0.1):
@@ -770,7 +788,7 @@ class Robot:
 
         For drones, z is the flight height. 0 means the usual one.
         """
-        self._sim._ask("go", to=[x, y, z], heading=heading)
+        self._ask("go", to=[x, y, z], heading=heading)
 
     def move_tool(self, x, y, z, down=True, straight=False):
         """Moves an arm's tool there, around obstacles. `down`: pointing down.
@@ -779,13 +797,13 @@ class Robot:
         robot stands still; x, y, z are then where the robot thinks things
         are, as for `navigate_to`."""
         straight = straight or self._carries_arm
-        self._sim._ask("go", to=[x, y, z], down=down, straight=straight)
+        self._ask("go", to=[x, y, z], down=down, straight=straight)
 
     def grip(self, close=True):
         """Closes an arm's gripper, or opens it with close=False, also of an
         arm that the robot carries. It takes what is at the tool point. Wait
         until `reached`."""
-        self._sim._ask("grip", close=close)
+        self._ask("grip", close=close)
 
     def use_tool(self, name):
         """Fits an arm with another of its tools, such as "suction", "magnet"
@@ -794,40 +812,40 @@ class Robot:
         changer = "manual": then this asks you to change the tool by hand, and
         to press Enter once it is on."""
         values = {"name": name}
-        if self.real and self._sim._state.get("changer") == "manual":
+        if self.real and self._state.get("changer") == "manual":
             input(f"Fit the {name} on the arm by hand, then press Enter: ")
             values["fitted"] = True
-        self._sim._ask("use_tool", **values)
+        self._ask("use_tool", **values)
 
     def tool_on(self):
         """Turns an arm's tool on: a gripper closes, a suction cup sucks, a
         magnet holds, a pen or welding torch draws, a screwdriver turns. A
         tool that takes things takes what is at the tool point. Wait until
         `reached`."""
-        self._sim._ask("tool_on")
+        self._ask("tool_on")
 
     def tool_off(self):
         """Turns an arm's tool off: it lets go of what it holds."""
-        self._sim._ask("tool_off")
+        self._ask("tool_off")
 
     def move_joints(self, positions, seconds=2.0):
         """Moves joints to these angles, by name, also of an arm that the robot
         carries. Does not avoid obstacles, so only in a simulation: real arms
         move with `move_tool`."""
-        self._sim._ask("joints", positions=dict(positions), seconds=seconds)
+        self._ask("joints", positions=dict(positions), seconds=seconds)
 
     def sit(self, wait=True):
         """A walking robot, such as a robot dog, sits down. Other robots do
         nothing. It sits once what it was told before is done, and steps until
         it sits, unless wait=False. To drive again, it stands up first."""
-        self._sim._ask("sit")
+        self._ask("sit")
         if wait:
             self._finish("sitting down")
 
     def stand(self, wait=True):
         """A walking robot that sits stands up again. Steps until it stands,
         unless wait=False."""
-        self._sim._ask("stand")
+        self._ask("stand")
         if wait:
             self._finish("standing up")
 
@@ -840,7 +858,7 @@ class Robot:
 
         The app's arm window saves the arm's pose of the moment with "Save
         this pose…". Steps until the arm is there, unless wait=False."""
-        self._sim._ask("pose", name=str(name))
+        self._ask("pose", name=str(name))
         if wait:
             self._finish(f"the pose {name!r}")
 
@@ -849,12 +867,12 @@ class Robot:
         as sitting down. Raises RoboSimError if one failed, or if they took
         longer than `timeout` seconds. Stops at the time limit too."""
         end = self._sim.time + timeout
-        while self._sim._state.get("steps", 0) > 0:
+        while self._state.get("steps", 0) > 0:
             if self._sim.time >= end:
                 raise RoboSimError(f"{what} took longer than {timeout:g} seconds")
             if not self._sim.step(0.1):
                 return
-        failed = self._sim._state.get("failed")
+        failed = self._state.get("failed")
         if failed:
             raise RoboSimError(failed)
 
@@ -870,8 +888,8 @@ class Robot:
 
         A real robot's pictures are the newest that its cameras sent."""
         names = [str(c) for c in cameras]
-        self._sim._ask("photo", **({"cameras": names} if names else {}))
-        state = self._sim._state
+        self._ask("photo", **({"cameras": names} if names else {}))
+        state = self._state
         # Programs that the app starts run in its data folder.
         folder = Path(state.get("captures") or Path.cwd() / "captures")
         folder.mkdir(parents=True, exist_ok=True)
@@ -888,10 +906,10 @@ class Robot:
     def drive(self, forward=0.0, left=0.0, up=0.0, turn=0.0):
         """Keeps this speed until another command. Does not avoid obstacles.
         An arm that the robot carries holds its pose meanwhile."""
-        self._sim._ask("drive", linear=[forward, left, up], turn=turn)
+        self._ask("drive", linear=[forward, left, up], turn=turn)
 
     def stop(self):
-        self._sim._ask("stop")
+        self._ask("stop")
 
     def plot(self, name=None, value=None, **values):
         """Draws numbers over time in the app's Graphs window, under "From the
@@ -920,7 +938,7 @@ class Robot:
                 numbers[str(key)] = number
         if not numbers:
             return
-        self._sim._ask("plot", values=numbers)
+        self._ask("plot", values=numbers)
 
     def on(self, event, handler=None, *, distance=0.5, seconds=1.0):
         """Calls `handler(robot)` when `event` happens. Events are checked
@@ -958,15 +976,15 @@ class Robot:
             raise ValueError("seconds must be more than 0")
         if event == "obstacle" and not distance > 0:
             raise ValueError("distance must be more than 0")
-        self._sim._events[event] = _Event(self, event, handler, distance, seconds)
+        self._sim._events[(self._name, event)] = _Event(self, event, handler, distance, seconds)
         return handler
 
     def off(self, event=None):
         """Stops calling the handler of `event`, or of every event."""
-        if event is None:
-            self._sim._events.clear()
-        else:
-            self._sim._events.pop(event, None)
+        events = self._sim._events
+        for key in list(events):
+            if key[0] == self._name and event in (None, key[1]):
+                del events[key]
 
     def _nearest(self):
         """The shortest distance that its laser or range sensors measure, or
@@ -981,7 +999,7 @@ class Robot:
         or else with the computer's voice. If neither can speak, the text is
         printed instead, so a program goes on all the same."""
         text = str(text)
-        answer = self._sim._ask("say", text=text)
+        answer = self._ask("say", text=text)
         if _value(answer, "spoken"):
             return
         try:
@@ -996,7 +1014,7 @@ class Robot:
         none: with the robot's own microphone if it has one, or else with the
         computer's. Needs robosim_voice.py beside this file, and
         `pip install sounddevice faster-whisper`."""
-        answer = self._sim._ask("hear", seconds=float(seconds))
+        answer = self._ask("hear", seconds=float(seconds))
         audio, rate = _value(answer, "audio"), _value(answer, "rate")
         try:
             import robosim_voice
@@ -1064,7 +1082,7 @@ class Arm:
         """Where its tool is: x, y, z. For an arm robot from the arm's base,
         and for an arm that a robot carries where the robot thinks that it
         is. None before the arm has said where its joints are."""
-        t = self._robot._sim._state["tool"]
+        t = self._robot._state["tool"]
         return t and tuple(t)
 
     @property
@@ -1152,6 +1170,7 @@ class _Event:
     """A handler of `Robot.on`, and what it waits for."""
 
     def __init__(self, robot, kind, handler, distance, seconds):
+        self.robot = robot
         self.kind = kind
         self.handler = handler
         self.distance = distance
@@ -1162,7 +1181,7 @@ class _Event:
         self.due = robot._sim.time + seconds
 
     def _happens(self, robot):
-        state = robot._sim._state
+        state = robot._state
         if self.kind == "bumped":
             return bool(state.get("touching"))
         if self.kind == "obstacle":
@@ -1214,6 +1233,11 @@ class _Program:
         self.time_limit = time_limit
         self.answer_timeout = answer_timeout
         self.robot = Robot(self)
+        # The other robots of the scene, and what the last answer for each
+        # said, by name. The newest time that an answer told.
+        self._crew = {}
+        self._states = {}
+        self._now = 0.0
         # The handlers of `robot.on`, by event, and whether one runs now.
         self._events = {}
         self._handling = False
@@ -1262,7 +1286,26 @@ class _Program:
 
     @property
     def time(self):
-        return self._state["time"] - self._zero
+        return self._now - self._zero
+
+    @property
+    def robots(self):
+        """Every robot of the scene by its name: "main" is `robot`, then
+        those that the scene adds. A real robot is only "main". Each takes
+        the same commands as `robot`, and runs on its own:
+
+            helper = sim.robots["helper"]
+            helper.navigate_to(2, 1)
+            while sim.step() and not (sim.robot.reached and helper.reached):
+                pass
+        """
+        names = self._state.get("robots") or ["main"]
+        robots = {names[0]: self.robot}
+        for name in names[1:]:
+            if name not in self._crew:
+                self._crew[name] = Robot(self, name)
+            robots[name] = self._crew[name]
+        return robots
 
     def step(self, seconds=0.05):
         """Lets this much time pass. Returns False once the time limit is over."""
@@ -1277,10 +1320,10 @@ class _Program:
             return
         self._handling = True
         try:
-            for event in list(self._events.values()):
+            for key, event in list(self._events.items()):
                 # A handler before may have taken it away.
-                if self._events.get(event.kind) is event and event.due_now(self.robot):
-                    event.call(self.robot)
+                if self._events.get(key) is event and event.due_now(event.robot):
+                    event.call(event.robot)
         finally:
             self._handling = False
 
@@ -1366,9 +1409,20 @@ class _Program:
         answer = json.loads(line)
         if not answer["ok"]:
             raise RoboSimError(answer["error"])
-        self._state = answer["state"]
+        state = answer["state"]
+        # `start` and `connect` name a robot file; other requests may name
+        # one of the scene's robots.
+        starts = what in ("start", "connect")
+        robot = None if starts else values.get("robot")
+        if starts:
+            self._states = {}
+        if robot is None:
+            self._state = state
+        else:
+            self._states[robot] = state
+        self._now = state["time"]
         if what == "start" and self._socket is not None:
-            self._zero = self._state["time"]
+            self._zero = state["time"]
         return answer
 
 
@@ -1585,13 +1639,16 @@ def find(sim, name, detector=None, places=True):
     return thing
 
 
-def _look_around(sim, detector, name):
-    """Turns once around, a little at a time, and returns the nearest thing
-    in sight whose place is known, or None. An arm only looks once. A camera
-    without depth finds things, but not where they are."""
-    turns = 1 if sim.robot.tool is not None else 8
+def _look_around(sim, detector, name, robot=None):
+    """Turns `robot`, or the first robot, once around, a little at a time,
+    and returns the nearest thing in sight whose place is known, or None. An
+    arm only looks once. A camera without depth finds things, but not where
+    they are."""
+    if robot is None:
+        robot = sim.robot
+    turns = 1 if robot.tool is not None else 8
     for turn in range(turns):
-        seen = sim.robot.see(detector, name=name)
+        seen = robot.see(detector, name=name)
         found = [t for t in seen if t.position]
         if found:
             return found[0]
@@ -1601,9 +1658,9 @@ def _look_around(sim, detector, name):
             return seen[0]
         if turn == turns - 1:
             break
-        sim.robot.drive(turn=0.8)
+        robot.drive(turn=0.8)
         sim.step(1.0)
-        sim.robot.stop()
+        robot.stop()
         if not sim.step(0.3):
             break
     return None

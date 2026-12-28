@@ -94,6 +94,20 @@ paths = robot.photo("hand")
 robot.stand()
 ```
 
+## Several robots
+
+When the scene has several robots, `sim.robots` holds each by its name: `"main"` is `sim.robot`, then those that the scene adds. Each takes the same commands as `sim.robot` and goes on by itself while the others move:
+
+```python
+helper = sim.robots["helper"]
+sim.robot.navigate_to(4, 0)
+helper.navigate_to(0, 3)
+while sim.step() and not (sim.robot.reached and helper.reached):
+    pass
+```
+
+Each robot has its own sensors, events and arm. A program in another language adds `"robot": "helper"` to a request; without it, the request is for the first robot. A name that the scene does not have gets an answer such as `There is no robot called 'x' in this scene. Robots: main, helper.` A real robot has only `"main"`.
+
 ## Seeing, and one program for both places
 
 ```python

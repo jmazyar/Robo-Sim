@@ -69,7 +69,7 @@ impl Simulation {
     pub fn look(&self, camera: &Camera) -> Look {
         let live = self.live.as_ref().and_then(|l| l.picture(&camera.name));
         let Some(frame) = live else {
-            return self.traced(camera);
+            return self.traced(0, camera);
         };
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let rgba = fit(&frame, width, height);
@@ -84,7 +84,16 @@ impl Simulation {
         Look {
             rgba,
             things: Vec::new(),
-            ..self.traced(camera)
+            ..self.traced(0, camera)
+        }
+    }
+
+    /// What `camera` on the `i`th robot sees now. Only the first robot's
+    /// cameras have live pictures.
+    pub fn look_of(&self, i: usize, camera: &Camera) -> Look {
+        match i {
+            0 => self.look(camera),
+            _ => self.traced(i, camera),
         }
     }
 
@@ -93,10 +102,10 @@ impl Simulation {
         (self.live.as_ref()).is_some_and(|l| l.picture(&camera.name).is_some())
     }
 
-    /// What `camera` sees of the simulated scene.
-    fn traced(&self, camera: &Camera) -> Look {
+    /// What `camera` on the `i`th robot sees of the simulated scene.
+    fn traced(&self, i: usize, camera: &Camera) -> Look {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
-        let (origin, rotation) = self.mount(0, camera.on.as_deref(), camera.position);
+        let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
         let turn = aim(rotation, camera);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
@@ -104,7 +113,7 @@ impl Simulation {
         let range = camera.range as f32;
         let measures = camera.depth;
         let rows = |rows: Range<usize>| {
-            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(0, h, c);
+            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(i, h, c);
             let filter = QueryFilter::new().predicate(&stops);
             let query = self.world.query_pipeline_with_filter(filter);
             let (mut part, mut named) = (Look::default(), Seen::new());
@@ -235,7 +244,12 @@ impl Simulation {
 
     /// What `lidar` measures now: the points it hits, in the world. z is up.
     pub fn sweep(&self, lidar: &Lidar3d) -> Vec<[f32; 3]> {
-        let (origin, rotation) = self.mount(0, lidar.on.as_deref(), lidar.position);
+        self.sweep_of(0, lidar)
+    }
+
+    /// The same, for a 3D lidar on the `i`th robot.
+    pub fn sweep_of(&self, i: usize, lidar: &Lidar3d) -> Vec<[f32; 3]> {
+        let (origin, rotation) = self.mount(i, lidar.on.as_deref(), lidar.position);
         let channels = lidar.channels.clamp(1, 128);
         let rays = lidar.rays.clamp(1, 4096);
         let [down, up] = lidar.spread.map(|d| d.to_radians() as f32);
@@ -243,7 +257,7 @@ impl Simulation {
         let spread = lidar.noise as f32;
         let nearest = lidar.min_range as f32;
         let some_channels = |channels_here: Range<usize>| {
-            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(0, h, c);
+            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(i, h, c);
             let filter = QueryFilter::new().predicate(&stops);
             let query = self.world.query_pipeline_with_filter(filter);
             let mut out = Vec::new();
@@ -278,13 +292,18 @@ impl Simulation {
     /// What a thermal camera sees now. Glass stops warmth, as it does for
     /// real thermal cameras, though light goes through.
     pub fn feel(&self, camera: &Camera) -> Heat {
+        self.feel_of(0, camera)
+    }
+
+    /// The same, for a thermal camera on the `i`th robot.
+    pub fn feel_of(&self, i: usize, camera: &Camera) -> Heat {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
-        let (origin, rotation) = self.mount(0, camera.on.as_deref(), camera.position);
+        let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
         let turn = aim(rotation, camera);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
         let range = camera.range as f32;
-        let own = self.bodies[0].mark;
+        let own = self.bodies[i].mark;
         let rows = |rows: Range<usize>| {
             let stops = |_: ColliderHandle, c: &Collider| c.user_data != own;
             let filter = QueryFilter::new().predicate(&stops);

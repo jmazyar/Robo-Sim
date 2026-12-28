@@ -1087,7 +1087,7 @@ fn shot(
 ) -> Option<(String, Shot)> {
     let name = camera.name.clone();
     let Some(robot) = session.real_robot() else {
-        let look = session.sim().look(camera);
+        let look = session.look(camera);
         let shot = Shot {
             width: look.width,
             height: look.height,

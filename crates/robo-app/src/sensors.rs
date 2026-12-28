@@ -547,7 +547,7 @@ fn scaled(things: &[Spotted], from: [usize; 2], to: [usize; 2]) -> Vec<Spotted> 
 /// Measures what `tile` shows in the simulation. For the first camera's own
 /// picture, also gives it with its distances.
 fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked> {
-    let (sim, cfg) = (session.sim(), &session.cfg);
+    let cfg = &session.cfg;
     shown.problem = None;
     shown.picture = None;
     shown.points = Arc::default();
@@ -563,7 +563,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
             if tile.view == View::Depth && !camera.depth {
                 return none(shown, NO_DEPTH.to_owned());
             }
-            let look = sim.look(&camera);
+            let look = session.look(&camera);
             shown.things = spotted(&look.things, &look.depth, look.width);
             // The simulated camera also knows how far each pixel is.
             let picture = Arc::new(Picture {
@@ -579,7 +579,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 return None;
             }
             shown.picture = Some(picture.clone());
-            let pose = sim.truth().pose;
+            let pose = session.truth().pose;
             return first(cfg, tile).then_some((session.generation, picture, pose));
         }
         View::Thermal => {
@@ -589,7 +589,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 Ok(None) => cfg.camera().0,
                 Err(problem) => return none(shown, problem),
             };
-            shown.picture = Some(Arc::new(thermal_picture(&sim.feel(&thermal))));
+            shown.picture = Some(Arc::new(thermal_picture(&session.feel(&thermal))));
         }
         View::Scan => scan(session, tile, shown),
         View::Cloud => {
@@ -601,7 +601,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 },
                 Err(problem) => return none(shown, problem),
             };
-            shown.points = Arc::new(sim.sweep(&lidar));
+            shown.points = Arc::new(session.sweep(&lidar));
             dots_of(session, shown);
         }
     }
@@ -1236,11 +1236,19 @@ fn about(cfg: &RobotConfig, view: View, real: bool) -> Option<&'static str> {
 /// Starts the simulation again with a sensor ticked on or off. The robot's
 /// file stays as it is.
 fn connect(session: &mut Session, options: &Options, kind: SensorKind, name: &str, on: bool) {
+    if session.chosen() != 0 {
+        session.notice = Some(crate::crew::FIRST_ONLY.into());
+        return;
+    }
     let mut cfg = session.cfg.clone();
     if let Some(connected) = flag(&mut cfg.kind, kind, name) {
         *connected = on;
     }
-    let started = (options.scene()).and_then(|scene| Session::simulate_as(cfg, &scene));
+    let started = (options.scene()).and_then(|scene| {
+        let mut new = Session::simulate_as(cfg, &scene)?;
+        new.add_crew(&scene, &options.robots)?;
+        Ok(new)
+    });
     match started {
         Ok(mut new) => {
             new.set_faults(options.faults);
@@ -1672,7 +1680,7 @@ fn robot_pose(session: &Session) -> Option<(Vec3, Quat)> {
     let pose = if session.real_robot().is_some() && !session.is_practice() {
         session.pose()?
     } else {
-        session.sim().truth().pose
+        session.truth().pose
     };
     let turn = Quat::from_array(pose.orientation.map(|v| v as f32));
     Some((Vec3::from(pose.position.map(|v| v as f32)), turn))

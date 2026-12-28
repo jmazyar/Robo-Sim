@@ -895,7 +895,11 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) {
     ui.label(RichText::new(title).strong());
     ui.weak(format!("{}, {} long", tape.started, clock(length)));
     ui.horizontal(|ui| {
-        let text = if runs.playing { "⏸ Pause" } else { "▶ Play" };
+        let text = if runs.playing {
+            "⏸ Pause"
+        } else {
+            "▶ Play"
+        };
         let play = ui.add_enabled(!runs.in_step, egui::Button::new(text));
         if play.clicked() {
             // At the end, it plays from the start again.

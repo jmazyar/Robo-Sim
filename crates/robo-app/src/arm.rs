@@ -178,7 +178,7 @@ pub fn window(
     let note = if real {
         None
     } else {
-        session.sim().tool().and_then(|t| t.note)
+        session.tool().and_then(|t| t.note)
     };
     let row = ToolRow {
         tools: &tools,
@@ -737,6 +737,10 @@ fn angle_text(v: f64) -> String {
 /// runs now, simulated or real: it knows the pose at once, with no new
 /// start. True if it took the pose.
 fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) -> bool {
+    if session.chosen() != 0 {
+        session.notice = Some(crate::crew::FIRST_ONLY.into());
+        return false;
+    }
     let Some(table) = arm_table(&session.cfg.kind) else {
         return false;
     };

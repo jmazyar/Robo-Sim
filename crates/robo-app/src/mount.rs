@@ -279,7 +279,7 @@ struct Frame {
 impl Frame {
     /// Where the robot is drawn now.
     fn of(session: &Session) -> Self {
-        let pose = session.sim().truth().pose;
+        let pose = session.truth().pose;
         Self {
             at: Vec3::from(pose.position.map(|v| v as f32)),
             turn: Quat::from_array(pose.orientation.map(|v| v as f32)),

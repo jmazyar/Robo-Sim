@@ -1158,12 +1158,12 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
         return;
     };
     let (writes, pilot, mission) = (job.writes.take(), job.pilot, job.mission);
-    // A program that ended, also with an error, leaves the robot standing.
+    // A program that ended, also with an error, leaves the robots standing.
     if job.link.is_some() {
         if mission {
             session.paused = false;
         }
-        session.stop();
+        session.stop_all();
     }
     programs.job = None;
     let said = match writes {

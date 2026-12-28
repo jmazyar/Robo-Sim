@@ -76,7 +76,8 @@ impl Link {
         }
         self.failures = session.failures;
         let why = why_stopped(session.error.as_deref().unwrap_or_default());
-        self.guest.step_failed(why.to_owned());
+        // The app takes failed steps from the chosen robot only.
+        self.guest.step_failed(session.chosen(), why.to_owned());
     }
 
     pub(super) fn port(&self) -> std::io::Result<u16> {
@@ -123,13 +124,14 @@ impl Link {
         let Some(stream) = &mut self.stream else {
             return;
         };
-        if held {
+        // A real robot's lines wait.
+        if held || session.is_real() {
             return;
         }
-        let Some((runner, seen)) = session.for_program() else {
-            return;
-        };
         if let Some(until) = self.until {
+            let Some((runner, seen)) = session.for_program_of(self.guest.asked()) else {
+                return;
+            };
             if runner.sim.time() < until {
                 return;
             }
@@ -138,6 +140,17 @@ impl Link {
         }
         loop {
             let Some(line) = locked(&self.lines).pop_front() else {
+                return;
+            };
+            // For the robot that it names, which has sensors of its own.
+            let robot = match self.guest.robot_for(&line) {
+                Ok(robot) => robot,
+                Err(reply) => {
+                    let _ = writeln!(stream, "{reply}");
+                    continue;
+                }
+            };
+            let Some((runner, seen)) = session.for_program_of(robot) else {
                 return;
             };
             match self.guest.answer(runner, seen, &line) {
@@ -160,7 +173,10 @@ pub(super) fn new_guest(
     options: &Options,
     folder: &Path,
 ) -> anyhow::Result<Guest> {
-    let mut guest = Guest::new(session.cfg.clone(), options.scene()?)?;
+    let mut guest = Guest::new(session.cfg_of(0).clone(), options.scene()?)?;
+    for (i, name) in session.names.iter().enumerate().skip(1) {
+        guest.add_robot(name, session.cfg_of(i).clone())?;
+    }
     guest.save_photos_in(folder);
     Ok(guest)
 }
@@ -230,7 +246,7 @@ impl Chats {
     /// Turns chat apps away.
     pub fn close(&mut self, session: &mut Session) {
         if self.connected() {
-            session.stop();
+            session.stop_all();
         }
         self.link = None;
     }
@@ -266,7 +282,7 @@ pub fn serve_chats(
         link.stream = None;
         link.until = None;
         locked(&link.lines).clear();
-        session.stop();
+        session.stop_all();
     }
     // The simulation started again, or another robot or scene took its
     // place: the chat app goes on with the new one.

@@ -191,6 +191,9 @@ pub fn toolbar(
             frame.show(ui, |ui| {
                 ui.set_max_width((view.width() - 24.0).max(60.0));
                 asked = buttons(ui, &now, &mut folded);
+                if !folded {
+                    crate::crew::chooser(ui, &mut session, "toolbar robot");
+                }
             });
         });
     if folded != files.1.toolbar_folded {

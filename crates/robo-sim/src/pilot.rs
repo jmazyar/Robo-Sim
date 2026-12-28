@@ -484,13 +484,21 @@ impl Runner {
     /// Picks the robot up now and puts it down up to `far` metres away, where
     /// there is room for it in `scene`. Its odometry does not notice.
     pub fn carry_now(&mut self, scene: &Scene, far: f32) {
+        self.carry_now_of(0, scene, far);
+    }
+
+    /// The same, for the `i`th robot.
+    pub fn carry_now_of(&mut self, i: usize, scene: &Scene, far: f32) {
         let carry = Carry {
             at: self.sim.time(),
             far,
             scene: scene.clone(),
             random: Noise::new(self.sim.steps),
         };
-        self.lead.carry_away(&mut self.sim, carry);
+        match i {
+            0 => self.lead.carry_away(&mut self.sim, carry),
+            _ => self.crew[i - 1].carry_away(&mut self.sim, carry),
+        }
     }
 
     /// Picks the robot up and puts it down at `at`, facing `yaw`, if there is
@@ -498,7 +506,15 @@ impl Runner {
     /// is told where it stands; without, it has to find itself. Returns
     /// whether there was room: other robots take room too.
     pub fn put(&mut self, at: [f32; 2], yaw: f32, tell: bool) -> bool {
-        self.lead.put(&mut self.sim, at, yaw, tell)
+        self.put_of(0, at, yaw, tell)
+    }
+
+    /// The same, for the `i`th robot.
+    pub fn put_of(&mut self, i: usize, at: [f32; 2], yaw: f32, tell: bool) -> bool {
+        match i {
+            0 => self.lead.put(&mut self.sim, at, yaw, tell),
+            _ => self.crew[i - 1].put(&mut self.sim, at, yaw, tell),
+        }
     }
 
     /// Runs until the goal is reached or `timeout` simulated seconds have

@@ -211,6 +211,7 @@ pub fn panel(
         });
         egui::ScrollArea::vertical().show(ui, |ui| {
             update_banner(ui, &mut updater, &files.0, &mut exit);
+            crate::crew::chooser(ui, &mut session, "panel robot");
             ui.add_enabled_ui(!editor.open, |ui| {
                 where_it_runs(ui, &mut session, &options, &mut real);
             })
@@ -795,6 +796,40 @@ impl Menus<'_> {
         }
     }
 
+    /// Scene > Add a robot here…: a robot of the data folder, to place with
+    /// a click in the view. While it waits for the click, the entry stops it.
+    fn add_robot(&mut self, ui: &mut egui::Ui) {
+        if self.options.add_robot.is_some() {
+            let text = "Click where the robot goes (Esc stops)";
+            if tip(ui, None, text, crate::crew::ADD_ROBOT) {
+                self.options.add_robot = None;
+            }
+            return;
+        }
+        let why_not = crate::crew::cannot_add(self.session, self.options, self.editor.open);
+        let mut chosen = None;
+        ui.add_enabled_ui(why_not.is_none(), |ui| {
+            ui.menu_button("Add a robot here…", |ui| {
+                ui.weak(crate::crew::SLOWER);
+                for file in &self.files.0.robots {
+                    if ui.button(label(file)).clicked() {
+                        chosen = Some(file.clone());
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(crate::crew::ADD_ROBOT);
+        })
+        .response
+        .on_disabled_hover_text(why_not.unwrap_or_default());
+        if chosen.is_some() {
+            self.options.add_robot = chosen;
+            // The next click is for the robot only.
+            self.options.place_robot = false;
+        }
+    }
+
     /// Each window that docks, to show or hide it, and the first layout.
     /// The open ones come first, to bring to the front.
     fn windows(&mut self, ui: &mut egui::Ui) {
@@ -967,12 +1002,15 @@ impl Menus<'_> {
                 self.show.sensors = true;
                 front(ui, "Sensors");
             }
-            if tip(ui, not_real, "Choose sensors…", "Add or remove sensors") {
+            // They change the first robot's file.
+            let first = (self.session.chosen() != 0).then_some(crate::crew::FIRST_ONLY);
+            let own_file = not_real.or(first);
+            if tip(ui, own_file, "Choose sensors…", "Add or remove sensors") {
                 self.show.fit = true;
                 front(ui, "Choose sensors");
             }
             let hover = "Size, speeds and where its sensors are, without editing its file";
-            if tip(ui, not_real, "Robot properties…", hover) {
+            if tip(ui, own_file, "Robot properties…", hover) {
                 self.show.properties = true;
                 front(ui, "Robot properties");
             }
@@ -1024,6 +1062,7 @@ impl Menus<'_> {
                 self.editor.start(self.session, self.options);
             }
             self.add_model(ui);
+            self.add_robot(ui);
             let laser = self.session.cfg.lidar().is_some();
             let maps = match (self.session.is_arm(), laser) {
                 (true, _) => Some("An arm does not drive around to map"),

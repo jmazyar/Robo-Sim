@@ -103,6 +103,23 @@ Measure the real place with a tape, and build it the same way: the closer it is,
 
 A robot with a laser scanner also avoids things that are not in the scene. A robot without one knows only the scene, and the same is true for arms.
 
+### Several robots
+
+**Scene → Add a robot here…** puts another robot from your library in the scene: choose it, then click in the 3D view where it is to stand. **Esc** stops. It gets a name, such as `amr 2`, and is saved in the scene file at once. A scene can hold 8 robots, and each one more makes the simulation slower. Each robot has a brain of its own, and they see each other only with their sensors, as anything else that moves.
+
+With more than one robot, **Robot:** at the top of the panel and in the toolbar chooses the robot that the panel, the Drive pad, goals, routes and the windows act on. The others go on with what they were told. Names float above the robots, and those not chosen have a ring and their planned way in their own colour. **STOP** stops the chosen robot; a program that ends stops them all. A route runs only while its robot is chosen: choosing another ends it, and its robot finishes the steps it was given. **Choose sensors**, **Robot properties**, the navigation methods and **Save this pose** change the first robot's file, so they work while the first robot, `main`, is chosen. Live camera pictures from a real camera are for the first robot only.
+
+In the scene's file, each robot after the first looks like this. `file` is a robot of your library, by its name:
+
+```toml
+[[robot]]
+name = "helper"
+file = "amr"
+start = [2.0, 1.0, 90.0]  # x, y, heading in degrees
+```
+
+Several robots work in the simulation only. Real robots, test suites and exports to other simulators have one robot, and robots do not plan around each other's ways.
+
 ### A scene from a map
 
 Instead of measuring, let a robot with a laser scanner draw the place. Open the **Map** tab of the **Navigation** window (**Robot → Navigation…**), connect the real robot (see step 5), and drive it through the place with clicks or the arrow keys. The map also grows while the app only listens, so you can drive the robot with its own remote control instead. If the robot makes a map of its own, such as with slam_toolbox, and the app uses it (see page 3 in step 5), the app shows that map instead, as the robot's own mapping goes on. Then choose **Save map** and **Make a practice scene from this map**: a new scene whose walls are this map. Every wall of the map becomes a wall of the new scene, and the simulation starts in it, so you can practise the mission in the real place. Making it again keeps the earlier scene, and the new one gets a number after its name. Small things that the laser sees as dots, such as the legs of tables and chairs, become thin posts. Remove what was only there by chance, such as a person, with the **Scene editor**. Doors are as they were while mapping: open ones are gaps, closed ones are walls.
