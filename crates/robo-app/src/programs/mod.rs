@@ -1434,7 +1434,9 @@ fn editor_keys(ui: &egui::Ui, id: egui::Id, text: &mut String) {
     let edit = change(text.as_str(), a.min(b), a.max(b));
     *text = edit.text;
     let (start, end) = (CCursor::new(edit.start), CCursor::new(edit.end));
-    state.cursor.set_char_range(Some(CCursorRange::two(start, end)));
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(start, end)));
     state.store(ui.ctx(), id);
 }
 

@@ -556,7 +556,10 @@ fn keep_and_update(entry: &Entry, file: &Path, backup: &Path) -> anyhow::Result<
 
 /// A file's path from the Robo-Sim Data folder, or all of it outside that.
 fn shown(file: &Path, data: &Path) -> String {
-    file.strip_prefix(data).unwrap_or(file).display().to_string()
+    file.strip_prefix(data)
+        .unwrap_or(file)
+        .display()
+        .to_string()
 }
 
 const BROWSE: &str = "Find the file in the folders of this computer";
