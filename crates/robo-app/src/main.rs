@@ -472,6 +472,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()
         .init_resource::<mount::Mount>()
+        .init_resource::<fit::Kept>()
         .init_resource::<importer::Importer>()
         .init_resource::<sensors::Seen>()
         .init_resource::<displays::Displays>()

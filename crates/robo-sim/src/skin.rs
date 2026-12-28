@@ -56,7 +56,9 @@ impl Skin {
         }))
     }
 
-    fn load(urdf: &Path) -> anyhow::Result<Self> {
+    /// The model of a URDF, such as an arm's, whose links are placed by
+    /// `place`.
+    pub fn load(urdf: &Path) -> anyhow::Result<Self> {
         let robot = urdf_rs::read_file(urdf)
             .with_context(|| format!("cannot read URDF file {}", urdf.display()))?;
         let folder = urdf.parent().unwrap_or(Path::new("."));

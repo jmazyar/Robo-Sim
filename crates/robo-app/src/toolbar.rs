@@ -88,6 +88,9 @@ struct Now {
     arm: bool,
     /// The drive pad, or the arm's window, is open.
     pad: bool,
+    /// A wheeled or legged robot that carries an arm: whether the arm's
+    /// window is open. None for other robots.
+    carried: Option<bool>,
     coverage: bool,
     /// Why the time cannot be changed: a real robot, or the scene editor.
     time: Option<&'static str>,
@@ -112,6 +115,7 @@ impl Now {
             placing: options.place_robot,
             arm,
             pad: if arm { show.arm } else { show.pad },
+            carried: session.cfg.carried_arm().map(|_| show.arm),
             coverage: show.coverage,
             time,
             step: time.or((!session.paused).then_some(NOT_PAUSED)),
@@ -336,6 +340,12 @@ fn buttons(ui: &mut egui::Ui, now: &Now, folded: &mut bool) -> Option<Ask> {
             }
         } else if add(ui, toggle(now.pad, "🕹"), PAD, now.send_not) {
             asked = Some(Ask::Pad);
+        }
+        // A robot that carries an arm has both.
+        if let Some(open) = now.carried
+            && add(ui, toggle(open, "✋"), ARM, None)
+        {
+            asked = Some(Ask::Arm);
         }
     });
     asked

@@ -10,7 +10,7 @@ use robo_link::{
     Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
 };
 use robo_msgs::{
-    Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist, Words,
+    Arm, Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist, Words,
 };
 use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::{Goal, Suite};
@@ -23,6 +23,13 @@ use std::time::{Duration, Instant};
 /// Why steps were put aside, to bring them back: "3 steps were …".
 pub const CLEARED: &str = "cleared";
 pub const REPLACED: &str = "put aside for the new goal";
+
+/// Why an arm that a robot carries does not move to a place yet.
+const UNPLACED: &str = "The robot does not know where it stands yet, so its arm cannot reach for \
+                        a place. Try again in a moment.";
+
+/// The orientation of a tool that points straight down: x, y, z and w.
+const DOWN: [f64; 4] = [0.0, 1.0, 0.0, 0.0];
 
 #[allow(clippy::large_enum_variant)] // there is only ever one
 enum Mode {
@@ -139,6 +146,8 @@ pub struct Session {
     moving: Vec<(String, bool)>,
     /// What a real robot's mission said, to speak it.
     said: Vec<Words>,
+    /// The thing that a Find step of the simulated robot looks for now.
+    finding: Option<Words>,
 }
 
 impl Session {
@@ -268,20 +277,20 @@ impl Session {
 
     fn new(cfg: RobotConfig, scene: &Scene, mode: Mode) -> anyhow::Result<Self> {
         let mut moving = Vec::new();
-        let arm = match &cfg.kind {
-            RobotKind::Arm(a) => {
-                let chain = Chain::of(a)?;
-                let tool = chain.tool(&a.home).translation.vector.into();
-                moving = (chain.limits.iter().zip(chain.moving()))
-                    .map(|(limit, (_, slides))| (limit.name.clone(), slides))
-                    .collect();
-                Some(ArmInfo {
-                    reach: chain.reach(),
-                    tool,
-                })
-            }
-            _ => None,
-        };
+        // An arm robot, or the arm that a wheeled or legged robot carries.
+        let mut info = None;
+        if let Some(a) = cfg.arm() {
+            let chain = Chain::of(a)?;
+            let tool = chain.tool(&a.home).translation.vector.into();
+            moving = (chain.limits.iter().zip(chain.moving()))
+                .map(|(limit, (_, slides))| (limit.name.clone(), slides))
+                .collect();
+            info = Some(ArmInfo {
+                reach: chain.reach(),
+                tool,
+            });
+        }
+        let arm = info.filter(|_| matches!(cfg.kind, RobotKind::Arm(_)));
         Ok(Self {
             arm,
             cfg,
@@ -310,6 +319,7 @@ impl Session {
             angles: Angles::Degrees,
             moving,
             said: Vec::new(),
+            finding: None,
         })
     }
 
@@ -434,8 +444,78 @@ impl Session {
         }
     }
 
+    /// Whether the robot is an arm, which stands where it is bolted.
     pub fn is_arm(&self) -> bool {
         self.arm.is_some()
+    }
+
+    /// Whether the robot has an arm: it is one, or it carries one.
+    pub fn has_arm(&self) -> bool {
+        self.cfg.arm().is_some()
+    }
+
+    /// Where a link of the robot's arm is in the world now, z up: its
+    /// position and rotation (x, y, z, w). "tool" is the tool point. None
+    /// when the arm has no such link.
+    pub fn link_place(&self, link: &str) -> Option<([f32; 3], [f32; 4])> {
+        self.sim().link_place(link)
+    }
+
+    /// The name that a Find step of the simulated robot looks for now, such
+    /// as "crate". None for a real robot, or while it looks for nothing.
+    pub fn looking_for(&self) -> Option<&str> {
+        self.finding.as_ref().map(Words::as_str)
+    }
+
+    /// Moves the arm's tool to `at`, pointing down. `at` is from the arm's
+    /// base, as the arm's picture has it. An arm robot goes there as with
+    /// `go`. An arm that a robot carries goes there along a straight line,
+    /// while the robot stands still: from where its brain believes the robot
+    /// is. With `later`, it does so after what it does now, as the next
+    /// step.
+    pub fn move_tool(&mut self, at: [f64; 3], later: bool) {
+        let Some(arm) = self.cfg.carried_arm() else {
+            if later {
+                self.go_later(at);
+            } else {
+                self.go(at);
+            }
+            return;
+        };
+        let Some(robot) = self.pose() else {
+            self.notice = Some(UNPLACED.into());
+            return;
+        };
+        let line = on_robot(robot, arm, Pose::at(at)).position;
+        if later {
+            self.then(Goal::Line { line });
+        } else {
+            self.go_to(Goal::Line { line });
+        }
+    }
+
+    /// Moves the arm's tool to `pose`, from the arm's base and turned as the
+    /// pose says, as when its joints are moved by hand. An arm that a robot
+    /// carries goes there along a straight line.
+    pub fn move_tool_to(&mut self, pose: Pose) {
+        let Some(arm) = self.cfg.carried_arm() else {
+            self.go_pose(pose);
+            return;
+        };
+        let Some(robot) = self.pose() else {
+            self.notice = Some(UNPLACED.into());
+            return;
+        };
+        let goal = on_robot(robot, arm, pose);
+        if !self.can_move() {
+            return;
+        }
+        self.record(Goal::Line {
+            line: goal.position,
+        });
+        self.start_over(Vec::new());
+        self.goal = Some(goal);
+        self.send(vec![Step::Line(goal)]);
     }
 
     /// Whether the joint named `joint` slides, so that its position is in
@@ -466,14 +546,24 @@ impl Session {
         let mut goal = Pose::at(position);
         if self.is_arm() {
             // The tool points straight down.
-            goal.orientation = [0.0, 1.0, 0.0, 0.0];
+            goal.orientation = DOWN;
+        }
+        goal
+    }
+
+    /// A goal for the tool of the robot's arm, its own or the one it
+    /// carries, which points straight down.
+    fn tool_pose(&self, position: [f64; 3]) -> Pose {
+        let mut goal = Pose::at(position);
+        if self.has_arm() {
+            goal.orientation = DOWN;
         }
         goal
     }
 
     fn step_for(&self, goal: &Goal) -> Step {
         match goal {
-            Goal::Line { line } => Step::Line(self.pose_for(*line)),
+            Goal::Line { line } => Step::Line(self.tool_pose(*line)),
             // Only robots that stand on the floor or fly face a way.
             Goal::Facing { .. } if !self.is_arm() => goal.step(),
             _ => match goal.point() {
@@ -729,6 +819,7 @@ impl Session {
 
     pub fn stop(&mut self) {
         self.goal = None;
+        self.finding = None;
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.forget_steps();
@@ -959,6 +1050,14 @@ impl Session {
             if run.sim.take_rescued() {
                 self.notice = Some(LEFT_SCENE.into());
             }
+            // What a Find step looks for, also once it is the last step and
+            // no longer the runner's goal, until it has looked.
+            self.finding = match &run.goal {
+                Some(Step::Find(words)) => Some(*words),
+                Some(_) => None,
+                None if run.busy() => self.finding,
+                None => None,
+            };
             let reached = run.brain.state() == State::Reached;
             let more = !run.goals.is_empty();
             if let Some(p) = run.goal.as_ref().and_then(Step::pose) {
@@ -975,6 +1074,36 @@ impl Session {
             }
         }
     }
+}
+
+/// `pose`, from the base of the arm that a robot carries, in the world, for
+/// the robot at `robot`: turned as the robot is, and from the floor below
+/// it, as the arm's mount is.
+fn on_robot(robot: Pose, arm: &Arm, pose: Pose) -> Pose {
+    let mount = arm.mount_yaw.to_radians();
+    let heading = robot.yaw();
+    let [x, y, z] = pose.position;
+    let [mx, my, mz] = arm.mount;
+    let (s, c) = mount.sin_cos();
+    let (ax, ay) = (mx + c * x - s * y, my + s * x + c * y);
+    let (s, c) = heading.sin_cos();
+    let [rx, ry, _] = robot.position;
+    let position = [rx + c * ax - s * ay, ry + s * ax + c * ay, mz + z];
+    let orientation = if pose.has_orientation() {
+        about_z(heading + mount, pose.orientation)
+    } else {
+        pose.orientation
+    };
+    Pose {
+        position,
+        orientation,
+    }
+}
+
+/// The orientation `q`, x, y, z and w, turned `angle` radians about z.
+fn about_z(angle: f64, [x, y, z, w]: [f64; 4]) -> [f64; 4] {
+    let (s, c) = (angle / 2.0).sin_cos();
+    [c * x - s * y, c * y + s * x, c * z + s * w, c * w - s * z]
 }
 
 /// Where the robot stands in the scene when it starts, with its heading in
@@ -1065,6 +1194,49 @@ mod tests {
         assert!(session.has_later());
         session.remove_step(0);
         assert_eq!(points(&session.mission), points(&[B]));
+    }
+
+    #[test]
+    fn a_find_step_tells_what_it_looks_for() -> anyhow::Result<()> {
+        let mut session = session();
+        assert_eq!(session.looking_for(), None);
+        let find = Words::new("unicorn")?;
+        session.then(Goal::Find { find });
+        // It takes the step once it has seen something, after half a
+        // second; a slow computer simulates less per call.
+        for _ in 0..400 {
+            if session.looking_for().is_some() {
+                break;
+            }
+            session.advance_anyway(0.05);
+        }
+        assert_eq!(session.looking_for(), Some("unicorn"));
+        session.stop();
+        assert_eq!(session.looking_for(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn goals_for_a_carried_arm_turn_with_the_robot() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        let mut arm = cfg.arm().cloned().expect("an arm");
+        (arm.mount, arm.mount_yaw) = ([0.2, 0.0, 0.4], 0.0);
+        // Facing along y.
+        let robot = Pose::facing([1.0, 2.0, 0.0], std::f64::consts::FRAC_PI_2);
+        let mut tool = Pose::at([0.1, 0.0, 0.3]);
+        tool.orientation = DOWN;
+        let goal = on_robot(robot, &arm, tool);
+        let [x, y, z] = goal.position;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(x, 1.0) && near(y, 2.3) && near(z, 0.7));
+        // It still points down.
+        let [qx, qy, qz, qw] = goal.orientation;
+        assert!(qz.abs() < 1e-9 && qw.abs() < 1e-9);
+        assert!((qx * qx + qy * qy - 1.0).abs() < 1e-9);
+        // A goal without a way to point keeps none.
+        let any = on_robot(robot, &arm, Pose::at([0.0; 3]));
+        assert!(!any.has_orientation());
+        Ok(())
     }
 
     #[test]

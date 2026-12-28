@@ -1,6 +1,6 @@
 //! Robot dogs and humanoids.
 
-use super::{BODY, Colors, ROBOT, fresh, push};
+use super::{ArmSim, BODY, CARRIER, Colors, ROBOT, carry, fresh, push};
 use rapier3d::prelude::*;
 use robo_msgs::{Legged, Twist};
 
@@ -11,6 +11,8 @@ pub(crate) struct LeggedSim {
     pub(super) body: RigidBodyHandle,
     pub(super) height: f32,
     pub(super) cmd: (Twist, f64),
+    /// The arm that it carries, if any.
+    pub(crate) arm: Option<ArmSim>,
 }
 
 impl LeggedSim {
@@ -19,7 +21,7 @@ impl LeggedSim {
         world: &mut PhysicsWorld,
         start: [f32; 3],
         colors: &mut Colors,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let [l, w, h] = cfg.size.map(|s| s as f32);
         let height = h / 2.0;
         let (body, shape) = world.insert(
@@ -32,15 +34,17 @@ impl LeggedSim {
                 .mass(cfg.mass as f32)
                 .friction(0.0)
                 .friction_combine_rule(CoefficientCombineRule::Min)
-                .user_data(ROBOT),
+                .user_data(ROBOT)
+                .collision_groups(CARRIER),
         );
         colors.push((shape, BODY));
-        Self {
+        Ok(Self {
             cfg: cfg.clone(),
             body,
             height,
             cmd: (Twist::default(), f64::NEG_INFINITY),
-        }
+            arm: carry(cfg.arm.as_ref(), world, body, height)?,
+        })
     }
 
     pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {

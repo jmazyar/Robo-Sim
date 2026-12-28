@@ -1,7 +1,8 @@
 //! A picture of the arm, from above and from the side. Drag the tool's tip to
 //! where it should go, or a joint to turn it: the arm moves when the mouse is
 //! let go, around obstacles. A real arm waits for Move, so that one click
-//! never moves it.
+//! never moves it. The same for an arm that a wheeled or legged robot
+//! carries: the picture is then from the arm's base on the robot.
 
 use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
@@ -12,8 +13,9 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use robo_brain::kinematics::Chain;
-use robo_msgs::{Pose, RobotKind, Tool, ToolKind, ToolName};
+use robo_msgs::{Pose, Tool, ToolKind, ToolName};
 use robo_sim::suite::{Goal, Hand};
+use std::path::PathBuf;
 
 /// The size of each view, in points.
 const VIEW: f32 = 230.0;
@@ -23,7 +25,12 @@ const TURN_PER_POINT: f64 = 0.01;
 const SLIDE_PER_POINT: f64 = 0.002;
 
 const ABOUT: &str = "Drag the tool's tip, the ring, to where it should go, or a joint, a \
-                     dot, to turn it. The arm moves when you let go, around obstacles.";
+                     dot, to turn it. The arm moves when you let go, around obstacles. Hold \
+                     Shift as you let go the tip to add the move as the next step instead.";
+
+/// For an arm that a wheeled or legged robot carries.
+const CARRIED: &str = "From the arm's base on the robot: x ahead of it, y to its left. The robot \
+                       stands still while the arm moves.";
 
 /// For a real arm: nothing moves before Move is pressed.
 const REAL_ABOUT: &str = "Drag the tool's tip, the ring, or a joint, a dot, or use the sliders: \
@@ -48,8 +55,9 @@ enum Grab {
 
 /// What the arm is to do.
 enum Order {
-    /// The tool goes there, pointing down.
-    Tool([f64; 3]),
+    /// The tool goes there, pointing down: now, or with `true` as the next
+    /// step.
+    Tool([f64; 3], bool),
     /// The tool goes where these joint angles put it.
     Pose(Pose),
     /// Another tool is fitted.
@@ -61,8 +69,9 @@ enum Order {
 /// What the window remembers between frames.
 #[derive(Default)]
 pub struct ArmWindow {
-    /// The arm's kinematics, and the name of the robot that they are for.
-    chain: Option<(String, Chain)>,
+    /// The arm's kinematics, and the name of the robot and the arm's model
+    /// that they are for: a robot may get another arm.
+    chain: Option<(String, PathBuf, Chain)>,
     /// Joint angles that are being set, before the arm moves.
     angles: Option<Vec<f64>>,
     /// Where the tool's tip is being dragged to.
@@ -105,15 +114,19 @@ pub fn window(
     files: Res<Files>,
     mut state: Local<ArmWindow>,
 ) -> Result {
-    let RobotKind::Arm(arm) = &session.cfg.kind else {
+    // An arm robot, or the arm that a wheeled or legged robot carries.
+    let Some(arm) = session.cfg.arm() else {
         return Ok(());
     };
     if !show.arm {
         return Ok(());
     }
+    let carried = session.cfg.carried_arm().is_some();
     let name = session.cfg.name.clone();
-    if state.chain.as_ref().is_none_or(|(known, _)| *known != name) {
-        state.chain = Chain::of(arm).ok().map(|chain| (name, chain));
+    let same = |(known, urdf, _): &(String, PathBuf, Chain)| *known == name && *urdf == arm.urdf;
+    if !state.chain.as_ref().is_some_and(same) {
+        let urdf = arm.urdf.clone();
+        state.chain = Chain::of(arm).ok().map(|chain| (name, urdf, chain));
         state.tools = arm.tools();
         state.chain_tool = None;
         state.angles = None;
@@ -123,7 +136,7 @@ pub fn window(
     }
     let home = arm.home.clone();
     let ctx = contexts.ctx_mut()?;
-    let Some((name, mut chain)) = state.chain.take() else {
+    let Some((name, urdf, mut chain)) = state.chain.take() else {
         return Ok(());
     };
     // Goals are for the tool point of the tool fitted now.
@@ -175,6 +188,9 @@ pub fn window(
         .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
         .resizable(false)
         .show(ctx, |ui| {
+            if carried {
+                ui.weak(CARRIED);
+            }
             order = state.ui(ui, &chain, &now, &home, moves, unit);
             if let Some(o) = tool_row(ui, &row, moves) {
                 order = Some(o);
@@ -183,11 +199,14 @@ pub fn window(
     show.arm = open;
     state.tools = tools;
     match order {
-        Some(Order::Tool(at)) => {
-            options.tool = at;
-            session.go(at);
+        Some(Order::Tool(at, later)) => {
+            // The panel's tool goal is an arm robot's.
+            if !carried {
+                options.tool = at;
+            }
+            session.move_tool(at, later);
         }
-        Some(Order::Pose(pose)) => session.go_pose(pose),
+        Some(Order::Pose(pose)) => session.move_tool_to(pose),
         Some(Order::UseTool(tool)) => session.then(Goal::Tool { tool }),
         Some(Order::Switch(on)) => {
             let hand = if on { Hand::Close } else { Hand::Open };
@@ -195,7 +214,7 @@ pub fn window(
         }
         None => {}
     }
-    state.chain = Some((name, chain));
+    state.chain = Some((name, urdf, chain));
     Ok(())
 }
 
@@ -317,7 +336,7 @@ impl ArmWindow {
             let go = go.on_disabled_hover_text("It moves once the app drives the robot.");
             if go.clicked() {
                 order = match (self.target.take(), self.angles.take()) {
-                    (Some(at), _) => Some(Order::Tool(at)),
+                    (Some(at), _) => Some(Order::Tool(at, false)),
                     (None, Some(q)) => Some(Order::Pose(pose(chain, &q))),
                     (None, None) => None,
                 };
@@ -431,8 +450,10 @@ impl ArmWindow {
             return None;
         }
         if response.drag_stopped() {
+            // With Shift, it becomes the next step.
+            let later = ui.input(|i| i.modifiers.shift);
             return match self.grab.take() {
-                Some(Grab::Tool) => self.target.take().map(Order::Tool),
+                Some(Grab::Tool) => (self.target.take()).map(|at| Order::Tool(at, later)),
                 Some(Grab::Joint(_)) => (self.angles.take()).map(|q| Order::Pose(pose(chain, &q))),
                 None => None,
             };
@@ -446,7 +467,8 @@ impl ArmWindow {
                 self.held = true;
                 return None;
             }
-            return Some(Order::Tool(view.aim(at, tool)));
+            let later = ui.input(|i| i.modifiers.shift);
+            return Some(Order::Tool(view.aim(at, tool), later));
         }
         None
     }

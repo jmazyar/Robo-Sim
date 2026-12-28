@@ -496,11 +496,13 @@ impl Scene {
 
     /// What the robot's brain may know in advance. That leaves out walking
     /// people. Arms get positions relative to their base, and are not kept away
-    /// from loose objects, which they may have to pick up.
+    /// from loose objects, which they may have to pick up. So are the arms
+    /// that robots carry, though their robot's positions are in the scene.
     pub fn obstacles(&self, robot: &RobotConfig) -> anyhow::Result<Vec<Obstacle>> {
         let arm = matches!(robot.kind, RobotKind::Arm(_));
         // What an arm can pick up is loose; for other robots it is in the way.
-        let loose = |mass: Option<f32>| arm && mass.is_some();
+        let takes = robot.arm().is_some();
+        let loose = |mass: Option<f32>| takes && mass.is_some();
         let mut out = Vec::new();
         for b in &self.boxes {
             // Ramps are driven over.

@@ -37,7 +37,8 @@ const ARM_SCENE: &str =
 const ARM_FREE: &str = "Move the arm away from it first, such as with a step upwards.";
 const ARM_LINE: &str = "Use a normal move, or a line that stays on one side of the arm.";
 const ARM_HELD: &str = "The arm did not get where it should, such as when it touched something or its controller stopped. Look at the robot, then give the goal again.";
-const GRIPPER: &str = "Add the gripper to the robot file, under [type.arm.gripper].";
+const GRIPPER: &str = "Add the gripper to the robot file, under [type.arm.gripper], or for an \
+                       arm that a robot carries, such as [type.legged.arm.gripper].";
 const FIT_TOOL: &str =
     "Choose a tool in Move the arm, or in a program with robot.use_tool(\"gripper\").";
 const SLAM_RUNNING: &str = "Check that the SLAM package runs on the robot, and that it is the one chosen under Who does what.";
@@ -121,7 +122,8 @@ fn no_data(session: &Session) -> Vec<String> {
         return SILENT.map(String::from).to_vec();
     }
     let topics = &session.cfg.topics;
-    // Messages per second: position, laser, and joints.
+    // Messages per second: position, laser, and joints. A robot that
+    // carries an arm needs its position first.
     let (rate, what, topic) = match session.cfg.kind {
         RobotKind::Arm(_) => (real.rates[2], "joint values", &topics.joint_states),
         _ => (real.rates[0], "position", &topics.odom),

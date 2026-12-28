@@ -155,6 +155,9 @@ const UPDATE: &str = "The library knows more about this robot now, such as its s
 fn kind_of(kind: &RobotKind) -> &'static str {
     match kind {
         RobotKind::Arm(_) => "Arm",
+        // One that carries an arm.
+        RobotKind::Legged(l) if l.arm.is_some() => "Walking, with an arm",
+        RobotKind::Mobile(m) if m.arm.is_some() => "Wheels, with an arm",
         RobotKind::Legged(_) => "Walking",
         RobotKind::Mobile(_) => "Wheels",
         RobotKind::Drone(_) => "Drone",

@@ -1,6 +1,6 @@
 //! Robots on wheels.
 
-use super::{BODY, Colors, DARK, LIGHT, ROBOT, fresh, push};
+use super::{ArmSim, BODY, CARRIER, Colors, DARK, LIGHT, ROBOT, carry, fresh, push};
 use crate::scene::upright_cylinder;
 use rapier3d::prelude::*;
 use robo_msgs::{Drive, Mobile, Twist};
@@ -13,6 +13,8 @@ pub(crate) struct MobileSim {
     /// Left and right; none for omni robots.
     pub(super) wheels: Vec<ImpulseJointHandle>,
     pub(super) cmd: (Twist, f64),
+    /// The arm that it carries, if any.
+    pub(crate) arm: Option<ArmSim>,
 }
 
 impl MobileSim {
@@ -21,7 +23,7 @@ impl MobileSim {
         world: &mut PhysicsWorld,
         start: [f32; 3],
         colors: &mut Colors,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let [l, w, h] = cfg.size.map(|s| s as f32);
         let r = cfg.wheel_radius as f32;
         let mass = cfg.mass as f32;
@@ -35,7 +37,7 @@ impl MobileSim {
                 .can_sleep(false),
         );
         let mut add = |world: &mut PhysicsWorld, body, c: ColliderBuilder, color| {
-            let c = c.user_data(ROBOT);
+            let c = c.user_data(ROBOT).collision_groups(CARRIER);
             let handle = world
                 .colliders
                 .insert_with_parent(c, body, &mut world.bodies);
@@ -106,13 +108,14 @@ impl MobileSim {
                 wheels.push(world.insert_impulse_joint(body, wheel, axle));
             }
         }
-        Self {
+        Ok(Self {
             cfg: cfg.clone(),
             body,
             height,
             wheels,
             cmd: (Twist::default(), f64::NEG_INFINITY),
-        }
+            arm: carry(cfg.arm.as_ref(), world, body, height)?,
+        })
     }
 
     pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {

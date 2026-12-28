@@ -80,9 +80,7 @@ impl Export<'_> {
         let base = self.robot.root().unwrap_or_default();
         let lidar = cfg.lidar().map(|l| {
             // The link that `robot` adds for it.
-            let link = (self.robot.joints.iter().rev())
-                .find(|j| j.parent == base && j.child.starts_with("laser"))
-                .map_or(base, |j| j.child.as_str());
+            let link = self.laser.as_deref().unwrap_or(base);
             json!({
                 "link": link,
                 "xyz": l.position.map(round),
@@ -113,14 +111,20 @@ impl Export<'_> {
             }
             RobotKind::Arm(_) => ("arm", None, [0.0; 4]),
         };
-        let (arm_joints, gripper_joints): (Vec<&str>, Vec<&str>) = match &cfg.kind {
-            RobotKind::Arm(a) => (
+        let carried = self.carried.as_ref();
+        let (arm_joints, gripper_joints): (Vec<&str>, Vec<&str>) = match (&cfg.kind, carried) {
+            (RobotKind::Arm(a), _) => (
                 (self.robot.chain(&a.tool_link).into_iter())
                     .map(|j| j.name.as_str())
                     .collect(),
                 (a.gripper.iter())
                     .flat_map(|g| g.joints.iter().map(String::as_str))
                     .collect(),
+            ),
+            // As they are named in robot.urdf.
+            (_, Some(arm)) => (
+                arm.joints.iter().map(String::as_str).collect(),
+                arm.gripper.iter().map(String::as_str).collect(),
             ),
             _ => (Vec::new(), Vec::new()),
         };
@@ -179,6 +183,14 @@ impl Export<'_> {
             }
             s += ".\nIt moves as one body with the velocity that it is given. Wheels and legs\n\
                   don't turn, as in Gazebo.";
+            if self.carried.is_some() {
+                s += &format!(
+                    "\nIts arm follows joint trajectories on {} and sends its joint positions\n\
+                     on {}.",
+                    topic(&t.joint_trajectory),
+                    topic(&t.joint_states)
+                );
+            }
         }
         s += "\n\n";
         s += CONNECT;

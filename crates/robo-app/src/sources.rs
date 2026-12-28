@@ -12,7 +12,7 @@ use crate::session::Session;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use robo_link::{Address, Listened, Measured, Offer, Picture, SensorTopic};
-use robo_msgs::{CompressedImage, Connection, RobotConfig};
+use robo_msgs::{CompressedImage, Connection, RobotConfig, SensorKind};
 use robo_sim::Live;
 use robo_sim::live::{Feeds, Frame};
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,9 @@ const SCANNER_NOTE: &str = "The robot's brain maps and avoids obstacles with it 
                             the simulated ones come back.";
 const IMU_NOTE: &str = "Without readings for a second, the simulated ones come back.";
 const NO_CAMERA: &str = "No camera was found. Is one plugged in, and not used by another program?";
+const MADE_SCAN: &str = "This depth camera is also the robot's laser scanner, made of its middle \
+                         row. A ROS 2 topic of laser scans, such as one that \
+                         depthimage_to_laserscan sends, can take that scan's place.";
 
 /// Where a sensor takes its measurements from.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -200,6 +203,9 @@ pub struct Sources {
     typing: HashMap<String, String>,
     /// Wakes the app when something new comes, so that it shows.
     waker: Shared<Option<egui::Context>>,
+    /// The depth camera that is also the robot's laser scanner, by its name,
+    /// if one is.
+    made_scan: Option<String>,
 }
 
 impl Drop for Sources {
@@ -226,6 +232,7 @@ pub fn update(
         return;
     }
     sources.checked = Some(Instant::now());
+    sources.made_scan = made_scan(&session.cfg);
     let robot = crate::library::id(&options.robot);
     let wanted = match session.is_real() {
         true => Vec::new(),
@@ -297,6 +304,13 @@ fn wanted(cfg: &RobotConfig, robot: &str, chosen: &BTreeMap<String, Source>) -> 
         add(Kind::Imu, "imu", [0, 0]);
     }
     all
+}
+
+/// The depth camera that serves as the robot's laser scanner, when its file
+/// has no scanner: the scanner that it makes has the camera's name.
+fn made_scan(cfg: &RobotConfig) -> Option<String> {
+    let made = |l: &&robo_msgs::Lidar| l.made_from == Some(SensorKind::Camera);
+    cfg.lidars().iter().find(made).map(|l| l.name.clone())
 }
 
 /// Where ROS 2 topics are found: at the robot's address when it speaks
@@ -548,8 +562,21 @@ fn waiting(kind: Kind) -> &'static str {
 }
 
 /// Where the sensor's measurements come from, to choose, with what that
-/// source needs. `depth`: a camera that measures depth.
+/// source needs. `depth`: a camera that measures depth. A depth camera that
+/// is also the robot's laser scanner offers a source for its scan too.
 pub fn choose(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: &str, depth: bool) {
+    choose_one(ui, choosing, kind, name, depth);
+    let scans = choosing.sources.made_scan.as_deref() == Some(name);
+    if kind == Kind::Camera && depth && scans {
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Its laser scan").strong());
+        ui.weak(MADE_SCAN);
+        choose_one(ui, choosing, Kind::Scanner, name, false);
+    }
+}
+
+/// Where one kind of the sensor's measurements come from, to choose.
+fn choose_one(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: &str, depth: bool) {
     let now = choosing.chosen(kind, name);
     let key = key(&choosing.robot, kind, name);
     let id = egui::Id::new(("live_pending", &key));
@@ -647,8 +674,13 @@ fn has_opencv(ui: &mut egui::Ui, data: &Path) -> bool {
         });
         return false;
     }
-    if helper::missing(&OPENCV, data).is_empty() {
-        return true;
+    match helper::missing(&OPENCV, data) {
+        None => {
+            helper::checking(ui);
+            return false;
+        }
+        Some(missing) if missing.is_empty() => return true,
+        Some(_) => {}
     }
     ui.label(NEEDS_OPENCV);
     if helper::own_ready(data) {
@@ -892,6 +924,27 @@ mod tests {
         if let Some(w) = wanted.first() {
             assert_eq!((w.kind, w.size), (Kind::Camera, cfg.cameras()[0].size));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_depth_camera_that_scans_offers_its_scan() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        assert_eq!(made_scan(&RobotConfig::parse(amr)?), None);
+        let text = RobotConfig::change(amr, "type.mobile", "lidar", "[]")?;
+        let camera = "{ name = \"front\", position = [0.3, 0.0, 0.3], depth = true, scan = true }";
+        let text = RobotConfig::change(&text, "type.mobile", "camera", camera)?;
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(made_scan(&cfg).as_deref(), Some("front"));
+        // Its live scan is wanted by the camera's name, as the scanner has it.
+        let topic = Source::Topic {
+            topic: "scan".into(),
+        };
+        let chosen = BTreeMap::from([(key("amr", Kind::Scanner, "front"), topic)]);
+        let wanted = wanted(&cfg, "amr", &chosen);
+        assert_eq!(wanted.len(), 1);
+        let w = &wanted[0];
+        assert_eq!((w.kind, w.name.as_str()), (Kind::Scanner, "front"));
         Ok(())
     }
 

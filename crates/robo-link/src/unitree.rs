@@ -1,7 +1,11 @@
 //! Unitree's walking robots. They run ROS 2 compatible messages of their own:
 //! commands are JSON inside `unitree_api/Request`, and the robot reports its
 //! position as `unitree_go/SportModeState`. Both pass through the Zenoh bridge.
+//! An arm that the robot carries, such as a Unitree D1, is moved through the
+//! same bridge with ROS 2's usual messages, as the topics in the robot file
+//! say.
 
+use crate::arm::ArmPart;
 use crate::ros::{Latest, Link};
 use crate::{Address, RobotLink};
 use robo_msgs::{
@@ -78,15 +82,22 @@ pub(crate) struct Unitree {
     scan: Latest<LaserScan>,
     goal: Latest<PoseStamped>,
     sent: i64,
+    /// The arm that it carries, if any.
+    arm: Option<ArmPart>,
 }
 
 impl Unitree {
     pub fn connect(cfg: &RobotConfig, address: &Address, model: Model) -> anyhow::Result<Self> {
         let link = Link::open(address)?;
+        let arm = match cfg.carried_arm() {
+            Some(_) => Some(ArmPart::listen(&link, cfg)?),
+            None => None,
+        };
         Ok(Self {
             state: link.latest(model.state())?,
             scan: link.latest(&cfg.topics.scan)?,
             goal: link.latest(&cfg.topics.goal)?,
+            arm,
             link,
             model,
             sent: 0,
@@ -144,14 +155,17 @@ impl RobotLink for Unitree {
         Sensors {
             odom: self.state.take().map(|s| odometry(&s)),
             scan: self.scan.take(),
-            joints: None,
+            joints: self.arm.as_mut().and_then(ArmPart::joints),
             ..Default::default()
         }
     }
 
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {
         let Command::Velocity(t) = cmd else {
-            anyhow::bail!("a walking robot only understands velocities");
+            return match &mut self.arm {
+                Some(arm) => arm.send(&self.link, cmd),
+                None => anyhow::bail!("a walking robot without an arm only understands velocities"),
+            };
         };
         self.sent += 1;
         let msg = request(self.model, self.sent, t);
@@ -160,6 +174,10 @@ impl RobotLink for Unitree {
 
     fn goal(&mut self) -> Option<PoseStamped> {
         self.goal.take()
+    }
+
+    fn status(&self) -> Option<String> {
+        self.arm.as_ref()?.status()
     }
 }
 

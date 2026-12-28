@@ -405,7 +405,10 @@ pub fn window(
 /// Packages that a helper needs, and a button to install them.
 /// Returns whether they are all there.
 fn packages(ui: &mut egui::Ui, needed: &[&str], data: &Path) -> bool {
-    let missing = helper::missing(needed, data);
+    let Some(missing) = helper::missing(needed, data) else {
+        helper::checking(ui);
+        return false;
+    };
     if missing.is_empty() {
         return true;
     }

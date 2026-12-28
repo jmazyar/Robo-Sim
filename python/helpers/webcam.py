@@ -89,7 +89,12 @@ def list_cameras():
                 if ok and frame is not None:
                     height, width = frame.shape[:2]
                     found.append(
-                        {"index": number, "name": f"Camera {number}", "width": width, "height": height}
+                        {
+                            "index": number,
+                            "name": f"Camera {number}",
+                            "width": width,
+                            "height": height,
+                        }
                     )
         finally:
             camera.release()

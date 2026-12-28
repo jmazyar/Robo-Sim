@@ -3,8 +3,9 @@
 
 use crate::library;
 use anyhow::{Context, bail, ensure};
+use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
 use robo_brain::State;
-use robo_brain::kinematics::Chain;
+use robo_brain::kinematics::{Chain, Skeleton};
 use robo_link::{Address, Audio, Driver, Report, Terms};
 use robo_msgs::limits::{self, Limits};
 use robo_msgs::{
@@ -55,7 +56,8 @@ enum Request {
     Step {
         seconds: f64,
     },
-    /// Where to go, or where to move an arm's tool.
+    /// Where to go, or where to move an arm's tool. A robot that carries an
+    /// arm goes there, or with `straight` moves its arm's tool there.
     Go {
         to: [f64; 3],
         /// The heading, or none for any.
@@ -63,7 +65,8 @@ enum Request {
         /// An arm's tool points straight down.
         #[serde(default)]
         down: bool,
-        /// An arm's tool goes along a straight line.
+        /// An arm's tool goes along a straight line. For a robot that carries
+        /// an arm, its arm's tool goes there, and the robot stands still.
         #[serde(default)]
         straight: bool,
     },
@@ -218,13 +221,13 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
     };
     if let Some(name) = look {
         state["picture"] = match run {
-            Run::Sim(run) => run.guest.picture(&run.runner, name.as_deref())?,
+            Run::Sim(run) => run.picture(name.as_deref())?,
             Run::Real(run) => run.picture(name.as_deref())?,
         };
     }
     if let Some(name) = feel {
         state["thermal"] = match run {
-            Run::Sim(run) => run.guest.thermal(&run.runner, name.as_deref())?,
+            Run::Sim(run) => run.thermal(name.as_deref())?,
             Run::Real(run) => run.thermal(name.as_deref())?,
         };
     }
@@ -497,7 +500,8 @@ fn add_sensors(robot: &RobotConfig, seen: &Sensors, state: &mut Value) {
     }
 }
 
-fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
+/// `base` is where the arm's base is, in the frame of the goals of `go`.
+fn readings(seen: &Sensors, chain: Option<&Chain>, base: Option<Isometry3<f64>>) -> [Value; 6] {
     let odom = seen.odom.as_ref().map(|o| {
         json!({
             "position": o.pose.position.map(round),
@@ -514,7 +518,8 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
     });
     let tool = (chain.zip(seen.joints.as_ref())).and_then(|(chain, j)| {
         let q = j.positions_of(chain.limits.iter().map(|l| l.name.as_str()))?;
-        let at: [f64; 3] = chain.tool(&q).translation.vector.into();
+        let at = base? * chain.tool(&q);
+        let at: [f64; 3] = at.translation.vector.into();
         Some(at.map(round))
     });
     let imu = seen.imu.as_ref().map(|i| {
@@ -548,6 +553,109 @@ fn readings(seen: &Sensors, chain: Option<&Chain>) -> [Value; 6] {
         json!(imu),
         ranges,
     ]
+}
+
+/// Whether the robot is an arm, carries one, or has none.
+fn arm_kind(robot: &RobotConfig) -> Value {
+    if robot.carried_arm().is_some() {
+        json!("carried")
+    } else if robot.arm().is_some() {
+        json!("fixed")
+    } else {
+        Value::Null
+    }
+}
+
+/// A camera as a program takes it: see [`Links::place`].
+fn place(links: Option<&Links>, chain: Option<&Chain>, camera: &Camera, seen: &Sensors) -> Camera {
+    match links.zip(chain) {
+        Some((links, chain)) => links.place(camera, chain, seen),
+        None => camera.clone(),
+    }
+}
+
+/// Where the arm's base sits on the robot: at `mount` for an arm that it
+/// carries. An arm robot's base is the robot's.
+fn mount(robot: &RobotConfig) -> Isometry3<f64> {
+    let Some(arm) = robot.carried_arm() else {
+        return Isometry3::identity();
+    };
+    let turn = Vector3::z() * arm.mount_yaw.to_radians();
+    Isometry3::new(Vector3::from(arm.mount), turn)
+}
+
+/// Where the arm's base is, in the frame of the goals of `go`: an arm robot's
+/// own base, or for an arm that a robot carries, its mount on the robot,
+/// where the robot believes that it is. None if that is not known.
+fn arm_base(robot: &RobotConfig, at: Option<Pose>) -> Option<Isometry3<f64>> {
+    if robot.carried_arm().is_none() {
+        return Some(Isometry3::identity());
+    }
+    let at = at?;
+    let [x, y, _] = at.position;
+    let body = Isometry3::new(Vector3::new(x, y, 0.0), Vector3::z() * at.yaw());
+    Some(body * mount(robot))
+}
+
+/// The links of the robot's arm, its own or the one it carries, for the
+/// cameras on them.
+struct Links {
+    skeleton: Skeleton,
+    names: Vec<String>,
+    /// Where the arm's base sits on the robot.
+    mount: Isometry3<f64>,
+}
+
+impl Links {
+    /// None for a robot without an arm.
+    fn of(robot: &RobotConfig) -> anyhow::Result<Option<Self>> {
+        let Some(arm) = robot.arm() else {
+            return Ok(None);
+        };
+        let urdf = urdf_rs::read_file(&arm.urdf)
+            .with_context(|| format!("cannot read URDF file {}", arm.urdf.display()))?;
+        Ok(Some(Self {
+            skeleton: Skeleton::new(&urdf)?,
+            names: urdf.links.iter().map(|l| l.name.clone()).collect(),
+            mount: mount(robot),
+        }))
+    }
+
+    /// A camera on a link of the arm (`on`) as if it were fixed on the robot
+    /// where it is now, as a program takes it to tell where the things in its
+    /// picture are. Without the joints' positions, as they are at 0. A camera
+    /// on the body stays as it is. How it is turned around the way it looks
+    /// is left out.
+    fn place(&self, camera: &Camera, chain: &Chain, seen: &Sensors) -> Camera {
+        let Some(link) = &camera.on else {
+            return camera.clone();
+        };
+        let joints = seen.joints.as_ref();
+        let value = |name: &str| {
+            let q = joints.and_then(|j| j.positions_of([name]));
+            q.map_or(0.0, |q| q[0])
+        };
+        let at = if link == "tool" {
+            let q: Vec<f64> = chain.limits.iter().map(|l| value(&l.name)).collect();
+            chain.tool(&q)
+        } else {
+            let Some(i) = self.names.iter().position(|n| n == link) else {
+                return camera.clone();
+            };
+            self.skeleton.poses(value)[i]
+        };
+        let turn = UnitQuaternion::from_euler_angles(0.0, camera.tilt.to_radians(), 0.0);
+        let turn = UnitQuaternion::from_euler_angles(0.0, 0.0, camera.yaw.to_radians()) * turn;
+        let local = Isometry3::from_parts(Translation3::from(camera.position), turn);
+        let at = self.mount * at * local;
+        let ahead = at.rotation * Vector3::x();
+        let mut placed = camera.clone();
+        placed.position = at.translation.vector.into();
+        placed.yaw = ahead.y.atan2(ahead.x).to_degrees();
+        placed.tilt = (-ahead.z).atan2(ahead.x.hypot(ahead.y)).to_degrees();
+        placed.on = None;
+        placed
+    }
 }
 
 impl Running {
@@ -589,6 +697,14 @@ impl Running {
 
     fn state(&self) -> Value {
         self.guest.state(&self.runner, &self.seen, self.touched)
+    }
+
+    fn picture(&self, name: Option<&str>) -> anyhow::Result<Value> {
+        self.guest.picture(&self.runner, &self.seen, name)
+    }
+
+    fn thermal(&self, name: Option<&str>) -> anyhow::Result<Value> {
+        self.guest.thermal(&self.runner, &self.seen, name)
     }
 }
 
@@ -640,7 +756,9 @@ pub struct Guest {
     robot: RobotConfig,
     /// Where there is room to put a carried robot down.
     scene: Scene,
+    /// Of its arm: its own, or the one it carries.
     chain: Option<Chain>,
+    links: Option<Links>,
     /// The newest value of everything that the program plotted.
     plotted: BTreeMap<String, f64>,
     /// Whether it plotted something since [`Guest::take_plots`].
@@ -651,14 +769,13 @@ pub struct Guest {
 
 impl Guest {
     pub fn new(robot: RobotConfig, scene: Scene) -> anyhow::Result<Self> {
-        let chain = match &robot.kind {
-            RobotKind::Arm(a) => Some(Chain::of(a)?),
-            _ => None,
-        };
+        let chain = robot.arm().map(Chain::of).transpose()?;
+        let links = Links::of(&robot)?;
         Ok(Self {
             robot,
             scene,
             chain,
+            links,
             plotted: BTreeMap::new(),
             fresh: false,
             note: None,
@@ -690,10 +807,10 @@ impl Guest {
         }
         let mut state = self.state(runner, seen, runner.sim.robot_touches_obstacle());
         if let Some(name) = look {
-            state["picture"] = self.picture(runner, name.as_deref())?;
+            state["picture"] = self.picture(runner, seen, name.as_deref())?;
         }
         if let Some(name) = feel {
-            state["thermal"] = self.thermal(runner, name.as_deref())?;
+            state["thermal"] = self.thermal(runner, seen, name.as_deref())?;
         }
         // A simulated robot has no speaker and hears nothing.
         if say {
@@ -754,15 +871,15 @@ impl Guest {
                 self.move_joints(runner, seen, positions, seconds)?
             }
             Request::Grip { close } => {
-                ensure!(self.chain.is_some(), "only arms have a gripper");
+                ensure!(self.chain.is_some(), "this robot has no arm");
                 runner.brain.grip(close);
             }
             Request::ToolOn => {
-                ensure!(self.chain.is_some(), "only arms have tools");
+                ensure!(self.chain.is_some(), "this robot has no arm");
                 runner.brain.grip(true);
             }
             Request::ToolOff => {
-                ensure!(self.chain.is_some(), "only arms have tools");
+                ensure!(self.chain.is_some(), "this robot has no arm");
                 runner.brain.grip(false);
             }
             Request::UseTool { name, .. } => {
@@ -781,7 +898,8 @@ impl Guest {
                 runner.sim.set_faults(faults);
             }
             Request::Carry { far } => {
-                ensure!(self.chain.is_none(), "arms stand where they are fixed");
+                let fixed = matches!(self.robot.kind, RobotKind::Arm(_));
+                ensure!(!fixed, "arms stand where they are fixed");
                 ensure!(
                     (0.0..=20.0).contains(&far),
                     "far must be between 0 and 20 m"
@@ -823,14 +941,20 @@ impl Guest {
 
     /// What the camera called `name`, or the first, sees, with the scene's
     /// named things in it.
-    fn picture(&self, runner: &Runner, name: Option<&str>) -> anyhow::Result<Value> {
+    fn picture(
+        &self,
+        runner: &Runner,
+        seen: &Sensors,
+        name: Option<&str>,
+    ) -> anyhow::Result<Value> {
         let robot = &self.robot;
         let (camera, _) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
         let look = runner.sim.look(&camera);
         let size = [look.width, look.height];
         // A colour camera, such as a webcam, measures no depth.
         let depth = camera.depth.then_some(look.depth.as_slice());
-        let mut out = picture(size, &look.rgba, depth, &camera);
+        let placed = place(self.links.as_ref(), self.chain.as_ref(), &camera, seen);
+        let mut out = picture(size, &look.rgba, depth, &placed);
         let things: Vec<Value> = (look.things.iter())
             .map(|t| json!({"name": t.name, "area": t.area, "pixels": t.pixels}))
             .collect();
@@ -844,7 +968,12 @@ impl Guest {
 
     /// What the thermal camera called `name`, or the first, feels: how warm
     /// each pixel is, in °C, and a picture that is white where it is warm.
-    fn thermal(&self, runner: &Runner, name: Option<&str>) -> anyhow::Result<Value> {
+    fn thermal(
+        &self,
+        runner: &Runner,
+        seen: &Sensors,
+        name: Option<&str>,
+    ) -> anyhow::Result<Value> {
         let usual = thermal_camera(&self.robot);
         let (camera, _) = pick(self.robot.thermals(), usual, "thermal camera", name)?;
         let heat = runner.sim.feel(&camera);
@@ -852,7 +981,8 @@ impl Guest {
         let rgba: Vec<u8> = (heat.celsius.iter())
             .flat_map(|c| [grey(*c), grey(*c), grey(*c), 255])
             .collect();
-        let mut out = picture([heat.width, heat.height], &rgba, None, &camera);
+        let placed = place(self.links.as_ref(), self.chain.as_ref(), &camera, seen);
+        let mut out = picture([heat.width, heat.height], &rgba, None, &placed);
         let celsius: Vec<f64> = (heat.celsius.iter())
             .map(|c| (f64::from(*c) * 10.0).round() / 10.0)
             .collect();
@@ -867,7 +997,7 @@ impl Guest {
         to: BTreeMap<String, f64>,
         seconds: f64,
     ) -> anyhow::Result<()> {
-        let chain = self.chain.as_ref().context("this robot is not an arm")?;
+        let chain = self.chain.as_ref().context("this robot has no arm")?;
         ensure!(!to.is_empty(), "no joints given");
         ensure!(
             (0.01..=3600.0).contains(&seconds),
@@ -905,11 +1035,15 @@ impl Guest {
 
     fn state(&self, runner: &Runner, seen: &Sensors, touched: bool) -> Value {
         let truth = runner.sim.truth();
-        let [odom, scan, joints, tool, imu, ranges] = readings(seen, self.chain.as_ref());
+        // As the brain takes goals.
+        let believed = runner.brain.pose().or(seen.odom.as_ref().map(|o| o.pose));
+        let base = arm_base(&self.robot, believed);
+        let [odom, scan, joints, tool, imu, ranges] = readings(seen, self.chain.as_ref(), base);
         let estimate = (runner.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         let mut state = json!({
             "robot": self.robot.name,
+            "arm": arm_kind(&self.robot),
             "real": false,
             "time": runner.sim.time(),
             "status": status(runner.brain.state(), runner.manual.is_some()),
@@ -944,7 +1078,9 @@ struct Real {
     robot: RobotConfig,
     /// With the speed limits to keep.
     slow: RobotConfig,
+    /// Of its arm: its own, or the one it carries.
     chain: Option<Chain>,
+    links: Option<Links>,
     /// Whether the robot may move: from the first command that moves it.
     driving: bool,
     manual: Option<Twist>,
@@ -978,15 +1114,14 @@ impl Real {
         let robot = RobotConfig::load(find_robot(data, robot)?)?;
         let mut slow = robot.clone();
         slow.slow_down(speed);
-        let chain = match &robot.kind {
-            RobotKind::Arm(a) => Some(Chain::of(a)?),
-            _ => None,
-        };
+        let chain = robot.arm().map(Chain::of).transpose()?;
+        let links = Links::of(&robot)?;
         let mut real = Self {
             driver: Driver::listen(&robot, address, None)?,
             robot,
             slow,
             chain,
+            links,
             driving: false,
             manual: None,
             seen: Sensors::default(),
@@ -1085,7 +1220,7 @@ impl Real {
                 bail!("a real arm moves its tool with go, so that it avoids obstacles")
             }
             Request::Grip { close } => {
-                ensure!(self.chain.is_some(), "only arms have a gripper");
+                ensure!(self.chain.is_some(), "this robot has no arm");
                 self.allow_moving();
                 self.driver.go_later(Step::Grip(close));
             }
@@ -1093,7 +1228,7 @@ impl Real {
             Request::ToolOff => self.turn_tool(false)?,
             Request::UseTool { name, fitted } => {
                 let tool = tool_of(&self.robot, &name)?;
-                let changer = matches!(&self.robot.kind, RobotKind::Arm(a) if a.changer.is_some());
+                let changer = self.robot.arm().is_some_and(|a| a.changer.is_some());
                 ensure!(changer, robo_msgs::NO_CHANGER);
                 ensure!(
                     fitted,
@@ -1137,7 +1272,7 @@ impl Real {
 
     /// Turns the arm's tool on or off.
     fn turn_tool(&mut self, on: bool) -> anyhow::Result<()> {
-        ensure!(self.chain.is_some(), "only arms have tools");
+        ensure!(self.chain.is_some(), "this robot has no arm");
         self.allow_moving();
         self.driver.go_later(Step::Grip(on));
         Ok(())
@@ -1165,7 +1300,9 @@ impl Real {
         // Only for the first camera, if it measures depth.
         let depth = depth.filter(|_| first && camera.depth);
         let depth = depth.map(|d| d.as_slice());
-        Ok(picture(size, &shown.rgba, depth, &camera))
+        let (links, chain) = (self.links.as_ref(), self.chain.as_ref());
+        let placed = place(links, chain, &camera, &self.seen);
+        Ok(picture(size, &shown.rgba, depth, &placed))
     }
 
     /// The thermal camera's newest picture. Real thermal cameras send
@@ -1187,20 +1324,25 @@ impl Real {
             ),
         };
         let size = [shown.width, shown.height];
-        let mut out = picture(size, &shown.rgba, None, &camera);
+        let (links, chain) = (self.links.as_ref(), self.chain.as_ref());
+        let placed = place(links, chain, &camera, &self.seen);
+        let mut out = picture(size, &shown.rgba, None, &placed);
         out["celsius"] = Value::Null;
         Ok(out)
     }
 
     fn state(&self) -> Value {
-        let [odom, scan, joints, tool, imu, ranges] = readings(&self.seen, self.chain.as_ref());
         let view = &self.report.view;
         let estimate = (view.pose.as_ref())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         // The best it knows: its estimate, or else its odometry.
         let known = view.pose.or(self.seen.odom.as_ref().map(|o| o.pose));
+        let base = arm_base(&self.robot, known);
+        let [odom, scan, joints, tool, imu, ranges] =
+            readings(&self.seen, self.chain.as_ref(), base);
         let mut state = json!({
             "robot": self.robot.name,
+            "arm": arm_kind(&self.robot),
             "real": true,
             "time": self.start.elapsed().as_secs_f64(),
             "status": status(view.state, self.manual.is_some()),
@@ -1231,8 +1373,8 @@ impl Real {
 
 /// An arm's tool, by name.
 fn tool_of(robot: &RobotConfig, name: &str) -> anyhow::Result<robo_msgs::Tool> {
-    let RobotKind::Arm(arm) = &robot.kind else {
-        bail!("only arms have tools");
+    let Some(arm) = robot.arm() else {
+        bail!("this robot has no arm");
     };
     let names = arm.tool_names();
     arm.tool(name)
@@ -1242,7 +1384,7 @@ fn tool_of(robot: &RobotConfig, name: &str) -> anyhow::Result<robo_msgs::Tool> {
 /// An arm's tools in the state: all of them, the one fitted, whether it is
 /// on, and how a real arm gets another.
 fn add_tools(robot: &RobotConfig, fitted: Option<robo_msgs::Fitted>, state: &mut Value) {
-    let RobotKind::Arm(arm) = &robot.kind else {
+    let Some(arm) = robot.arm() else {
         return;
     };
     let tools: Vec<String> = arm.tools().into_iter().map(|t| t.name).collect();
@@ -1352,7 +1494,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        let [_, _, joints, tool, ..] = readings(&seen, Some(&chain));
+        let base = Some(Isometry3::identity());
+        let [_, _, joints, tool, ..] = readings(&seen, Some(&chain), base);
         assert!(tool.is_null());
         assert_eq!(joints, json!({}));
     }
@@ -1652,5 +1795,128 @@ name = "crate"
         // Every pixel has the live picture's colour: 9, 8, 7 is CQgH.
         let rgb = picture["rgb"].as_str().unwrap_or_default();
         assert!(rgb.starts_with("CQgHCQgH"), "{rgb}");
+    }
+
+    /// A wheeled robot that carries the 6-axis arm, with a camera on its
+    /// tool, in a file of its own.
+    fn carrier(name: &str) -> String {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let urdf = Path::new(root).join("robots/arm6.urdf");
+        let folder = std::env::temp_dir().join(format!("robo-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(format!("{name}.toml"));
+        let text = format!(
+            "name = \"Carrier\"\n\
+             [type.mobile]\n\
+             drive = \"differential\"\n\
+             size = [0.70, 0.50, 0.25]\n\
+             mass = 60.0\n\
+             wheel_radius = 0.09\n\
+             track = 0.44\n\
+             max_speed = 1.0\n\
+             max_accel = 0.6\n\
+             max_turn = 1.2\n\
+             [type.mobile.arm]\n\
+             urdf = {:?}\n\
+             tool_link = \"tool0\"\n\
+             home = [0.0, -0.3, 2.4, 0.0, 1.0, 0.0]\n\
+             speed = 0.5\n\
+             mount = [0.15, 0.0, 0.29]\n\
+             [type.mobile.arm.gripper]\n\
+             joints = [\"finger_left_joint\", \"finger_right_joint\"]\n\
+             open = [0.05, 0.05]\n\
+             closed = [0.036, 0.036]\n\
+             [[type.mobile.camera]]\n\
+             name = \"hand\"\n\
+             on = \"tool\"\n\
+             position = [0.0, 0.0, 0.0]\n",
+            urdf.to_string_lossy()
+        );
+        std::fs::write(&file, text).unwrap();
+        file.to_string_lossy().into_owned()
+    }
+
+    fn point(v: &Value) -> [f64; 3] {
+        [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(f64::NAN))
+    }
+
+    #[test]
+    fn drives_and_moves_the_arm_it_carries() {
+        let robot = carrier("drives");
+        let scene = "name = \"Text\"\nfloor = [10.0, 10.0]\n";
+        let requests = [
+            json!({"do": "start", "robot": robot, "scene": scene}),
+            json!({"do": "joints", "positions": {"joint_1": 0.3}, "seconds": 1}),
+            json!({"do": "step", "seconds": 1.5}),
+            json!({"do": "grip", "close": true}),
+            json!({"do": "step", "seconds": 1}),
+            json!({"do": "drive", "linear": [0.5, 0, 0], "turn": 0}),
+            json!({"do": "step", "seconds": 2}),
+            json!({"do": "stop"}),
+            json!({"do": "step", "seconds": 1}),
+            json!({"do": "look", "name": "hand"}),
+            json!({"do": "carry", "far": 1}),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+        let state = |i: usize| &replies[i]["state"];
+        assert_eq!(state(0)["arm"], "carried");
+        let q = state(2)["joints"]["joint_1"].as_f64().unwrap();
+        assert!((q - 0.3).abs() < 0.01, "{q}");
+        assert_eq!(state(4)["tool_on"], true);
+        // The tool is on the robot, and goes along with it.
+        let [x0, ..] = point(&state(4)["position"]);
+        let [x1, ..] = point(&state(8)["position"]);
+        let [t0, ..] = point(&state(4)["tool"]);
+        let [t1, ..] = point(&state(8)["tool"]);
+        assert!(x1 - x0 > 0.5, "{x0} {x1}");
+        assert!((t0 - x0).abs() < 1.0, "{t0} {x0}");
+        assert!(((t1 - t0) - (x1 - x0)).abs() < 0.1, "{t0} {t1} {x0} {x1}");
+        // The camera on the tool is where the tool is, not at the robot's centre.
+        let picture = &state(9)["picture"];
+        let [_, _, z] = point(&picture["position"]);
+        assert!(z > 0.1, "{picture}");
+    }
+
+    #[test]
+    fn the_arm_that_a_robot_carries_moves_its_tool_along_a_line() {
+        let robot = carrier("line");
+        let scene = "name = \"Text\"\nfloor = [10.0, 10.0]\n";
+        let start = json!({"do": "start", "robot": robot, "scene": scene});
+        let replies = talk(&start.to_string());
+        let state = &replies[0]["state"];
+        let [x, y, z] = point(&state["tool"]);
+        let to = [x - 0.05, y + 0.05, z - 0.05];
+        let requests = [
+            start,
+            json!({"do": "go", "to": to, "down": true, "straight": true}),
+            json!({"do": "step", "seconds": 4}),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+        let state = &replies[2]["state"];
+        assert_eq!(state["status"], "reached", "{state}");
+        let at = point(&state["tool"]);
+        let off = (0..3).map(|i| (at[i] - to[i]).abs()).fold(0.0, f64::max);
+        assert!(off < 0.01, "{at:?} is not {to:?}");
+        // The robot stood still.
+        let [px, py, _] = point(&state["position"]);
+        assert!(px.hypot(py) < 0.02, "{px} {py}");
+    }
+
+    #[test]
+    fn a_robot_without_an_arm_says_so() {
+        let replies = talk(
+            r#"{"do":"start","robot":"amr","scene":"empty"}
+            {"do":"grip","close":true}
+            {"do":"joints","positions":{"joint_1":0.5},"seconds":1}"#,
+        );
+        assert_eq!(replies[0]["state"]["arm"], Value::Null);
+        for reply in &replies[1..] {
+            let error = reply["error"].as_str().unwrap_or_default();
+            assert!(error.contains("has no arm"), "{reply}");
+        }
     }
 }

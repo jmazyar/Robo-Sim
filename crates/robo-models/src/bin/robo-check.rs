@@ -6,7 +6,7 @@ use robo_brain::{State, kinematics::Chain};
 use robo_models::export::{self, Format};
 use robo_models::import::world;
 use robo_models::library::{self, Kind};
-use robo_msgs::{Pose, RobotConfig, RobotKind, say};
+use robo_msgs::{Arm, Pose, RobotConfig, RobotKind, say};
 use robo_sim::{Runner, Scene};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -175,6 +175,11 @@ fn inspect(file: &Path) -> anyhow::Result<()> {
 
 fn check(file: &Path) -> anyhow::Result<String> {
     let robot = RobotConfig::load(file)?;
+    check_on(&robot)?;
+    if let Some(arm) = robot.carried_arm() {
+        check_mount(&robot, arm)?;
+        check_home(&Chain::of(arm)?, &arm.home)?;
+    }
     let speed = match &robot.kind {
         RobotKind::Arm(a) => {
             return check_arm(&robot, &Chain::of(a)?, &a.home);
@@ -217,7 +222,71 @@ fn drawn(run: &Runner) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result<String> {
+/// Every sensor that is `on` a link of the robot's arm names one of its links.
+fn check_on(robot: &RobotConfig) -> anyhow::Result<()> {
+    let mut on: Vec<(&str, &str)> = Vec::new();
+    for c in robot.cameras().iter().chain(robot.thermals()) {
+        on.extend(c.on.as_deref().map(|link| (c.name.as_str(), link)));
+    }
+    for l in robot.lidars() {
+        on.extend(l.on.as_deref().map(|link| (l.name.as_str(), link)));
+    }
+    for l in robot.lidars_3d() {
+        on.extend(l.on.as_deref().map(|link| (l.name.as_str(), link)));
+    }
+    for r in robot.ranges() {
+        on.extend(r.on.as_deref().map(|link| (r.name.as_str(), link)));
+    }
+    let Some(arm) = robot.arm() else {
+        if let Some((name, link)) = on.first() {
+            bail!("the sensor '{name}' is on '{link}', but there is no arm");
+        }
+        return Ok(());
+    };
+    let urdf = urdf_rs::read_file(&arm.urdf)
+        .with_context(|| format!("cannot read URDF file {}", arm.urdf.display()))?;
+    let links: Vec<&str> = urdf.links.iter().map(|l| l.name.as_str()).collect();
+    for (name, link) in on {
+        ensure!(
+            link == "tool" || links.contains(&link),
+            "the sensor '{name}' is on '{link}', which is not a link of the arm. Its links: \
+             tool, {}",
+            links.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The base of the arm that a robot carries sits on the robot.
+fn check_mount(robot: &RobotConfig, arm: &Arm) -> anyhow::Result<()> {
+    let size = match &robot.kind {
+        RobotKind::Mobile(m) => m.size,
+        RobotKind::Legged(l) => l.size,
+        RobotKind::Arm(_) | RobotKind::Drone(_) => return Ok(()),
+    };
+    let [x, y, z] = arm.mount;
+    ensure!(
+        [x, y, z, arm.mount_yaw].iter().all(|v| v.is_finite()),
+        "the arm's mount is not a number"
+    );
+    let on = x.abs() <= size[0] && y.abs() <= size[1] && (0.0..=2.0 * size[2]).contains(&z);
+    ensure!(
+        on,
+        "the arm's mount, {:?}, is not on the robot, whose size is {size:?}: mount is x ahead, \
+         y left and z up from the floor below the robot's centre",
+        arm.mount
+    );
+    Ok(())
+}
+
+/// The arm starts within the limits of its joints.
+fn check_home(chain: &Chain, home: &[f64]) -> anyhow::Result<()> {
+    ensure!(
+        home.len() == chain.limits.len(),
+        "'home' has {} values, but the arm has {} joints",
+        home.len(),
+        chain.limits.len()
+    );
     for (l, q) in chain.limits.iter().zip(home) {
         ensure!(
             (l.min..=l.max).contains(q),
@@ -227,6 +296,11 @@ fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result
             l.max
         );
     }
+    Ok(())
+}
+
+fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result<String> {
+    check_home(chain, home)?;
     let scene = Scene::parse("name = \"Check\"\nfloor = [10.0, 10.0]\n")?;
     let mut run = Runner::new(robot, &scene)?;
     drawn(&run)?;

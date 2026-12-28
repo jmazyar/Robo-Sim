@@ -233,6 +233,12 @@ The app opens the empty scene, and the map starts where the lidar is. Hold it st
 
 **Robot → Replay a recording…**, or **Replay a recording…** on the Connect page, plays a ROS 2 bag: a folder with `metadata.yaml` and `.mcap` or `.db3` files, as `ros2 bag record` makes. It needs no ROS, only the rosbags package, which the window installs into [Robo-Sim's Python](python.md#robo-sims-own-python). Choose the robot that was recorded first, since its file says where the laser sits. The recording then plays as if that robot were connected: the map, **Robot → Sensors…**, the graphs and finding itself on a map all work, and nothing is sent anywhere. It plays the laser scan, odometry, or the position from tf when there is no odometry, the IMU, and up to four cameras. It can pause, play at 0.5× to 4×, start again and loop. 3D points are not played.
 
+## Robots that carry an arm
+
+A wheeled or walking robot with an arm, such as a Unitree Go2 with a D1 arm, or an AMR with a UR or Piper arm, uses one connection for both. With `connection = "ros2"`, the app sends speeds on `cmd_vel` and the arm's moves on `joint_trajectory`, the gripper's on `gripper` or through its GripperCommand action, and reads the arm's angles from `joint_states`. Start the arm's ROS 2 driver on the robot beside the base's. Of `joint_states`, the app keeps only the joints that the arm's URDF names, so a walking robot's leg joints are left out; if the arm's driver sends its own topic, choose it as `joint_states` on the Check page. With Unitree's connection, the robot walks through Unitree's API, and its arm's ROS 2 topics pass through the same Zenoh bridge. A UR arm on a mobile base is connected through ROS 2, with ur_robot_driver, for now.
+
+On the Drive page, choose who drives, this app or Nav2, and who moves the arm, this app or MoveIt, and **Move the arm…** opens the arm window. The robot stands still while its arm moves. Without the app, `robo-brain-node robot.toml --goal 2,1 --reach 2.4,1,0.8 --once` drives there, then reaches the tool to that point.
+
 ## Before the first run
 
 The software stop is not an emergency stop. Work with a hardware one within reach.

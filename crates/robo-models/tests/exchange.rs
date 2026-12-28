@@ -91,6 +91,100 @@ fn an_arm_survives_the_way_there_and_back() {
     }
 }
 
+/// The AMR with the 6-axis arm on its top, and a laser scanner on the arm's
+/// wrist, in a file of its own in `dir`.
+fn carrier(dir: &Path) -> RobotConfig {
+    let urdf = root().join("robots/arm6.urdf");
+    let text = format!(
+        "name = \"Carrier\"\n\
+         [type.mobile]\n\
+         drive = \"differential\"\n\
+         size = [0.70, 0.50, 0.25]\n\
+         mass = 45.0\n\
+         wheel_radius = 0.09\n\
+         track = 0.44\n\
+         max_speed = 1.2\n\
+         max_accel = 0.8\n\
+         max_turn = 1.5\n\
+         [type.mobile.lidar]\n\
+         position = [0.0, 0.0, 0.05]\n\
+         rays = 90\n\
+         min_range = 0.1\n\
+         range = 8.0\n\
+         on = \"wrist_2\"\n\
+         [type.mobile.arm]\n\
+         urdf = {:?}\n\
+         tool_link = \"tool0\"\n\
+         home = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0]\n\
+         speed = 0.5\n\
+         mount = [0.2, 0.0, 0.3]\n\
+         mount_yaw = 90.0\n\
+         [type.mobile.arm.gripper]\n\
+         joints = [\"finger_left_joint\", \"finger_right_joint\"]\n\
+         open = [0.05, 0.05]\n\
+         closed = [0.036, 0.036]\n",
+        urdf.to_string_lossy()
+    );
+    let file = dir.join("carrier.toml");
+    std::fs::write(&file, text).unwrap();
+    RobotConfig::load(file).unwrap()
+}
+
+#[test]
+fn the_arm_that_a_robot_carries_is_fixed_on_it() {
+    let dir = folder("carried");
+    let robot = carrier(&dir);
+    let scene = Scene::load(root().join("scenes/empty.toml")).unwrap();
+    let write = |format: Format| {
+        let to = dir.join(format.name().to_lowercase().replace(' ', "_"));
+        let warnings = export(&robot, &scene, format, &to).unwrap();
+        (to, warnings)
+    };
+
+    let (to, _) = write(Format::Urdf);
+    let urdf = std::fs::read_to_string(to.join("robot.urdf")).unwrap();
+    // The body has a base_link of its own, so the arm's is renamed.
+    let mount = "<parent link=\"base_footprint\"/><child link=\"arm_base_link\"/>";
+    assert!(urdf.contains(mount), "{urdf}");
+    assert!(urdf.contains("<joint name=\"joint_1\" type=\"revolute\">"));
+    assert!(urdf.contains("<parent link=\"wrist_2\"/><child link=\"laser\"/>"));
+    // Read back, the arm's base is where the robot file put it: turned left.
+    let (model, _) = robo_models::read(&to.join("robot.urdf"), &to, None).unwrap();
+    let at = model.poses(&Default::default()).unwrap();
+    let base = at["arm_base_link"];
+    let [x, y, z]: [f64; 3] = base.translation.vector.into();
+    assert!((x - 0.2).abs() < 1e-9 && y.abs() < 1e-9 && (z - 0.3).abs() < 1e-9);
+    let yaw = base.rotation.euler_angles().2;
+    assert!((yaw - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{yaw}");
+
+    let (to, _) = write(Format::Mujoco);
+    let xml = std::fs::read_to_string(to.join("scene.xml")).unwrap();
+    assert!(xml.contains("<body name=\"arm_base_link\""), "{xml}");
+    assert!(xml.contains("gravcomp=\"1\""));
+    assert!(xml.contains("<position name=\"joint_1\""));
+    assert!(xml.contains("<velocity name=\"left_wheel_joint\""));
+
+    let (_, warnings) = write(Format::Gazebo);
+    assert!(
+        warnings.iter().any(|w| w.contains("one body")),
+        "{warnings:?}"
+    );
+
+    let (to, warnings) = write(Format::Isaac);
+    assert!(
+        warnings.iter().any(|w| w.contains("scanner")),
+        "{warnings:?}"
+    );
+    let setup = std::fs::read_to_string(to.join("setup.json")).unwrap();
+    let setup: serde_json::Value = serde_json::from_str(&setup).unwrap();
+    assert_eq!(setup["kind"], "mobile");
+    assert_eq!(setup["fixed_base"], false);
+    assert_eq!(setup["arm_joints"].as_array().map(Vec::len), Some(6));
+    assert_eq!(setup["gripper_joints"].as_array().map(Vec::len), Some(2));
+    assert_eq!(setup["lidar"]["link"], "laser");
+    assert_eq!(setup["home"]["joint_3"], 1.4);
+}
+
 #[test]
 fn reads_what_gazebo_accepts() {
     let dir = folder("sdf");

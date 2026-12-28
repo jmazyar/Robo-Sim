@@ -663,17 +663,24 @@ impl Suite {
             {
                 chain.set_tool(&tool);
             }
+            // The tool of an arm that a robot carries goes to points in the
+            // world.
+            let tip = match goal {
+                Goal::Line { .. } if chain.is_none() => run.sim.tool_point(),
+                _ => None,
+            };
             let Some(goal) = goal.point() else {
                 continue;
             };
-            let reached = match (&chain, &joints) {
-                (Some(chain), Some(j)) => {
+            let reached = match (&chain, &joints, tip) {
+                (Some(chain), Some(j), _) => {
                     // A joint without a position counts as missing.
                     let names = chain.limits.iter().map(|l| l.name.as_str());
                     let q = j.positions_of(names).context("joints are missing")?;
                     chain.tool(&q).translation.vector.into()
                 }
-                (Some(_), None) => anyhow::bail!("the arm reports no joints"),
+                (Some(_), None, _) => anyhow::bail!("the arm reports no joints"),
+                (None, _, Some(tip)) => tip,
                 // On the ground, height means nothing.
                 _ if !matches!(robot.kind, RobotKind::Drone(_)) => [at[0], at[1], goal[2]],
                 _ => at,

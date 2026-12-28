@@ -756,6 +756,11 @@ const DRIVE: &str = "Test the mission in the simulation, then let the real robot
 const READ: &str = "Make a robot file from what a ROS 2 robot tells about itself";
 const PAD: &str = "Drive it by hand, with buttons or keys";
 const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
+const NO_ARM: &str = "For robot arms, and robots that carry one, which Robot properties… can \
+                      add. Others have the Drive pad.";
+/// For a robot that carries an arm, in the panel.
+const CARRIED_ARM: &str = "The arm on the robot: drag its tip or turn its joints, and use its \
+                           tool. The robot stands still while the arm moves.";
 const FAULTS_TIP: &str = "Make the simulated robot as imperfect as a real one";
 const EDIT_SCENE: &str = "Add walls, things and places, and save the scene";
 const MAPS: &str = "Drive around so the robot maps the place, then keep the map as a scene";
@@ -1114,9 +1119,11 @@ impl Menus<'_> {
             let pad = egui::Checkbox::new(&mut self.show.pad, "Drive pad");
             let pad = ui.add_enabled(!arm, pad).on_hover_text(PAD);
             pad.on_disabled_hover_text("For robots that drive. An arm has Move the arm.");
+            // Also for an arm that a wheeled or legged robot carries.
+            let has_arm = self.session.has_arm();
             let moves = egui::Checkbox::new(&mut self.show.arm, "Move the arm");
-            let moves = ui.add_enabled(arm, moves).on_hover_text(ARM);
-            moves.on_disabled_hover_text("For robot arms. Others have the Drive pad.");
+            let moves = ui.add_enabled(has_arm, moves).on_hover_text(ARM);
+            moves.on_disabled_hover_text(NO_ARM);
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;
@@ -1717,6 +1724,15 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &
     } else if matches!(session.cfg.kind, RobotKind::Drone(_)) {
         ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"))
             .on_hover_text("How high it flies for clicks on the floor");
+    } else if session.has_arm() {
+        let text = if show.arm {
+            "Hide the arm"
+        } else {
+            "Move the arm…"
+        };
+        if ui.button(text).on_hover_text(CARRIED_ARM).clicked() {
+            show.arm = !show.arm;
+        }
     }
     ui.add_space(4.0);
     let limits = crate::pad::limits(&session.cfg.kind);

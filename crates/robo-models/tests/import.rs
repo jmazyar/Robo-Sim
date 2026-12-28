@@ -1,5 +1,6 @@
 //! Imports small models of every format and compares where the tool ends up.
 
+use nalgebra::{Isometry3, Vector3};
 use robo_brain::kinematics::Chain;
 use robo_models::library::{self, Kind};
 use robo_msgs::{RobotConfig, RobotKind};
@@ -174,4 +175,125 @@ fn the_catalog_is_complete() {
             e.id
         );
     }
+}
+
+/// A link with a small ball, so that it has a size and a mass.
+fn ball(name: &str) -> String {
+    format!(
+        "<link name=\"{name}\"><inertial><mass value=\"1\"/>\
+         <inertia ixx=\"0.01\" ixy=\"0\" ixz=\"0\" iyy=\"0.01\" iyz=\"0\" izz=\"0.01\"/></inertial>\
+         <visual><geometry><sphere radius=\"0.02\"/></geometry></visual></link>"
+    )
+}
+
+/// A joint of `kind` from `parent` to `child`, at `xyz` and turned `rpy`.
+fn joint(kind: &str, [parent, child]: [&str; 2], xyz: &str, rpy: &str, axis: &str) -> String {
+    format!(
+        "<joint name=\"{child}_joint\" type=\"{kind}\"><parent link=\"{parent}\"/>\
+         <child link=\"{child}\"/><origin xyz=\"{xyz}\" rpy=\"{rpy}\"/><axis xyz=\"{axis}\"/>\
+         <limit lower=\"-2\" upper=\"2\" effort=\"10\" velocity=\"2\"/></joint>"
+    )
+}
+
+/// A robot dog with an arm on its back, leaning a little, and a camera on
+/// the arm's last link.
+fn dog_with_arm() -> String {
+    let mut urdf = "<robot name=\"dog\"><link name=\"trunk\"><visual><geometry>\
+                    <box size=\"0.6 0.3 0.15\"/></geometry></visual></link>"
+        .to_owned();
+    for (leg, x, y) in [
+        ("fl", 0.25, 0.1),
+        ("fr", 0.25, -0.1),
+        ("rl", -0.25, 0.1),
+        ("rr", -0.25, -0.1),
+    ] {
+        let parts = ["hip", "thigh", "calf", "foot"];
+        let [hip, thigh, calf, foot] = parts.map(|p| format!("{leg}_{p}"));
+        for link in [&hip, &thigh, &calf, &foot] {
+            urdf += &ball(link);
+        }
+        let at = format!("{x} {y} 0");
+        urdf += &joint("revolute", ["trunk", &hip], &at, "0 0 0", "1 0 0");
+        urdf += &joint("revolute", [&hip, &thigh], "0 0 0", "0 0 0", "0 1 0");
+        urdf += &joint("revolute", [&thigh, &calf], "0 0 -0.15", "0 0 0", "0 1 0");
+        urdf += &joint("fixed", [&calf, &foot], "0 0 -0.15", "0 0 0", "0 0 1");
+    }
+    let links = ["arm_base", "l1", "l2", "l3", "l4", "l5", "l6"];
+    for link in links.iter().chain(&["wrist_camera", "tool0"]) {
+        urdf += &ball(link);
+    }
+    // Turned left and leaning forward.
+    let (mount, lean, up, still) = ("0.1 0 0.075", "0 0.1 0.5", "0 0 1", "0 0 0");
+    urdf += &joint("fixed", ["trunk", "arm_base"], mount, lean, up);
+    let steps = [
+        ("0 0 0.05", "0 0 1"),
+        ("0 0 0.05", "0 1 0"),
+        ("0 0 0.2", "0 1 0"),
+        ("0 0 0.2", "0 1 0"),
+        ("0 0 0.05", "0 0 1"),
+        ("0 0 0.05", "1 0 0"),
+    ];
+    for (pair, (xyz, axis)) in links.windows(2).zip(steps) {
+        urdf += &joint("revolute", [pair[0], pair[1]], xyz, still, axis);
+    }
+    urdf += &joint("fixed", ["l6", "wrist_camera"], "0.03 0 0", still, up);
+    urdf += &joint("fixed", ["l6", "tool0"], "0 0 0.03", still, up);
+    urdf + "</robot>"
+}
+
+#[test]
+fn an_arm_on_a_robot_dog_is_found() {
+    let dir = folder("dog");
+    let file = dir.join("dog.urdf");
+    fs::write(&file, dog_with_arm()).unwrap();
+    let robots = dir.join("robots");
+    let (robot_file, warnings) = library::import(&file, Kind::Legged, &robots).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("arm.urdf")),
+        "{warnings:?}"
+    );
+    let robot = RobotConfig::load(&robot_file).unwrap();
+    let RobotKind::Legged(legged) = &robot.kind else {
+        panic!("not legged")
+    };
+    let arm = robot.carried_arm().expect("no arm");
+    assert_eq!(arm.tool_link, "tool0");
+    assert_eq!(arm.home, vec![0.0; 6]);
+    // The arm is in a file of its own, and the body keeps its legs.
+    let body = fs::read_to_string(robot_file.with_file_name("model.urdf")).unwrap();
+    assert!(!body.contains("\"l1\""), "{body}");
+    assert!(body.contains("fl_calf"));
+    let arm_urdf = fs::read_to_string(&arm.urdf).unwrap();
+    assert_eq!(arm_urdf.matches("type=\"revolute\"").count(), 6);
+    // The camera moves with the arm.
+    let camera = &robot.cameras()[0];
+    assert_eq!(camera.name, "wrist_camera");
+    assert_eq!(camera.on.as_deref(), Some("wrist_camera"));
+    // The tool is where it is in the file, for any joint angles.
+    let q = [0.3, -0.4, 0.5, 0.2, -0.6, 0.7];
+    let (model, _) = robo_models::read(&file, &dir, None).unwrap();
+    let angles = (1..=6).map(|i| (format!("l{i}_joint"), q[i - 1])).collect();
+    let want = model.poses(&angles).unwrap()["tool0"].translation.vector;
+    let want = want + Vector3::from(legged.skin.origin);
+    let mount = Vector3::from(arm.mount);
+    let mount = Isometry3::new(mount, Vector3::z() * arm.mount_yaw.to_radians());
+    let got = (mount * Chain::of(arm).unwrap().tool(&q)).translation.vector;
+    assert!((got - want).norm() < 1e-3, "{got} is not {want}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_robot_dog_without_an_arm_keeps_its_legs() {
+    let dir = folder("dog_alone");
+    let text = dog_with_arm();
+    // Without the arm: from its base on.
+    let cut = text.find("<link name=\"arm_base\"").unwrap();
+    let legs = text[..cut].to_owned() + "</robot>";
+    let file = dir.join("dog.urdf");
+    fs::write(&file, legs).unwrap();
+    let (robot_file, _) = library::import(&file, Kind::Legged, &dir.join("robots")).unwrap();
+    let robot = RobotConfig::load(&robot_file).unwrap();
+    assert!(robot.carried_arm().is_none());
+    assert!(!robot_file.with_file_name("arm.urdf").exists());
+    fs::remove_dir_all(dir).unwrap();
 }

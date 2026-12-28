@@ -96,7 +96,7 @@ impl Simulation {
     /// What `camera` sees of the simulated scene.
     fn traced(&self, camera: &Camera) -> Look {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
-        let (origin, rotation) = self.mount(camera.position);
+        let (origin, rotation) = self.mount(camera.on.as_deref(), camera.position);
         let turn = aim(rotation, camera);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
@@ -197,7 +197,7 @@ impl Simulation {
             return false;
         }
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024) as f32);
-        let (origin, rotation) = self.mount(camera.position);
+        let (origin, rotation) = self.mount(camera.on.as_deref(), camera.position);
         let back = aim(rotation, camera).inverse();
         let wide = (camera.fov.to_radians() as f32 / 2.0).tan();
         let high = wide * height / width;
@@ -229,7 +229,7 @@ impl Simulation {
 
     /// What `lidar` measures now: the points it hits, in the world. z is up.
     pub fn sweep(&self, lidar: &Lidar3d) -> Vec<[f32; 3]> {
-        let (origin, rotation) = self.mount(lidar.position);
+        let (origin, rotation) = self.mount(lidar.on.as_deref(), lidar.position);
         let channels = lidar.channels.clamp(1, 128);
         let rays = lidar.rays.clamp(1, 4096);
         let [down, up] = lidar.spread.map(|d| d.to_radians() as f32);
@@ -273,7 +273,7 @@ impl Simulation {
     /// real thermal cameras, though light goes through.
     pub fn feel(&self, camera: &Camera) -> Heat {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
-        let (origin, rotation) = self.mount(camera.position);
+        let (origin, rotation) = self.mount(camera.on.as_deref(), camera.position);
         let turn = aim(rotation, camera);
         let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
@@ -302,11 +302,17 @@ impl Simulation {
     }
 
     /// Where something at `position` on the robot is in the world, and how
-    /// the robot is turned.
-    fn mount(&self, position: [f64; 3]) -> (Vector, Rotation) {
+    /// it is turned: as the robot's body, or with `on`, as that link of the
+    /// robot's arm, or its tool point with "tool". Then `position` is in the
+    /// link's frame.
+    pub(crate) fn mount(&self, on: Option<&str>, position: [f64; 3]) -> (Vector, Rotation) {
+        let p = position.map(|v| v as f32);
+        let link = on.and_then(|name| self.robot.arm()?.frame(&self.world, name));
+        if let Some(link) = link {
+            return (link * Vector::from(p), link.rotation);
+        }
         let (body, height) = self.robot.base();
         let pose = *self.world.bodies[body].position();
-        let p = position.map(|v| v as f32);
         let at = pose * Vector::new(p[0], p[1], p[2] - height);
         (at, pose.rotation)
     }

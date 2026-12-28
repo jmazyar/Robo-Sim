@@ -1,8 +1,10 @@
 //! The window that changes the robot's measures: its size, its speeds and
-//! where its sensors sit. It writes them into the robot's file and keeps the
-//! notes in it, so nobody has to edit it by hand.
+//! where its sensors sit, and the arm that a wheeled or walking robot
+//! carries. It writes them into the robot's file and keeps the notes in it,
+//! so nobody has to edit it by hand.
 
 use crate::files::write_atomic;
+use crate::fit::on_text;
 use crate::library::Angles;
 use crate::panel::Files;
 use crate::session::Session;
@@ -10,7 +12,7 @@ use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
-use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind, Sensor};
+use robo_msgs::{Arm, Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind, Sensor};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,6 +33,21 @@ const NAME: &str = "What the app calls this robot.";
 const KIND: &str = "What sort of robot it is.";
 const MODEL: &str = "The file with the arm's links and joints.";
 const TOOL_LINK: &str = "The part of the arm that goals are for.";
+const ADD_ARM: &str = "Puts an arm on the robot, at the top of its front: one of the arm robots \
+                       in the library. Its tools and gripper come along. Move it with Mount \
+                       below, then press Save.";
+const NO_ARMS: &str = "The library has no arm robots yet. Get one in Robot > Get robots…, or \
+                       import an arm's URDF with File > Import…, then add it here.";
+const CARRIES: &str = "A wheeled or walking robot can carry an arm, such as a Unitree Go2 with \
+                       a D1 arm. Sensors can then sit on the arm's links, in Robot > Choose \
+                       sensors….";
+const REMOVE_ARM: &str = "Takes the arm off the robot when you press Save. Undo changes brings \
+                          it back before that.";
+const ARM_IN_USE: &str = "Sensors sit on the arm. Put them on the robot first, in Robot > Choose \
+                          sensors….";
+const SHARED_MODEL: &str = "The file with the arm's links and joints. The robot's file points to \
+                            it where the arm robot keeps it, so both robots share it: keep their \
+                            folders where they are.";
 
 /// Units of fields that are angles in the robot's file: degrees, radians,
 /// and radians per second. They show in the chosen unit.
@@ -245,6 +262,25 @@ const HOME_SLIDE: Field = Field {
     about: HOME.about,
 };
 
+const MOUNT: Field = Field {
+    key: "mount",
+    name: "Mount",
+    unit: " m",
+    min: -50.0,
+    max: 50.0,
+    about: "Where the arm's base sits on the robot: x ahead, y to the left and z up, in metres, \
+            from the floor below the robot's centre, as for sensors.",
+};
+
+const MOUNT_YAW: Field = Field {
+    key: "mount_yaw",
+    name: "Mount turned",
+    unit: DEG,
+    min: -180.0,
+    max: 180.0,
+    about: "Which way the arm's base is turned on the robot: 0 as the robot, 90 to the left.",
+};
+
 const TOOL_OFFSET: Field = Field {
     key: "tool_offset",
     name: "Tool point",
@@ -271,7 +307,8 @@ const POSITION: Field = Field {
     min: -50.0,
     max: 50.0,
     about: "Where it sits: x ahead, y to the left and z up, in metres. Robots on the ground: from \
-            the floor below the centre. Drones: from the centre. Arms: from the base.",
+            the floor below the centre. Drones: from the centre. Arms: from the base. On a link \
+            of the arm: from that link.",
 };
 
 const RANGE: Field = Field {
@@ -365,6 +402,10 @@ type Wrong = BTreeMap<String, String>;
 /// The robot's file as it was read last.
 type Seen = (PathBuf, Option<SystemTime>);
 
+/// The arm robots of the library, by name, and how many robots it had when
+/// they were looked for.
+type Arms = (usize, Vec<(String, PathBuf)>);
+
 /// The window's copy of the robot's values.
 #[derive(Default)]
 pub struct Working {
@@ -378,6 +419,8 @@ pub struct Working {
     kept: HashMap<PathBuf, Values>,
     /// Says that kept changes were left out.
     note: Option<&'static str>,
+    /// The arms that can be added, once they were looked for.
+    arms: Option<Arms>,
 }
 
 /// The values as the robot's file has them, and as they are being changed.
@@ -392,6 +435,9 @@ struct Values {
     edited: bool,
     /// The changes that Undo changes took away, to bring them back.
     undone: Option<RobotConfig>,
+    /// The table of an arm that was added, as it is written into the robot's
+    /// file, `[type.mobile.arm]` and the tables under it.
+    adding: Option<String>,
 }
 
 impl Working {
@@ -440,9 +486,10 @@ impl Values {
     /// have.
     fn check(&mut self, path: &Path) {
         self.edited = entries(&self.before) != entries(&self.now);
+        let adding = self.adding.as_deref();
         let checked = std::fs::read_to_string(path)
             .map_err(|e| Wrong::from([(String::new(), e.to_string())]))
-            .and_then(|text| apply(&text, &self.before, &self.now));
+            .and_then(|text| apply(&text, &self.before, &self.now, adding));
         self.wrong = checked.err().unwrap_or_default();
     }
 }
@@ -459,6 +506,7 @@ fn read(path: &Path, modified: Option<SystemTime>) -> anyhow::Result<Values> {
         wrong: Wrong::new(),
         edited: false,
         undone: None,
+        adding: None,
     })
 }
 
@@ -488,16 +536,19 @@ pub fn tab(
         state.seen = None;
     }
     *shown = pass;
-    contents(ui, &mut session, &options, &mut state, files.1.angles);
+    let (robots, angles) = (&files.0.robots, files.1.angles);
+    contents(ui, &mut session, &options, &mut state, angles, robots);
 }
 
-/// Angles show in the chosen unit.
+/// Angles show in the chosen unit. `robots`: the library's, to take arms
+/// from.
 fn contents(
     ui: &mut egui::Ui,
     session: &mut Session,
     options: &Options,
     state: &mut Working,
     angles: Angles,
+    robots: &[PathBuf],
 ) {
     if session.is_real() {
         ui.label("Disconnect the real robot first: this changes the robot's file.");
@@ -517,7 +568,10 @@ fn contents(
         return;
     };
     ui.label(ABOUT);
-    if fields(ui, &mut v.now, &v.wrong, angles, &slides) {
+    let mut changed = fields(ui, &mut v.now, &v.wrong, angles, &slides);
+    let arms = &mut state.arms;
+    changed |= carried(ui, v, arms, robots, &options.robot, angles, &slides);
+    if changed {
         v.check(&options.robot);
     }
     ui.add_space(4.0);
@@ -587,7 +641,7 @@ fn others(ui: &mut egui::Ui, kept: &HashMap<PathBuf, Values>) {
 /// Writes the changed values into the robot's file.
 fn write_file(path: &Path, v: &Values) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
-    let text = match apply(&text, &v.before, &v.now) {
+    let text = match apply(&text, &v.before, &v.now, v.adding.as_deref()) {
         Ok(text) => text,
         Err(wrong) => {
             let first = wrong.into_values().next().unwrap_or_default();
@@ -1042,6 +1096,14 @@ impl Entries {
         }
     }
 
+    /// The arm that a robot carries, in its table `t`.
+    fn carried(&mut self, t: &str, a: &Arm) {
+        self.put(t, "mount", list(&a.mount));
+        self.put(t, "mount_yaw", num(a.mount_yaw));
+        self.put(t, "speed", num(a.speed));
+        self.put(t, "home", list(&a.home));
+    }
+
     fn camera(&mut self, t: &str, c: &Camera) {
         self.put(t, "position", list(&c.position));
         self.put(t, "tilt", num(c.tilt));
@@ -1069,6 +1131,9 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_accel", num(m.max_accel));
             all.put(t, "max_turn", num(m.max_turn));
             all.sensors(t, &m.lidars, &m.cameras, &m.lidars_3d, &m.thermals);
+            if let Some(a) = &m.arm {
+                all.carried("type.mobile.arm", a);
+            }
         }
         RobotKind::Drone(d) => {
             let t = "type.drone";
@@ -1093,6 +1158,9 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_sideways", num(l.max_sideways));
             all.put(t, "plan_sideways", l.plan_sideways.to_string());
             all.sensors(t, &l.lidars, &l.cameras, &l.lidars_3d, &l.thermals);
+            if let Some(a) = &l.arm {
+                all.carried("type.legged.arm", a);
+            }
         }
         RobotKind::Arm(a) => {
             let t = "type.arm";
@@ -1131,10 +1199,20 @@ struct Write {
 
 /// The robot file's text with the values of `now` where they differ from
 /// those of `before`, or what is wrong with those that cannot be so.
-fn apply(text: &str, before: &RobotConfig, now: &RobotConfig) -> Result<String, Wrong> {
+/// `adding`: the table of an arm that `now` carries and `before` does not.
+fn apply(
+    text: &str,
+    before: &RobotConfig,
+    now: &RobotConfig,
+    adding: Option<&str>,
+) -> Result<String, Wrong> {
+    let whole = |e: anyhow::Error| Wrong::from([(String::new(), format!("{e:#}"))]);
+    let text = arm_changed(text, before, now, adding).map_err(whole)?;
+    let text = text.as_str();
+    let old = entries(before);
     let mut writes: Vec<Write> = Vec::new();
-    for (old, new) in entries(before).iter().zip(&entries(now)) {
-        if old == new {
+    for new in &entries(now) {
+        if old.contains(new) {
             continue;
         }
         let id = format!("{}.{}", new.table, new.key);
@@ -1193,6 +1271,284 @@ fn apply(text: &str, before: &RobotConfig, now: &RobotConfig) -> Result<String, 
     }
 }
 
+/// The robot file's text with the arm that a robot carries taken off, put
+/// on, or changed for another, as `before` and `now` have it. The arm's
+/// values are written after this, as the others are.
+fn arm_changed(
+    text: &str,
+    before: &RobotConfig,
+    now: &RobotConfig,
+    adding: Option<&str>,
+) -> anyhow::Result<String> {
+    let model = |cfg: &RobotConfig| cfg.carried_arm().map(|a| a.urdf.clone());
+    let (old, new) = (model(before), model(now));
+    let Some(table) = carrier(now).filter(|_| old != new) else {
+        return Ok(text.to_owned());
+    };
+    let mut text = text.to_owned();
+    if old.is_some() {
+        text = RobotConfig::remove(&text, table, "arm")?;
+    }
+    if new.is_some() {
+        let unknown = "the arm to add is not known; add it again";
+        let block = anyhow::Context::context(adding, unknown)?;
+        text = with_arm(&text, block);
+        RobotConfig::parse(&text)?;
+    }
+    Ok(text)
+}
+
+/// The table of a robot that can carry an arm: wheeled and walking robots.
+fn carrier(cfg: &RobotConfig) -> Option<&'static str> {
+    match cfg.kind {
+        RobotKind::Mobile(_) => Some("type.mobile"),
+        RobotKind::Legged(_) => Some("type.legged"),
+        RobotKind::Drone(_) | RobotKind::Arm(_) => None,
+    }
+}
+
+/// Where the arm that a wheeled or walking robot carries is kept.
+fn carried_mut(cfg: &mut RobotConfig) -> Option<&mut Option<Arm>> {
+    match &mut cfg.kind {
+        RobotKind::Mobile(m) => Some(&mut m.arm),
+        RobotKind::Legged(l) => Some(&mut l.arm),
+        RobotKind::Drone(_) | RobotKind::Arm(_) => None,
+    }
+}
+
+/// Whether a sensor of the robot sits on a link of its arm.
+fn sensors_on_arm(cfg: &RobotConfig) -> bool {
+    any_on(cfg.cameras())
+        || any_on(cfg.thermals())
+        || any_on(cfg.lidars())
+        || any_on(cfg.lidars_3d())
+        || any_on(cfg.ranges())
+}
+
+fn any_on<T: Sensor>(all: &[T]) -> bool {
+    all.iter().any(|s| s.on().is_some())
+}
+
+/// A robot file's text with an arm's table at its end.
+fn with_arm(text: &str, block: &str) -> String {
+    format!("{}\n\n{}\n", text.trim_end(), block.trim())
+}
+
+/// The arm section of a wheeled or walking robot: the arm it carries, where
+/// it sits and how fast it moves, or a menu to add one from the library.
+/// Returns whether a value changed.
+fn carried(
+    ui: &mut egui::Ui,
+    v: &mut Values,
+    arms: &mut Option<Arms>,
+    robots: &[PathBuf],
+    robot: &Path,
+    angles: Angles,
+    slides: &[bool],
+) -> bool {
+    let Some(table) = carrier(&v.now) else {
+        return false;
+    };
+    let in_use = sensors_on_arm(&v.now);
+    let mut form = Form {
+        table: format!("{table}.arm"),
+        wrong: &v.wrong,
+        changed: false,
+        angles,
+        slides,
+    };
+    let (mut remove, mut picked) = (false, None);
+    let Some(slot) = carried_mut(&mut v.now) else {
+        return false;
+    };
+    match slot.as_mut() {
+        Some(a) => {
+            section(ui, "Arm", |ui| {
+                let model = a.urdf.display().to_string();
+                read_only(ui, "Model", &model, SHARED_MODEL);
+                read_only(ui, "Tool link", &a.tool_link, TOOL_LINK);
+                form.numbers(ui, &MOUNT, &mut a.mount);
+                form.number(ui, &MOUNT_YAW, &mut a.mount_yaw);
+                form.number(ui, &ARM_SPEED, &mut a.speed);
+                form.joints(ui, &HOME, &mut a.home);
+            });
+            let button = ui.add_enabled(!in_use, egui::Button::new("Remove the arm"));
+            let button = button.on_disabled_hover_text(ARM_IN_USE);
+            remove = button.on_hover_text(REMOVE_ARM).clicked();
+        }
+        None => {
+            ui.label(RichText::new("Arm").strong());
+            ui.weak(CARRIES);
+            ui.menu_button("Add an arm…", |ui| {
+                let all = arm_list(arms, robots);
+                if all.is_empty() {
+                    ui.label(NO_ARMS);
+                }
+                for (name, file) in all {
+                    let pick = ui.button(name.as_str());
+                    if pick.on_hover_text(file.display().to_string()).clicked() {
+                        picked = Some(file.clone());
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(ADD_ARM);
+        }
+    }
+    let mut changed = form.changed;
+    if remove {
+        *slot = None;
+        changed = true;
+    }
+    if let Some(file) = picked {
+        match add_arm(v, &file, robot) {
+            Ok(()) => changed = true,
+            Err(e) => {
+                let e = format!("That arm cannot be added: {e:#}");
+                v.wrong.insert(String::new(), e);
+            }
+        }
+    }
+    changed
+}
+
+/// The arm robots of the library, by name. They are looked for when the
+/// list is first shown, and again when robots were added or removed.
+fn arm_list<'a>(arms: &'a mut Option<Arms>, robots: &[PathBuf]) -> &'a [(String, PathBuf)] {
+    let known = arms.as_ref().map(|(count, _)| *count);
+    if known != Some(robots.len()) {
+        let found = robots.iter().filter_map(|f| arm_robot(f.as_path()));
+        *arms = Some((robots.len(), found.collect()));
+    }
+    match arms {
+        Some((_, all)) => all.as_slice(),
+        None => &[],
+    }
+}
+
+/// The name of the robot of `file`, if it is an arm.
+fn arm_robot(file: &Path) -> Option<(String, PathBuf)> {
+    let cfg = RobotConfig::parse(&std::fs::read_to_string(file).ok()?).ok()?;
+    let arm = matches!(cfg.kind, RobotKind::Arm(_));
+    arm.then(|| (cfg.name, file.to_owned()))
+}
+
+/// Puts the arm of the arm robot of `source` on the robot of the window,
+/// whose file is `robot`: at the top of its front, turned as the robot. The
+/// arm's table is copied with its notes, and its model is the arm robot's,
+/// where it is.
+fn add_arm(v: &mut Values, source: &Path, robot: &Path) -> anyhow::Result<()> {
+    let only = "only wheeled and walking robots carry an arm";
+    let table = anyhow::Context::context(carrier(&v.now), only)?;
+    let text = std::fs::read_to_string(source)?;
+    let from = source.parent().unwrap_or(Path::new("."));
+    let to = robot.parent().unwrap_or(Path::new("."));
+    let moved = |old: &str| path_text(&relative(to, &from.join(old)));
+    let block = arm_table(&text, table, moved);
+    // It must be right in the robot's own file, as it will be written.
+    let mine = RobotConfig::remove(&std::fs::read_to_string(robot)?, table, "arm")?;
+    let cfg = RobotConfig::parse(&with_arm(&mine, &block))?;
+    let arm = cfg.carried_arm().cloned();
+    let mut arm = anyhow::Context::context(arm, "the file has no arm")?;
+    arm.mount = top_front(&v.now);
+    arm.mount_yaw = 0.0;
+    if let Some(slot) = carried_mut(&mut v.now) {
+        *slot = Some(arm);
+    }
+    v.adding = Some(block);
+    Ok(())
+}
+
+/// Where an arm sits when it is added: on top of the robot, halfway to its
+/// front.
+fn top_front(cfg: &RobotConfig) -> [f64; 3] {
+    match crate::fit::body(cfg) {
+        Some([front, top, _]) => [round(front / 2.0), 0.0, round(top)],
+        None => [0.0; 3],
+    }
+}
+
+/// To the centimetre.
+fn round(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// The arm's tables in an arm robot's file, `text`, as a robot whose table
+/// is `table` carries it: `[type.arm]` becomes `[type.mobile.arm]`, say,
+/// and the tables under it come along with their notes. Paths, of the
+/// model and of tools, are what `path` makes of the old ones. Cameras stay
+/// behind: a robot's cameras sit on the arm with `on`.
+fn arm_table(text: &str, table: &str, path: impl Fn(&str) -> String) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let (mut inside, mut open) = (false, 0);
+    for line in text.lines() {
+        // The rest of a camera's value that spans lines.
+        if open > 0 {
+            open += depth(line);
+            continue;
+        }
+        let code = split_note(line).0.trim();
+        if code.starts_with('[') {
+            let name = code.trim_matches(['[', ']']).trim();
+            let arm = name == "type.arm" || name.starts_with("type.arm.");
+            let camera = name == "type.arm.camera" || name.starts_with("type.arm.camera.");
+            inside = arm && !camera;
+            if inside {
+                out.push(line.replacen("type.arm", &format!("{table}.arm"), 1));
+            }
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        let key = code.split('=').next().unwrap_or_default().trim();
+        if code.contains('=') && key == "camera" {
+            open = depth(line);
+            continue;
+        }
+        let file = matches!(key, "urdf" | "model");
+        match quoted(code).filter(|_| file) {
+            Some(old) => out.push(format!("{key} = {:?}", path(old))),
+            None => out.push(line.to_owned()),
+        }
+    }
+    let text = out.join("\n");
+    text.trim().to_owned()
+}
+
+/// The text in quotes after `=` on a line of TOML.
+fn quoted(code: &str) -> Option<&str> {
+    let value = code.split_once('=')?.1.trim();
+    let quote = value.chars().next().filter(|c| matches!(*c, '"' | '\''))?;
+    value[1..].split(quote).next()
+}
+
+/// `to` as a path from the folder `from`, with `..` where needed. A path
+/// that has nothing in common with `from`, such as on another drive, stays
+/// whole.
+fn relative(from: &Path, to: &Path) -> PathBuf {
+    let a: Vec<_> = from.components().collect();
+    let b: Vec<_> = to.components().collect();
+    let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if same == 0 {
+        return to.to_owned();
+    }
+    let mut out = PathBuf::new();
+    for _ in same..a.len() {
+        out.push("..");
+    }
+    for part in &b[same..] {
+        out.push(part);
+    }
+    out
+}
+
+/// A path as the robot's file has it: with / on every system.
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 /// A sensor's whole value, as one line of the robot's file.
 fn inline(cfg: &RobotConfig, sensor: &str) -> Option<String> {
     match sensor {
@@ -1222,6 +1578,7 @@ fn lidar_text(l: &Lidar) -> String {
     if !l.spinning {
         parts.push("spinning = false".to_owned());
     }
+    parts.extend(on_text(l.on.as_deref()));
     parts.extend(told_apart(l, "lidar"));
     format!("{{ {} }}", parts.join(", "))
 }
@@ -1268,6 +1625,7 @@ fn camera_text(c: &Camera, usual: &str) -> String {
     if c.yaw != 0.0 {
         parts.push(format!("yaw = {}", num(c.yaw)));
     }
+    parts.extend(on_text(c.on.as_deref()));
     parts.extend(told_apart(c, usual));
     format!("{{ {} }}", parts.join(", "))
 }
@@ -1284,6 +1642,7 @@ fn lidar_3d_text(l: &Lidar3d) -> String {
     if l.scan {
         parts.push("scan = true".to_owned());
     }
+    parts.extend(on_text(l.on.as_deref()));
     parts.extend(told_apart(l, "lidar_3d"));
     format!("{{ {} }}", parts.join(", "))
 }
@@ -1418,6 +1777,46 @@ mod tests {
         assert_eq!(split_note("urdf = 'a#b.urdf'"), ("urdf = 'a#b.urdf'", None));
         assert_eq!(depth("home = [  # '"), 1);
         assert_eq!(depth("size = [1, 2] # ]"), 0);
+    }
+
+    #[test]
+    fn an_arm_is_put_on_a_robot_and_taken_off_again() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let arm6 = include_str!("../../../robots/arm6.toml");
+        let block = arm_table(arm6, "type.mobile", |old| format!("../arms/{old}"));
+        assert!(block.starts_with("[type.mobile.arm]"), "{block}");
+        assert!(block.contains("urdf = \"../arms/arm6.urdf\""), "{block}");
+        assert!(block.contains("[type.mobile.arm.gripper]"), "{block}");
+        assert!(block.contains("[[type.mobile.arm.tool]]"), "{block}");
+        assert!(!block.contains("[type.arm"), "{block}");
+        let before = RobotConfig::parse(amr)?;
+        let mut now = before.clone();
+        let carrying = RobotConfig::parse(&with_arm(amr, &block))?;
+        let mut arm = carrying.carried_arm().cloned().expect("an arm");
+        arm.mount = [0.1, 0.0, 0.3];
+        *carried_mut(&mut now).expect("it can carry an arm") = Some(arm);
+        let text = apply(amr, &before, &now, Some(block.as_str())).expect("written");
+        assert!(text.contains("mount = [0.1, 0.0, 0.3]"), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        let a = cfg.carried_arm().expect("the arm");
+        assert_eq!((a.mount, a.mount_yaw), ([0.1, 0.0, 0.3], 0.0));
+        assert_eq!(a.tool_link, "tool0");
+        // Taken off, the robot carries none again.
+        let text = apply(&text, &cfg, &before, None).expect("written");
+        assert!(!text.contains("type.mobile.arm"), "{text}");
+        assert!(RobotConfig::parse(&text)?.carried_arm().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_arms_model_is_found_from_the_robots_folder() {
+        let data = Path::new("/data/robots");
+        let d1 = relative(&data.join("go2"), &data.join("d1/d1.urdf"));
+        assert_eq!(d1, Path::new("../d1/d1.urdf"));
+        let arm6 = relative(data, &data.join("arm6.urdf"));
+        assert_eq!(arm6, Path::new("arm6.urdf"));
+        assert_eq!(path_text(Path::new("../d1/d1.urdf")), "../d1/d1.urdf");
+        assert_eq!(quoted("urdf = 'a b.urdf' # note"), Some("a b.urdf"));
     }
 
     #[test]

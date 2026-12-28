@@ -8,12 +8,13 @@
 use crate::files::{locked, write_atomic};
 use crate::pyenv;
 use crate::update::command;
+use bevy_egui::egui;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -249,10 +250,19 @@ pub fn own_ready(data: &Path) -> bool {
 
 // Packages ----------------------------------------------------------------------
 
+/// What is said while Python is asked which packages it has.
+pub const CHECKING: &str = "Checking Robo-Sim's Python…";
+
+/// The Python, and the packages asked about.
+type Asked = (PathBuf, Vec<String>);
 /// Which packages were missing, by the Python and the packages asked about.
-type Checked = HashMap<(PathBuf, Vec<String>), Vec<String>>;
+/// None while Python is being asked.
+type Checked = HashMap<Asked, Option<Vec<String>>>;
 
 static CHECKED: LazyLock<Mutex<Checked>> = LazyLock::new(Mutex::default);
+/// Counts up each time what was checked is forgotten, so that an answer
+/// that was on its way then is not kept.
+static ROUND: AtomicU64 = AtomicU64::new(0);
 /// What installing does, or how it ended.
 static INSTALLING: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -267,23 +277,56 @@ for p in sys.argv[1:]:
 ";
 
 /// Which of these pip packages Robo-Sim's Python lacks, such as
-/// `opencv-python`. Asks Python once, and then remembers, until something is
-/// installed. All of them when no Python answers.
-pub fn missing(packages: &[&str], data: &Path) -> Vec<String> {
+/// `opencv-python`: all of them when no Python answers. None until that is
+/// known: Python is then asked in the background, which takes a moment, and
+/// [`checking`] tells so meanwhile. The answer is kept until something is
+/// installed. Never waits.
+pub fn missing(packages: &[&str], data: &Path) -> Option<Vec<String>> {
     let asked: Vec<String> = packages.iter().map(|p| (*p).to_owned()).collect();
     let python = pythons(data).swap_remove(0);
     let key = (python, asked);
-    if let Some(known) = locked(&CHECKED).get(&key) {
+    let mut checked = locked(&CHECKED);
+    if let Some(known) = checked.get(&key) {
         return known.clone();
     }
-    let mut check = command(&key.0);
-    check.args(["-c", LACKS]).args(&key.1).stdin(Stdio::null());
-    let lacking = match check.output() {
-        Ok(out) if out.status.success() => lacking(&out.stdout, &key.1),
-        _ => key.1.clone(),
-    };
-    locked(&CHECKED).insert(key, lacking.clone());
-    lacking
+    checked.insert(key.clone(), None);
+    let round = ROUND.load(Ordering::Relaxed);
+    drop(checked);
+    std::thread::spawn(move || {
+        let lacking = ask_python(&key);
+        let mut checked = locked(&CHECKED);
+        if ROUND.load(Ordering::Relaxed) == round {
+            checked.insert(key, Some(lacking));
+        }
+    });
+    None
+}
+
+/// Asks the Python which of the packages it lacks.
+fn ask_python((python, asked): &Asked) -> Vec<String> {
+    let mut check = command(python);
+    check.args(["-c", LACKS]).args(asked).stdin(Stdio::null());
+    match check.output() {
+        Ok(out) if out.status.success() => lacking(&out.stdout, asked),
+        _ => asked.clone(),
+    }
+}
+
+/// Tells that Python is being asked which packages it has, while
+/// [`missing`] does not know yet, and looks again soon.
+pub fn checking(ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.weak(CHECKING);
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(200));
+}
+
+/// Forgets which packages were missing, so that Python is asked again.
+fn forget_checked() {
+    let mut checked = locked(&CHECKED);
+    checked.clear();
+    ROUND.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The packages of `asked` that Python printed, one per line.
@@ -328,7 +371,7 @@ pub fn install(packages: &[&str], data: &Path) {
             Err(e) => format!("uv did not start: {e}. {SET_UP_FIRST}"),
         };
         // What is installed now must be asked again.
-        locked(&CHECKED).clear();
+        forget_checked();
         *locked(&INSTALLING) = Some(said);
         BUSY.store(false, Ordering::Relaxed);
     });

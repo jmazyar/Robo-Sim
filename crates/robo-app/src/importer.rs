@@ -492,6 +492,10 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
     for (role, topic) in roles(&told.offers) {
         ui.label(format!("{role}: {topic}"));
     }
+    if told.carries_arm() {
+        let text = "It drives and moves an arm: the arm becomes part of the robot.";
+        mark(ui, true, text);
+    }
     kinds(ui, &mut this.kind);
     let ready = urdf.is_some() && !shop.busy();
     let button = egui::Button::new("Make the robot");

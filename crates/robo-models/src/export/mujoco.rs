@@ -135,7 +135,12 @@ impl Export<'_> {
             return Ok(());
         };
         let above = self.robot.joints.iter().find(|j| j.child == name);
-        let calm = if self.is_arm() { " gravcomp=\"1\"" } else { "" };
+        // Arms hold themselves up, as their controllers do.
+        let calm = if self.in_arm(name) {
+            " gravcomp=\"1\""
+        } else {
+            ""
+        };
         writeln!(
             p.bodies,
             "{pad}<body name=\"{}\" {}{calm}>",
@@ -244,7 +249,8 @@ impl Export<'_> {
         )?;
         let force = (j.effort.filter(|e| *e > 0.0))
             .map_or(String::new(), |e| format!(" forcerange=\"-{e} {e}\""));
-        let wheel = turns && matches!(self.cfg.kind, RobotKind::Mobile(_));
+        let arm = self.moves_arm(&j.name);
+        let wheel = turns && !arm && matches!(self.cfg.kind, RobotKind::Mobile(_));
         let q = self.home.get(&j.name).copied().unwrap_or(0.0);
         // Not every model stands within its own limits at 0.
         let q = if turns { q } else { q.clamp(j.min, j.max) };
@@ -258,7 +264,7 @@ impl Export<'_> {
             p.controls.push(0.0);
         } else {
             // Arms follow within about 0.1 s. Legs have to hold everything above.
-            let kp = if self.is_arm() {
+            let kp = if arm {
                 900.0 * self.inertia_at(j)?
             } else {
                 5.0 * self.robot.mass().max(0.1)

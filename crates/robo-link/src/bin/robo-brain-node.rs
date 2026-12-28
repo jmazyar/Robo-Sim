@@ -25,6 +25,16 @@ struct Args {
         num_args = 1
     )]
     goal: Vec<f64>,
+    /// For a wheeled or walking robot that carries an arm: then move the
+    /// arm's tool to x,y,z in metres, along a straight line, while the robot
+    /// stands still. After --goal, if both are given.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        allow_negative_numbers = true,
+        num_args = 1
+    )]
+    reach: Vec<f64>,
     /// A scene file with the fixed obstacles around the robot. Arms and robots
     /// without a laser scanner need it to avoid them.
     #[arg(long)]
@@ -107,19 +117,19 @@ fn main() -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let goal = match args.goal[..] {
-        [] => None,
-        [x, y] => Some([x, y, 0.0]),
-        [x, y, z] => Some([x, y, z]),
-        _ => anyhow::bail!("--goal needs two or three numbers"),
-    };
+    let goal = point(&args.goal, "--goal")?;
+    let mut reach = point(&args.reach, "--reach")?;
+    anyhow::ensure!(
+        reach.is_none() || cfg.carried_arm().is_some(),
+        "--reach is for a robot that carries an arm. An arm robot goes there with --goal."
+    );
     if let Some(at) = goal {
-        let mut goal = Pose::at(at);
-        if matches!(cfg.kind, RobotKind::Arm(_)) {
-            // The tool points straight down.
-            goal.orientation = [0.0, 1.0, 0.0, 0.0];
-        }
-        brain.set_goal(goal);
+        brain.set_goal(match cfg.kind {
+            RobotKind::Arm(_) => tool_down(at),
+            _ => Pose::at(at),
+        });
+    } else if let Some(at) = reach.take() {
+        brain.set_line(tool_down(at));
     }
     say!("{}: waiting for sensor data", cfg.name);
 
@@ -180,7 +190,11 @@ fn main() -> anyhow::Result<()> {
                 state = Some(brain.state());
                 let why = brain.reason().unwrap_or_default();
                 say!("{now:8.1} s  {:?} {why}", brain.state());
-                if args.once && brain.state() == State::Reached && !landing {
+                let reached = brain.state() == State::Reached;
+                if reached && let Some(at) = reach.take() {
+                    say!("{now:8.1} s  Moving the arm's tool to {at:?}");
+                    brain.set_line(tool_down(at));
+                } else if args.once && reached && !landing {
                     save(&*brain);
                     landing = matches!(cfg.kind, RobotKind::Drone(_)) && robot.can_land();
                     if !landing {
@@ -199,4 +213,21 @@ fn main() -> anyhow::Result<()> {
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
     Ok(())
+}
+
+/// A place given as x,y or x,y,z in metres, by the option `name`.
+fn point(values: &[f64], name: &str) -> anyhow::Result<Option<[f64; 3]>> {
+    Ok(match *values {
+        [] => None,
+        [x, y] => Some([x, y, 0.0]),
+        [x, y, z] => Some([x, y, z]),
+        _ => anyhow::bail!("{name} needs two or three numbers"),
+    })
+}
+
+/// A goal for an arm's tool, which then points straight down.
+fn tool_down(at: [f64; 3]) -> Pose {
+    let mut goal = Pose::at(at);
+    goal.orientation = [0.0, 1.0, 0.0, 0.0];
+    goal
 }

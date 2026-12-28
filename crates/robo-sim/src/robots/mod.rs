@@ -6,15 +6,15 @@ mod drone;
 mod legged;
 mod mobile;
 
-pub(crate) use arm::ArmSim;
+pub(crate) use arm::{ArmSim, CARRIER, TOOL};
 pub use arm::{Stroke, ToolView};
 pub(crate) use drone::DroneSim;
 pub(crate) use legged::LeggedSim;
 pub(crate) use mobile::MobileSim;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use rapier3d::prelude::*;
-use robo_msgs::{Command, RangeSensor, Twist};
+use robo_msgs::{Arm, Command, RangeSensor, Twist};
 
 /// Marks the robot's own colliders, which its laser scanner does not see.
 pub(crate) const ROBOT: u128 = 1;
@@ -45,13 +45,22 @@ pub(crate) enum Robot {
 
 impl Robot {
     pub fn command(&mut self, cmd: &Command, now: f64) -> anyhow::Result<()> {
+        // The arm's commands go to the arm, also to one that a robot carries.
+        if !matches!(cmd, Command::Velocity(_))
+            && let Some(arm) = self.arm_mut()
+        {
+            match cmd {
+                Command::Trajectory(t) => arm.follow(t, now)?,
+                Command::Gripper(close) => arm.grip(*close)?,
+                Command::UseTool(name) => arm.use_tool(*name)?,
+                _ => bail!("this robot does not understand that kind of command"),
+            }
+            return Ok(());
+        }
         match (self, cmd) {
             (Robot::Mobile(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
             (Robot::Legged(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
             (Robot::Drone(r), Command::Velocity(t)) => r.cmd = Some((finite(t)?, now)),
-            (Robot::Arm(r), Command::Trajectory(t)) => r.follow(t, now)?,
-            (Robot::Arm(r), Command::Gripper(close)) => r.grip(*close)?,
-            (Robot::Arm(r), Command::UseTool(name)) => r.use_tool(*name)?,
             _ => bail!("this robot does not understand that kind of command"),
         }
         Ok(())
@@ -64,6 +73,38 @@ impl Robot {
             Robot::Drone(r) => r.actuate(world, now),
             Robot::Arm(r) => r.actuate(world, now),
             Robot::Legged(r) => r.actuate(world, now),
+        }
+        if !matches!(self, Robot::Arm(_))
+            && let Some(arm) = self.arm_mut()
+        {
+            arm.actuate(world, now);
+        }
+    }
+
+    /// An arm robot's arm, or the arm that a robot carries.
+    pub fn arm(&self) -> Option<&ArmSim> {
+        match self {
+            Robot::Arm(r) => Some(r),
+            Robot::Mobile(r) => r.arm.as_ref(),
+            Robot::Legged(r) => r.arm.as_ref(),
+            Robot::Drone(_) => None,
+        }
+    }
+
+    pub fn arm_mut(&mut self) -> Option<&mut ArmSim> {
+        match self {
+            Robot::Arm(r) => Some(r),
+            Robot::Mobile(r) => r.arm.as_mut(),
+            Robot::Legged(r) => r.arm.as_mut(),
+            Robot::Drone(_) => None,
+        }
+    }
+
+    /// Only the arm that a wheeled or walking robot carries.
+    pub fn carried(&self) -> Option<&ArmSim> {
+        match self {
+            Robot::Arm(_) => None,
+            _ => self.arm(),
         }
     }
 
@@ -78,9 +119,10 @@ impl Robot {
         }
     }
 
-    /// Every body that moves along with the base.
+    /// Every body that moves along with the base, the arm that it carries
+    /// included.
     pub fn bodies(&self, world: &PhysicsWorld) -> Vec<RigidBodyHandle> {
-        match self {
+        let mut all = match self {
             Robot::Mobile(r) => {
                 let wheels = r.wheels.iter().filter_map(|w| world.impulse_joints.get(*w));
                 wheels.map(|j| j.body2()).chain([r.body]).collect()
@@ -88,8 +130,10 @@ impl Robot {
             Robot::Drone(r) => vec![r.body],
             Robot::Legged(r) => vec![r.body],
             // Arms are bolted down.
-            Robot::Arm(_) => Vec::new(),
-        }
+            Robot::Arm(_) => return Vec::new(),
+        };
+        all.extend(self.carried().into_iter().flat_map(ArmSim::bodies));
+        all
     }
 
     pub fn ranges(&self) -> &[RangeSensor] {
@@ -100,6 +144,25 @@ impl Robot {
             Robot::Arm(_) => &[],
         }
     }
+}
+
+/// The arm that a robot carries, if its file gives one, bolted to `body`,
+/// whose centre is `height` above the floor below it.
+fn carry(
+    arm: Option<&Arm>,
+    world: &mut PhysicsWorld,
+    body: RigidBodyHandle,
+    height: f32,
+) -> anyhow::Result<Option<ArmSim>> {
+    let Some(arm) = arm else {
+        return Ok(None);
+    };
+    let [x, y, z] = arm.mount.map(|v| v as f32);
+    let turn = Rotation::from_rotation_z(arm.mount_yaw.to_radians() as f32);
+    let mount = Pose::from_parts(Vector::new(x, y, z - height), turn);
+    let carried = ArmSim::carried(arm, world, body, mount);
+    let carried = carried.context("in the arm that the robot carries")?;
+    Ok(Some(carried))
 }
 
 fn finite(t: &Twist) -> anyhow::Result<Twist> {

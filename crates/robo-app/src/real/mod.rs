@@ -294,7 +294,8 @@ pub fn window(
                     (Purpose::Watch, _) => readings(ui, &session, &mut this),
                     (Purpose::Drive, _) => {
                         let ready = ready(&session);
-                        drive(ui, &mut this, &mut session, &mut options, ready);
+                        let arm = &mut show.arm;
+                        drive(ui, &mut this, &mut session, &mut options, ready, arm);
                     }
                 });
             ui.separator();

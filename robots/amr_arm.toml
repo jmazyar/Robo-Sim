@@ -1,0 +1,56 @@
+# The AMR with the 6-axis arm on its top front, and a camera on the arm's
+# wrist that looks along the tool. Use it as a model for any robot that
+# carries an arm, such as a robot dog with an arm on its back.
+name = "AMR with an arm"
+
+[type.mobile]
+drive = "differential"
+size = [0.70, 0.50, 0.25]   # length, width, height in m
+mass = 60.0                 # kg, heavier than the AMR alone, so it stands firm with the arm
+wheel_radius = 0.09
+track = 0.44                # distance between the wheels
+max_speed = 1.0             # m/s
+max_accel = 0.6             # m/s2
+max_turn = 1.2              # rad/s
+lidar = { position = [0.0, 0.0, 0.35], rays = 360, min_range = 0.15, range = 12.0, noise = 0.01 }
+
+# A camera on the body that looks ahead, as on the AMR.
+[[type.mobile.camera]]
+name = "front"
+position = [0.36, 0.0, 0.25]
+tilt = 10.0
+
+# A camera on the arm: `on` names a link of the arm's URDF, or "tool" for the
+# tool point. Its position and tilt are then in that frame, whose z axis
+# points out of the tool, so tilt = -90 looks along the tool.
+[[type.mobile.camera]]
+name = "hand"
+on = "tool"
+position = [0.05, 0.0, -0.06]   # beside the fingers, a little behind their tips
+tilt = -90.0
+size = [160, 120]
+range = 3.0
+
+# The arm: the same table as an arm robot's [type.arm], with where its base
+# sits on the robot.
+[type.mobile.arm]
+urdf = "arm6.urdf"
+tool_link = "tool0"
+tool_offset = [0.0, 0.0, 0.04]          # between the fingers
+home = [0.0, -0.3, 2.4, 0.0, 1.0, 0.0]  # folded over the robot, tool pointing down
+speed = 0.5                             # fraction of the URDF's speed limits
+mount = [0.15, 0.0, 0.29]               # on top, near the front: x ahead, y left, z up, in m
+mount_yaw = 0.0                         # degrees, + turns it to the left
+
+[type.mobile.arm.gripper]
+joints = ["finger_left_joint", "finger_right_joint"]
+open = [0.05, 0.05]
+closed = [0.036, 0.036]
+
+[[type.mobile.arm.tool]]
+use = "suction"
+offset = [0.0, 0.0, 0.06]
+
+[[type.mobile.arm.tool]]
+use = "magnet"
+offset = [0.0, 0.0, 0.06]

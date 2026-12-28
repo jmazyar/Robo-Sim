@@ -554,8 +554,10 @@ mod tests {
                 name: "lidar".into(),
                 connected: true,
                 topic: String::new(),
+                on: None,
                 made_from: None,
             }],
+            arm: None,
         })
     }
 
@@ -639,6 +641,7 @@ mod tests {
             range: None,
             name: "sonar".into(),
             connected: true,
+            on: None,
         }
     }
 

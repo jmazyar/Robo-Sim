@@ -823,7 +823,10 @@ pub fn draw_overlays(
         let path = (session.view.path.iter()).map(|p| point(*p) + Vec3::Y * 0.02);
         gizmos.linestrip(path, Color::srgb(0.2, 0.95, 0.5));
     }
-    let arm = session.is_arm();
+    // A goal for an arm's tool, also of an arm that a robot carries, which
+    // is above the floor.
+    let carries = session.cfg.carried_arm().is_some();
+    let tool = |goal: &Pose| session.is_arm() || (carries && goal.position[2] > 0.01);
     for goal in session.later() {
         let color = Color::srgb(0.5, 0.8, 0.6);
         let at = Isometry3d::new(
@@ -831,12 +834,13 @@ pub fn draw_overlays(
             Quat::from_rotation_x(FRAC_PI_2),
         );
         gizmos.circle(at, 0.2, color);
-        if goal.has_orientation() && !arm {
+        if goal.has_orientation() && !tool(&goal) {
             draw_heading(&mut gizmos, &goal, color);
         }
     }
     if let Some(goal) = session.goal {
         let color = Color::srgb(0.2, 0.95, 0.5);
+        let arm = tool(&goal);
         if goal.has_orientation() && !arm {
             draw_heading(&mut gizmos, &goal, color);
         }

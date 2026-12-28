@@ -23,6 +23,7 @@ pub(super) fn drive(
     session: &mut Session,
     options: &mut Options,
     ready: bool,
+    arm_window: &mut bool,
 ) {
     let driving = session.real_robot().is_some_and(|r| r.driving);
     step(ui, 4, "Let it drive, slowly at first", driving);
@@ -51,6 +52,10 @@ pub(super) fn drive(
         who_moves_the_arm(ui, this, session, options);
     } else {
         who_does_what(ui, this, session, options, &name, has_map);
+        // The arm that the robot carries, after who drives it.
+        if session.cfg.carried_arm().is_some() {
+            who_moves_the_arm(ui, this, session, options);
+        }
     }
     let use_map = has_map && options.use_map && session.cfg.mapping() == Mapping::App;
     let can_find = session.cfg.lidar().is_some() && session.cfg.position() == Position::App;
@@ -119,7 +124,23 @@ pub(super) fn drive(
     if tries {
         try_out(ui, this, session);
     }
+    if session.cfg.carried_arm().is_some() {
+        arm_controls(ui, arm_window);
+    }
     run_mission(ui, this, session);
+}
+
+const ARM_CONTROLS: &str = "Opens the picture of the arm: drag its tool, or set its joints, \
+                            then press Move. The robot stands still while its arm moves.";
+
+/// A button for the picture of the arm that the robot carries, which moves
+/// it, as for an arm robot.
+fn arm_controls(ui: &mut egui::Ui, open: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label("Its arm:");
+        let button = ui.toggle_value(open, "Move the arm…");
+        button.on_hover_text(ARM_CONTROLS);
+    });
 }
 
 const NO_STOPS: &str = "Give the robot a goal first.";
@@ -158,6 +179,8 @@ fn run_mission(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) 
         }
         ui.label(if session.is_arm() {
             "or move the tool with the panel."
+        } else if session.cfg.carried_arm().is_some() {
+            "or Ctrl+click on the floor, or move the arm."
         } else {
             "or Ctrl+click on the floor."
         });
@@ -379,21 +402,27 @@ fn slam_tools(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session, s
 const MOVEIT_NOTE: &str = "The app works out the joint values of each goal. MoveIt plans a way there, around what it knows, and moves the arm. Straight moves need MoveIt's Pilz planner. STOP cancels MoveIt's goal.";
 
 /// Who plans the arm's motion: this app, or MoveIt on the robot. Kept in the
-/// robot file, under `[roles]`, and the group under `[type.arm]`.
+/// robot file, under `[roles]`, and the group under the arm's table, such as
+/// `[type.arm]`. Also for the arm that a wheeled or walking robot carries.
 fn who_moves_the_arm(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
     session: &mut Session,
     options: &mut Options,
 ) {
-    let RobotKind::Arm(arm) = &session.cfg.kind else {
+    let Some(arm) = session.cfg.arm() else {
         return;
     };
+    let table = arm_table(&session.cfg.kind);
     let now = session.cfg.motion();
     let ros = session.cfg.connection == Connection::Ros2;
     let not_ros = (!ros).then_some(NOT_ROS);
     let mut change = None;
-    ui.label(RichText::new("Who does what").strong());
+    let title = match session.cfg.carried_arm() {
+        Some(_) => "Who moves its arm",
+        None => "Who does what",
+    };
+    ui.label(RichText::new(title).strong());
     egui::Grid::new("arm roles").num_columns(2).show(ui, |ui| {
         ui.label("Motion").on_hover_text(MOTION_HELP);
         let choices = [
@@ -411,7 +440,7 @@ fn who_moves_the_arm(
             let field = ui.add(field);
             text_menu::menu(&field, true);
             if field.lost_focus() && group.trim() != arm.moveit_group {
-                change = Some(("type.arm", "moveit_group", group.trim().to_owned()));
+                change = Some((table, "moveit_group", group.trim().to_owned()));
             }
             ui.end_row();
         }
@@ -422,6 +451,15 @@ fn who_moves_the_arm(
     if let Some((table, key, value)) = change {
         this.group = None;
         change_robot_file(session, options, table, &[(key, value.as_str())]);
+    }
+}
+
+/// The table of the robot's arm in its robot file.
+fn arm_table(kind: &RobotKind) -> &'static str {
+    match kind {
+        RobotKind::Mobile(_) => "type.mobile.arm",
+        RobotKind::Legged(_) => "type.legged.arm",
+        RobotKind::Arm(_) | RobotKind::Drone(_) => "type.arm",
     }
 }
 
@@ -597,6 +635,16 @@ mod tests {
         // Across the jump from 180 to -180 degrees.
         let turned = progress(Try::Left, [0.0, 0.0, 3.1], [0.0, 0.0, -3.1]);
         assert!(turned > 0.0 && turned < 0.1);
+    }
+
+    #[test]
+    fn the_arm_has_its_own_table() {
+        let text = include_str!("../../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        assert_eq!(arm_table(&cfg.kind), "type.mobile.arm");
+        let text = include_str!("../../../../robots/arm6.toml");
+        let cfg = RobotConfig::parse(text).unwrap();
+        assert_eq!(arm_table(&cfg.kind), "type.arm");
     }
 
     #[test]

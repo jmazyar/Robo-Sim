@@ -1,6 +1,7 @@
 //! Connects the brain to robots. Each kind of robot speaks its own language;
 //! an adapter translates it to and from the messages that the brain knows.
 
+mod arm;
 mod audio;
 mod camera;
 mod driver;
@@ -216,6 +217,9 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
         return Ok(Box::new(feed));
     }
     let unitree = |model| anyhow::Ok(Box::new(unitree::Unitree::connect(cfg, address, model)?));
+    if let Some(why) = arm_needs_ros(cfg) {
+        anyhow::bail!(why);
+    }
     Ok(match cfg.connection {
         Connection::Ros2 => Box::new(ToRobot::connect(cfg, address)?),
         Connection::Unitree => unitree(unitree::Model::Go2)?,
@@ -226,6 +230,28 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
         Connection::Json => Box::new(json::Json::connect(address)?),
     })
 }
+
+/// Why the arm that a wheeled or walking robot carries cannot be reached on
+/// the connection of its robot file, if it cannot. The arm then needs ROS 2,
+/// or Unitree's connection, whose bridge also carries ROS 2 topics, or a JSON
+/// adapter.
+pub fn arm_needs_ros(cfg: &RobotConfig) -> Option<&'static str> {
+    cfg.carried_arm()?;
+    match cfg.connection {
+        Connection::Ros2 | Connection::Json => None,
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => None,
+        Connection::Ur => Some(UR_ON_A_BASE),
+        Connection::Mavlink => Some(NO_ARM_HERE),
+    }
+}
+
+const UR_ON_A_BASE: &str = "This robot carries a Universal Robots arm. For now, connect such a \
+                            robot through ROS 2: start ur_robot_driver for the arm and the \
+                            base's own driver on the robot, and choose \"ros2\" as the \
+                            connection in the robot file. Then one connection drives the base \
+                            and moves the arm.";
+const NO_ARM_HERE: &str = "MAVLink cannot move an arm. Connect a robot that carries an arm \
+                           through ROS 2.";
 
 /// The end of a message about a connection that ended. Nothing more is sent
 /// on it.

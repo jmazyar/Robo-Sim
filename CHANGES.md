@@ -23,6 +23,13 @@ version.
 - **What the camera recognizes.** In the simulation, camera views draw a box around each thing programs recognize, with its name and distance.
 - **Save and record the sensors.** Each view in **Robot → Sensors…** can save a picture, a depth picture, a scan as CSV or 3D points as PLY, and record them, into the `captures` folder. A recording of pictures becomes an MP4 video.
 - **The toolbar remembers.** Folded or hidden, the toolbar stays so the next time the app starts.
+- **Robots that carry an arm.** A wheeled or walking robot, such as a Unitree Go2, can carry an arm, such as a D1: **Robot → Robot properties… → Add an arm…** takes one from your library, or the robot file gets `[type.legged.arm]` with `mount` and `mount_yaw`. It drives with the Drive pad and moves its arm with **Move the arm**, in the simulation, from Python with `robot.arm`, and on the real robot over one ROS 2 connection. Importing a robot dog with an arm, or a mobile manipulator, finds the arm by itself. `robots/amr_arm.toml` is an example.
+- **Sensors on the arm.** A camera, lidar or range sensor can sit on a link of the arm, or on its tool, and moves with it, such as an Orbbec Gemini on the wrist: **on** in **Choose sensors**, or `on = "tool"` in the robot file. Arm robots can have a camera in the hand too.
+- **Sensor drags can be undone.** **Undo** in **Choose sensors** takes back a sensor dragged in the 3D view, and the sensor whose row you point at is drawn brighter.
+- **What a program looks for stands out.** While a program or a **Find** step looks for something, its box in the Sensors window is thicker and orange. Thermal views show the boxes of a camera view beside them, when that camera sits in the same place.
+- **Recordings stop properly.** Closing the Sensors window, or changing what a view shows, stops its recording and keeps **Recorded N frames**; a video being made finishes and shows when the window opens again. Checking Robo-Sim's Python for OpenCV or pyserial no longer stops the app for a moment.
+- **A camera's scanner can come from ROS 2.** A depth camera that serves as the robot's laser scanner can take its scan from a ROS 2 topic: **Choose sensors** → the camera → **Its laser scan**.
+- **The 3D view shows no old points.** The points the Sensors window measures are drawn in the 3D view only while it measures them, so they no longer stay where the robot was. A person is now seen once, whole, not as several, and names of sensors close together no longer cover each other.
 
 ## v0.0.3
 

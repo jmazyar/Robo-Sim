@@ -254,6 +254,81 @@ class Test(unittest.TestCase):
             with self.assertRaisesRegex(robosim.RoboSimError, "no tool 'laser'"):
                 robot.use_tool("laser")
 
+    def test_the_arm_that_a_robot_carries(self):
+        def state_at(now):
+            return {
+                "time": now,
+                "status": "reached",
+                "real": False,
+                "arm": "carried",
+                "position": [1.0, 0.0, 0.0],
+                "estimate": {"position": [1.0, 0.0, 0.0], "heading": 0.0},
+                "tool": [1.5, 0.0, 0.4],
+                "joints": {"joint_1": 0.0},
+                "tool_name": "gripper",
+                "tools": ["gripper"],
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation("amr_arm", "empty") as sim:
+                robot = sim.robot
+                arm = robot.arm
+                self.assertTrue(arm.carried)
+                # The robot itself is no arm: it drives to things.
+                self.assertIsNone(robot.tool)
+                self.assertEqual(arm.tool, (1.5, 0.0, 0.4))
+                self.assertEqual(arm.joints, {"joint_1": 0.0})
+                self.assertEqual(arm.tool_name, "gripper")
+                arm.move_tool(1.6, 0.1, 0.3)
+                arm.grip()
+                arm.move_joints({"joint_1": 0.5}, seconds=1)
+                thing = robosim.Thing("crate", (0, 0, 1, 1))
+                thing.position = (3.0, 0.0, 0.2)
+                arm.go_to(thing)
+                robot.go_to(thing, stop=1.0)
+        go = {"do": "go", "to": [1.6, 0.1, 0.3], "down": True, "straight": True}
+        self.assertEqual(asked[1], go)
+        self.assertEqual(asked[2], {"do": "grip", "close": True})
+        self.assertEqual(asked[3]["do"], "joints")
+        self.assertAlmostEqual(asked[4]["to"][2], 0.3)
+        self.assertTrue(asked[4]["straight"])
+        # The robot goes there itself, and stops a metre before it.
+        self.assertEqual(asked[5], {"do": "go", "to": [2.0, 0.0, 0.0], "heading": 0.0})
+
+    def test_an_arm_robot_has_itself_as_its_arm(self):
+        def state_at(now):
+            state = {"time": now, "status": "idle", "position": [0, 0, 0]}
+            return {**state, "arm": "fixed", "tool": [0.4, 0, 0.3]}
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation("arm6", "workcell") as sim:
+                arm = sim.robot.arm
+                self.assertFalse(arm.carried)
+                self.assertEqual(arm.tool, sim.robot.tool)
+                arm.move_tool(0.4, 0.1, 0.3)
+        self.assertEqual(asked[1]["straight"], False)
+
+    def test_a_robot_without_an_arm(self):
+        with robosim.Simulation("amr", "empty") as sim:
+            self.assertIsNone(sim.robot.arm)
+            with self.assertRaisesRegex(robosim.RoboSimError, "no arm"):
+                sim.robot.grip()
+
+    def test_drives_and_moves_the_arm_it_carries(self):
+        with robosim.Simulation("amr_arm", "empty") as sim:
+            robot, arm = sim.robot, sim.robot.arm
+            self.assertTrue(arm.carried)
+            arm.move_joints({"joint_1": 0.3}, seconds=1)
+            sim.step(1.5)
+            self.assertAlmostEqual(arm.joints["joint_1"], 0.3, delta=0.01)
+            robot.navigate_to(1.0, 0.0)
+            self.assertTrue(sim.run_until_done(30))
+            x, y, z = arm.tool
+            arm.move_tool(x, y + 0.05, z - 0.05)
+            self.assertTrue(sim.run_until_done(20))
+            self.assertAlmostEqual(arm.tool[1], y + 0.05, delta=0.01)
+            self.assertAlmostEqual(arm.tool[2], z - 0.05, delta=0.01)
+
     def test_drone(self):
         with robosim.Simulation("quadcopter", "empty") as sim:
             sim.robot.navigate_to(2, 1, 1.5)

@@ -549,3 +549,72 @@ fn moveit_takes_goals_and_tells_why_it_gave_up() {
     assert_eq!(go.planner_id, "");
     assert_eq!(line.planner_id, LINE_PLANNER);
 }
+
+/// A wheeled robot that carries an arm: one connection takes its velocities
+/// and its arm's moves, and passes on the arm's joints, not its wheels'.
+#[test]
+fn one_connection_drives_the_base_and_moves_the_arm() {
+    use robo_msgs::{Command, JointState, JointTrajectory, Sensors, Twist};
+
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let text = std::fs::read_to_string(format!("{root}/robots/amr.toml")).unwrap();
+    // A literal string, as Windows' paths have backslashes.
+    let arm = format!(
+        "\n[type.mobile.arm]\nurdf = '{root}/robots/arm6.urdf'\ntool_link = \"tool0\"\n\
+         home = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0]\nspeed = 0.5\nmount = [0.2, 0.0, 0.25]\n"
+    );
+    let cfg = RobotConfig::parse(&(text + &arm)).unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let robot_side = Address {
+        listen: Some(at.clone()),
+        ..Default::default()
+    };
+    let to_brain = ToBrain::connect(&cfg, &robot_side).unwrap();
+    let brain_side = Address {
+        connect: Some(at),
+        ..Default::default()
+    };
+    let mut to_robot = ToRobot::connect(&cfg, &brain_side).unwrap();
+    let drive = Command::Velocity(Twist {
+        linear: [0.3, 0.0, 0.0],
+        angular: [0.0; 3],
+    });
+    let reach = Command::Trajectory(JointTrajectory {
+        joint_names: vec!["joint_1".into()],
+        ..Default::default()
+    });
+    let measured = Sensors {
+        joints: Some(JointState {
+            name: ["left_wheel", "joint_1", "joint_2"].map(String::from).into(),
+            position: vec![5.0, 0.1, 0.2],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (mut drove, mut reached, mut joints) = (false, false, None);
+    let start = Instant::now();
+    while !(drove && reached && joints.is_some()) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{drove} {reached}"
+        );
+        to_robot.send(&drive).unwrap();
+        to_robot.send(&reach).unwrap();
+        to_brain.send(&measured).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        // One command per call.
+        while let Some(command) = to_brain.command() {
+            drove |= command == drive;
+            reached |= command == reach;
+        }
+        joints = to_robot.sensors().joints.or(joints);
+    }
+    let joints = joints.unwrap();
+    assert_eq!(joints.name, ["joint_1", "joint_2"]);
+    assert_eq!(joints.position, [0.1, 0.2]);
+}

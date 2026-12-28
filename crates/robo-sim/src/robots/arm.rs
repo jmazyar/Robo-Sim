@@ -5,7 +5,7 @@ use crate::{Visual, triangulate};
 use anyhow::Context;
 use nalgebra::Isometry3;
 use rapier3d::prelude::*;
-use rapier3d_urdf::urdf_rs::JointType;
+use rapier3d_urdf::urdf_rs::{self, JointType};
 use rapier3d_urdf::{UrdfLoaderOptions, UrdfMultibodyOptions, UrdfRobot};
 use robo_brain::kinematics::Chain;
 use robo_msgs::{Arm, Header, JointState, JointTrajectory, Tool, ToolKind, ToolName};
@@ -23,6 +23,7 @@ struct ArmJoint {
 type TimedJoints = (f64, Vec<f64>);
 
 pub(crate) struct ArmSim {
+    /// The body of the URDF's root link.
     pub(super) base: RigidBodyHandle,
     /// The body of every link, in the order of the URDF. Empty links have none.
     pub links: Vec<Option<RigidBodyHandle>>,
@@ -31,9 +32,12 @@ pub(crate) struct ArmSim {
     /// one position per joint of the arm.
     run: Option<(f64, Vec<TimedJoints>)>,
     /// To find the tool point: the joints from the base to the tool, and where
-    /// the base stands.
+    /// the chain starts on the base's body.
     chain: Chain,
-    shift: Pose,
+    frame: Pose,
+    /// The links that sensors can sit on: the name of each, its body, and
+    /// where on the body it is.
+    mounts: Vec<(String, RigidBodyHandle, Pose)>,
     hand: Hand,
 }
 
@@ -90,19 +94,71 @@ const MOST_STROKES: usize = 50_000;
 /// High, because real drives have integral action and do not sag under load.
 const STIFFNESS: f32 = 60000.0;
 
+/// What sensors give as their link for the tool point.
+pub(crate) const TOOL: &str = "tool";
+
+/// The colliders of the robot that carries an arm. The arm does not touch
+/// them: it sits on them.
+pub(crate) const CARRIER: InteractionGroups =
+    InteractionGroups::new(Group::GROUP_32, Group::ALL, InteractionTestMode::And);
+/// The colliders of an arm that a robot carries.
+const CARRIED: InteractionGroups = InteractionGroups::new(
+    Group::ALL,
+    Group::ALL.difference(Group::GROUP_32),
+    InteractionTestMode::And,
+);
+
 impl ArmSim {
+    /// An arm robot, bolted to the floor at `start`: x, y and heading.
     pub fn new(cfg: &Arm, world: &mut PhysicsWorld, start: [f32; 3]) -> anyhow::Result<Self> {
-        let chain = Chain::of(cfg)?;
         let shift = Pose::from_parts(
             Vector::new(start[0], start[1], 0.0),
             Rotation::from_rotation_z(start[2]),
         );
+        Self::build(cfg, world, shift, true)
+    }
+
+    /// An arm that a robot carries: its base is bolted to `carrier` at
+    /// `mount`, in the frame of that body, and moves with it.
+    pub fn carried(
+        cfg: &Arm,
+        world: &mut PhysicsWorld,
+        carrier: RigidBodyHandle,
+        mount: Pose,
+    ) -> anyhow::Result<Self> {
+        let at = *world.bodies[carrier].position() * mount;
+        let arm = Self::build(cfg, world, at, false)?;
+        let bolt = FixedJointBuilder::new()
+            .local_frame1(mount)
+            .local_frame2(arm.frame)
+            .contacts_enabled(false);
+        world.insert_impulse_joint(carrier, arm.base, bolt);
+        Ok(arm)
+    }
+
+    /// Builds the arm with the base of its chain at `shift`, its root fixed
+    /// there if `fixed`.
+    fn build(
+        cfg: &Arm,
+        world: &mut PhysicsWorld,
+        shift: Pose,
+        fixed: bool,
+    ) -> anyhow::Result<Self> {
+        let chain = Chain::of(cfg)?;
+        let groups = if fixed {
+            InteractionGroups::all()
+        } else {
+            CARRIED
+        };
         let options = UrdfLoaderOptions {
-            make_roots_fixed: true,
+            make_roots_fixed: fixed,
             // Solid, and much faster than the full meshes.
             mesh_converter: Some(MeshConverter::ConvexHull),
             shift,
-            collider_blueprint: ColliderBuilder::default().density(0.0).user_data(ROBOT),
+            collider_blueprint: ColliderBuilder::default()
+                .density(0.0)
+                .user_data(ROBOT)
+                .collision_groups(groups),
             rigid_body_blueprint: RigidBodyBuilder::dynamic().can_sleep(false),
             ..Default::default()
         };
@@ -124,11 +180,19 @@ impl ArmSim {
         for (number, link) in numbers.iter().zip(&handles.links) {
             links[*number] = Some(link.body);
         }
-        // Only the root is fixed to the floor.
+        // The root is the link that no joint moves.
+        let moved: Vec<RigidBodyHandle> = handles.joints.iter().map(|j| j.link2).collect();
         let base = (handles.links.iter())
             .map(|l| l.body)
-            .find(|b| world.bodies[*b].is_fixed())
+            .find(|b| !moved.contains(b))
             .context("the URDF has no root link")?;
+        if !fixed {
+            // The loader fixes a root that hangs from an empty link.
+            world.bodies[base].set_body_type(RigidBodyType::Dynamic, true);
+        }
+        // Where the chain starts on the root's body.
+        let frame = world.bodies[base].position().inverse() * shift;
+        let mounts = frames(&urdf, &links);
 
         let mut joints = Vec::new();
         for (source, joint) in sources.iter().zip(&handles.joints) {
@@ -185,7 +249,8 @@ impl ArmSim {
             joints,
             run: None,
             chain,
-            shift,
+            frame,
+            mounts,
             hand: Hand {
                 tools,
                 fitted,
@@ -290,7 +355,7 @@ impl ArmSim {
 
     /// The tool fitted now, whether it is on, and where it is.
     pub fn view(&self, world: &PhysicsWorld) -> ToolView {
-        let link = self.placed(self.chain.tool_link(&self.values(world)));
+        let link = self.placed(world, self.chain.tool_link(&self.values(world)));
         ToolView {
             tool: self.hand.tools[self.hand.fitted].clone(),
             on: self.hand.on,
@@ -350,8 +415,36 @@ impl ArmSim {
     }
 
     /// Where the tool point is now.
-    fn tool(&self, world: &PhysicsWorld) -> Pose {
-        self.placed(self.chain.tool(&self.values(world)))
+    pub fn tool(&self, world: &PhysicsWorld) -> Pose {
+        self.placed(world, self.chain.tool(&self.values(world)))
+    }
+
+    /// Where the link called `name` is now, or with "tool", the tool point.
+    /// None for a link that is not there, or that nothing can sit on.
+    pub fn frame(&self, world: &PhysicsWorld, name: &str) -> Option<Pose> {
+        if name == TOOL {
+            return Some(self.tool(world));
+        }
+        let (_, body, at) = self.mounts.iter().find(|(n, ..)| n == name)?;
+        Some(*world.bodies[*body].position() * *at)
+    }
+
+    /// The names of the links that sensors can sit on.
+    pub fn mounts(&self) -> impl Iterator<Item = &str> {
+        self.mounts.iter().map(|(name, ..)| name.as_str())
+    }
+
+    /// Every body of the arm.
+    pub fn bodies(&self) -> impl Iterator<Item = RigidBodyHandle> {
+        self.links.iter().flatten().copied()
+    }
+
+    /// Stops every joint, after the arm was put somewhere else.
+    pub fn still(&self, world: &mut PhysicsWorld) {
+        let first = self.joints.first();
+        if let Some((body, _)) = first.and_then(|j| world.multibody_joints.get_mut(j.handle)) {
+            body.generalized_velocity_mut().fill(0.0);
+        }
     }
 
     /// The values of the joints from the base to the tool, now.
@@ -371,10 +464,11 @@ impl ArmSim {
     }
 
     /// A pose from the base of the arm, in the world.
-    fn placed(&self, t: Isometry3<f64>) -> Pose {
+    fn placed(&self, world: &PhysicsWorld, t: Isometry3<f64>) -> Pose {
         let v = t.translation.vector.map(|v| v as f32);
         let r = t.rotation.coords.map(|v| v as f32);
-        self.shift
+        *world.bodies[self.base].position()
+            * self.frame
             * Pose::from_parts(
                 Vector::new(v.x, v.y, v.z),
                 Rotation::from_xyzw(r.x, r.y, r.z, r.w).normalize(),
@@ -592,6 +686,49 @@ impl ArmSim {
         }
         out
     }
+}
+
+/// Each link of the URDF that sensors can sit on: its name, the body it is
+/// part of, and where on that body it is. The loader leaves out links with
+/// nothing of their own, such as a flange's frame: those are where their
+/// fixed joints put them on the link they hang from.
+fn frames(
+    urdf: &urdf_rs::Robot,
+    links: &[Option<RigidBodyHandle>],
+) -> Vec<(String, RigidBodyHandle, Pose)> {
+    let body = |name: &str| {
+        let i = urdf.links.iter().position(|l| l.name == name)?;
+        links.get(i).copied().flatten()
+    };
+    let mut out = Vec::new();
+    for link in &urdf.links {
+        let (mut name, mut at) = (link.name.as_str(), Pose::IDENTITY);
+        for _ in 0..=urdf.joints.len() {
+            if let Some(b) = body(name) {
+                out.push((link.name.clone(), b, at));
+                break;
+            }
+            let up = |j: &&urdf_rs::Joint| j.child.link == name;
+            let Some(j) = urdf.joints.iter().find(up) else {
+                break;
+            };
+            if j.joint_type != JointType::Fixed {
+                break;
+            }
+            at = origin(&j.origin) * at;
+            name = &j.parent.link;
+        }
+    }
+    out
+}
+
+/// A URDF origin as a pose.
+fn origin(o: &urdf_rs::Pose) -> Pose {
+    let [roll, pitch, yaw] = o.rpy.0.map(|v| v as f32);
+    let turn = Rotation::from_rotation_z(yaw)
+        * Rotation::from_rotation_y(pitch)
+        * Rotation::from_rotation_x(roll);
+    Pose::from_parts(Vector::from(o.xyz.0.map(|v| v as f32)), turn)
 }
 
 /// How far the tool point is above the top of a box, if it is over that top

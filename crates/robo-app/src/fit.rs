@@ -1,7 +1,7 @@
 //! The window that mounts sensors on the robot: any number, of any kind and
-//! model, each with a name of its own, the place where it sits, and whether
-//! it is connected. It writes the robot's file, so nobody has to edit it by
-//! hand.
+//! model, each with a name of its own, the place where it sits, on the robot
+//! or on a link of its arm, and whether it is connected. It writes the
+//! robot's file, so nobody has to edit it by hand.
 
 use crate::files::write_atomic;
 use crate::panel::Files;
@@ -121,6 +121,11 @@ const BACK: &str = "Sensors taken off while the app runs. Put back brings one ba
 const UNDO: &str = "Takes back the last change, with the settings it had";
 const AT: &str = "Where it sits, in metres: ahead, to the left and up, from the floor below \
                   the robot's centre (a drone's or an arm's: from its centre or base).";
+const AT_LINK: &str = "Where it sits, in metres, from the link it is on: along the link's x, y \
+                       and z, as the arm's model has them. It moves with the link.";
+const ON: &str = "What it is fixed to: the robot's body, or a link of the robot's arm, such as \
+                  the tool for a camera in the hand. On a link, it moves with the arm, and its \
+                  place is from that link.";
 const YAW: &str = "Which way it looks, in degrees: 0 ahead, 90 to the left, 180 back.";
 const TILT: &str = "How far it looks down, in degrees.";
 const IMU_AT: &str = "At the robot's centre; its axes are the robot's.";
@@ -234,6 +239,12 @@ const RANGE_MODELS: [&str; 3] = [
 /// degrees.
 type Place = [f64; 5];
 
+/// A sensor: its kind's key in the robot's file, and its place among them.
+pub(crate) type Grip = (&'static str, usize);
+
+/// What the robot file's `on` calls the tool point of the robot's arm.
+const TOOL: &str = "tool";
+
 /// A sensor as the window keeps it when it is taken off, or adds it.
 #[derive(Clone)]
 enum Part {
@@ -302,8 +313,9 @@ struct Naming {
     focus: bool,
 }
 
-/// What the window remembers while the app runs.
-#[derive(Default)]
+/// What the window remembers while the app runs. A resource, so that a
+/// sensor dragged in the 3D view can be undone here too.
+#[derive(Resource, Default)]
 pub struct Kept {
     /// Sensors taken off, to put them back.
     gone: Vec<Gone>,
@@ -318,9 +330,30 @@ pub struct Kept {
     moving: Option<(&'static str, usize, Place)>,
     /// A sensor to show open: the one just added.
     open: Option<(&'static str, usize)>,
+    /// The sensor whose row is under the mouse, or else open, for the 3D
+    /// view to show brighter.
+    lit: Option<Grip>,
+    /// The URDF of the robot's arm, and its links, for sensors on the arm.
+    /// None for a robot without an arm.
+    links: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Kept {
+    /// The sensor whose row is under the mouse, or else open.
+    pub fn lit(&self) -> Option<Grip> {
+        self.lit
+    }
+
+    /// Reads the links of the robot's arm when it has another arm, not in
+    /// every frame.
+    fn read_links(&mut self, cfg: &RobotConfig, robot: &Path) {
+        let urdf = cfg.arm().map(|a| a.urdf.as_path());
+        if self.links.as_ref().map(|(p, _)| p.as_path()) == urdf {
+            return;
+        }
+        self.links = urdf.map(|urdf| (urdf.to_owned(), arm_links(urdf, robot)));
+    }
+
     fn keep(&mut self, robot: &Path, part: Part) {
         if self.gone.len() >= 20 {
             self.gone.remove(0);
@@ -368,6 +401,9 @@ enum Edit {
     /// Gives it the measures of a model, by its place in the kind's list.
     Model(usize),
     Scan(bool),
+    /// Fixes it to a link of the robot's arm, or with none to the robot, at
+    /// this place.
+    On(Option<String>, Place),
 }
 
 /// What the parts of the window share while it is drawn.
@@ -383,6 +419,9 @@ struct Window<'a> {
     change: Option<Change>,
     /// Where cameras, scanners and the IMU take their measurements from.
     live: Choosing<'a>,
+    /// The sensor whose row is under the mouse, and one whose row is open.
+    pointed: Option<Grip>,
+    opened: Option<Grip>,
 }
 
 /// The inside of the Choose sensors window, which docks.
@@ -390,7 +429,7 @@ pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut session: ResMut<Session>,
     options: Res<Options>,
-    mut kept: Local<Kept>,
+    mut kept: ResMut<Kept>,
     mut files: ResMut<Files>,
     mut sources: ResMut<Sources>,
 ) {
@@ -410,6 +449,7 @@ fn contents(
     kept: &mut Kept,
     live: Choosing<'_>,
 ) {
+    kept.lit = None;
     if session.is_real() {
         ui.label("Disconnect the real robot first: this changes the robot's file.");
         return;
@@ -418,6 +458,7 @@ fn contents(
         kept.robot.clone_from(&options.robot);
         (kept.naming, kept.moving, kept.open) = (None, None, None);
     }
+    kept.read_links(&session.cfg, &options.robot);
     let cfg = &session.cfg;
     let mut w = Window {
         robot: &options.robot,
@@ -427,6 +468,8 @@ fn contents(
         kept,
         change: None,
         live,
+        pointed: None,
+        opened: None,
     };
     ui.label(ABOUT);
     ui.add_space(4.0);
@@ -442,6 +485,7 @@ fn contents(
             ui.add_space(6.0);
             ui.weak(REAL);
         });
+    w.kept.lit = w.pointed.or(w.opened);
     if let Some(change) = w.change {
         commit(session, options, w.kept, change);
     }
@@ -484,6 +528,7 @@ fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Cha
 pub(crate) fn move_sensor(
     session: &mut Session,
     options: &Options,
+    kept: &mut Kept,
     key: &'static str,
     i: usize,
     place: [f64; 5],
@@ -498,7 +543,7 @@ pub(crate) fn move_sensor(
         "ranges" if i < cfg.ranges().len() => edited(cfg.ranges(), key, i, edit),
         _ => return,
     };
-    commit(session, options, &mut Kept::default(), change);
+    commit(session, options, kept, change);
 }
 
 /// The row at the top: which kind of sensor to add and which model, and
@@ -641,7 +686,15 @@ fn row<T: Fitted>(
             sources::badge(ui, &w.live, live, s.name());
         }
     });
-    header.body(|ui| details(ui, w, key, all, i, &mut edit));
+    let open = header.is_open();
+    let (_, head, body) = header.body(|ui| details(ui, w, key, all, i, &mut edit));
+    let pointed = head.response.contains_pointer()
+        || body.is_some_and(|b| b.response.contains_pointer());
+    if pointed {
+        w.pointed = Some((key, i));
+    } else if open && w.opened.is_none() {
+        w.opened = Some((key, i));
+    }
     edit
 }
 
@@ -740,18 +793,27 @@ fn details<T: Fitted>(
         }
     });
     let now = s.place();
-    if let Some(body) = w.body {
+    let on = s.on();
+    // Quick places on the body's edge, for one on the robot.
+    if let Some(body) = w.body.filter(|_| on.is_none()) {
         let salt = ("fit_put", key, i);
         if let Some(place) = put(ui, salt, T::LOOKS, now, body) {
             *edit = Some(Edit::Place(place));
         }
     }
-    place(ui, w.kept, key, i, now, T::LOOKS, edit);
+    place(ui, w.kept, (key, i), now, T::LOOKS, on, edit);
+    if let Some(Edit::On(on, place)) = edit.as_mut()
+        && on.is_none()
+    {
+        // Back on the robot: where a new one of its kind would sit.
+        *place = on_body(key, w.body, T::LOOKS);
+    }
     if let Some(live) = live_kind(key) {
         let depth = list != "colour_camera";
         sources::choose(ui, &mut w.live, live, s.name(), depth);
     }
-    let offered = w.may_scan && now[3] == 0.0;
+    // One on the arm moves with it, so it cannot serve as the scanner.
+    let offered = w.may_scan && now[3] == 0.0 && on.is_none();
     if let Some(mut on) = s.scan(key)
         && offered
         && (on || !w.scanning)
@@ -852,25 +914,35 @@ fn put(
 }
 
 /// The numbers of where a sensor sits, which change only when Move it is
-/// pressed.
+/// pressed, and what it is on: the robot, or a link of its arm.
 fn place(
     ui: &mut egui::Ui,
     kept: &mut Kept,
-    key: &'static str,
-    i: usize,
+    (key, i): Grip,
     now: Place,
     looks: bool,
+    on: Option<&str>,
     edit: &mut Option<Edit>,
 ) {
     let moving = kept.moving.filter(|m| m.0 == key && m.1 == i);
     let mut place = moving.map_or(now, |m| m.2);
-    ui.horizontal(|ui| {
-        ui.label("At").on_hover_text(AT);
+    let help = if on.is_some() { AT_LINK } else { AT };
+    ui.horizontal_wrapped(|ui| {
+        ui.label("At").on_hover_text(help);
         for v in &mut place[..3] {
             let drag = egui::DragValue::new(v).speed(0.01).suffix(" m");
-            ui.add(drag).on_hover_text(AT);
+            ui.add(drag).on_hover_text(help);
+        }
+        if let Some((_, links)) = &kept.links
+            && let Some(chosen) = on_choice(ui, links, (key, i), on)
+        {
+            let place = on_link(chosen.as_deref(), looks);
+            *edit = Some(Edit::On(chosen, place));
         }
     });
+    if let Some(link) = on {
+        ui.weak(format!("From {}, and it moves with it.", link_name(link)));
+    }
     if looks {
         ui.horizontal(|ui| {
             ui.label("Turned");
@@ -896,6 +968,124 @@ fn place(
             kept.moving = None;
         }
     });
+}
+
+/// What a sensor is on: the robot, or a link of its arm, `links`. Returns
+/// the new choice: none for the robot.
+fn on_choice(
+    ui: &mut egui::Ui,
+    links: &[String],
+    (key, i): Grip,
+    on: Option<&str>,
+) -> Option<Option<String>> {
+    let mut chosen = None;
+    ui.label("on");
+    egui::ComboBox::from_id_salt(("fit_on", key, i))
+        .selected_text(on.map_or("the robot", link_name))
+        .show_ui(ui, |ui| {
+            if ui.selectable_label(on.is_none(), "the robot").clicked() && on.is_some() {
+                chosen = Some(None);
+            }
+            let names = links.iter().map(String::as_str);
+            for link in std::iter::once(TOOL).chain(names) {
+                let this = on == Some(link);
+                if ui.selectable_label(this, link_name(link)).clicked() && !this {
+                    chosen = Some(Some(link.to_owned()));
+                }
+            }
+        })
+        .response
+        .on_hover_text(ON);
+    chosen
+}
+
+/// What the window calls a link of the robot's arm.
+fn link_name(link: &str) -> &str {
+    if link == TOOL { "the tool" } else { link }
+}
+
+/// Where a sensor sits when it is put on `link` of the robot's arm: just off
+/// it. On the tool, one that looks one way looks along the tool, beside it.
+fn on_link(link: Option<&str>, looks: bool) -> Place {
+    match link {
+        Some(TOOL) if looks => [0.05, 0.0, -0.05, 0.0, -90.0],
+        _ => [0.0, 0.0, 0.05, 0.0, 0.0],
+    }
+}
+
+/// Where a sensor of `key` sits when it is put back on the robot, `body`:
+/// where a new one of its kind would.
+fn on_body(key: &str, body: Option<[f64; 3]>, looks: bool) -> Place {
+    match (key, body) {
+        ("lidar", Some([_, top, _])) => [0.0, 0.0, round(top + 0.08), 0.0, 0.0],
+        ("lidar_3d", Some([_, top, _])) => [0.0, 0.0, round(top + 0.1), 0.0, 0.0],
+        ("ranges", Some(body)) => {
+            let [x, y, z] = edge(body, 0.0);
+            [x, y, z, 0.0, 0.0]
+        }
+        (_, Some([front, top, _])) if looks => [round(front), 0.0, round(top), 0.0, 10.0],
+        (_, Some([_, top, _])) => [0.0, 0.0, round(top), 0.0, 0.0],
+        // An arm's camera looks at its work from behind it.
+        (_, None) => [-0.6, 0.0, 1.0, 0.0, 40.0],
+    }
+}
+
+/// The links of the arm whose URDF is `urdf`, in its order, or none when it
+/// cannot be read. A path that is not found is taken from the robot's file,
+/// `robot`.
+fn arm_links(urdf: &Path, robot: &Path) -> Vec<String> {
+    let folder = robot.parent().unwrap_or(Path::new("."));
+    let path = if urdf.exists() {
+        urdf.to_owned()
+    } else {
+        folder.join(urdf)
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => urdf_links(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The names of the links in a URDF's text, in its order.
+fn urdf_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<link") {
+        rest = &rest[start + "<link".len()..];
+        let end = rest.find('>').unwrap_or(rest.len());
+        let tag = &rest[..end];
+        // Not <links>, say.
+        if !tag.starts_with(char::is_whitespace) {
+            continue;
+        }
+        if let Some(name) = attribute(tag, "name") {
+            links.push(name.to_owned());
+        }
+    }
+    links
+}
+
+/// The value of attribute `key` in the inside of an XML tag, in single or
+/// double quotes.
+fn attribute<'a>(tag: &'a str, key: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(found) = tag[from..].find(key) {
+        let start = from + found;
+        from = start + key.len();
+        let alone = tag[..start].ends_with(char::is_whitespace);
+        let Some(value) = tag[from..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_start();
+        let Some(quote) = value.chars().next().filter(|c| matches!(*c, '"' | '\'')) else {
+            continue;
+        };
+        if alone {
+            let value = &value[1..];
+            return value.find(quote).map(|end| &value[..end]);
+        }
+    }
+    None
 }
 
 /// Sensors taken off while the app runs, to put them back.
@@ -1058,6 +1248,7 @@ fn new_part(cfg: &RobotConfig, key: &'static str, model: usize) -> Option<Part> 
                 connected: true,
                 topic: String::new(),
                 made_from: None,
+                on: None,
             };
             l.take_model(key, model);
             Part::Lidar(l)
@@ -1078,6 +1269,7 @@ fn new_part(cfg: &RobotConfig, key: &'static str, model: usize) -> Option<Part> 
             range: None,
             name,
             connected: true,
+            on: None,
         }),
         ("imu", _) => Part::Imu(Inertial::default()),
         ("bumper", _) => Part::Bumper,
@@ -1201,6 +1393,10 @@ fn edited<T: Fitted>(all: &[T], key: &'static str, i: usize, edit: Edit) -> Chan
         Edit::Place(place) => all[i].set_place(place),
         Edit::Model(m) => all[i].take_model(key, m),
         Edit::Scan(on) => all[i].set_scan(on),
+        Edit::On(on, place) => {
+            all[i].set_place(place);
+            all[i].set_on(on);
+        }
     }
     let value = (!all.is_empty()).then(|| T::all_text(&all, key));
     Change {
@@ -1231,6 +1427,15 @@ trait Fitted: Clone + Sensor {
         None
     }
     fn set_scan(&mut self, _on: bool) {}
+    /// Fixes it to a link of the robot's arm, or with none to the robot.
+    /// One on the arm cannot serve as the scanner.
+    fn set_on(&mut self, on: Option<String>) {
+        if on.is_some() {
+            self.set_scan(false);
+        }
+        *self.on_mut() = on;
+    }
+    fn on_mut(&mut self) -> &mut Option<String>;
     /// It as kept when it is taken off.
     fn part(self, key: &str) -> Part;
     /// All of a kind, as the robot's file has them.
@@ -1250,6 +1455,9 @@ impl Fitted for Camera {
     }
     fn connected_mut(&mut self) -> &mut bool {
         &mut self.connected
+    }
+    fn on_mut(&mut self) -> &mut Option<String> {
+        &mut self.on
     }
     fn list_key(&self, key: &'static str) -> &'static str {
         if key == "camera" && !self.depth {
@@ -1313,6 +1521,9 @@ impl Fitted for Lidar {
     fn connected_mut(&mut self) -> &mut bool {
         &mut self.connected
     }
+    fn on_mut(&mut self) -> &mut Option<String> {
+        &mut self.on
+    }
     fn model(&self, _key: &str) -> Option<usize> {
         let (fov, rays, range) = (self.fov, self.rays, self.range);
         (SCANNERS.iter()).position(|m| m.2 == rays && near(m.1, fov) && near(m.4, range))
@@ -1342,6 +1553,9 @@ impl Fitted for Lidar3d {
     }
     fn connected_mut(&mut self) -> &mut bool {
         &mut self.connected
+    }
+    fn on_mut(&mut self) -> &mut Option<String> {
+        &mut self.on
     }
     fn model(&self, _key: &str) -> Option<usize> {
         let (channels, rays, range) = (self.channels, self.rays, self.range);
@@ -1378,6 +1592,9 @@ impl Fitted for RangeSensor {
     }
     fn connected_mut(&mut self) -> &mut bool {
         &mut self.connected
+    }
+    fn on_mut(&mut self) -> &mut Option<String> {
+        &mut self.on
     }
     fn model(&self, _key: &str) -> Option<usize> {
         RangeKind::ALL.iter().position(|k| *k == self.kind)
@@ -1435,7 +1652,7 @@ fn table(cfg: &RobotConfig) -> &'static str {
 /// How far the robot's front is from its centre, how high its top is, and
 /// half its width, in metres, as positions in its file count them. None for
 /// an arm.
-fn body(cfg: &RobotConfig) -> Option<[f64; 3]> {
+pub(crate) fn body(cfg: &RobotConfig) -> Option<[f64; 3]> {
     match &cfg.kind {
         RobotKind::Mobile(m) => {
             let top = m.size[2] + 0.4 * m.wheel_radius;
@@ -1497,8 +1714,14 @@ fn camera_text(c: &Camera, usual: &str) -> String {
     if c.yaw != 0.0 {
         parts.push(format!("yaw = {:?}", c.yaw));
     }
+    parts.extend(on_text(c.on.as_deref()));
     parts.extend(told_apart(c, usual));
     format!("{{ {} }}", parts.join(", "))
+}
+
+/// `on = "link"`, for a sensor on a link of the robot's arm.
+pub(crate) fn on_text(on: Option<&str>) -> Option<String> {
+    on.map(|link| format!("on = {link:?}"))
 }
 
 fn lidar_text(l: &Lidar, usual: &str) -> String {
@@ -1510,6 +1733,7 @@ fn lidar_text(l: &Lidar, usual: &str) -> String {
         format!("rays = {rays}, min_range = {near:?}, range = {far:?}"),
         format!("noise = {noise:?}, fov = {fov:?}, spinning = {spinning}"),
     ];
+    parts.extend(on_text(l.on.as_deref()));
     parts.extend(told_apart(l, usual));
     format!("{{ {} }}", parts.join(", "))
 }
@@ -1526,6 +1750,7 @@ fn lidar_3d_text(l: &Lidar3d, usual: &str) -> String {
     if l.scan {
         parts.push("scan = true".to_owned());
     }
+    parts.extend(on_text(l.on.as_deref()));
     parts.extend(told_apart(l, usual));
     format!("{{ {} }}", parts.join(", "))
 }
@@ -1565,6 +1790,9 @@ fn ranges_text(all: &[RangeSensor]) -> String {
         }
         if !r.connected {
             text += ", connected = false";
+        }
+        if let Some(on) = &r.on {
+            text += &format!(", on = {on:?}");
         }
         text + " }"
     };
@@ -1748,6 +1976,69 @@ mod tests {
         assert_eq!(cfg.ranges()[0].name, "sonar");
         assert_eq!(cfg.ranges()[0].kind, RangeKind::Ultrasonic);
         Ok(())
+    }
+
+    /// The robot's file after `change` to its table `table`.
+    fn written(text: &str, table: &str, change: &Change) -> anyhow::Result<String> {
+        let text = RobotConfig::remove(text, table, change.key)?;
+        match &change.value {
+            Some(value) => RobotConfig::change(&text, table, change.key, value),
+            None => Ok(text),
+        }
+    }
+
+    #[test]
+    fn the_links_of_an_arm_are_read_from_its_urdf() {
+        let links = urdf_links(include_str!("../../../robots/arm6.urdf"));
+        assert_eq!(links.first().map(String::as_str), Some("base_link"));
+        assert!(links.iter().any(|l| l == "tool0"));
+        let made_up = "<robot name='r'>\n<link name=\"base\"/>\n<links/>\n\
+                       <link  name='hand'>\n</link>\n<joint name=\"j\"/></robot>";
+        assert_eq!(urdf_links(made_up), ["base", "hand"]);
+        assert_eq!(attribute(" filename=\"a\" name=\"b\"", "name"), Some("b"));
+    }
+
+    #[test]
+    fn a_sensor_on_the_arm_is_written_with_its_link() -> anyhow::Result<()> {
+        let text = include_str!("../../../robots/arm6.toml");
+        let cfg = RobotConfig::parse(text)?;
+        let camera = new_part(&cfg, "camera", 0).expect("a camera");
+        let text = written(text, "type.arm", &add_change(&cfg, camera))?;
+        let cfg = RobotConfig::parse(&text)?;
+        // In the hand: it looks along the tool.
+        let place = on_link(Some(TOOL), true);
+        let on = Edit::On(Some(TOOL.into()), place);
+        let text = written(&text, "type.arm", &edited(cfg.cameras(), "camera", 0, on))?;
+        assert!(text.contains("on = \"tool\""), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        let c = &cfg.cameras()[0];
+        assert_eq!((c.on.as_deref(), c.place()), (Some("tool"), place));
+        assert!(!c.scan);
+        // Back on the robot, it is on no link.
+        let off = Edit::On(None, on_body("camera", None, true));
+        let back = edited(cfg.cameras(), "camera", 0, off);
+        let cfg = RobotConfig::parse(&written(&text, "type.arm", &back)?)?;
+        assert_eq!(cfg.cameras()[0].on, None);
+        Ok(())
+    }
+
+    #[test]
+    fn range_sensors_on_the_arm_keep_their_link() {
+        let mut r = RangeSensor {
+            kind: RangeKind::Infrared,
+            position: [0.0, 0.0, 0.05],
+            yaw: 0.0,
+            tilt: 0.0,
+            fov: None,
+            min_range: None,
+            range: None,
+            name: "range1".into(),
+            connected: true,
+            on: None,
+        };
+        r.set_on(Some("flange".into()));
+        let text = ranges_text(&[r]);
+        assert!(text.ends_with(", on = \"flange\" }]"), "{text}");
     }
 
     #[test]

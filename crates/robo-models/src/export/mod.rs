@@ -8,9 +8,9 @@ use crate::model::{Geometry, Inertial, Joint, JointKind, Link, MeshWriter, Model
 use crate::{Warnings, read};
 use anyhow::{Context, ensure};
 use nalgebra::{Matrix3, Translation3, UnitQuaternion, Vector3};
-use robo_msgs::{Drive, Drone, Mobile, RobotConfig, RobotKind, Skin};
+use robo_msgs::{Arm, Drive, Drone, Mobile, RobotConfig, RobotKind, Skin};
 use robo_sim::scene::Scene;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 use std::fs;
 use std::path::Path;
@@ -52,6 +52,10 @@ struct Export<'a> {
     start: Pose,
     /// How it stands or is folded at the start.
     home: BTreeMap<String, f64>,
+    /// The link of its laser scanner.
+    laser: Option<String>,
+    /// The arm that a wheeled or legged robot carries.
+    carried: Option<Carried>,
     floor: [f64; 2],
     things: Vec<Object>,
 }
@@ -76,6 +80,7 @@ pub fn export(
     ensure!(!to.exists(), "{} exists already", to.display());
     let mut warnings = Warnings::new();
     let export = Export::new(robot, scene, &mut warnings)?;
+    warnings.extend(export.carried_note(format).map(String::from));
     fs::create_dir_all(to).with_context(|| format!("cannot write to {}", to.display()))?;
     let result = (|| {
         let mut meshes = MeshWriter::new(to)?;
@@ -121,7 +126,12 @@ pub fn export(
 
 impl<'a> Export<'a> {
     fn new(cfg: &'a RobotConfig, scene: &Scene, warnings: &mut Warnings) -> anyhow::Result<Self> {
-        let (robot, home) = robot(cfg)?;
+        let Built {
+            model: robot,
+            home,
+            laser,
+            carried,
+        } = robot(cfg)?;
         let [x, y, heading] = scene.start_radians().map(f64::from);
         let mut start = at([x, y, 0.0], heading);
         if let RobotKind::Drone(_) = cfg.kind {
@@ -185,6 +195,8 @@ impl<'a> Export<'a> {
             robot,
             start,
             home,
+            laser,
+            carried,
             floor: scene.floor.map(f64::from),
             things,
         })
@@ -192,6 +204,30 @@ impl<'a> Export<'a> {
 
     fn is_arm(&self) -> bool {
         matches!(self.cfg.kind, RobotKind::Arm(_))
+    }
+
+    /// Whether a link is part of an arm: an arm robot's, or the arm that a
+    /// robot carries.
+    fn in_arm(&self, link: &str) -> bool {
+        let carried = self.carried.as_ref();
+        self.is_arm() || carried.is_some_and(|c| c.links.values().any(|l| l == link))
+    }
+
+    /// Whether a joint is one of an arm's, its gripper's included.
+    fn moves_arm(&self, joint: &str) -> bool {
+        let carried = self.carried.as_ref();
+        self.is_arm() || carried.is_some_and(|c| c.moving.contains(joint))
+    }
+
+    /// What a format leaves out of the arm that a robot carries.
+    fn carried_note(&self, format: Format) -> Option<&'static str> {
+        self.carried.as_ref()?;
+        let on_arm = self.cfg.lidar().is_some_and(|l| l.on.is_some());
+        match format {
+            Format::Gazebo => Some(STILL_ARM),
+            Format::Isaac if on_arm => Some(LASER_AT_HOME),
+            _ => None,
+        }
     }
 
     /// All objects of the scene as one robot without joints.
@@ -268,6 +304,12 @@ fn about_mujoco() -> String {
         .into()
 }
 
+const STILL_ARM: &str =
+    "Gazebo moves the robot as one body, so its arm stays at home there and does not move.";
+
+const LASER_AT_HOME: &str =
+    "Isaac Sim measures with the laser scanner on the arm from where it is at home.";
+
 const FLOOR: [f64; 4] = [0.32, 0.34, 0.37, 1.0];
 const GREY: [f64; 4] = [0.62, 0.64, 0.68, 1.0];
 const BODY: [f64; 4] = [0.93, 0.55, 0.15, 1.0];
@@ -314,8 +356,135 @@ fn fixed(name: &str, parent: &str, child: &str, origin: Pose) -> Joint {
     }
 }
 
+/// The complete model of a robot, as [`robot`] makes it.
+struct Built {
+    model: Model,
+    /// The joint positions at the start.
+    home: BTreeMap<String, f64>,
+    laser: Option<String>,
+    carried: Option<Carried>,
+}
+
+/// The arm that a wheeled or legged robot carries, in the robot's model.
+struct Carried {
+    /// The new name of each of its links: with `arm_` in front if the body
+    /// has a link of that name already.
+    links: BTreeMap<String, String>,
+    /// Its moving joints, also its gripper's, as named in the model.
+    moving: BTreeSet<String>,
+    /// From its base to its tool, as named in the model.
+    joints: Vec<String>,
+    /// Its gripper's joints, as named in the model.
+    gripper: Vec<String>,
+    /// Its tool link, as named in the model, and its tool point on it.
+    tool_link: String,
+    tool: Pose,
+}
+
+impl Carried {
+    /// The link that a sensor with this `on` is fixed to, and where on it
+    /// the sensor sits.
+    fn place(&self, on: &str, position: [f64; 3]) -> anyhow::Result<(String, Pose)> {
+        let here = at(position, 0.0);
+        if on == "tool" {
+            return Ok((self.tool_link.clone(), self.tool * here));
+        }
+        let names: Vec<&str> = self.links.keys().map(String::as_str).collect();
+        let link = (self.links.get(on)).with_context(|| {
+            format!(
+                "a sensor is on '{on}', which is not a link of the arm. Its links: {}",
+                names.join(", ")
+            )
+        })?;
+        Ok((link.clone(), here))
+    }
+}
+
+/// A name for a link or joint of the arm: its own, or with `arm_` in front if
+/// it is `taken` already.
+fn fresh(name: &str, taken: &BTreeSet<String>) -> String {
+    if !taken.contains(name) {
+        return name.to_owned();
+    }
+    let mut new = format!("arm_{name}");
+    while taken.contains(&new) {
+        new.push('_');
+    }
+    new
+}
+
+/// Fixes the arm of `arm` on `body`, at the link `base`, with a fixed joint
+/// at `mount` and `mount_yaw`.
+fn carry(body: &mut Model, base: &str, arm: &Arm, model: Model) -> anyhow::Result<Carried> {
+    let Model { links, joints, .. } = model;
+    let names = |links: &[Link]| -> BTreeSet<String> {
+        links.iter().map(|l| l.name.clone()).collect()
+    };
+    let mut taken = names(&body.links);
+    taken.extend(names(&links));
+    let renamed: BTreeMap<String, String> = (links.iter())
+        .map(|l| (l.name.clone(), fresh(&l.name, &taken)))
+        .collect();
+    let mut taken: BTreeSet<String> = body.joints.iter().map(|j| j.name.clone()).collect();
+    taken.extend(joints.iter().map(|j| j.name.clone()));
+    let joint_names: BTreeMap<String, String> = (joints.iter())
+        .map(|j| (j.name.clone(), fresh(&j.name, &taken)))
+        .collect();
+    let arm_model = Model {
+        name: String::new(),
+        links,
+        joints,
+    };
+    let root = arm_model.root().context("the arm's model has no root")?;
+    let root = renamed[root].clone();
+    let new = |name: &String| {
+        let found = joint_names.get(name);
+        found.cloned().unwrap_or_else(|| name.clone())
+    };
+    let chain: Vec<String> = (arm_model.chain(&arm.tool_link).into_iter())
+        .map(|j| new(&j.name))
+        .collect();
+    ensure!(
+        !chain.is_empty(),
+        "the arm's URDF has no moving joints that lead to '{}'",
+        arm.tool_link
+    );
+    let gripper = (arm.gripper.iter()).flat_map(|g| g.joints.iter().map(new));
+    let Model { links, joints, .. } = arm_model;
+    let moving = (joints.iter())
+        .filter(|j| j.kind != JointKind::Fixed)
+        .map(|j| new(&j.name))
+        .collect();
+    let mount = at(arm.mount, arm.mount_yaw.to_radians());
+    let joint = fixed(&fresh("arm_mount", &taken), base, &root, mount);
+    body.joints.push(joint);
+    for mut l in links {
+        l.name = renamed[&l.name].clone();
+        body.links.push(l);
+    }
+    for mut j in joints {
+        j.name = new(&j.name);
+        j.parent = renamed[&j.parent].clone();
+        j.child = renamed[&j.child].clone();
+        body.joints.push(j);
+    }
+    let [roll, pitch, yaw] = arm.tool_rotation;
+    let tool_link = (renamed.get(&arm.tool_link)).context("the arm has no tool link")?;
+    Ok(Carried {
+        tool_link: tool_link.clone(),
+        tool: Pose::from_parts(
+            Translation3::from(arm.tool_offset),
+            UnitQuaternion::from_euler_angles(roll, pitch, yaw),
+        ),
+        links: renamed,
+        moving,
+        joints: chain,
+        gripper: gripper.collect(),
+    })
+}
+
 /// The complete model of a robot, and its joint positions at the start.
-fn robot(cfg: &RobotConfig) -> anyhow::Result<(Model, BTreeMap<String, f64>)> {
+fn robot(cfg: &RobotConfig) -> anyhow::Result<Built> {
     let load = |file: &Path| {
         let folder = file.parent().unwrap_or(Path::new("."));
         read(file, folder, None).map(|(model, _)| model)
@@ -327,7 +496,12 @@ fn robot(cfg: &RobotConfig) -> anyhow::Result<(Model, BTreeMap<String, f64>)> {
             let home = (chain.iter().zip(&a.home))
                 .map(|(j, q)| (j.name.clone(), *q))
                 .collect();
-            return Ok((model, home));
+            return Ok(Built {
+                model,
+                home,
+                laser: None,
+                carried: None,
+            });
         }
         RobotKind::Mobile(m) => (&m.skin, "base_footprint"),
         RobotKind::Legged(l) => (&l.skin, "base_footprint"),
@@ -378,6 +552,17 @@ fn robot(cfg: &RobotConfig) -> anyhow::Result<(Model, BTreeMap<String, f64>)> {
             ..Default::default()
         },
     );
+    let mut home = pose.clone();
+    let carried = match cfg.carried_arm() {
+        Some(arm) => {
+            let carried = carry(&mut model, &base, arm, load(&arm.urdf)?)?;
+            let joints = carried.joints.iter().cloned();
+            home.extend(joints.zip(arm.home.iter().copied()));
+            Some(carried)
+        }
+        None => None,
+    };
+    let mut laser_link = None;
     if let Some(lidar) = cfg.lidar() {
         let laser = free(&model, "laser");
         let joint = format!("{laser}_joint");
@@ -392,12 +577,20 @@ fn robot(cfg: &RobotConfig) -> anyhow::Result<(Model, BTreeMap<String, f64>)> {
             };
             paint(&mut link, Pose::identity(), shape, DARK, false);
         }
-        model
-            .joints
-            .push(fixed(&joint, &base, &laser, at(lidar.position, 0.0)));
+        let (parent, place) = match (&lidar.on, &carried) {
+            (Some(on), Some(arm)) => arm.place(on, lidar.position)?,
+            _ => (base.clone(), at(lidar.position, 0.0)),
+        };
+        model.joints.push(fixed(&joint, &parent, &laser, place));
         model.links.push(link);
+        laser_link = Some(laser);
     }
-    Ok((model, pose.clone()))
+    Ok(Built {
+        model,
+        home,
+        laser: laser_link,
+        carried,
+    })
 }
 
 fn solid(name: &str, mass: f64, size: [f64; 3]) -> Link {

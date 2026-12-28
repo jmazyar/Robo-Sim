@@ -1,5 +1,7 @@
 //! What each sensor covers, drawn in the 3D view, and handles to move the
-//! sensors over the robot with the mouse while Choose sensors is open.
+//! sensors over the robot with the mouse while Choose sensors is open. A
+//! sensor on a link of the robot's arm moves with that link, and its handle
+//! moves it in the link's frame.
 
 use crate::editor::Editor;
 use crate::fit;
@@ -42,6 +44,9 @@ const SCANNER: [f32; 3] = [1.0, 0.35, 0.35];
 const LIDAR_3D: [f32; 3] = [0.85, 0.45, 1.0];
 const RANGE: [f32; 3] = [1.0, 0.85, 0.25];
 
+/// How far from its link a sensor on the arm may be moved, in metres.
+const ON_LINK: f64 = 0.5;
+
 /// What the mouse is told it can do with a handle.
 const HINT: &str = "Drag to move it";
 const SLIDE_KEYS: &str = "Shift: up or down. Esc: cancel.";
@@ -81,6 +86,9 @@ struct Drag {
     /// It looks one way, so it can be turned.
     looks: bool,
     room: Room,
+    /// The link of the robot's arm that it sits on, if any: its place is in
+    /// that link's frame.
+    link: Option<String>,
 }
 
 /// What a drag does now.
@@ -103,7 +111,14 @@ struct Room {
     high: f64,
 }
 
-fn room(session: &Session) -> Room {
+fn room(session: &Session, link: Option<&str>) -> Room {
+    if link.is_some() {
+        return Room {
+            half: [ON_LINK; 2],
+            low: -ON_LINK,
+            high: ON_LINK,
+        };
+    }
     match &session.cfg.kind {
         RobotKind::Mobile(m) => Room {
             half: [m.size[0] / 2.0, m.size[1] / 2.0],
@@ -154,13 +169,15 @@ struct Mark<'a> {
     i: usize,
     name: &'a str,
     at: Place,
+    /// The link of the robot's arm that it sits on, if any.
+    on: Option<&'a str>,
     connected: bool,
     cover: Cover,
     rgb: [f32; 3],
 }
 
 /// Calls `f` with each sensor of the robot's file that covers something.
-fn each(cfg: &RobotConfig, mut f: impl FnMut(Mark<'_>)) {
+fn each<'a>(cfg: &'a RobotConfig, mut f: impl FnMut(Mark<'a>)) {
     let cameras = [("camera", cfg.cameras()), ("thermal", cfg.thermals())];
     for (key, all) in cameras {
         for (i, c) in all.iter().enumerate() {
@@ -180,6 +197,7 @@ fn each(cfg: &RobotConfig, mut f: impl FnMut(Mark<'_>)) {
                 i,
                 name: &c.name,
                 at: [x, y, z, c.yaw, c.tilt],
+                on: c.on.as_deref(),
                 connected: c.connected,
                 cover,
                 rgb,
@@ -196,6 +214,7 @@ fn each(cfg: &RobotConfig, mut f: impl FnMut(Mark<'_>)) {
                 i,
                 name: &l.name,
                 at: [x, y, z, 0.0, 0.0],
+                on: l.on.as_deref(),
                 connected: l.connected,
                 cover: Cover::Scan {
                     fov: l.fov,
@@ -212,6 +231,7 @@ fn each(cfg: &RobotConfig, mut f: impl FnMut(Mark<'_>)) {
             i,
             name: &l.name,
             at: [x, y, z, 0.0, 0.0],
+            on: l.on.as_deref(),
             connected: l.connected,
             cover: Cover::Spread {
                 spread: l.spread,
@@ -228,6 +248,7 @@ fn each(cfg: &RobotConfig, mut f: impl FnMut(Mark<'_>)) {
             i,
             name: &r.name,
             at: [x, y, z, r.yaw, r.tilt],
+            on: r.on.as_deref(),
             connected: r.connected,
             cover: Cover::Cone { fov, far },
             rgb: RANGE,
@@ -235,13 +256,14 @@ fn each(cfg: &RobotConfig, mut f: impl FnMut(Mark<'_>)) {
     }
 }
 
-/// Where the sensor of `grip` sits, and whether it looks one way.
-fn find(cfg: &RobotConfig, grip: Grip) -> Option<(Place, bool)> {
+/// Where the sensor of `grip` sits, whether it looks one way, and the link
+/// of the robot's arm that it sits on, if any.
+fn find(cfg: &RobotConfig, grip: Grip) -> Option<(Place, bool, Option<&str>)> {
     let mut found = None;
     each(cfg, |mark| {
         if (mark.key, mark.i) == grip {
             let looks = matches!(mark.cover, Cover::View { .. } | Cover::Cone { .. });
-            found = Some((mark.at, looks));
+            found = Some((mark.at, looks, mark.on));
         }
     });
     found
@@ -261,6 +283,24 @@ impl Frame {
         Self {
             at: Vec3::from(pose.position.map(|v| v as f32)),
             turn: Quat::from_array(pose.orientation.map(|v| v as f32)),
+        }
+    }
+
+    /// Where a link of the robot's arm is drawn now. None without it.
+    fn of_link(session: &Session, link: &str) -> Option<Self> {
+        let (at, turn) = session.link_place(link)?;
+        Some(Self {
+            at: Vec3::from(at),
+            turn: Quat::from_array(turn),
+        })
+    }
+
+    /// Where a sensor is: on the robot, `body`, or on a link of its arm.
+    /// None while that link is not known.
+    fn on(session: &Session, body: Self, link: Option<&str>) -> Option<Self> {
+        match link {
+            None => Some(body),
+            Some(link) => Self::of_link(session, link),
         }
     }
 
@@ -358,20 +398,32 @@ fn shown(show: &Show, session: &Session) -> (bool, bool) {
 
 /// Draws what each sensor covers while Choose sensors or Robot properties
 /// is open, or View > Sensor coverage is on, and the handles to move them.
-pub fn draw(session: Res<Session>, show: Res<Show>, mount: Res<Mount>, mut gizmos: Gizmos) {
+/// The sensor under the mouse, and the one whose row in Choose sensors is
+/// open or under the mouse, are drawn brighter.
+pub fn draw(
+    session: Res<Session>,
+    show: Res<Show>,
+    mount: Res<Mount>,
+    kept: Res<fit::Kept>,
+    mut gizmos: Gizmos,
+) {
     let (on, handles) = shown(&show, &session);
     if !on {
         return;
     }
-    let frame = Frame::of(&session);
+    let body = Frame::of(&session);
     let drag = mount.drag.as_ref();
+    let lit = kept.lit().filter(|_| show.fit);
     each(&session.cfg, |mut mark| {
         let grip = (mark.key, mark.i);
         let dragged = drag.filter(|d| d.grip == grip);
         if let Some(d) = dragged {
             mark.at = d.place;
         }
-        let strong = dragged.is_some() || mount.hover == Some(grip);
+        let Some(frame) = Frame::on(&session, body, mark.on) else {
+            return;
+        };
+        let strong = dragged.is_some() || mount.hover == Some(grip) || lit == Some(grip);
         draw_cover(&mut gizmos, frame, &mark, strong);
         if handles {
             let [x, y, z, ..] = mark.at.map(|v| v as f32);
@@ -438,14 +490,17 @@ fn draw_cover(gizmos: &mut Gizmos, frame: Frame, mark: &Mark, strong: bool) {
 
 /// The handle nearest to `cursor` on the screen, if one is near enough.
 fn nearest(
-    cfg: &RobotConfig,
-    frame: Frame,
+    session: &Session,
+    body: Frame,
     camera: &Camera,
     at: &GlobalTransform,
     cursor: Vec2,
 ) -> Option<Grip> {
     let mut best: Option<(f32, Grip)> = None;
-    each(cfg, |mark| {
+    each(&session.cfg, |mark| {
+        let Some(frame) = Frame::on(session, body, mark.on) else {
+            return;
+        };
         let [x, y, z, ..] = mark.at.map(|v| v as f32);
         let spot = frame.world(Vec3::new(x, y, z));
         let Ok(spot) = camera.world_to_viewport(at, spot) else {
@@ -478,6 +533,7 @@ pub fn drag(
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
     seen: Res<Seen>,
+    mut kept: ResMut<fit::Kept>,
 ) {
     let on = shown(&show, &session).1 && !editor.open && !options.place_robot;
     if !on {
@@ -487,7 +543,7 @@ pub fn drag(
         return;
     }
     let (camera, at) = *camera;
-    let frame = Frame::of(&session);
+    let body = Frame::of(&session);
     let cursor = window.cursor_position();
     if let Some(mut d) = mount.drag.take() {
         if keys.just_pressed(KeyCode::Escape) || d.generation != session.generation {
@@ -496,11 +552,13 @@ pub fn drag(
         if !buttons.any_pressed([MouseButton::Left, MouseButton::Right]) {
             if d.place != d.from {
                 let (key, i) = d.grip;
-                fit::move_sensor(&mut session, &options, key, i, d.place);
+                fit::move_sensor(&mut session, &options, &mut kept, key, i, d.place);
             }
             return;
         }
-        if let Some(cursor) = cursor {
+        // One on a link of the arm moves in that link's frame.
+        let frame = Frame::on(&session, body, d.link.as_deref());
+        if let (Some(cursor), Some(frame)) = (cursor, frame) {
             let turning = keys.any_pressed(ALT) || buttons.pressed(MouseButton::Right);
             steer(&mut d, frame, (camera, at), cursor, turning, &keys);
         }
@@ -509,7 +567,7 @@ pub fn drag(
     }
     let over = over_view(camera, &window, &egui) && !seen.has_mouse();
     let hover = match cursor {
-        Some(c) if over => nearest(&session.cfg, frame, camera, at, c),
+        Some(c) if over => nearest(&session, body, camera, at, c),
         _ => None,
     };
     if mount.hover != hover {
@@ -523,7 +581,7 @@ pub fn drag(
     if !(left || right) {
         return;
     }
-    let Some((place, looks)) = find(&session.cfg, grip) else {
+    let Some((place, looks, link)) = find(&session.cfg, grip) else {
         return;
     };
     // Only one that looks one way turns: for others, the right button
@@ -542,7 +600,8 @@ pub fn drag(
         height: place[2],
         yaw: place[3],
         looks,
-        room: room(&session),
+        room: room(&session, link),
+        link: link.map(str::to_owned),
     });
 }
 
@@ -625,7 +684,7 @@ pub fn names(
     // From the window's pixels to egui's points.
     let scale = window.scale_factor() / ctx.pixels_per_point();
     let painter = ctx.layer_painter(egui::LayerId::background());
-    let frame = Frame::of(&session);
+    let body = Frame::of(&session);
     let drag = mount.drag.as_ref();
     // Where names are written already: sensors close together, such as a
     // camera under a 3D lidar, get their names one above the other.
@@ -636,6 +695,9 @@ pub fn names(
         if let Some(d) = dragged {
             mark.at = d.place;
         }
+        let Some(frame) = Frame::on(&session, body, mark.on) else {
+            return;
+        };
         let [x, y, z, ..] = mark.at.map(|v| v as f32);
         let spot = frame.world(Vec3::new(x, y, z)) + Vec3::Y * 0.06;
         let Ok(spot) = camera.world_to_viewport(at, spot) else {
@@ -667,7 +729,10 @@ pub fn names(
 /// else the mouse can do.
 fn where_text(name: &str, d: &Drag) -> String {
     let [x, y, z, yaw, _] = d.place;
-    let at = format!("{x:.2} m ahead, {y:.2} m left, {z:.2} m up");
+    let at = match &d.link {
+        Some(link) => format!("x {x:.2}, y {y:.2}, z {z:.2} m from {link}"),
+        None => format!("{x:.2} m ahead, {y:.2} m left, {z:.2} m up"),
+    };
     if d.looks {
         format!("{name}\n{at}, turned {yaw:.0}°\n{TURN_KEYS}")
     } else {

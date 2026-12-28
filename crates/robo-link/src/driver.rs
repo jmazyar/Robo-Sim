@@ -265,6 +265,7 @@ impl Driver {
             nav2_drives: false,
             moveit_moves: false,
             changes_tools: false,
+            carries_arm: false,
             position: Position::App,
             mapping: Mapping::App,
             navigation: None,
@@ -414,6 +415,8 @@ struct Work {
     moveit_moves: bool,
     /// An arm whose tool somebody changes when asked.
     changes_tools: bool,
+    /// A wheeled or walking robot that carries an arm.
+    carries_arm: bool,
     position: Position,
     mapping: Mapping,
     /// How Nav2 or MoveIt does with the goal, when it drives or moves.
@@ -528,9 +531,7 @@ impl Work {
                 }
                 let mut command = self.brain.think(now);
                 if self.nav2_drives {
-                    // Nav2 sends the velocities, except for those by hand,
-                    // and one stop after them.
-                    command = self.moving.then_some(Command::Velocity(Twist::default()));
+                    command = with_nav2(command, self.moving, self.carries_arm);
                 }
                 if let Some((twist, at)) = self.manual {
                     if now - at < MANUAL && self.brain.state() != State::NoSensors {
@@ -723,17 +724,43 @@ impl Work {
     }
 
     fn begin(&mut self, step: Step) {
+        let began = match (step, self.mover(&step)) {
+            (Step::Go(pose) | Step::Line(pose), Some(Mover::Nav2)) => {
+                self.navigate(&pose);
+                true
+            }
+            (Step::Go(pose) | Step::Line(pose), Some(Mover::MoveIt(straight))) => {
+                self.move_arm(&pose, straight);
+                true
+            }
+            _ => self.begin_here(step),
+        };
+        if began {
+            self.goal = Some(step);
+        }
+    }
+
+    /// Who moves the robot for `step`, if it is a move.
+    fn mover(&self, step: &Step) -> Option<Mover> {
+        let roles = Roles {
+            nav2: self.nav2_drives,
+            moveit: self.moveit_moves,
+            carries_arm: self.carries_arm,
+        };
+        roles.mover(step)
+    }
+
+    /// Begins a step that the brain in this app does, or that needs nobody.
+    /// False if it cannot be done.
+    fn begin_here(&mut self, step: Step) -> bool {
         match step {
-            Step::Go(pose) | Step::Line(pose) if self.nav2_drives => self.navigate(&pose),
-            Step::Go(pose) if self.moveit_moves => self.move_arm(&pose, false),
-            Step::Line(pose) if self.moveit_moves => self.move_arm(&pose, true),
             Step::Go(pose) => self.brain.set_goal(pose),
             Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
             Step::UseTool(_) if !self.changes_tools => {
                 crate::lock(&self.shared).report.error = Some(robo_msgs::NO_CHANGER.into());
                 self.stop();
-                return;
+                return false;
             }
             Step::UseTool(name) => self.brain.use_tool(name),
             Step::Wait(seconds) => {
@@ -746,10 +773,10 @@ impl Work {
                      robot.find(\"{words}\", robosim.Yolo())."
                 ));
                 self.stop();
-                return;
+                return false;
             }
         }
-        self.goal = Some(step);
+        true
     }
 
     /// Gives a goal in the scene to Nav2: on the robot's map, if it is known
@@ -792,8 +819,13 @@ impl Work {
 
     /// Whether Nav2 or MoveIt does the step of now.
     fn elsewhere(&self) -> bool {
-        let moved = matches!(self.goal, Some(Step::Go(_) | Step::Line(_)));
-        self.nav2_drives || (self.moveit_moves && moved)
+        match &self.goal {
+            Some(step @ (Step::Go(_) | Step::Line(_))) => {
+                self.mover(step).is_some_and(|m| m != Mover::App)
+            }
+            // The brain moves the arm that a robot carries.
+            _ => self.nav2_drives && !self.carries_arm,
+        }
     }
 
     fn stop(&mut self) {
@@ -809,7 +841,8 @@ impl Work {
     fn take_roles(&mut self, cfg: &RobotConfig) {
         self.nav2_drives = cfg.driving() == Driving::Nav2;
         self.moveit_moves = cfg.motion() == Motion::MoveIt;
-        self.changes_tools = matches!(&cfg.kind, RobotKind::Arm(a) if a.changer.is_some());
+        self.changes_tools = cfg.arm().is_some_and(|a| a.changer.is_some());
+        self.carries_arm = cfg.carried_arm().is_some();
         self.position = cfg.position();
         self.mapping = cfg.mapping();
         self.slam = cfg.roles.slam;
@@ -1036,6 +1069,57 @@ impl Work {
     }
 }
 
+/// Who moves the robot for a `Go` or `Line` step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mover {
+    /// The brain in this app.
+    App,
+    Nav2,
+    /// MoveIt, along a straight line or not.
+    MoveIt(bool),
+}
+
+/// Who does what, as the robot file says.
+#[derive(Clone, Copy, Default)]
+struct Roles {
+    nav2: bool,
+    moveit: bool,
+    /// A wheeled or walking robot that carries an arm.
+    carries_arm: bool,
+}
+
+impl Roles {
+    /// Who moves the robot for `step`. None: it is not a move. `Go` drives
+    /// the base, and `Line` moves an arm's tool along a straight line: the
+    /// arm robot's, or the arm that the robot carries. A robot without an
+    /// arm goes along a `Line` as along a `Go`.
+    fn mover(self, step: &Step) -> Option<Mover> {
+        let straight = match step {
+            Step::Go(_) => false,
+            Step::Line(_) => true,
+            _ => return None,
+        };
+        let arm_moves = !self.carries_arm || straight;
+        Some(if self.nav2 && !(self.carries_arm && straight) {
+            Mover::Nav2
+        } else if self.moveit && arm_moves {
+            Mover::MoveIt(straight)
+        } else {
+            Mover::App
+        })
+    }
+}
+
+/// What is sent while Nav2 drives: Nav2 sends the velocities, except for
+/// those by hand, which come later, and one stop after them. The commands
+/// for an arm that the robot carries still go.
+fn with_nav2(command: Option<Command>, moving: bool, carries_arm: bool) -> Option<Command> {
+    match command {
+        Some(arm) if carries_arm && !matches!(arm, Command::Velocity(_)) => Some(arm),
+        _ => moving.then_some(Command::Velocity(Twist::default())),
+    }
+}
+
 /// What arrived, to be shown, or why it cannot be.
 fn shown<T>(arrived: anyhow::Result<T>) -> Result<Arc<T>, String> {
     arrived.map(Arc::new).map_err(|e| format!("{e:#}"))
@@ -1064,6 +1148,47 @@ mod tests {
         assert_eq!(cost, 100);
         let back = frame.back([12.0, 1.0, 0.5]);
         assert!((back.position[0] - 2.0).abs() < 1e-9 && (back.yaw() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn steps_go_to_whoever_moves_that_part() {
+        let pose = Pose::at([1.0, 0.0, 0.5]);
+        let (go, line) = (Step::Go(pose), Step::Line(pose));
+        let roles = |nav2, moveit, carries_arm| Roles {
+            nav2,
+            moveit,
+            carries_arm,
+        };
+        // A wheeled robot that carries an arm: Nav2 drives the base, and
+        // MoveIt or the app moves the arm.
+        let both = roles(true, true, true);
+        assert_eq!(both.mover(&go), Some(Mover::Nav2));
+        assert_eq!(both.mover(&line), Some(Mover::MoveIt(true)));
+        let app = roles(false, false, true);
+        assert_eq!(app.mover(&go), Some(Mover::App));
+        assert_eq!(app.mover(&line), Some(Mover::App));
+        assert_eq!(roles(false, true, true).mover(&go), Some(Mover::App));
+        assert_eq!(roles(true, false, true).mover(&line), Some(Mover::App));
+        // As before for the others.
+        assert_eq!(roles(true, false, false).mover(&line), Some(Mover::Nav2));
+        let moveit = roles(false, true, false);
+        assert_eq!(moveit.mover(&go), Some(Mover::MoveIt(false)));
+        assert_eq!(roles(false, false, false).mover(&Step::Grip(true)), None);
+    }
+
+    #[test]
+    fn nav2_lets_the_arms_commands_through() {
+        let arm = Some(Command::Gripper(true));
+        let stop = Some(Command::Velocity(Twist::default()));
+        assert_eq!(with_nav2(arm.clone(), false, true), arm);
+        assert_eq!(with_nav2(arm.clone(), true, false), stop);
+        let drive = Some(Command::Velocity(Twist {
+            linear: [0.5, 0.0, 0.0],
+            angular: [0.0; 3],
+        }));
+        assert_eq!(with_nav2(drive.clone(), true, true), stop);
+        assert_eq!(with_nav2(drive, false, true), None);
+        assert_eq!(with_nav2(None, false, true), None);
     }
 
     #[test]

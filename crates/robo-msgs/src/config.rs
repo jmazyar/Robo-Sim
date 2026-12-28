@@ -648,6 +648,11 @@ pub struct Mobile {
     pub bumper: bool,
     #[serde(default)]
     pub skin: Skin,
+    /// An arm that it carries, `[type.mobile.arm]`: the same table as an arm
+    /// robot's, with `mount` and `mount_yaw` to say where on the robot it
+    /// sits.
+    #[serde(default)]
+    pub arm: Option<Arm>,
 }
 
 impl Mobile {
@@ -739,6 +744,9 @@ pub struct Legged {
     pub skin: Skin,
     #[serde(default)]
     pub gait: Gait,
+    /// An arm that it carries, `[type.legged.arm]`, as for wheeled robots.
+    #[serde(default)]
+    pub arm: Option<Arm>,
 }
 
 impl Legged {
@@ -822,6 +830,15 @@ pub struct Arm {
     /// one, the app shows what a camera behind the arm would see.
     #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
     pub cameras: Vec<Camera>,
+    /// For an arm that a wheeled or walking robot carries: where its base
+    /// sits on the robot, x ahead, y left and z up in metres, as for
+    /// sensors. An arm robot's base is the robot, so it has none.
+    #[serde(default)]
+    pub mount: [f64; 3],
+    /// And which way the carried arm's base is turned, in degrees: + turns
+    /// it to the left.
+    #[serde(default)]
+    pub mount_yaw: f64,
 }
 
 /// A gripper whose fingers are joints in the URDF.
@@ -876,6 +893,11 @@ pub struct Lidar {
     /// Its topic on a real robot, instead of the one that [topics] gives it.
     #[serde(default)]
     pub topic: String,
+    /// The link of the robot's arm that it sits on, such as "Link6", or
+    /// "tool" for the tool point. Its position is then in that link's frame,
+    /// and it moves with the arm. None: on the robot's body.
+    #[serde(default)]
+    pub on: Option<String>,
     /// For a scanner that is not in the robot's file: the kind of sensor it
     /// is made of, a depth camera or a 3D lidar, which has its name. Such a
     /// scanner is never written back into the file.
@@ -909,6 +931,7 @@ impl Lidar {
             name: camera.name.clone(),
             connected: camera.connected,
             topic: String::new(),
+            on: camera.on.clone(),
             made_from: Some(SensorKind::Camera),
         }
     }
@@ -928,6 +951,7 @@ impl Lidar {
             name: lidar.name.clone(),
             connected: lidar.connected,
             topic: String::new(),
+            on: lidar.on.clone(),
             made_from: Some(SensorKind::Lidar3d),
         }
     }
@@ -964,6 +988,9 @@ pub struct RangeSensor {
     /// Whether it sends anything. Not connected, the robot is as without it.
     #[serde(default = "connected")]
     pub connected: bool,
+    /// The link of the robot's arm that it sits on, as for the lidar.
+    #[serde(default)]
+    pub on: Option<String>,
 }
 
 impl RangeSensor {
@@ -1078,6 +1105,12 @@ pub struct Camera {
     /// [topics] gives it.
     #[serde(default)]
     pub topic: String,
+    /// The link of the robot's arm that it sits on, such as "Link6", or
+    /// "tool" for the tool point: a camera on the wrist. Its position, tilt
+    /// and yaw are then in that link's frame, and it moves with the arm.
+    /// None: on the robot's body.
+    #[serde(default)]
+    pub on: Option<String>,
 }
 
 impl Camera {
@@ -1112,6 +1145,7 @@ impl Camera {
             name: "camera".into(),
             connected: true,
             topic: String::new(),
+            on: None,
         }
     }
 }
@@ -1160,6 +1194,9 @@ pub struct Lidar3d {
     /// serves anyway; this picks it, and puts it before such a camera.
     #[serde(default)]
     pub scan: bool,
+    /// The link of the robot's arm that it sits on, as for the lidar.
+    #[serde(default)]
+    pub on: Option<String>,
 }
 
 impl Lidar3d {
@@ -1202,6 +1239,7 @@ impl Lidar3d {
             connected: true,
             topic: String::new(),
             scan: false,
+            on: None,
         }
     }
 }
@@ -1261,6 +1299,9 @@ pub trait Sensor {
     /// Its topic on a real robot, if its table gives one.
     fn own_topic(&self) -> &str;
     fn name_mut(&mut self) -> &mut String;
+    /// The link of the robot's arm that it sits on, or "tool". None: on the
+    /// robot's body.
+    fn on(&self) -> Option<&str>;
 }
 
 macro_rules! sensor {
@@ -1280,6 +1321,10 @@ macro_rules! sensor {
 
             fn name_mut(&mut self) -> &mut String {
                 &mut self.name
+            }
+
+            fn on(&self) -> Option<&str> {
+                self.on.as_deref()
             }
         }
     )*};
@@ -1302,6 +1347,10 @@ impl Sensor for RangeSensor {
 
     fn name_mut(&mut self) -> &mut String {
         &mut self.name
+    }
+
+    fn on(&self) -> Option<&str> {
+        self.on.as_deref()
     }
 }
 
@@ -1418,6 +1467,26 @@ fn check_names<T: Sensor>(at: &str, all: &[T]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A sensor may sit on a link of the robot's arm only if the robot has an
+/// arm. Which links there are, the simulation checks when it reads the arm's
+/// URDF.
+fn check_on<T: Sensor>(table: &str, all: &[T], arm: bool) -> anyhow::Result<()> {
+    for s in all {
+        let Some(link) = s.on() else { continue };
+        let at = sensor_at(table, all, s);
+        anyhow::ensure!(
+            !link.trim().is_empty(),
+            "{at}.on is empty; give a link of the robot's arm, or \"tool\", or leave it out"
+        );
+        anyhow::ensure!(
+            arm,
+            "{at}.on is \"{link}\", but the robot has no arm to put it on; leave out `on`, \
+             or give the robot an arm"
+        );
+    }
+    Ok(())
+}
+
 /// Where a sensor's values are in its file: `type.mobile.lidar`, and with
 /// several, also which one: `type.mobile.lidar["front"]`.
 fn sensor_at<T: Sensor>(table: &str, all: &[T], s: &T) -> String {
@@ -1428,6 +1497,33 @@ fn sensor_at<T: Sensor>(table: &str, all: &[T], s: &T) -> String {
 }
 
 impl RobotConfig {
+    /// An arm robot's arm, or the arm that a wheeled or walking robot
+    /// carries.
+    pub fn arm(&self) -> Option<&Arm> {
+        match &self.kind {
+            RobotKind::Arm(a) => Some(a),
+            _ => self.carried_arm(),
+        }
+    }
+
+    pub fn arm_mut(&mut self) -> Option<&mut Arm> {
+        match &mut self.kind {
+            RobotKind::Arm(a) => Some(a),
+            RobotKind::Mobile(m) => m.arm.as_mut(),
+            RobotKind::Legged(l) => l.arm.as_mut(),
+            RobotKind::Drone(_) => None,
+        }
+    }
+
+    /// Only the arm that a wheeled or walking robot carries.
+    pub fn carried_arm(&self) -> Option<&Arm> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.arm.as_ref(),
+            RobotKind::Legged(l) => l.arm.as_ref(),
+            RobotKind::Drone(_) | RobotKind::Arm(_) => None,
+        }
+    }
+
     pub fn skin_mut(&mut self) -> Option<&mut Skin> {
         match &mut self.kind {
             RobotKind::Mobile(m) => Some(&mut m.skin),
@@ -1671,7 +1767,7 @@ impl RobotConfig {
         let mut cfg =
             Self::parse(&text).with_context(|| format!("in robot file {}", path.display()))?;
         let folder = path.parent().unwrap_or(Path::new("."));
-        if let RobotKind::Arm(arm) = &mut cfg.kind {
+        if let Some(arm) = cfg.arm_mut() {
             arm.urdf = folder.join(&arm.urdf);
             for tool in &mut arm.listed_tools {
                 if let Some(model) = &mut tool.model {
@@ -1723,11 +1819,14 @@ impl RobotConfig {
             name_sensors(ranges, SensorKind::Range);
             // Without a scanner of its own, a 3D lidar or a depth camera that
             // is told to scan serves as the robot's scanner, else the first
-            // connected 3D lidar.
+            // connected 3D lidar. One on an arm moves with it, so it cannot
+            // serve.
             if lidars.is_empty() {
-                let lidar_3d = lidars_3d.iter().find(|l| l.scan);
-                let first = first_connected(lidars_3d.as_slice());
-                let scans = cameras.iter().find(|c| c.scan && c.depth);
+                let lidar_3d = lidars_3d.iter().find(|l| l.scan && l.on.is_none());
+                let fixed = |l: &&Lidar3d| l.connected && l.on.is_none();
+                let first = lidars_3d.iter().find(fixed);
+                let scanning = |c: &&Camera| c.scan && c.depth && c.on.is_none();
+                let scans = cameras.iter().find(scanning);
                 let made = match (lidar_3d, scans) {
                     (Some(l), _) => made_scanner(l),
                     (None, Some(camera)) => Some(Lidar::from_camera(camera)),
@@ -1826,6 +1925,11 @@ impl RobotConfig {
                 "{at}.yaw is {}; with scan = true it must be 0",
                 c.yaw
             );
+            ensure!(
+                !c.scan || c.on.is_none(),
+                "{at}.scan is true, but it is on the arm, which moves it: only a camera on the \
+                 robot's body can serve as a laser scanner"
+            );
             Ok(())
         };
         let lidars = |all: &[Lidar]| -> anyhow::Result<()> {
@@ -1836,7 +1940,52 @@ impl RobotConfig {
             }
             Ok(())
         };
-        let lidars_3d = |all: &[Lidar3d]| check_names(&format!("{section}.lidar_3d"), all);
+        let lidars_3d = |all: &[Lidar3d]| -> anyhow::Result<()> {
+            let table = format!("{section}.lidar_3d");
+            check_names(&table, all)?;
+            if let Some(l) = all.iter().find(|l| l.scan && l.on.is_some()) {
+                let at = sensor_at(&table, all, l);
+                anyhow::bail!(
+                    "{at}.scan is true, but it is on the arm, which moves it: only a 3D lidar \
+                     on the robot's body can serve as a laser scanner"
+                );
+            }
+            Ok(())
+        };
+        // An arm that a wheeled or walking robot carries.
+        let carried = |arm: Option<&Arm>| -> anyhow::Result<()> {
+            let Some(a) = arm else {
+                return Ok(());
+            };
+            let at = format!("{section}.arm");
+            ensure!(
+                a.speed > 0.0 && a.speed <= 1.0,
+                "{at}.speed is {}; it must be more than 0 and at most 1",
+                a.speed
+            );
+            ensure!(
+                a.mount.iter().all(|v| v.is_finite()),
+                "{at}.mount is {:?}; each of its numbers must be a plain number",
+                a.mount
+            );
+            ensure!(
+                a.mount_yaw.is_finite(),
+                "{at}.mount_yaw is {}; it must be a plain number",
+                a.mount_yaw
+            );
+            ensure!(
+                a.cameras.is_empty(),
+                "{at}.camera: the cameras of an arm that the robot carries go with the \
+                 robot's own, as [[{section}.camera]] with on = \"tool\" or the name of a link"
+            );
+            a.check_tools(&at)
+        };
+        let arm = self.arm().is_some();
+        check_on(&format!("{section}.camera"), self.cameras(), arm)?;
+        check_on(&format!("{section}.thermal"), self.thermals(), arm)?;
+        check_on(&format!("{section}.lidar"), self.lidars(), arm)?;
+        check_on(&format!("{section}.lidar_3d"), self.lidars_3d(), arm)?;
+        check_on(&format!("{section}.ranges"), self.ranges(), arm)?;
         let cameras = |key: &str, all: &[Camera]| -> anyhow::Result<()> {
             let table = format!("{section}.{key}");
             check_names(&table, all)?;
@@ -1878,6 +2027,7 @@ impl RobotConfig {
                 cameras("thermal", &m.thermals)?;
                 ranges(&m.ranges)?;
                 lidars_3d(&m.lidars_3d)?;
+                carried(m.arm.as_ref())?;
                 lidars(&m.lidars)
             }
             RobotKind::Drone(d) => {
@@ -1918,6 +2068,7 @@ impl RobotConfig {
                 cameras("thermal", &l.thermals)?;
                 ranges(&l.ranges)?;
                 lidars_3d(&l.lidars_3d)?;
+                carried(l.arm.as_ref())?;
                 lidars(&l.lidars)
             }
             RobotKind::Arm(a) => {
@@ -1949,7 +2100,10 @@ impl RobotConfig {
                 d.max_speed *= f;
                 d.max_climb *= f;
             }
-            RobotKind::Arm(a) => a.speed *= f,
+            RobotKind::Arm(_) => {}
+        }
+        if let Some(a) = self.arm_mut() {
+            a.speed *= f;
         }
     }
 }
@@ -2354,6 +2508,75 @@ mod tests {
         let walk = RobotConfig::change(&own, "roles", "driving", "\"walk\"");
         assert!(walk.is_err());
         Ok(())
+    }
+
+    /// The example of the robot file's documentation: a robot dog that
+    /// carries an arm, with a camera on the arm's last link.
+    const CARRIER: &str = r#"
+name = "Dog with an arm"
+
+[type.legged]
+size = [0.70, 0.31, 0.40]
+mass = 15.0
+max_speed = 1.0
+max_accel = 1.0
+max_turn = 1.5
+
+[type.legged.arm]
+urdf = "d1.urdf"
+tool_link = "Link6"
+home = [0, 0, 0, 0, 0, 0]
+speed = 0.5
+mount = [0.15, 0.0, 0.40]
+mount_yaw = 0.0
+
+[[type.legged.camera]]
+name = "gemini"
+on = "Link6"
+position = [0.05, 0.0, 0.03]
+"#;
+
+    #[test]
+    fn a_robot_can_carry_an_arm_with_a_camera_on_it() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(CARRIER)?;
+        let arm = cfg.carried_arm().context("no carried arm")?;
+        assert_eq!((arm.tool_link.as_str(), arm.speed), ("Link6", 0.5));
+        assert_eq!((arm.mount, arm.mount_yaw), ([0.15, 0.0, 0.40], 0.0));
+        assert_eq!(arm.urdf, Path::new("d1.urdf"));
+        assert!(cfg.arm().is_some());
+        let camera = &cfg.cameras()[0];
+        assert_eq!(camera.name, "gemini");
+        assert_eq!(camera.on(), Some("Link6"));
+        // An arm robot's arm is its own, not a carried one.
+        let arm6 = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        assert!(arm6.arm().is_some() && arm6.carried_arm().is_none());
+        // Without `mount`, the arm sits at the middle of the floor below the
+        // robot, unturned.
+        let plain = CARRIER.replace("mount = [0.15, 0.0, 0.40]\nmount_yaw = 0.0\n", "");
+        let arm = RobotConfig::parse(&plain)?.carried_arm().cloned();
+        assert_eq!(arm.map(|a| (a.mount, a.mount_yaw)), Some(([0.0; 3], 0.0)));
+        Ok(())
+    }
+
+    #[test]
+    fn sensors_on_an_arm_need_one() {
+        let error = |text: &str| match RobotConfig::parse(text) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        // The cameras of a carried arm go with the robot's own.
+        let own = format!("{CARRIER}\n[type.legged.arm.camera]\nposition = [0.0, 0.0, 0.1]\n");
+        let own = error(&own);
+        assert!(own.contains("type.legged.arm.camera"), "{own}");
+        let amr = include_str!("../../../robots/amr.toml");
+        let camera = "[type.mobile.camera]\nposition = [0.3, 0.0, 0.3]\non = \"tool\"\n";
+        let on = format!("{amr}\n{camera}");
+        assert!(error(&on).contains("no arm"), "{}", error(&on));
+        let empty = CARRIER.replace("on = \"Link6\"", "on = \"\"");
+        assert!(error(&empty).contains("on is empty"), "{}", error(&empty));
+        // A camera on the arm moves, so it cannot be the laser scanner.
+        let scans = CARRIER.replace("on = \"Link6\"", "on = \"Link6\"\nscan = true");
+        assert!(error(&scans).contains("scan is true"), "{}", error(&scans));
     }
 
     #[test]

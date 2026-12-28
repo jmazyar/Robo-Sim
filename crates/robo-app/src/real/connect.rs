@@ -9,7 +9,7 @@ use crate::{Options, restart};
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Address;
-use robo_msgs::Connection;
+use robo_msgs::{Connection, RobotConfig};
 
 pub(super) fn choose_robot(
     ui: &mut egui::Ui,
@@ -191,6 +191,13 @@ pub(super) fn connect(
     }
     let connection = session.cfg.connection;
     prepare(ui, connection);
+    if let Some((text, works)) = arm_note(&session.cfg) {
+        if works {
+            ui.weak(text);
+        } else {
+            ui.colored_label(orange(), text);
+        }
+    }
     let settings = &mut files.1;
     let robot = crate::library::id(&options.robot);
     let recent = settings.recent_addresses.get(&robot);
@@ -262,6 +269,31 @@ pub(super) fn connect(
         crate::feeds::open(ui.ctx(), crate::feeds::Which::Replay);
     }
     ui.weak("The app only listens at first. Nothing moves yet.");
+}
+
+const ARM_ON_ROS: &str = "Its arm: start the arm's ROS 2 driver on the robot too, such as its \
+                          maker's package or ur_robot_driver. The app drives the robot and moves \
+                          the arm on the same connection.";
+const ARM_ON_UNITREE: &str = "Its arm: start the arm's ROS 2 driver on the robot's computer \
+                              too. Its topics pass through the same Zenoh bridge, under the \
+                              names in [topics] of the robot file.";
+const ARM_ON_JSON: &str = "Its arm: the adapter program also takes the arm's moves and sends its \
+                           joints, as for an arm robot.";
+
+/// What to know about the arm that the robot carries, if it carries one, and
+/// whether the connection can move it.
+fn arm_note(cfg: &RobotConfig) -> Option<(&'static str, bool)> {
+    cfg.carried_arm()?;
+    if let Some(why) = robo_link::arm_needs_ros(cfg) {
+        return Some((why, false));
+    }
+    Some(match cfg.connection {
+        Connection::Json => (ARM_ON_JSON, true),
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => {
+            (ARM_ON_UNITREE, true)
+        }
+        _ => (ARM_ON_ROS, true),
+    })
 }
 
 /// Puts `new` in the place of the session, for the robot just connected.

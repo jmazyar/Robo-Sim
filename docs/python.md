@@ -72,6 +72,16 @@ In the app, **Start from an example…** in the Program window fills in one of t
 
 An arm can carry one of several tools: a gripper, a suction cup, a magnet, a pen, a welding torch or a screwdriver. `robot.tools` lists the ones its robot file offers, `robot.tool_name` is the one fitted now, and `robot.use_tool("pen")` fits another. `robot.tool_on()` and `robot.tool_off()` turn it on and off: the gripper closes and opens, the suction cup and the magnet take and drop, the pen and the torch draw while they touch something. `robot.grip(True)` does the same as `tool_on()`. `robot.tool_is_on` says whether it is on.
 
+### A robot that carries an arm
+
+`robot.arm` is the robot's arm: an arm robot's own, or the arm that a wheeled or walking robot carries, such as a Go2 with a D1. It has the same methods either way: `move_tool`, `go_to(thing)`, `grip`, `use_tool`, `tool_on`, `tool_off` and `move_joints`, and `tool`, `joints` and `tools`. Its goals are where the robot thinks things are, as for `navigate_to`. A carried arm moves its tool along a straight line while the robot stands still, and holds still while the robot drives; `robot.navigate_to`, `drive` and `go_to` still move the robot. A camera on the arm moves with it, so `see` and `robot.arm.go_to(thing)` work from wherever it looks.
+
+```python
+robot.navigate_to("Shelf")
+robot.arm.move_tool(1.2, 0.4, 0.6)
+robot.arm.grip(True)
+```
+
 ## Seeing, and one program for both places
 
 ```python

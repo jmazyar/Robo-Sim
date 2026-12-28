@@ -11,7 +11,8 @@ limits) and this script. The script:
 3. runs the simulation and speaks ROS 2, like a real robot does:
    - mobile, legged and drone robots follow cmd_vel and publish odom (and a
      laser scan if they have a lidar),
-   - arms follow joint trajectories (arm and gripper),
+   - arms follow joint trajectories (arm and gripper), also an arm that a
+     wheeled or legged robot carries,
    - every robot publishes joint_states.
 
 How to run it
@@ -670,13 +671,18 @@ def make_node(ros, setup, state):
     if setup.get("lidar"):
         pubs["scan"] = node.create_publisher(ros["LaserScan"], topic(topics["scan"]), 10)
 
-    if setup.get("kind") == "arm" and ros["JointTrajectory"] is not None:
+    if has_arm(setup) and ros["JointTrajectory"] is not None:
         for name in ("joint_trajectory", "gripper"):
             if topics.get(name):
                 node.create_subscription(
                     ros["JointTrajectory"], topic(topics[name]), lambda msg: start_trajectory(state, msg), 10
                 )
     return node, pubs
+
+
+def has_arm(setup):
+    """Whether the robot is an arm, or carries one."""
+    return setup.get("kind") == "arm" or bool(setup.get("arm_joints"))
 
 
 def print_topics(setup, state):
@@ -690,7 +696,7 @@ def print_topics(setup, state):
     if state["drives"]:
         kind = "TwistStamped" if topics.get("cmd_vel_stamped") else "Twist"
         say(f"Waiting for cmd_vel ({kind}) on {topic(topics['cmd_vel'])}")
-    if setup.get("kind") == "arm":
+    if has_arm(setup):
         names = [topic(topics[n]) for n in ("joint_trajectory", "gripper") if topics.get(n)]
         say("Waiting for joint trajectories on " + ", ".join(names))
     say("To drive it from Robo-Sim, run zenoh-bridge-ros2dds and connect under Real robot.")

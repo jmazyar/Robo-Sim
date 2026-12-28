@@ -22,9 +22,9 @@ use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
     Camera, Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind,
-    Sensors, Step, Twist, Words,
+    Sensor, Sensors, Step, Twist, Words,
 };
-use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot};
+use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
 use scene::{CEILING, FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
 use skin::Skin;
 use std::collections::{HashMap, VecDeque};
@@ -53,6 +53,8 @@ pub struct Simulation {
     palette: HashMap<ColliderHandle, [f32; 3]>,
     /// The robot's 3D model, when it differs from the shape used for physics.
     skin: Option<Skin>,
+    /// The model of the arm that the robot carries, if any.
+    arm_skin: Option<Skin>,
     /// The scene's entries in `colors` come first.
     scenery: usize,
     steps: u64,
@@ -100,16 +102,18 @@ impl Simulation {
         let start = scene.start_radians();
         let robot = match &cfg.kind {
             RobotKind::Mobile(m) => {
-                Robot::Mobile(MobileSim::new(m, &mut world, start, &mut colors))
+                Robot::Mobile(MobileSim::new(m, &mut world, start, &mut colors)?)
             }
             RobotKind::Drone(d) => Robot::Drone(DroneSim::new(d, &mut world, start, &mut colors)),
             RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, &mut world, start)?),
             RobotKind::Legged(l) => {
-                Robot::Legged(LeggedSim::new(l, &mut world, start, &mut colors))
+                Robot::Legged(LeggedSim::new(l, &mut world, start, &mut colors)?)
             }
         };
+        check_mounts(cfg, robot.arm())?;
         scene::fence(&mut world, scene.floor);
         let skin = Skin::of(cfg)?;
+        let arm_skin = cfg.carried_arm().map(|a| Skin::load(&a.urdf)).transpose()?;
         let edge = scene.floor.map(|f| f / 2.0 + OFF_SCENE);
         let mut home: Vec<_> = (robot.bodies(&world).into_iter())
             .map(|b| (b, *world.bodies[b].position()))
@@ -135,6 +139,7 @@ impl Simulation {
             palette: colors.iter().copied().collect(),
             colors,
             skin,
+            arm_skin,
             scenery,
             steps: 0,
             noise: Noise(1),
@@ -230,6 +235,9 @@ impl Simulation {
             body.set_linvel(Vector::ZERO, true);
             body.set_angvel(Vector::ZERO, true);
         }
+        if let Some(arm) = self.robot.carried() {
+            arm.still(&mut self.world);
+        }
         self.world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
@@ -305,6 +313,9 @@ impl Simulation {
         if let Robot::Arm(arm) = &self.robot {
             out.joints = Some(arm.state(&self.world, header("")));
             return Some(self.sensors.deliver(out, self.time()));
+        }
+        if let Some(arm) = self.robot.carried() {
+            out.joints = Some(arm.state(&self.world, header("")));
         }
         let mut odom = Odometry {
             header: header("odom"),
@@ -387,6 +398,9 @@ impl Simulation {
             body.set_linvel(Vector::ZERO, true);
             body.set_angvel(Vector::ZERO, true);
         }
+        if let Some(arm) = self.robot.carried() {
+            arm.still(&mut self.world);
+        }
         self.world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
@@ -415,7 +429,7 @@ impl Simulation {
                 }
             }
         }
-        if let (Some(joints), Robot::Arm(arm)) = (&measured.joints, &mut self.robot) {
+        if let (Some(joints), Some(arm)) = (&measured.joints, self.robot.arm_mut()) {
             arm.show(&mut self.world, joints);
         }
         self.world
@@ -466,10 +480,7 @@ impl Simulation {
 
     /// What `lidar`'s rays `which` measure now, without noise.
     fn cast(&self, lidar: &Lidar, which: Range<usize>) -> Vec<f32> {
-        let (body, height) = self.robot.base();
-        let pose = *self.world.bodies[body].position();
-        let p = lidar.position.map(|v| v as f32);
-        let origin = pose * Vector::new(p[0], p[1], p[2] - height);
+        let (origin, turn) = self.mount(lidar.on.as_deref(), lidar.position);
         let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
         let query = self
             .world
@@ -478,7 +489,7 @@ impl Simulation {
         which
             .map(|i| {
                 let a = start + i as f32 * step;
-                let dir = pose.rotation * Vector::new(a.cos(), a.sin(), 0.0);
+                let dir = turn * Vector::new(a.cos(), a.sin(), 0.0);
                 let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
                 match hit {
                     Some((h, d)) if self.reflects(h) => d,
@@ -589,18 +600,15 @@ impl Simulation {
     /// cone. Sound comes back from glass and dark things, light does not.
     fn ranges(&mut self) -> Vec<robo_msgs::Range> {
         let sensors: Vec<RangeSensor> = self.robot.ranges().to_vec();
-        let (body, height) = self.robot.base();
-        let pose = *self.world.bodies[body].position();
         let now = self.time();
         let mut out = Vec::new();
         for (i, sensor) in sensors.iter().enumerate().filter(|(_, s)| s.connected) {
             let (fov, near, far) = sensor.reach();
             let light = sensor.kind.is_light();
-            let p = sensor.position.map(|v| v as f32);
-            let origin = pose * Vector::new(p[0], p[1], p[2] - height);
+            let (origin, rotation) = self.mount(sensor.on.as_deref(), sensor.position);
             let yaw = Rotation::from_rotation_z(sensor.yaw.to_radians() as f32);
             let tilt = Rotation::from_rotation_y(sensor.tilt.to_radians() as f32);
-            let turn = pose.rotation * yaw * tilt;
+            let turn = rotation * yaw * tilt;
             // The floor counts only for a sensor that looks down at it.
             let floor = self.colors[0].0;
             let stops = |h: ColliderHandle, c: &Collider| {
@@ -709,33 +717,55 @@ impl Simulation {
             out.push(v);
         }
         out.extend(self.skin.iter().flat_map(Skin::visuals));
+        out.extend(self.arm_skin.iter().flat_map(Skin::visuals));
         out
     }
 
-    /// The tool on an arm: which one, whether it is on, and where it is.
+    /// The tool on an arm: which one, whether it is on, and where it is. Of
+    /// an arm robot, or of the arm that a robot carries.
     pub fn tool(&self) -> Option<ToolView> {
-        let Robot::Arm(arm) = &self.robot else {
-            return None;
-        };
+        let arm = self.robot.arm()?;
         Some(arm.view(&self.world))
+    }
+
+    /// Where the tool point of the arm is now, in the world. z is up.
+    pub fn tool_point(&self) -> Option<[f64; 3]> {
+        let tool = self.robot.arm()?.tool(&self.world);
+        Some(tool.translation.to_array().map(f64::from))
+    }
+
+    /// Where a link of the robot's arm is in the world now, z up: its
+    /// position, and its rotation as x, y, z, w. "tool" is the tool point.
+    /// None without an arm, or when the arm has no such link. Sensors with
+    /// `on` sit there.
+    pub fn link_place(&self, link: &str) -> Option<([f32; 3], [f32; 4])> {
+        let at = self.robot.arm()?.frame(&self.world, link)?;
+        Some((at.translation.to_array(), at.rotation.to_array()))
+    }
+
+    /// The names that a sensor's `on` may take: "tool" for the tool point,
+    /// then the links of the robot's arm, in the URDF's order. Empty without
+    /// an arm.
+    pub fn mounts(&self) -> Vec<&str> {
+        let Some(arm) = self.robot.arm() else {
+            return Vec::new();
+        };
+        std::iter::once(TOOL).chain(arm.mounts()).collect()
     }
 
     /// The shapes of the tool on an arm, to draw at `ToolView::link`: none
     /// for a tool that has a model file of its own, or whose fingers are part
     /// of the arm's model. They change only when the tool does.
     pub fn tool_visuals(&self) -> Vec<Visual> {
-        match &self.robot {
-            Robot::Arm(arm) => arm.tool_visuals(),
-            _ => Vec::new(),
-        }
+        self.robot.arm().map_or(Vec::new(), ArmSim::tool_visuals)
     }
 
     /// The lines that an arm's pen or torch left on surfaces, as they are
     /// shown: they never move.
     pub fn drawn(&self) -> &[Stroke] {
-        match &self.robot {
-            Robot::Arm(arm) => arm.drawn(),
-            _ => &[],
+        match self.robot.arm() {
+            Some(arm) => arm.drawn(),
+            None => &[],
         }
     }
 
@@ -746,24 +776,61 @@ impl Simulation {
             .plain()
             .iter()
             .map(|(id, _)| *self.world.colliders[*id].position());
+        let bodies = &self.world.bodies;
         let skin = self.skin.as_ref().map_or(Vec::new(), |skin| {
-            let bodies = &self.world.bodies;
             if let Robot::Arm(arm) = &self.robot {
-                // Links without a body have nothing to show.
-                let links: Vec<Pose> = (arm.links.iter())
-                    .map(|b| b.map_or(Pose::IDENTITY, |b| *bodies[b].position()))
-                    .collect();
-                skin.place(&links)
+                skin.place(&links(arm, bodies))
             } else {
                 let (body, height) = self.robot.base();
                 skin.pose(bodies[body].position(), height)
             }
         });
+        let arm = match (&self.arm_skin, self.robot.carried()) {
+            (Some(skin), Some(arm)) => skin.place(&links(arm, bodies)),
+            _ => Vec::new(),
+        };
         plain
             .chain(skin)
+            .chain(arm)
             .map(|p| (p.translation.to_array(), p.rotation.to_array()))
             .collect()
     }
+}
+
+/// Where each link of `arm` is now. Links without a body have nothing to
+/// show.
+fn links(arm: &ArmSim, bodies: &RigidBodySet) -> Vec<Pose> {
+    (arm.links.iter())
+        .map(|b| b.map_or(Pose::IDENTITY, |b| *bodies[b].position()))
+        .collect()
+}
+
+/// Every sensor that sits on a link of the robot's arm names one that is
+/// there: of the arm robot, or of the arm that a robot carries.
+fn check_mounts(cfg: &RobotConfig, arm: Option<&ArmSim>) -> anyhow::Result<()> {
+    check_on("camera", cfg.cameras(), arm)?;
+    check_on("thermal camera", cfg.thermals(), arm)?;
+    check_on("lidar", cfg.lidars(), arm)?;
+    check_on("3D lidar", cfg.lidars_3d(), arm)?;
+    check_on("range sensor", cfg.ranges(), arm)
+}
+
+/// Each of `all`, sensors of one kind, that sits on a link of `arm`.
+fn check_on<T: Sensor>(kind: &str, all: &[T], arm: Option<&ArmSim>) -> anyhow::Result<()> {
+    for s in all {
+        let Some(link) = s.on() else { continue };
+        let there = |a: &ArmSim| link == TOOL || a.mounts().any(|m| m == link);
+        if !arm.is_some_and(there) {
+            let links: Vec<&str> = arm.into_iter().flat_map(ArmSim::mounts).collect();
+            anyhow::bail!(
+                "the {kind} '{}' is on = \"{link}\", but the robot's arm has no link of that \
+                 name. It has {}, and \"{TOOL}\" for the tool point.",
+                s.name(),
+                links.join(", ")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn triangulate(

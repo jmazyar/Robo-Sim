@@ -130,6 +130,10 @@ impl Export<'_> {
         }
         let topics = &self.cfg.topics;
         if let Some(lidar) = self.cfg.lidar() {
+            // On an arm, where it is at home.
+            let place = (self.laser.as_ref())
+                .and_then(|l| at.get(l.as_str()))
+                .map_or(lidar.position, |p| p.translation.vector.into());
             writeln!(
                 s,
                 r#"        <sensor name="laser" type="gpu_lidar">
@@ -143,7 +147,7 @@ impl Export<'_> {
             <visibility_mask>{}</visibility_mask>
           </lidar>
         </sensor>"#,
-                list(&lidar.position),
+                list(&place),
                 escape(&topics.scan),
                 lidar.rays,
                 std::f64::consts::PI * (1.0 - 2.0 / lidar.rays as f64),

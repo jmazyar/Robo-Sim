@@ -19,6 +19,13 @@ goes there. `robosim.find(sim, "crate")` looks for a thing and goes to it.
 `robot.say(text)` speaks, and `robot.listen()` hears what is said.
 `robot.plot("speed", value)` draws a number in the app's Graphs window.
 
+`robot.arm` moves an arm: an arm robot's, or the arm that a wheeled or
+legged robot carries, such as a robot dog with an arm on its back. The robot
+still drives with `robot.navigate_to` and `robot.drive`.
+
+    sim.robot.arm.move_tool(0.6, 0.0, 0.4)
+    sim.robot.arm.grip()
+
 `robot.on(event, handler)` calls a function of yours when something
 happens, checked after every step: "bumped", "obstacle", "reached",
 "blocked", or "every" so many seconds.
@@ -60,6 +67,7 @@ __all__ = [
     "Simulation",
     "Connection",
     "Robot",
+    "Arm",
     "Scan",
     "Picture",
     "Heat",
@@ -288,6 +296,17 @@ def _with_name(name):
     return {} if name is None else {"name": name}
 
 
+def _position_of(thing):
+    """Where a thing that `see` found is: x, y, z. Raises RoboSimError if
+    that was not measured."""
+    if thing.position is None:
+        raise RoboSimError(
+            f"where the {thing.name} is was not measured: the camera needs depth, "
+            "and a colour camera such as a webcam has none"
+        )
+    return thing.position
+
+
 def _distance(reading):
     """A range sensor's distance: inf for nothing within reach, nan if not
     measured."""
@@ -481,7 +500,7 @@ class HuggingFace:
 
 class Robot:
     """The robot of a simulation or a connection. Commands take effect with
-    the next step."""
+    the next step. Its arm, if it has one, is `robot.arm`."""
 
     def __init__(self, sim):
         self._sim = sim
@@ -526,19 +545,44 @@ class Robot:
 
     @property
     def joints(self):
-        """The angle of every joint of an arm, by name."""
+        """The angle of every joint of an arm, by name: also of the arm that a
+        robot carries."""
         return dict(self._sim._state["joints"] or {})
 
     @property
     def tool(self):
-        """Where an arm's tool is, from the arm's base. None for other robots."""
+        """Where an arm robot's tool is, from the arm's base. None for other
+        robots, also for one that carries an arm: its tool is `arm.tool`."""
+        if self._carries_arm:
+            return None
         t = self._sim._state["tool"]
         return t and tuple(t)
 
     @property
+    def arm(self):
+        """Its arm, an Arm: an arm robot's own, or the arm that a wheeled or
+        legged robot carries, such as a Unitree Go2 with a D1 arm. None for a
+        robot without one. Programs move both the same way:
+
+            robot.arm.move_tool(0.6, 0.0, 0.4)
+            robot.arm.grip()
+        """
+        state = self._sim._state
+        kind = state.get("arm")
+        # From an older Robo-Sim, which tells arms only by their tool.
+        if "arm" not in state and state.get("tool") is not None:
+            kind = "fixed"
+        return Arm(self) if kind in ("fixed", "carried") else None
+
+    @property
+    def _carries_arm(self):
+        """Whether it is a wheeled or legged robot that carries an arm."""
+        return self._sim._state.get("arm") == "carried"
+
+    @property
     def tool_name(self):
-        """The name of the tool on an arm, such as "gripper" or "suction".
-        None for other robots."""
+        """The name of the tool on an arm, also on one that the robot
+        carries, such as "gripper" or "suction". None without an arm."""
         return self._sim._state.get("tool_name")
 
     @property
@@ -680,16 +724,13 @@ class Robot:
     def go_to(self, thing, stop=0.8, above=0.1):
         """Goes to a place of the scene, by its name, or to a thing that `see`
         found, and stops `stop` metres before it, facing it. An arm moves its
-        tool to `above` metres over a thing. Wait until `reached`."""
+        tool to `above` metres over a thing. A robot that carries an arm goes
+        there itself: `arm.go_to` moves the arm's tool. Wait until
+        `reached`."""
         if isinstance(thing, str):
             self._go_to_place(thing)
             return
-        if thing.position is None:
-            raise RoboSimError(
-                f"where the {thing.name} is was not measured: the camera needs depth, "
-                "and a colour camera such as a webcam has none"
-            )
-        x, y, z = thing.position
+        x, y, z = _position_of(thing)
         if self.tool is not None:
             self.move_tool(x, y, z + above)
             return
@@ -700,7 +741,9 @@ class Robot:
             rx, ry = x - (x - rx) / far * stop, y - (y - ry) / far * stop
         self.navigate_to(rx, ry, heading=heading)
 
-    def _go_to_place(self, name):
+    def _place(self, name):
+        """A place of the scene by its name: x, y, z, and the heading there in
+        degrees or None."""
         places = self.places
         # Words that were heard come with a full stop, and often with "the".
         key = _without_article(str(name).strip(" .!?,")).lower()
@@ -708,7 +751,10 @@ class Robot:
         if place is None:
             known = ", ".join(places) or "none"
             raise RoboSimError(f"the scene has no place '{name}'. Its places: {known}")
-        x, y, z, heading = place
+        return place
+
+    def _go_to_place(self, name):
+        x, y, z, heading = self._place(name)
         if self.tool is not None:
             self.move_tool(x, y, z)
         else:
@@ -724,12 +770,17 @@ class Robot:
 
     def move_tool(self, x, y, z, down=True, straight=False):
         """Moves an arm's tool there, around obstacles. `down`: pointing down.
-        `straight`: along a straight line, like MoveL in ABB's RAPID."""
+        `straight`: along a straight line, like MoveL in ABB's RAPID. The arm
+        that a robot carries always moves along a straight line, while the
+        robot stands still; x, y, z are then where the robot thinks things
+        are, as for `navigate_to`."""
+        straight = straight or self._carries_arm
         self._sim._ask("go", to=[x, y, z], down=down, straight=straight)
 
     def grip(self, close=True):
-        """Closes an arm's gripper, or opens it with close=False. It takes what
-        is at the tool point. Wait until `reached`."""
+        """Closes an arm's gripper, or opens it with close=False, also of an
+        arm that the robot carries. It takes what is at the tool point. Wait
+        until `reached`."""
         self._sim._ask("grip", close=close)
 
     def use_tool(self, name):
@@ -756,12 +807,14 @@ class Robot:
         self._sim._ask("tool_off")
 
     def move_joints(self, positions, seconds=2.0):
-        """Moves joints to these angles, by name. Does not avoid obstacles, so
-        only in a simulation: real arms move with `move_tool`."""
+        """Moves joints to these angles, by name, also of an arm that the robot
+        carries. Does not avoid obstacles, so only in a simulation: real arms
+        move with `move_tool`."""
         self._sim._ask("joints", positions=dict(positions), seconds=seconds)
 
     def drive(self, forward=0.0, left=0.0, up=0.0, turn=0.0):
-        """Keeps this speed until another command. Does not avoid obstacles."""
+        """Keeps this speed until another command. Does not avoid obstacles.
+        An arm that the robot carries holds its pose meanwhile."""
         self._sim._ask("drive", linear=[forward, left, up], turn=turn)
 
     def stop(self):
@@ -898,6 +951,122 @@ class Robot:
 
 
 _EVENTS = ("bumped", "obstacle", "reached", "blocked", "every")
+
+
+class Arm:
+    """The arm of a robot, which `robot.arm` gives: an arm robot's own, or
+    the arm that a wheeled or legged robot carries, such as a Unitree Go2 with
+    a D1 arm, or a mobile manipulator. Commands take effect with the next
+    step; wait until `reached`.
+
+    Goals are x, y, z where the robot thinks things are, as for
+    `navigate_to` and the `position` of a Thing that `see` found. The arm
+    that a robot carries moves its tool along a straight line while the
+    robot stands still, and holds its pose while the robot drives. A camera
+    on the arm (`on` in the robot file) moves with it, so `see` finds where
+    things are from wherever it looks.
+
+        arm = sim.robot.arm
+        crate = sim.robot.see(name="crate")[0]
+        arm.go_to(crate)
+        sim.run_until_done(20)
+        arm.grip()
+    """
+
+    def __init__(self, robot):
+        self._robot = robot
+
+    def __repr__(self):
+        kind = "carried" if self.carried else "arm robot"
+        return f"Arm({kind}, tool={self.tool_name!r})"
+
+    @property
+    def carried(self):
+        """Whether a wheeled or legged robot carries it. False for an arm
+        robot."""
+        return self._robot._carries_arm
+
+    @property
+    def tool(self):
+        """Where its tool is: x, y, z. For an arm robot from the arm's base,
+        and for an arm that a robot carries where the robot thinks that it
+        is. None before the arm has said where its joints are."""
+        t = self._robot._sim._state["tool"]
+        return t and tuple(t)
+
+    @property
+    def joints(self):
+        """The angle of every joint of the arm, by name."""
+        return self._robot.joints
+
+    @property
+    def tool_name(self):
+        """The name of the tool on the arm, such as "gripper" or "suction"."""
+        return self._robot.tool_name
+
+    @property
+    def tool_is_on(self):
+        """Whether its tool is on: a gripper closed, a suction cup sucking, a
+        pen drawing."""
+        return self._robot.tool_is_on
+
+    @property
+    def tools(self):
+        """The names of the tools that it can use, for `use_tool`."""
+        return self._robot.tools
+
+    @property
+    def status(self):
+        """The robot's: idle, moving, reached, blocked, and so on."""
+        return self._robot.status
+
+    @property
+    def reached(self):
+        return self._robot.reached
+
+    def move_tool(self, x, y, z, down=True, straight=False):
+        """Moves its tool there. `down`: pointing down. `straight`: along a
+        straight line, like MoveL in ABB's RAPID. An arm robot moves around
+        obstacles otherwise; the arm that a robot carries always moves along
+        a straight line."""
+        self._robot.move_tool(x, y, z, down=down, straight=straight)
+
+    def go_to(self, thing, above=0.1):
+        """Moves its tool to `above` metres over a thing that `see` found, or
+        to a place of the scene, by its name."""
+        if isinstance(thing, str):
+            x, y, z, _ = self._robot._place(thing)
+            self.move_tool(x, y, z)
+            return
+        x, y, z = _position_of(thing)
+        self.move_tool(x, y, z + above)
+
+    def grip(self, close=True):
+        """Closes its gripper, or opens it with close=False. It takes what is
+        at the tool point."""
+        self._robot.grip(close)
+
+    def use_tool(self, name):
+        """Fits it with another of its tools, such as "suction" or "pen": see
+        `tools`, and `Robot.use_tool`."""
+        self._robot.use_tool(name)
+
+    def tool_on(self):
+        """Turns its tool on: see `Robot.tool_on`."""
+        self._robot.tool_on()
+
+    def tool_off(self):
+        """Turns its tool off: it lets go of what it holds."""
+        self._robot.tool_off()
+
+    def move_joints(self, positions, seconds=2.0):
+        """Moves joints to these angles, by name. Does not avoid obstacles, so
+        only in a simulation: real arms move with `move_tool`."""
+        self._robot.move_joints(positions, seconds)
+
+    def stop(self):
+        """Stops the arm, and the robot with it."""
+        self._robot.stop()
 
 
 class _Event:

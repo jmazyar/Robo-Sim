@@ -136,6 +136,26 @@ ranges = [
 
 A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [160, 120] }`, has the same settings as a camera. People are warm in it, and everything else is as warm as the room. Glass stops warmth, as for real thermal cameras, though light goes through it.
 
+### An arm on a robot
+
+A wheeled or walking robot can carry an arm, such as a Unitree Go2 with a D1 arm, or an AMR with a small UR or Piper arm. Add `[type.mobile.arm]` or `[type.legged.arm]`, with the same keys as an arm robot's `[type.arm]` (`urdf`, `tool_link`, `home`, `speed`, the gripper and the tools), and two more:
+
+```toml
+[type.legged.arm]
+urdf = "d1.urdf"            # relative to the robot file
+tool_link = "Link6"
+home = [0, 0, 0, 0, 0, 0]
+speed = 0.5
+mount = [0.15, 0.0, 0.40]   # where the arm's base sits: x ahead, y left, z up from the floor, in metres
+mount_yaw = 0.0             # degrees, + turns it left
+```
+
+The arm moves with the robot, and the robot stands still while the arm moves. Keep the robot heavy enough that it does not tip over with the arm stretched out; [robots/amr_arm.toml](../robots/amr_arm.toml) is an example. **Robot → Robot properties… → Add an arm…** writes the table for you from an arm robot in your library, pointing at that robot's own URDF, so keep both robots' folders where they are.
+
+Any sensor can sit on the arm: `on = "Link6"` names a link of the arm's URDF, and `on = "tool"` the tool point. Its `position`, `tilt` and `yaw` are then measured from that link, and it moves with the arm, such as an Orbbec Gemini on the wrist. In the tool's frame, z points out of the tool, so `tilt = -90` looks along it. This works on an arm robot too, for a camera in the hand. Cameras of a carried arm go in the robot's own list, `[[type.legged.camera]]` with `on`, not under the arm. A sensor on the arm cannot serve as the robot's laser scanner.
+
+Importing a robot dog with an arm, or a mobile manipulator, as walking or wheeled finds the arm by itself, a chain of four or more turning joints that ends high up, and writes it to `arm.urdf` with the arm table; check its `mount`. Links named like cameras become cameras, with `on` when they are on the arm. `robo-check` checks the `on` links and the mount. Exports put the arm on the body: URDF and MuJoCo exactly, Isaac Sim moving it with joint trajectories, and Gazebo at its start pose without moving it.
+
 ### Several sensors of one kind
 
 A robot can have several cameras, thermal cameras, laser scanners, 3D lidars, and range sensors. Instead of one table, write a list of tables, `[[...]]`, and give each one a `name` of letters, digits, and `_`, which tells them apart:

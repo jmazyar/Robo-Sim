@@ -1,10 +1,11 @@
 //! The catalog of known robots, and how they get into the user's folder.
 
-use crate::model::suggested_home;
+use crate::model::{Joint, JointKind, Link, MeshWriter, Pose, suggested_home};
 use crate::{Model, Warnings, read};
 use anyhow::{Context, bail, ensure};
+use nalgebra::{UnitQuaternion, Vector3};
 use robo_msgs::{RobotConfig, Source};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -96,16 +97,30 @@ pub fn import(file: &Path, kind: Kind, robots: &Path) -> anyhow::Result<(PathBuf
     let file = file
         .canonicalize()
         .with_context(|| format!("cannot find {}", file.display()))?;
-    let (model, mut warnings) = read(&file, &package_root(&file), None)?;
+    let (mut model, mut warnings) = read(&file, &package_root(&file), None)?;
     let stem = given_name(&file);
     let id = file_id(&stem)?;
     ensure!(
         !robots.join(&id).exists(),
         "there already is a robot called '{id}'"
     );
+    // Such as a robot dog with an arm on its back, or a mobile manipulator.
+    let arm = match kind {
+        Kind::Legged | Kind::Mobile => take_arm(&mut model)?,
+        Kind::Arm | Kind::Drone => None,
+    };
     let package = Package::new(robots, &id)?;
-    model.write(&package.new)?;
-    fs::write(package.new.join("robot.toml"), draft(&model, &stem, kind)?)?;
+    let mut meshes = MeshWriter::new(&package.new)?;
+    fs::write(package.new.join("model.urdf"), model.urdf(&mut meshes)?)?;
+    if let Some(arm) = &arm {
+        fs::write(package.new.join("arm.urdf"), arm.model.urdf(&mut meshes)?)?;
+        warnings.push(format!(
+            "The robot carries an arm, from {} to {}. It is in arm.urdf. Please check where it sits on the robot: mount in robot.toml.",
+            arm.root, arm.tool
+        ));
+    }
+    let text = draft(&model, &stem, kind, arm.as_ref())?;
+    fs::write(package.new.join("robot.toml"), text)?;
     RobotConfig::load(package.new.join("robot.toml"))?;
     warnings.push("The speeds and sizes in robot.toml are estimates. Please check them.".into());
     Ok((package.finish()?, warnings))
@@ -152,7 +167,11 @@ fn package_root(file: &Path) -> PathBuf {
 /// is usually the tool. But when they split off from one link, as the fingers
 /// of a gripper do, the tool is that link, or a link fixed to it.
 fn tool_of(model: &Model) -> Option<&str> {
-    let tips = model.tips();
+    tool_among(model, model.tips())
+}
+
+/// The same, of these links without children.
+fn tool_among<'a>(model: &'a Model, tips: Vec<&'a str>) -> Option<&'a str> {
     let longest = tips.iter().map(|t| model.chain(t).len()).max()?;
     let last = *tips.iter().rfind(|t| model.chain(t).len() == longest)?;
     let chain = model.chain(last);
@@ -187,7 +206,12 @@ fn tool_of(model: &Model) -> Option<&str> {
     Some(fixed.copied().unwrap_or(finger.parent.as_str()))
 }
 
-fn draft(model: &Model, name: &str, kind: Kind) -> anyhow::Result<String> {
+fn draft(
+    model: &Model,
+    name: &str,
+    kind: Kind,
+    arm: Option<&ArmPart>,
+) -> anyhow::Result<String> {
     let mut t = format!("name = {name:?}\nnotes = \"Imported. Check the values in this file.\"\n");
     if kind == Kind::Arm {
         let tool = tool_of(model).context("the model has no links")?;
@@ -201,6 +225,10 @@ fn draft(model: &Model, name: &str, kind: Kind) -> anyhow::Result<String> {
             t,
             "\n[type.arm]\nurdf = \"model.urdf\"\ntool_link = {tool:?}\nhome = {home:?}\nspeed = 0.5\n"
         )?;
+        // Each camera moves with its link.
+        for link in camera_links(model) {
+            camera_on(&mut t, "arm", link)?;
+        }
         return Ok(t);
     }
     let (low, high) = model.bounds()?;
@@ -241,7 +269,215 @@ fn draft(model: &Model, name: &str, kind: Kind) -> anyhow::Result<String> {
         "\n[type.{table}.skin]\nmodel = \"model.urdf\"\norigin = [{:.4}, {:.4}, {up:.4}]\n",
         center[0], center[1]
     )?;
+    // Where the model's origin is on the robot.
+    let origin = Vector3::new(center[0], center[1], up);
+    if let Some(arm) = arm {
+        let [x, y, z]: [f64; 3] = (origin + arm.at).into();
+        let home = suggested_home(&arm.model.chain(&arm.tool));
+        write!(
+            t,
+            "\n[type.{table}.arm]\nurdf = \"arm.urdf\"\ntool_link = {:?}\nhome = {home:?}\nspeed = 0.5\nmount = [{x:.4}, {y:.4}, {z:.4}]\nmount_yaw = {:.3}\n",
+            arm.tool,
+            arm.yaw.to_degrees()
+        )?;
+        for link in camera_links(&arm.model) {
+            camera_on(&mut t, &table, link)?;
+        }
+    }
+    let at = model.poses(&BTreeMap::new())?;
+    for link in camera_links(model) {
+        let Some(pose) = at.get(link) else {
+            continue;
+        };
+        let [x, y, z]: [f64; 3] = (origin + pose.translation.vector).into();
+        let ahead = pose.rotation * Vector3::x();
+        let yaw = ahead.y.atan2(ahead.x).to_degrees();
+        let tilt = (-ahead.z).atan2(ahead.x.hypot(ahead.y)).to_degrees();
+        write!(
+            t,
+            "\n[[type.{table}.camera]]\nname = {link:?}\nposition = [{x:.4}, {y:.4}, {z:.4}]\ntilt = {tilt:.2}\nyaw = {yaw:.2}\n"
+        )?;
+    }
     Ok(t)
+}
+
+/// Writes a camera fixed to a link of the robot's arm, where the link is.
+fn camera_on(t: &mut String, table: &str, link: &str) -> std::fmt::Result {
+    write!(
+        t,
+        "\n[[type.{table}.camera]]\nname = {link:?}\non = {link:?}\nposition = [0.0, 0.0, 0.0]\n"
+    )
+}
+
+/// Links that are cameras, as their names say: not their optical frames,
+/// which look along z, nor the other frames of a camera fixed to one.
+fn camera_links(model: &Model) -> Vec<&str> {
+    let camera = |name: &str| {
+        let name = name.to_lowercase();
+        name.contains("camera") && !name.contains("optical")
+    };
+    let in_camera = |link: &str| {
+        let above = model.joints.iter().find(|j| j.child == link);
+        above.is_some_and(|j| camera(&j.parent))
+    };
+    (model.links.iter())
+        .map(|l| l.name.as_str())
+        .filter(|l| camera(l) && !in_camera(l))
+        .collect()
+}
+
+/// An arm needs at least this many joints that turn. Legs have three, and
+/// wheels one.
+const ARM_JOINTS: usize = 4;
+
+/// An arm that a wheeled or legged robot carries, taken off its model.
+struct ArmPart {
+    model: Model,
+    /// Its first link, which sits on the robot, and its last.
+    root: String,
+    tool: String,
+    /// Where its first link is in the robot's model, with all joints at 0,
+    /// and how far it is turned left.
+    at: Vector3<f64>,
+    yaw: f64,
+}
+
+/// The links from the model's root to `link`, both included.
+fn path<'a>(model: &'a Model, link: &'a str) -> Vec<&'a str> {
+    let mut out = vec![link];
+    let mut at = link;
+    while let Some(j) = model.joints.iter().find(|j| j.child == at) {
+        at = &j.parent;
+        out.push(at);
+        if out.len() > model.links.len() {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// `link` and every link below it.
+fn below<'a>(model: &'a Model, link: &'a str) -> Vec<&'a str> {
+    let mut out = vec![link];
+    let mut i = 0;
+    while let Some(&at) = out.get(i) {
+        let children = model.joints.iter().filter(|j| j.parent == at);
+        out.extend(children.map(|j| j.child.as_str()));
+        i += 1;
+    }
+    out
+}
+
+/// Whether a joint turns, rather than slides or holds still.
+fn turns(j: &Joint) -> bool {
+    matches!(j.kind, JointKind::Revolute | JointKind::Continuous)
+}
+
+/// Takes the arm off the model of a wheeled or legged robot that carries one:
+/// at least four joints that turn, which end high above the floor in a link
+/// without children. Legs end at the floor, and wheels turn on one joint.
+fn take_arm(model: &mut Model) -> anyhow::Result<Option<ArmPart>> {
+    let turning = |link: &str| model.chain(link).into_iter().filter(|j| turns(j)).count();
+    let cameras = camera_links(model);
+    let long: Vec<&str> = (model.tips().into_iter())
+        .filter(|t| turning(t) >= ARM_JOINTS && !cameras.contains(t))
+        .collect();
+    if long.is_empty() {
+        return Ok(None);
+    }
+    let at = model.poses(&BTreeMap::new())?;
+    let (low, high) = model.bounds()?;
+    let floor = low[2] + 0.25 * (high[2] - low[2]);
+    let high_up: Vec<&str> = (long.into_iter())
+        .filter(|t| at.get(t).is_some_and(|p| p.translation.z > floor))
+        .collect();
+    let Some(tool) = tool_among(model, high_up) else {
+        return Ok(None);
+    };
+    let way = path(model, tool);
+    let chain = model.chain(tool);
+    // Fingers branch off at the hand, after the last joint that moves.
+    let hand = chain.last().map_or(tool, |j| j.child.as_str());
+    let hand_at = way.iter().position(|l| *l == hand);
+    let hand_at = hand_at.unwrap_or(way.len() - 1);
+    let tips = model.tips();
+    // The arm begins at the first link below which there is nothing else,
+    // such as legs or a head.
+    let only_arm = |link: &str| {
+        let mut ends = below(model, link).into_iter().filter(|l| tips.contains(l));
+        ends.all(|t| {
+            let p = path(model, t);
+            p.iter().zip(&way).take_while(|(a, b)| a == b).count() > hand_at
+        })
+    };
+    let Some(start) = (1..way.len()).find(|i| only_arm(way[*i])) else {
+        return Ok(None);
+    };
+    let arm_links = &way[start..];
+    let arm_turns = (chain.iter())
+        .filter(|j| turns(j) && arm_links.contains(&j.child.as_str()))
+        .count();
+    if arm_turns < ARM_JOINTS {
+        return Ok(None);
+    }
+    let root = way[start].to_owned();
+    let tool = tool.to_owned();
+    let base = at[root.as_str()];
+    let inside: HashSet<String> = (below(model, &root).into_iter())
+        .map(str::to_owned)
+        .collect();
+    let all = std::mem::take(&mut model.links);
+    let ours = |l: &Link| inside.contains(&l.name);
+    let (mut links, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(ours);
+    model.links = rest;
+    let all = std::mem::take(&mut model.joints);
+    let ours = |j: &Joint| inside.contains(&j.parent);
+    let (mut joints, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(ours);
+    // The joint that holds the arm on the robot goes too: `mount` takes its place.
+    model.joints = rest.into_iter().filter(|j| j.child != root).collect();
+    // The arm's base stands as `mount_yaw` turns it. If it leans, a first
+    // link of its own leans it.
+    let yaw = base.rotation.euler_angles().2;
+    let lean = UnitQuaternion::from_euler_angles(0.0, 0.0, -yaw) * base.rotation;
+    let mut first = root.clone();
+    if lean.angle() > 1e-9 {
+        let mut name = "arm_mount".to_owned();
+        while links.iter().any(|l| l.name == name) {
+            name.push('_');
+        }
+        joints.push(Joint {
+            name: format!("{name}_joint"),
+            kind: JointKind::Fixed,
+            parent: name.clone(),
+            child: root.clone(),
+            origin: Pose::from_parts(Default::default(), lean),
+            axis: Vector3::z(),
+            min: 0.0,
+            max: 0.0,
+            speed: None,
+            effort: None,
+        });
+        links.insert(
+            0,
+            Link {
+                name: name.clone(),
+                ..Default::default()
+            },
+        );
+        first = name;
+    }
+    Ok(Some(ArmPart {
+        model: Model {
+            name: format!("{}_arm", model.name),
+            links,
+            joints,
+        },
+        root: first,
+        tool,
+        at: base.translation.vector,
+        yaw,
+    }))
 }
 
 /// A robot's folder while it is being made. Nothing half-finished is left

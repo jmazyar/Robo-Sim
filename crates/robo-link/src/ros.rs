@@ -1,6 +1,7 @@
 //! ROS 2 messages over Zenoh. The other end can be the simulator, a driver, or
 //! a ROS 2 robot behind the Zenoh bridge.
 
+use crate::arm::ArmPart;
 use crate::{
     Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic,
 };
@@ -297,6 +298,22 @@ pub struct Description {
     pub offers: Vec<Offer>,
 }
 
+impl Description {
+    /// Whether the robot both drives and moves an arm, as a wheeled or
+    /// walking robot that carries an arm does: it takes velocities and joint
+    /// trajectories.
+    pub fn carries_arm(&self) -> bool {
+        let has = |kind| takes(&self.offers, kind);
+        let drives = has("/Twist") || has("/TwistStamped");
+        drives && has("/JointTrajectory")
+    }
+}
+
+/// Whether the robot listens to messages of a kind, such as `/Twist`.
+fn takes(offers: &[Offer], kind: &str) -> bool {
+    offers.iter().any(|o| o.listens && o.kind.ends_with(kind))
+}
+
 /// Listens to a ROS 2 robot behind the Zenoh bridge for at most `wait`: for
 /// its description, which robot_state_publisher sends once and ROS keeps for
 /// latecomers, and for its topics.
@@ -563,11 +580,13 @@ impl Microphone {
 pub struct ToRobot {
     link: Link,
     topics: Topics,
-    sensors: (
-        Latest<robo_msgs::Odometry>,
-        Option<Latest<robo_msgs::LaserScan>>,
-        Latest<robo_msgs::JointState>,
-    ),
+    odom: Latest<robo_msgs::Odometry>,
+    /// The first connected 2D lidar's.
+    scan: Option<Latest<robo_msgs::LaserScan>>,
+    /// The arm's joints, moves and tools: an arm robot's, or the arm that a
+    /// wheeled or walking robot carries. Without an arm, it only passes on
+    /// the joints.
+    arm: ArmPart,
     /// The other connected 2D lidars, by name.
     scans: Named<Latest<robo_msgs::LaserScan>>,
     /// Where the robot's own navigation says it is, if it says so.
@@ -608,8 +627,6 @@ pub struct ToRobot {
     /// For arms: MoveIt's, its planning group, and the speed to move at.
     moveit: Option<(Latest<GoalStatusArray>, String, f64)>,
     goal: Latest<PoseStamped>,
-    /// An arm's tools, and which one is fitted.
-    tools: (Vec<robo_msgs::Tool>, usize),
     offers: Offers,
 }
 
@@ -654,11 +671,9 @@ impl ToRobot {
             link.each(topic, move |msg: TfMessage| crate::lock(&write).add(&msg))?;
         }
         Ok(Self {
-            sensors: (
-                link.latest(&topics.odom)?,
-                maybe(&link, main_topic(&scans), false)?,
-                link.latest(&topics.joint_states)?,
-            ),
+            odom: link.latest(&topics.odom)?,
+            scan: maybe(&link, main_topic(&scans), false)?,
+            arm: ArmPart::listen(&link, cfg)?,
             scans: others(&scans, |t| maybe(&link, t, false))?,
             located: maybe(&link, &topics.pose, false)?,
             imu: match cfg.imu() {
@@ -711,18 +726,15 @@ impl ToRobot {
             action: Arc::new(Mutex::new(None)),
             nav2_status: link.latest(&format!("{}/_action/status", topics.navigate))?,
             nav2_feedback: link.latest(&format!("{}/_action/feedback", topics.navigate))?,
-            moveit: match &cfg.kind {
-                RobotKind::Arm(a) => {
+            // Also for the arm that a wheeled or walking robot carries.
+            moveit: match cfg.arm() {
+                Some(a) => {
                     let status = link.latest(&format!("{}/_action/status", topics.move_group))?;
                     Some((status, a.moveit_group.clone(), a.speed))
                 }
-                _ => None,
+                None => None,
             },
             goal: link.latest(&topics.goal)?,
-            tools: match &cfg.kind {
-                RobotKind::Arm(a) => (a.tools(), a.start_index()),
-                _ => (Vec::new(), 0),
-            },
             offers: Offers::listen(&link)?,
             link,
             topics,
@@ -830,18 +842,17 @@ impl RobotLink for ToRobot {
         } else {
             Vec::new()
         };
-        let mut scan = self.sensors.1.as_ref().and_then(Latest::take);
+        let mut scan = self.scan.as_ref().and_then(Latest::take);
         self.scan_heard |= scan.is_some();
         if scan.is_none() && !self.scan_heard {
             let made = self.cloud_scan.as_ref().and_then(Latest::take);
             scan = self.scan_from_depth().or(made);
         }
-        let (odom, _, joints) = &self.sensors;
         Sensors {
-            odom: odom.take(),
+            odom: self.odom.take(),
             scan,
             scans: taken(&self.scans, Latest::take).into_iter().collect(),
-            joints: joints.take(),
+            joints: self.arm.joints(),
             located: (self.located.as_ref())
                 .and_then(Latest::take)
                 .map(|m| PoseStamped {
@@ -1026,6 +1037,10 @@ impl RobotLink for ToRobot {
         self.goal.take()
     }
 
+    fn status(&self) -> Option<String> {
+        self.arm.status()
+    }
+
     fn offers(&self) -> Vec<Offer> {
         crate::lock(&self.offers.0).iter().cloned().collect()
     }
@@ -1063,28 +1078,9 @@ impl RobotLink for ToRobot {
                 self.link.publish(&self.topics.cmd_vel, &msg, false)
             }
             Command::Velocity(t) => self.link.publish(&self.topics.cmd_vel, t, false),
-            Command::Trajectory(t) => self.link.publish(&self.topics.joint_trajectory, t, true),
-            Command::Gripper(on) => {
-                let (tools, fitted) = &self.tools;
-                let tool = tools.get(*fitted).context("this robot has no tools")?;
-                match (&tool.output, &tool.fingers) {
-                    (Some(robo_msgs::ToolOutput::RosGripper { action, .. }), _) => {
-                        self.grip_action(action, tool, *on)
-                    }
-                    // As ros2_control's joint trajectory controllers take it.
-                    (None, Some(g)) => {
-                        let msg = grip_trajectory(g, *on);
-                        self.link.publish(&self.topics.gripper, &msg, true)
-                    }
-                    _ => Err(crate::cannot_switch(tool)),
-                }
-            }
-            Command::UseTool(name) => {
-                let (tools, fitted) = &mut self.tools;
-                *fitted = (tools.iter().position(|t| t.name == name.as_str()))
-                    .with_context(|| format!("the robot file has no tool '{name}'"))?;
-                Ok(())
-            }
+            // The arm's, also of the arm that a wheeled or walking robot
+            // carries, on the same connection.
+            _ => self.arm.send(&self.link, cmd),
         }
     }
 }
@@ -1099,39 +1095,41 @@ struct GripperGoal {
     max_effort: f64,
 }
 
-impl ToRobot {
-    /// Turns a tool on or off with a GripperCommand action, without waiting
-    /// for the answer.
-    fn grip_action(&self, action: &str, tool: &robo_msgs::Tool, on: bool) -> anyhow::Result<()> {
-        let Some(robo_msgs::ToolOutput::RosGripper {
-            open,
-            closed,
-            effort,
-            ..
-        }) = &tool.output
-        else {
-            return Err(crate::cannot_switch(tool));
-        };
-        let msg = GripperGoal {
-            goal_id: goal_id(),
-            position: if on { *closed } else { *open },
-            max_effort: *effort,
-        };
-        let key = self.link.action(action, "send_goal");
-        self.link
-            .session
-            .get(key)
-            .payload(encode(&msg)?)
-            .timeout(ANSWER)
-            .callback(|_| {})
-            .wait()
-            .map_err(|e| anyhow!("cannot send the goal to {action}: {e}"))
-    }
+/// Turns a tool on or off with a GripperCommand action, without waiting for
+/// the answer.
+pub(crate) fn grip_action(
+    link: &Link,
+    action: &str,
+    tool: &robo_msgs::Tool,
+    on: bool,
+) -> anyhow::Result<()> {
+    let Some(robo_msgs::ToolOutput::RosGripper {
+        open,
+        closed,
+        effort,
+        ..
+    }) = &tool.output
+    else {
+        return Err(crate::cannot_switch(tool));
+    };
+    let msg = GripperGoal {
+        goal_id: goal_id(),
+        position: if on { *closed } else { *open },
+        max_effort: *effort,
+    };
+    let key = link.action(action, "send_goal");
+    link.session
+        .get(key)
+        .payload(encode(&msg)?)
+        .timeout(ANSWER)
+        .callback(|_| {})
+        .wait()
+        .map_err(|e| anyhow!("cannot send the goal to {action}: {e}"))
 }
 
 /// How a gripper is told to open or close in ROS: as a trajectory of its
 /// finger joints, the way ros2_control's controllers take it.
-fn grip_trajectory(g: &Gripper, close: bool) -> JointTrajectory {
+pub(crate) fn grip_trajectory(g: &Gripper, close: bool) -> JointTrajectory {
     JointTrajectory {
         joint_names: g.joints.clone(),
         points: vec![JointTrajectoryPoint {
@@ -1172,6 +1170,8 @@ pub struct ToBrain {
     link: Link,
     topics: Topics,
     is_arm: bool,
+    /// An arm robot, or one that carries an arm: it takes joint trajectories.
+    has_arm: bool,
     velocity: Velocity,
     trajectory: Latest<robo_msgs::JointTrajectory>,
     gripper: Option<(Gripper, Latest<robo_msgs::JointTrajectory>)>,
@@ -1186,6 +1186,7 @@ impl ToBrain {
         let topics = cfg.topics.clone();
         Ok(Self {
             is_arm: matches!(cfg.kind, RobotKind::Arm(_)),
+            has_arm: cfg.arm().is_some(),
             // Each command is read once, as the type that it is.
             velocity: if topics.cmd_vel_stamped {
                 Velocity::Stamped(link.latest(&topics.cmd_vel)?)
@@ -1193,12 +1194,9 @@ impl ToBrain {
                 Velocity::Plain(link.latest(&topics.cmd_vel)?)
             },
             trajectory: link.latest(&topics.joint_trajectory)?,
-            gripper: match &cfg.kind {
-                RobotKind::Arm(a) => match &a.gripper {
-                    Some(g) => Some((g.clone(), link.latest(&topics.gripper)?)),
-                    None => None,
-                },
-                _ => None,
+            gripper: match cfg.arm().and_then(|a| a.gripper.as_ref()) {
+                Some(g) => Some((g.clone(), link.latest(&topics.gripper)?)),
+                None => None,
             },
             scans: cfg.sensor_topics(SensorKind::Lidar),
             ranges: cfg.sensor_topics(SensorKind::Range),
@@ -1242,8 +1240,15 @@ impl ToBrain {
         {
             return Some(Command::Gripper(close));
         }
+        // One command at a time: a robot that carries an arm gets its
+        // velocity at the next call.
+        if self.has_arm
+            && let Some(t) = self.trajectory.take()
+        {
+            return Some(Command::Trajectory(t));
+        }
         if self.is_arm {
-            return self.trajectory.take().map(Command::Trajectory);
+            return None;
         }
         match &self.velocity {
             Velocity::Plain(plain) => plain.take().map(Command::Velocity),
@@ -1264,6 +1269,25 @@ mod tests {
         assert_eq!(found.kind, "sensor_msgs/msg/LaserScan");
         assert!(!found.listens);
         assert!(offer("@/ab12/@ros2_lv/SS/a/b").is_none());
+    }
+
+    #[test]
+    fn a_robot_that_drives_and_moves_an_arm_carries_one() {
+        let offer = |kind: &str| Offer {
+            topic: "t".into(),
+            kind: kind.into(),
+            listens: true,
+        };
+        let mut told = Description {
+            urdf: None,
+            offers: vec![offer("msg/TwistStamped")],
+        };
+        assert!(!told.carries_arm());
+        told.offers.push(offer("msg/JointTrajectory"));
+        assert!(told.carries_arm());
+        // An arm alone does not drive.
+        told.offers.remove(0);
+        assert!(!told.carries_arm());
     }
 
     #[test]

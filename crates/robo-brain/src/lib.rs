@@ -3,6 +3,7 @@
 //! the simulation and on the real robot.
 
 mod arm;
+mod carrier;
 mod collision;
 mod grid;
 pub mod kinematics;
@@ -145,10 +146,16 @@ impl View {
 
 pub fn make_brain(cfg: &RobotConfig) -> anyhow::Result<Box<dyn Brain>> {
     let nav = cfg.navigation;
-    Ok(match &cfg.kind {
-        RobotKind::Mobile(m) => Box::new(navigator::Navigator::for_mobile(m).with(nav)),
-        RobotKind::Drone(d) => Box::new(navigator::Navigator::for_drone(d).with(nav)),
-        RobotKind::Legged(l) => Box::new(navigator::Navigator::for_legged(l).with(nav)),
-        RobotKind::Arm(a) => Box::new(arm::ArmBrain::new(a)?.with(nav.arm_planner)),
+    let base = match &cfg.kind {
+        RobotKind::Mobile(m) => navigator::Navigator::for_mobile(m).with(nav),
+        RobotKind::Drone(d) => navigator::Navigator::for_drone(d).with(nav),
+        RobotKind::Legged(l) => navigator::Navigator::for_legged(l).with(nav),
+        RobotKind::Arm(a) => return Ok(Box::new(arm::ArmBrain::new(a)?.with(nav.arm_planner))),
+    };
+    // A robot that carries an arm drives as the others, and moves its arm as
+    // an arm robot does.
+    Ok(match cfg.carried_arm() {
+        Some(a) => Box::new(carrier::Carrier::new(base, a, nav.arm_planner)?),
+        None => Box::new(base),
     })
 }

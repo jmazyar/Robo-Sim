@@ -33,6 +33,8 @@ const MOST_TILES: usize = 4;
 /// so nothing is measured for it.
 const UNSEEN: Duration = Duration::from_secs(1);
 const SCAN_COLOUR: Color32 = Color32::from_rgb(255, 90, 60);
+/// The box around what a running program or step looks for.
+const SOUGHT: Color32 = Color32::from_rgb(255, 140, 0);
 /// The nearest that a picture or points come.
 const MOST_ZOOM: f32 = 20.0;
 /// The least room for a view: with less, the window scrolls.
@@ -383,12 +385,7 @@ impl Moment {
 pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     if !show.sensors {
         if seen.made.is_some() {
-            let tiles = std::mem::take(&mut seen.tiles);
-            *seen = Seen {
-                tiles,
-                hide_points: seen.hide_points,
-                ..default()
-            };
+            closed(&mut seen);
         }
         return;
     }
@@ -407,10 +404,7 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     for (tile, shown) in seen.tiles.iter().zip(&mut seen.shown) {
         let other = shown.of.as_ref() != Some(tile);
         if other {
-            *shown = Shown {
-                of: Some(tile.clone()),
-                ..default()
-            };
+            start_over(shown, Some(tile.clone()), &seen.data, CHANGED);
         }
         if let Some(robot) = real {
             // Pictures are only passed on; points are placed when due.
@@ -425,6 +419,9 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
             }
         }
     }
+    if measured && real.is_none() {
+        borrow_things(&session.cfg, &seen.tiles, &mut seen.shown);
+    }
     if due {
         seen.made = Some(Instant::now());
     }
@@ -438,6 +435,113 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
             seen.camera = camera;
         }
     }
+}
+
+/// Forgets what the views showed, when the window closed: out of sight they
+/// measure nothing. Recordings that go on stop, as Stop does, and what they
+/// recorded stays, with a video being made, to show when it opens again.
+fn closed(seen: &mut Seen) {
+    for shown in &mut seen.shown {
+        start_over(shown, None, &seen.data, CLOSED);
+    }
+    let tiles = std::mem::take(&mut seen.tiles);
+    let shown = std::mem::take(&mut seen.shown);
+    let data = std::mem::take(&mut seen.data);
+    *seen = Seen {
+        tiles,
+        shown,
+        hide_points: seen.hide_points,
+        data,
+        ..default()
+    };
+}
+
+/// Starts what a view shows over, for `of`. A recording that goes on stops,
+/// as Stop does, saying `why`; the last recording stays, with its video if
+/// one is being made, so that how it ended shows.
+fn start_over(shown: &mut Shown, of: Option<Tile>, data: &Path, why: &str) {
+    if let Some(recording) = shown.recording.take() {
+        stop_recording(recording, data, shown, Some(why.to_owned()));
+    }
+    *shown = Shown {
+        of,
+        recorded: shown.recorded.take(),
+        ..default()
+    };
+}
+
+/// Boxes for the thermal views. A thermal picture tells no names, and a
+/// second look would cost as much as a camera's, so a thermal view shows
+/// what a camera or depth view beside it found at the same moment, when that
+/// camera sits where the thermal camera does and looks the same way.
+fn borrow_things(cfg: &RobotConfig, tiles: &[Tile], shown: &mut [Shown]) {
+    let size = |s: &Shown| s.picture.as_ref().map(|p| [p.width, p.height]);
+    for (i, tile) in tiles.iter().enumerate() {
+        let Some(to) = size(&shown[i]).filter(|_| tile.view == View::Thermal) else {
+            continue;
+        };
+        let Some(thermal) = seeing(cfg, tile) else {
+            continue;
+        };
+        let beside = |j: usize| {
+            let camera = matches!(tiles[j].view, View::Camera | View::Depth);
+            let other = seeing(cfg, &tiles[j]);
+            let same = other.is_some_and(|c| same_view(&c, &thermal));
+            camera && same && shown[j].moment == shown[i].moment
+        };
+        let found = (0..tiles.len()).find(|j| beside(*j));
+        let mut things = Vec::new();
+        if let Some(j) = found
+            && let Some(from) = size(&shown[j])
+        {
+            things = scaled(&shown[j].things, from, to);
+        }
+        shown[i].things = things;
+    }
+}
+
+/// The camera that a camera, depth or thermal view is of: one in the
+/// robot's file, or the one that the simulation makes up.
+fn seeing(cfg: &RobotConfig, tile: &Tile) -> Option<robo_msgs::Camera> {
+    let (all, kind) = match tile.view {
+        View::Camera | View::Depth => (cfg.cameras(), "camera"),
+        View::Thermal => (cfg.thermals(), "thermal camera"),
+        View::Scan | View::Cloud => return None,
+    };
+    match pick(all, &tile.sensor, kind) {
+        Ok(Some(camera)) => Some(camera.clone()),
+        Ok(None) => Some(cfg.camera().0),
+        Err(_) => None,
+    }
+}
+
+/// Whether two cameras sit at the same place and look the same way, as
+/// wide: then they see the same things, whatever their pixels.
+fn same_view(a: &robo_msgs::Camera, b: &robo_msgs::Camera) -> bool {
+    (a.position, a.tilt, a.yaw, a.fov) == (b.position, b.tilt, b.yaw, b.fov) && a.on == b.on
+}
+
+/// `things` found in a picture of `from` pixels across and down, in the
+/// picture of `to` pixels of a camera that sees the same: as far from the
+/// middle as their widths compare.
+fn scaled(things: &[Spotted], from: [usize; 2], to: [usize; 2]) -> Vec<Spotted> {
+    let k = to[0] as f32 / from[0].max(1) as f32;
+    let at = |v: usize, axis: usize| {
+        let moved = (v as f32 - from[axis] as f32 / 2.0) * k + to[axis] as f32 / 2.0;
+        (moved.round().max(0.0) as usize).min(to[axis])
+    };
+    let mut out = Vec::new();
+    for thing in things {
+        let [left, top, right, bottom] = thing.area;
+        let area = [at(left, 0), at(top, 1), at(right, 0), at(bottom, 1)];
+        if area[0] < area[2] && area[1] < area[3] {
+            out.push(Spotted {
+                area,
+                ..thing.clone()
+            });
+        }
+    }
+    out
 }
 
 /// Measures what `tile` shows in the simulation. For the first camera's own
@@ -862,6 +966,7 @@ fn contents(
         choices: &choices,
         real,
         data: &seen.data,
+        looking: session.looking_for(),
     };
     let all = seen.tiles.iter_mut().zip(&mut seen.shown).enumerate();
     for (i, one) in all {
@@ -1001,6 +1106,8 @@ struct Around<'a> {
     real: bool,
     /// Robo-Sim's data folder, where captures go.
     data: &'a Path,
+    /// What a running program or step looks for, if anything.
+    looking: Option<&'a str>,
 }
 
 /// One view: what it shows, chosen above it, with buttons to save it, and ×
@@ -1015,13 +1122,19 @@ fn view(
     let (session, real) = (around.session, around.real);
     let mut gone = false;
     ui.horizontal_wrapped(|ui| {
+        let mut changed = false;
         egui::ComboBox::from_id_salt(("sensor view", i))
             .selected_text(tile.label())
             .show_ui(ui, |ui| {
                 for choice in around.choices {
-                    ui.selectable_value(tile, choice.clone(), choice.label());
+                    let pick = ui.selectable_value(tile, choice.clone(), choice.label());
+                    changed |= pick.changed();
                 }
             });
+        // Its frames would be of something else.
+        if changed && let Some(recording) = shown.recording.take() {
+            stop_recording(recording, around.data, shown, Some(CHANGED.to_owned()));
+        }
         let fit = match tile.view {
             View::Scan | View::Cloud => shown.orbit == Orbit::BEHIND,
             View::Camera | View::Depth | View::Thermal => shown.lens == Lens::default(),
@@ -1030,11 +1143,15 @@ fn view(
             shown.orbit = Orbit::BEHIND;
             shown.lens = Lens::default();
         }
-        let detects = !real && matches!(tile.view, View::Camera | View::Depth);
+        let detects = !real && matches!(tile.view, View::Camera | View::Depth | View::Thermal);
         if detects {
             let mut on = !shown.hide_things;
             let tick = ui.checkbox(&mut on, "Show what it sees");
-            if tick.on_hover_text(SEES).changed() {
+            let tip = match tile.view {
+                View::Thermal => SEES_THERMAL,
+                _ => SEES,
+            };
+            if tick.on_hover_text(tip).changed() {
                 shown.hide_things = !on;
             }
         }
@@ -1063,7 +1180,7 @@ fn view(
                 let (fov, depth) = camera_lens(&session.cfg, &tile.sensor);
                 let colour_only = tile.view == View::Camera && !depth;
                 let why = colour_only.then_some(COLOUR_ONLY);
-                show_picture(ui, shown, &picture, fov, why);
+                show_picture(ui, shown, &picture, fov, why, around.looking);
             }
         }
     }
@@ -1089,6 +1206,12 @@ const FIT: &str = "See all of it again, as large as the room allows.";
 const SEES: &str = "Boxes around the things that the robot recognizes in this picture, with \
                     their names, and how far they are when the camera measures depth: what \
                     robot.see() and robot.find() get in a program in the simulation.";
+const SEES_THERMAL: &str = "Boxes around the things that the robot recognizes, with their \
+                            names: those that a Camera or Depth view beside this one finds, when \
+                            its camera sits where this thermal camera does and looks the same \
+                            way. A thermal picture alone tells no names.";
+const CLOSED: &str = "The recording stopped when the Sensors window closed.";
+const CHANGED: &str = "The recording stopped when its view changed to show something else.";
 const ADD: &str = "Another view beside these, of another sensor or the same one: four at most.";
 const MOVE: &str = "Robot properties moves the sensors and writes their places into the \
                     robot's file. Robot > Choose sensors… adds and takes them away.";
@@ -1184,13 +1307,15 @@ const ZOOM: &str = "The wheel comes nearer, a drag moves, a double-click shows i
 /// The picture, as large as the room allows, and the distances in it, where
 /// they are known: under the mouse, and between two clicked points. The
 /// wheel or a pinch comes nearer, and a drag moves it. `why_not` tells why
-/// nothing can be measured in it, where that needs saying.
+/// nothing can be measured in it, where that needs saying. `looking`: what
+/// a running program or step looks for.
 fn show_picture(
     ui: &mut egui::Ui,
     shown: &mut Shown,
     picture: &Arc<Picture>,
     fov: f64,
     why_not: Option<&str>,
+    looking: Option<&str>,
 ) {
     let size = [picture.width, picture.height];
     let measured = picture.metres.len() == size[0] * size[1] && size[0] > 0;
@@ -1200,7 +1325,7 @@ fn show_picture(
         if let Some(why) = why_not.filter(|_| !measured) {
             ui.weak(why);
         }
-        picture_in_room(ui, shown, picture, fov, measured);
+        picture_in_room(ui, shown, picture, fov, measured, looking);
     });
 }
 
@@ -1238,6 +1363,7 @@ fn picture_in_room(
     picture: &Arc<Picture>,
     fov: f64,
     measured: bool,
+    looking: Option<&str>,
 ) {
     let (w, h) = (picture.width, picture.height);
     let full = egui::vec2(w.max(1) as f32, h.max(1) as f32);
@@ -1304,7 +1430,7 @@ fn picture_in_room(
         painter.circle_filled(place(*spot), 4.0, mark);
     }
     if !shown.hide_things {
-        draw_things(&painter, &shown.things, [w, h], place);
+        draw_things(&painter, &shown.things, [w, h], place, looking);
     }
     if measured
         && !response.dragged()
@@ -1319,40 +1445,72 @@ fn picture_in_room(
 }
 
 /// Boxes around the things that the robot's detection sees, with their
-/// names, and how far they are where that is measured. `place`: where a
-/// spot of the picture, from 0 to 1 across and down, shows.
+/// names, and how far they are where that is measured. What a running
+/// program or step looks for, `looking`, has a thicker orange box, on top.
+/// `place`: where a spot of the picture, from 0 to 1 across and down, shows.
 fn draw_things(
     painter: &egui::Painter,
     things: &[Spotted],
     [w, h]: [usize; 2],
     place: impl Fn([f32; 2]) -> egui::Pos2,
+    looking: Option<&str>,
 ) {
-    let colour = Color32::from_rgb(80, 230, 120);
     let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-    let font = egui::FontId::proportional(12.0);
-    for thing in things {
-        let [left, top, right, bottom] = thing.area.map(|v| v as f32);
-        let min = place([left / w, top / h]);
-        let max = place([right / w, bottom / h]);
-        let rect = egui::Rect::from_min_max(min, max);
-        let stroke = egui::Stroke::new(2.0, colour);
-        painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Outside);
-        let text = match thing.metres {
-            Some(metres) => format!("{} {metres:.1} m", thing.name),
-            None => thing.name.clone(),
+    let words = looking.map(looked_for).filter(|w| !w.is_empty());
+    let is_sought = |t: &Spotted| words.as_deref().is_some_and(|w| sought(&t.name, w));
+    // What is looked for last, so that it is on top.
+    for found in [false, true] {
+        let (colour, width) = match found {
+            true => (SOUGHT, 4.0),
+            false => (Color32::from_rgb(80, 230, 120), 2.0),
         };
-        let galley = painter.layout_no_wrap(text, font.clone(), Color32::BLACK);
-        let size = galley.size() + egui::vec2(4.0, 0.0);
-        // Above the box, or inside it at the top of the view.
-        let above = rect.left_top() - egui::vec2(-2.0, size.y + 2.0);
-        let at = if above.y < painter.clip_rect().top() {
-            rect.left_top() + egui::vec2(2.0, 2.0)
-        } else {
-            above
-        };
-        painter.rect_filled(egui::Rect::from_min_size(at, size), 2.0, colour);
-        painter.galley(at + egui::vec2(2.0, 0.0), galley, Color32::BLACK);
+        for thing in things.iter().filter(|&t| is_sought(t) == found) {
+            let [left, top, right, bottom] = thing.area.map(|v| v as f32);
+            let min = place([left / w, top / h]);
+            let max = place([right / w, bottom / h]);
+            let rect = egui::Rect::from_min_max(min, max);
+            draw_box(painter, thing, rect, egui::Stroke::new(width, colour));
+        }
     }
+}
+
+/// One thing's box, in the colour of `stroke`, with its name and how far it
+/// is above it.
+fn draw_box(painter: &egui::Painter, thing: &Spotted, rect: egui::Rect, stroke: egui::Stroke) {
+    painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Outside);
+    let text = match thing.metres {
+        Some(metres) => format!("{} {metres:.1} m", thing.name),
+        None => thing.name.clone(),
+    };
+    let font = egui::FontId::proportional(12.0);
+    let galley = painter.layout_no_wrap(text, font, Color32::BLACK);
+    let size = galley.size() + egui::vec2(4.0, 0.0);
+    // Above the box, or inside it at the top of the view.
+    let above = rect.left_top() - egui::vec2(-2.0, size.y + 2.0);
+    let at = if above.y < painter.clip_rect().top() {
+        rect.left_top() + egui::vec2(2.0, 2.0)
+    } else {
+        above
+    };
+    painter.rect_filled(egui::Rect::from_min_size(at, size), 2.0, stroke.color);
+    painter.galley(at + egui::vec2(2.0, 0.0), galley, Color32::BLACK);
+}
+
+/// What a program looks for, as it matches names: in small letters, without
+/// "the", "a" or "an" before it, as robosim.py's find does.
+fn looked_for(looking: &str) -> String {
+    let trimmed = looking.trim_matches([' ', '.', '!', '?', ',']);
+    let lower = trimmed.to_lowercase();
+    let articles = ["the ", "a ", "an "];
+    let bare = articles.into_iter().find_map(|a| lower.strip_prefix(a));
+    bare.unwrap_or(&lower).trim().to_owned()
+}
+
+/// Whether the thing called `name` is what a program looks for, `words` as
+/// `looked_for` gives them: its name has them in it, as see(name=...) and
+/// find match it.
+fn sought(name: &str, words: &str) -> bool {
+    name.to_lowercase().contains(words)
 }
 
 /// How much nearer the wheel or a pinch brings what is under the mouse in
@@ -1698,6 +1856,8 @@ struct Recorded {
 enum Video {
     /// Only pictures make a video.
     No,
+    /// Whether Robo-Sim's Python has OpenCV is being checked.
+    Checking,
     /// Robo-Sim's Python lacks OpenCV.
     NoOpenCv,
     Can,
@@ -1905,10 +2065,8 @@ fn stop_recording(recording: Recording, data: &Path, shown: &mut Shown, why: Opt
     let took = last.map_or(Duration::ZERO, |(at, _)| at.duration_since(started));
     let video = if !pictures || frames == 0 {
         Video::No
-    } else if crate::helper::missing(&["opencv-python"], data).is_empty() {
-        Video::Can
     } else {
-        Video::NoOpenCv
+        opencv(data).unwrap_or(Video::Checking)
     };
     shown.recorded = Some(Recorded {
         folder,
@@ -1919,6 +2077,17 @@ fn stop_recording(recording: Recording, data: &Path, shown: &mut Shown, why: Opt
         video,
         rate: frame_rate(frames, took),
     });
+}
+
+/// Whether a video can be made: Robo-Sim's Python has OpenCV, or lacks it.
+/// None while that is being checked.
+fn opencv(data: &Path) -> Option<Video> {
+    let missing = crate::helper::missing(&["opencv-python"], data)?;
+    let video = match missing.is_empty() {
+        true => Video::Can,
+        false => Video::NoOpenCv,
+    };
+    Some(video)
 }
 
 /// How many frames a second a recording kept, which took `took` from its
@@ -2033,27 +2202,28 @@ fn video_notes(ui: &mut egui::Ui, data: &Path, recorded: &mut Recorded) -> Optio
                 next = Some(make_video(data, &recorded.folder, recorded.rate));
             }
         }
+        Video::Checking => match opencv(data) {
+            Some(video) => next = Some(video),
+            None => crate::helper::checking(ui),
+        },
         Video::NoOpenCv => {
+            let busy = crate::helper::busy();
+            // Once it is installed, the video can be made.
+            let known = if busy { None } else { opencv(data) };
+            match known {
+                Some(Video::Can) => next = Some(Video::Can),
+                Some(_) => {}
+                None => ui.ctx().request_repaint_after(Duration::from_millis(300)),
+            }
             ui.weak(NO_OPENCV);
             ui.horizontal_wrapped(|ui| {
-                let busy = crate::helper::busy();
                 let button = egui::Button::new("Install OpenCV").small();
                 let install = ui.add_enabled(!busy, button);
                 if install.clicked() {
                     crate::helper::install(&["opencv-python"], data);
                 }
-                let make = ui.small_button("Make a video");
-                if make.on_hover_text(MAKE_VIDEO).clicked() {
-                    let missing = crate::helper::missing(&["opencv-python"], data);
-                    if missing.is_empty() {
-                        next = Some(make_video(data, &recorded.folder, recorded.rate));
-                    }
-                }
                 if let Some(line) = crate::helper::installing() {
                     ui.weak(line);
-                }
-                if busy {
-                    ui.ctx().request_repaint_after(Duration::from_millis(500));
                 }
             });
         }
@@ -2286,6 +2456,50 @@ mod tests {
         assert_eq!(distance([5, 5, 50, 50], &metres, w), Some(2.0));
         assert_eq!(distance([0, 0, 1, 1], &[], 0), None);
         assert_eq!(h, metres.len() / w);
+    }
+
+    #[test]
+    fn what_a_program_looks_for_stands_out() {
+        let words = looked_for(" The Red Crate. ");
+        assert_eq!(words, "red crate");
+        assert!(sought("red crate 2", &words));
+        assert!(sought("Big Red Crate", &words));
+        assert!(!sought("crate", &words));
+        assert_eq!(looked_for("a person"), "person");
+        assert_eq!(looked_for("an apple"), "apple");
+        // Only an article goes, not the start of a word.
+        assert_eq!(looked_for("anchor"), "anchor");
+    }
+
+    #[test]
+    fn a_thermal_view_borrows_a_cameras_boxes() {
+        let crate_at = |area| Spotted {
+            name: "crate".into(),
+            area,
+            metres: Some(2.0),
+        };
+        // From 640 x 480 to 160 x 120: a quarter of each side.
+        let small = scaled(&[crate_at([320, 240, 400, 300])], [640, 480], [160, 120]);
+        assert_eq!(small, [crate_at([80, 60, 100, 75])]);
+        // Another shape: as far from the middle as the widths compare, and
+        // cut at the picture's edge; one wholly outside it goes.
+        let wide = [crate_at([0, 0, 10, 10]), crate_at([300, 230, 340, 250])];
+        let short = scaled(&wide, [640, 480], [320, 100]);
+        assert_eq!(short, [crate_at([150, 45, 170, 55])]);
+        let amr = RobotConfig::parse(include_str!("../../../robots/amr.toml")).unwrap();
+        let (camera, _) = amr.camera();
+        assert!(same_view(&camera, &camera));
+        let mut moved = camera.clone();
+        moved.yaw += 90.0;
+        assert!(!same_view(&camera, &moved));
+        // A robot without a thermal camera feels in its camera's place.
+        let thermal = Tile {
+            view: View::Thermal,
+            sensor: String::new(),
+        };
+        let seen = seeing(&amr, &thermal).map(|t| same_view(&t, &camera));
+        assert_eq!(seen, Some(true));
+        assert!(seeing(&amr, &Tile::default()).is_some());
     }
 
     #[test]

@@ -34,17 +34,25 @@ fn needs(cfg: &RobotConfig, rates: [f64; 4]) -> Vec<Need> {
         topic: topic.clone(),
         kind,
     };
+    let joints = need(
+        2,
+        "Joint angles",
+        4.0,
+        "joint_states",
+        &t.joint_states,
+        "JointState",
+    );
     if matches!(cfg.kind, RobotKind::Arm(_)) {
-        return vec![need(
-            2,
-            "Joint angles",
-            4.0,
-            "joint_states",
-            &t.joint_states,
-            "JointState",
-        )];
+        return vec![joints];
     }
     let mut all = vec![need(0, "Position", 4.0, "odom", &t.odom, "Odometry")];
+    // Those of the arm that it carries.
+    if cfg.carried_arm().is_some() {
+        all.push(Need {
+            name: "Arm's joint angles",
+            ..joints
+        });
+    }
     if cfg.lidar().is_some() {
         all.push(need(1, "Laser scanner", 3.0, "scan", &t.scan, "LaserScan"));
     }
@@ -169,6 +177,8 @@ pub(super) fn inspect(
     if ready {
         ui.weak(if session.is_arm() {
             "The arm on the screen must stand exactly like the real one."
+        } else if session.cfg.carried_arm().is_some() {
+            "The red laser points must match what is really around the robot, and the arm on the screen must stand exactly like the real one."
         } else {
             "The red laser points must match what is really around the robot: walls in front must be in front."
         });
@@ -200,6 +210,13 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
         _ if cfg.lidar().is_some() => vec!["odom", "scan", "cmd_vel", "goal", "pose", "map"],
         _ => vec!["odom", "cmd_vel", "goal", "pose", "map"],
     };
+    // The arm that it carries.
+    if let Some(arm) = cfg.carried_arm() {
+        all.extend(["joint_states", "joint_trajectory"]);
+        if arm.gripper.is_some() {
+            all.push("gripper");
+        }
+    }
     if cfg.imu().is_some() {
         all.push("imu");
     }
@@ -595,16 +612,34 @@ fn laser_moved(session: &Session) -> Option<String> {
     ))
 }
 
-/// Whether the robot listens for commands somewhere else, or in another form.
-fn wrong_command(cfg: &RobotConfig, real: &RealRobot) -> Option<(&'static str, String, String)> {
-    let (key, topic) = match cfg.kind {
-        RobotKind::Arm(_) => ("joint_trajectory", &cfg.topics.joint_trajectory),
-        _ => ("cmd_vel", &cfg.topics.cmd_vel),
+/// A setting under `[topics]` that should change: its key, its new value,
+/// and why.
+type Change = (&'static str, String, String);
+
+/// Whether the robot listens for commands somewhere else, or in another form:
+/// for driving, for its arm, or both, for a robot that carries an arm.
+fn wrong_command(cfg: &RobotConfig, real: &RealRobot) -> Option<Change> {
+    let t = &cfg.topics;
+    let (speeds, moves) = (t.cmd_vel.as_str(), t.joint_trajectory.as_str());
+    let drive: Wanted = ("cmd_vel", speeds, &["/Twist", "/TwistStamped"]);
+    let arm: Wanted = ("joint_trajectory", moves, &["/JointTrajectory"]);
+    let both = [drive, arm];
+    let commands = match cfg.kind {
+        RobotKind::Arm(_) => &both[1..],
+        _ if cfg.carried_arm().is_some() => &both[..],
+        _ => &both[..1],
     };
-    let kinds: &[&str] = match cfg.kind {
-        RobotKind::Arm(_) => &["/JointTrajectory"],
-        _ => &["/Twist", "/TwistStamped"],
-    };
+    (commands.iter()).find_map(|&command| wrong_topic(cfg, real, command))
+}
+
+/// The key of a command's topic, its topic now, and the kinds of message that
+/// fit.
+type Wanted<'a> = (&'static str, &'a str, &'static [&'static str]);
+
+/// Whether the robot listens for one kind of command somewhere else, or in
+/// another form.
+fn wrong_topic(cfg: &RobotConfig, real: &RealRobot, command: Wanted<'_>) -> Option<Change> {
+    let (key, topic, kinds) = command;
     let listening: Vec<_> = (real.offers.iter())
         .filter(|o| o.listens && kinds.iter().any(|k| o.kind.ends_with(k)))
         .collect();
@@ -668,6 +703,44 @@ mod tests {
         let (key, value, _) = wrong_command(&cfg, &offer("base/cmd_vel", "Twist")).unwrap();
         assert_eq!((key, value.as_str()), ("cmd_vel", "\"base/cmd_vel\""));
         assert!(wrong_command(&cfg, &RealRobot::default()).is_none());
+    }
+
+    /// An arm with a gripper, for the AMR to carry.
+    const CARRIED_ARM: &str = "\n[type.mobile.arm]\nurdf = \"arm6.urdf\"\n\
+                               tool_link = \"tool0\"\nhome = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0]\n\
+                               speed = 0.5\nmount = [0.2, 0.0, 0.25]\n\
+                               [type.mobile.arm.gripper]\njoints = [\"finger\"]\n\
+                               open = [0.05]\nclosed = [0.0]\n";
+
+    #[test]
+    fn a_robot_that_carries_an_arm_needs_the_arms_topics_too() {
+        let amr = include_str!("../../../../robots/amr.toml");
+        let text = format!("{amr}{CARRIED_ARM}");
+        let cfg = RobotConfig::parse(&text).unwrap();
+        let all = needs(&cfg, [10.0; 4]);
+        assert!(all.iter().any(|n| n.key == "odom"));
+        assert!(all.iter().any(|n| n.key == "joint_states"));
+        let keys = roles(&cfg);
+        for key in ["cmd_vel", "joint_states", "joint_trajectory", "gripper"] {
+            assert!(keys.contains(&key), "{key}");
+        }
+        // It takes velocities where its file says, and its arm's moves
+        // elsewhere.
+        let offer = |topic: &str, kind: &str| Offer {
+            topic: topic.into(),
+            kind: kind.into(),
+            listens: true,
+        };
+        let real = RealRobot {
+            offers: vec![
+                offer("cmd_vel", "msg/Twist"),
+                offer("arm/joint_trajectory", "msg/JointTrajectory"),
+            ],
+            ..Default::default()
+        };
+        let (key, value, _) = wrong_command(&cfg, &real).unwrap();
+        assert_eq!(key, "joint_trajectory");
+        assert_eq!(value, "\"arm/joint_trajectory\"");
     }
 
     #[test]
