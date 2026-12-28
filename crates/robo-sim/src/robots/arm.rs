@@ -1,6 +1,6 @@
 //! Robot arms.
 
-use super::{DARK, HELD, LIGHT, METAL, ROBOT};
+use super::{DARK, FENCE, HELD, LIGHT, METAL, ROBOT};
 use crate::{Visual, triangulate};
 use anyhow::Context;
 use nalgebra::Isometry3;
@@ -502,7 +502,7 @@ impl ArmSim {
         let cfg = &self.hand.tools[self.hand.fitted];
         let (reach, tip) = (cfg.reach as f32, tool.translation);
         let touched = (world.colliders.iter())
-            .filter(|(_, c)| c.user_data != ROBOT && c.user_data != HELD)
+            .filter(|(_, c)| ![ROBOT, HELD, FENCE].contains(&c.user_data))
             .map(|(_, c)| {
                 let on = c.shape().project_point(c.position(), tip, false);
                 (on.point, (on.point - tip).length())

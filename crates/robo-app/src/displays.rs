@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Picture;
-use robo_msgs::{Camera, Pose};
+use robo_msgs::{Camera, Pose, first_connected};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -186,6 +186,8 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                 }
                 _ => None,
             },
+            // A colour camera, such as a webcam, measures no depth.
+            None if !camera.depth => None,
             // The sensors window looked already.
             None => match seen.camera(&session) {
                 Some((picture, pose)) if displays.depth.source != Some(id(picture)) => {
@@ -293,12 +295,15 @@ fn depth_cloud(
 /// Where the clouds come from: the 3D lidar's, and the depth camera's.
 fn sources(session: &Session) -> (String, String) {
     let topics = &session.cfg.topics;
+    let first = first_connected(session.cfg.cameras());
+    let colour_only = first.is_some_and(|c| !c.depth);
     if session.real_robot().is_some() && !session.is_practice() {
         let lidar = match topics.cloud.as_str() {
             "" => "Choose its topic on the Check page, under Topics: 3D points.".to_owned(),
             topic => format!("From '{topic}', sensor_msgs/PointCloud2."),
         };
         let depth = match topics.depth.as_str() {
+            _ if colour_only => NO_DEPTH.to_owned(),
             "" => "Choose its topic on the Check page, under Topics: Depth camera.".to_owned(),
             topic => format!("From '{topic}', placed where the robot file puts its camera."),
         };
@@ -309,9 +314,16 @@ fn sources(session: &Session) -> (String, String) {
         Some((_, false)) => "The robot's file has none, so these come from one on top of it.",
         None => "Arms have no 3D lidar.",
     };
-    let depth = "From the robot's camera, which also measures depth.";
+    let depth = match colour_only {
+        true => NO_DEPTH,
+        false => "From the robot's camera, which also measures depth.",
+    };
     (lidar.to_owned(), depth.to_owned())
 }
+
+/// Why there are no depth points, for a robot whose camera sees only colours.
+const NO_DEPTH: &str = "The robot's camera sees only colours, as a webcam does: it measures no \
+                        depth. Its file says depth = false.";
 
 const ABOUT: &str = "What the 3D view shows, as RViz's Displays panel lists it.";
 const LASER: &str = "What the laser scanner measures, as red marks\nsensor_msgs/LaserScan";

@@ -3,7 +3,7 @@
 
 use super::people::{Walker, person};
 use super::{MeshItem, Scene, Surface};
-use crate::robots::{Colors, METAL};
+use crate::robots::{Colors, FENCE, METAL};
 use anyhow::ensure;
 use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
@@ -107,6 +107,12 @@ impl MeshItem {
 /// How well things grip the floor.
 pub(crate) const FLOOR_GRIP: f32 = 0.8;
 
+/// How high above the floor the fences go, and the lid is, in metres. A
+/// drone flies no higher.
+pub(crate) const CEILING: f32 = 30.0;
+/// How thick the fences are, in metres, so that nothing fast goes through.
+const FENCE_THICK: f32 = 1.0;
+
 impl Scene {
     /// Returns the walkers, the colour of every object, the surfaces that are
     /// not plain, the names, and what is warm.
@@ -130,6 +136,13 @@ impl Scene {
             world.insert(RigidBodyBuilder::fixed(), floor).1,
             [0.32, 0.34, 0.37],
         ));
+        // Without a colour, the fences are not drawn.
+        for (at, half) in fences(self.floor) {
+            let fence = ColliderBuilder::cuboid(half[0], half[1], half[2])
+                .translation(Vector::from(at))
+                .user_data(FENCE);
+            world.insert_collider(fence, None);
+        }
 
         let boxes = self.boxes.iter().map(|b| {
             let s = b.size.map(|s| s / 2.0);
@@ -282,6 +295,22 @@ impl Scene {
         }
         Ok((walkers, colors, surfaces, names, warmth))
     }
+}
+
+/// Where the four fences around a floor of `floor` metres are and how big
+/// they are, and the lid above it: middles and half sizes.
+fn fences(floor: [f32; 2]) -> [([f32; 3], [f32; 3]); 5] {
+    let [hx, hy] = floor.map(|f| f / 2.0);
+    let (t, up) = (FENCE_THICK / 2.0, CEILING / 2.0);
+    // The fences at the ends of x reach over the corners.
+    let (long, lid) = (hy + 2.0 * t, [hx + 2.0 * t, hy + 2.0 * t, t]);
+    [
+        ([hx + t, 0.0, up], [t, long, up]),
+        ([-hx - t, 0.0, up], [t, long, up]),
+        ([0.0, hy + t, up], [hx, t, up]),
+        ([0.0, -hy - t, up], [hx, t, up]),
+        ([0.0, 0.0, CEILING + t], lid),
+    ]
 }
 
 /// Rapier's cylinders lie along y; in a z-up world they must be turned.

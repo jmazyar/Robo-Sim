@@ -112,7 +112,8 @@ class Picture:
         #: Red, green and blue of every pixel, row by row: 3 bytes each.
         self.rgb = base64.b64decode(data["rgb"])
         #: How far each pixel is ahead of the camera, in metres, row by row:
-        #: 0 where nothing was measured. None without a depth camera.
+        #: 0 where nothing was measured. None without a depth camera, as from
+        #: a colour camera such as a webcam (depth = false in the robot file).
         self.depth = None
         if data.get("depth"):
             raw = base64.b64decode(data["depth"])
@@ -265,6 +266,8 @@ class Thing:
         top, bottom = max(0, min(top, h - 1)), max(1, min(bottom, h))
         u, v = (left + right) // 2, (top + bottom) // 2
         self.direction = picture.direction(u)
+        # A colour camera, such as a webcam, measures no depth.
+        self._measured = picture.depth is not None
         if picture.depth is None:
             return
         # The middle of the box, where the thing itself most likely is.
@@ -683,7 +686,8 @@ class Robot:
             return
         if thing.position is None:
             raise RoboSimError(
-                f"where the {thing.name} is was not measured: the camera needs depth"
+                f"where the {thing.name} is was not measured: the camera needs depth, "
+                "and a colour camera such as a webcam has none"
             )
         x, y, z = thing.position
         if self.tool is not None:
@@ -1284,7 +1288,9 @@ def find(sim, name, detector=None, places=True):
 
     The robot turns around and looks. If the thing is not in sight and
     `places` is True, it goes to the scene's places one by one, those whose
-    name mentions the thing first, and looks around there.
+    name mentions the thing first, and looks around there. A camera that
+    measures no depth, such as a webcam, finds the thing but cannot tell
+    where it is: the robot then stays where it is.
 
     detector  as for `see`. In a simulation, things are recognized by their
               names when none is given. A real robot needs one.
@@ -1314,6 +1320,14 @@ def find(sim, name, detector=None, places=True):
     if thing is None:
         print(f"No {name} found.", flush=True)
         return None
+    if thing.distance is None:
+        # A colour camera, such as a webcam, measures no depth.
+        print(
+            f"Found a {thing.name}, but the camera measures no depth, so where it is "
+            "is not known.",
+            flush=True,
+        )
+        return thing
     print(f"Found a {thing.name} {thing.distance:.1f} m away", flush=True)
     robot.go_to(thing)
     if not sim.run_until_done(60):
@@ -1325,12 +1339,18 @@ def find(sim, name, detector=None, places=True):
 
 def _look_around(sim, detector, name):
     """Turns once around, a little at a time, and returns the nearest thing
-    in sight whose place is known, or None. An arm only looks once."""
+    in sight whose place is known, or None. An arm only looks once. A camera
+    without depth finds things, but not where they are."""
     turns = 1 if sim.robot.tool is not None else 8
     for turn in range(turns):
-        found = [t for t in sim.robot.see(detector, name=name) if t.position]
+        seen = sim.robot.see(detector, name=name)
+        found = [t for t in seen if t.position]
         if found:
             return found[0]
+        # A colour camera, such as a webcam, measures no depth: the thing is
+        # found, though where it is is not known.
+        if seen and not getattr(seen[0], "_measured", True):
+            return seen[0]
         if turn == turns - 1:
             break
         sim.robot.drive(turn=0.8)

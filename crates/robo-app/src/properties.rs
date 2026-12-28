@@ -349,6 +349,15 @@ const DEPTH_RANGE: Field = Field {
     about: "The farthest it measures depth, in metres.",
 };
 
+const SIGHT_RANGE: Field = Field {
+    key: "range",
+    name: "Range",
+    unit: " m",
+    min: 0.1,
+    max: 1000.0,
+    about: "The farthest it sees, in metres. Past it, the simulation shows sky.",
+};
+
 /// What is wrong with values, by where they are in the robot's file. The
 /// empty key is for the whole file.
 type Wrong = BTreeMap<String, String>;
@@ -688,7 +697,9 @@ impl Form<'_> {
         self.numbers(ui, &POSITION, &mut c.position);
         self.number(ui, &TILT, &mut c.tilt);
         self.number(ui, &VIEW_WIDTH, &mut c.fov);
-        self.number(ui, &DEPTH_RANGE, &mut c.range);
+        // A colour camera, such as a webcam, measures no depth.
+        let range = if c.depth { &DEPTH_RANGE } else { &SIGHT_RANGE };
+        self.number(ui, range, &mut c.range);
     }
 
     fn drive(&mut self, ui: &mut egui::Ui, drive: &mut Drive) {
@@ -1247,8 +1258,13 @@ fn camera_text(c: &Camera, usual: &str) -> String {
         format!("fov = {}", num(c.fov)),
         format!("size = [{w}, {h}]"),
         format!("range = {}", num(c.range)),
-        format!("scan = {}", c.scan),
     ];
+    // A colour camera, such as a webcam, measures no depth, so cannot scan.
+    if c.depth {
+        parts.push(format!("scan = {}", c.scan));
+    } else {
+        parts.push("depth = false".to_owned());
+    }
     if c.yaw != 0.0 {
         parts.push(format!("yaw = {}", num(c.yaw)));
     }

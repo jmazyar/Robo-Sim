@@ -22,8 +22,8 @@ use robo_msgs::{
     Camera, Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind,
     Sensors, Step, Twist, Words,
 };
-use robots::{ArmSim, DroneSim, HELD, LeggedSim, MobileSim, ROBOT, Robot};
-use scene::{FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
+use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot};
+use scene::{CEILING, FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
 use skin::Skin;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::{PI, TAU};
@@ -34,6 +34,11 @@ pub const STEPS_PER_SECOND: u32 = 240;
 /// Odometry and joint states come at 60 Hz, laser scans at 10 Hz.
 const STATE_EVERY: u64 = 4;
 const SCAN_EVERY: u64 = 24;
+/// How far below the floor's top the robot may be, and past its edges, in
+/// metres, before it is taken to have left the scene.
+const OFF_SCENE: f32 = 0.5;
+/// What the user is told when the robot left the scene.
+pub const LEFT_SCENE: &str = "The robot left the scene, so it went back to its start.";
 
 pub struct Simulation {
     world: PhysicsWorld,
@@ -62,6 +67,15 @@ pub struct Simulation {
     warmth: Warmth,
     /// The robot's velocity at the last IMU reading.
     velocity: Vector,
+    /// Where each body of the robot that moves was at the start, to put it
+    /// back there if it leaves the scene. Empty for an arm.
+    home: Vec<(RigidBodyHandle, Pose)>,
+    /// Half the floor's size, plus `OFF_SCENE`: the robot is farther from
+    /// the middle only when it left the scene.
+    edge: [f32; 2],
+    /// Whether the robot left the scene and was put back at its start since
+    /// `take_rescued` was called last.
+    rescued: bool,
 }
 
 /// Something to draw: a triangle mesh attached to a moving frame.
@@ -90,6 +104,14 @@ impl Simulation {
             }
         };
         let skin = Skin::of(cfg)?;
+        let edge = scene.floor.map(|f| f / 2.0 + OFF_SCENE);
+        let mut home: Vec<_> = (robot.bodies(&world).into_iter())
+            .map(|b| (b, *world.bodies[b].position()))
+            .collect();
+        // A robot that starts out of the scene could not be put back.
+        if outside(edge, world.bodies[robot.base().0].translation()) {
+            home.clear();
+        }
         let mut sensors = FaultySensors::new(1);
         sensors.imu = cfg.imu();
         world
@@ -121,6 +143,9 @@ impl Simulation {
             names,
             warmth,
             velocity: Vector::ZERO,
+            home,
+            edge,
+            rescued: false,
         })
     }
 
@@ -155,6 +180,43 @@ impl Simulation {
             Some(c) => [c.half_extents.x * 2.0, c.half_extents.y * 2.0],
             None => [0.0; 2],
         }
+    }
+
+    /// Whether `at`, x and y, is on the floor.
+    pub fn on_floor(&self, at: [f32; 2]) -> bool {
+        let [fx, fy] = self.floor();
+        at[0].abs() <= fx / 2.0 && at[1].abs() <= fy / 2.0
+    }
+
+    /// Whether the robot left the scene, and was put back at its start, since
+    /// this was called last. Tell the user: `LEFT_SCENE`.
+    pub fn take_rescued(&mut self) -> bool {
+        std::mem::take(&mut self.rescued)
+    }
+
+    /// Whether the robot is out of the scene: below the floor, past its
+    /// edges, above the lid, or lost to the physics. Cheap, for every step.
+    fn left_scene(&self) -> bool {
+        if self.home.is_empty() {
+            return false;
+        }
+        let at = self.world.bodies[self.robot.base().0].translation();
+        outside(self.edge, at)
+    }
+
+    /// Puts the robot back where it started, standing still.
+    fn go_home(&mut self) {
+        for &(body, pose) in &self.home {
+            let body = &mut self.world.bodies[body];
+            body.set_position(pose, true);
+            body.set_linvel(Vector::ZERO, true);
+            body.set_angvel(Vector::ZERO, true);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.velocity = Vector::ZERO;
+        self.rescued = true;
     }
 
     /// Whether things move by themselves, such as people.
@@ -211,6 +273,9 @@ impl Simulation {
             w.step(&mut self.world, dt, (robot, self.radius));
         }
         self.world.step();
+        if self.left_scene() {
+            self.go_home();
+        }
         self.steps += 1;
         self.animate(1.0 / STEPS_PER_SECOND as f32);
         self.turn_scanner();
@@ -420,6 +485,7 @@ impl Simulation {
             h != floor
                 && c.user_data != ROBOT
                 && c.user_data != HELD
+                && c.user_data != FENCE
                 && c.parent().is_none_or(|b| !bodies[b].is_kinematic())
         };
         let query = self
@@ -440,9 +506,11 @@ impl Simulation {
     }
 
     /// Whether the light of a laser or camera stops at this collider: not at
-    /// the robot itself, and not at glass.
+    /// the robot itself, not at glass, and not at the fences around the
+    /// floor, which are not there for sensors.
     fn stops_light(&self, handle: ColliderHandle, c: &Collider) -> bool {
-        c.user_data != ROBOT && self.surfaces.get(&handle) != Some(&Surface::Glass)
+        let seen = c.user_data != ROBOT && c.user_data != FENCE;
+        seen && self.surfaces.get(&handle) != Some(&Surface::Glass)
     }
 
     /// Whether a laser or depth camera gets its light back from it.
@@ -507,7 +575,8 @@ impl Simulation {
             let floor = self.colors[0].0;
             let stops = |h: ColliderHandle, c: &Collider| {
                 let floor_ok = h != floor || sensor.tilt > 0.0;
-                floor_ok && c.user_data != ROBOT && (!light || self.stops_light(h, c))
+                let there = c.user_data != ROBOT && c.user_data != FENCE;
+                floor_ok && there && (!light || self.stops_light(h, c))
             };
             let query = self
                 .world
@@ -692,6 +761,17 @@ fn triangulate(
     let first = vertices.len() as u32;
     vertices.extend(v.into_iter().map(|p| (at * p).to_array()));
     triangles.extend(t.into_iter().map(|t| t.map(|i| i + first)));
+}
+
+/// Whether `at` is out of the scene whose `edge` is the `Simulation`'s:
+/// below the floor, past its edges, above the lid, or not a number.
+fn outside(edge: [f32; 2], at: Vector) -> bool {
+    // Not a number fails every comparison.
+    let inside = at.x.abs() <= edge[0]
+        && at.y.abs() <= edge[1]
+        && at.z >= -OFF_SCENE
+        && at.z <= CEILING + OFF_SCENE;
+    !inside
 }
 
 /// Where a scanner's first ray points, and the angle between its rays: all

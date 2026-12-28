@@ -202,12 +202,14 @@ fn drive(
         let pad = pad.on_hover_text(PAD).on_disabled_hover_text(PAD_LATER);
         if pad.clicked() {
             show.pad = true;
+            crate::dock::bring_to_front(ui.ctx(), "Drive pad");
         }
         if ui.button("Show the map").on_hover_text(SHOW_MAP).clicked() {
             show.map = true;
             show.laser = true;
             show.open_map = true;
             show.navigation = true;
+            crate::dock::bring_to_front(ui.ctx(), "Navigation");
         }
     });
     if drawn {

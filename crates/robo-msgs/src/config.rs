@@ -624,8 +624,8 @@ pub struct Mobile {
     /// `name` each, such as `[[type.mobile.lidar]]`.
     #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
     pub lidars: Vec<Lidar>,
-    /// Cameras, which also measure depth. Without one, the app shows what a
-    /// camera at the front would see.
+    /// Cameras, which also measure depth unless `depth = false`. Without one,
+    /// the app shows what a camera at the front would see.
     #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
     pub cameras: Vec<Camera>,
     /// Lidars that measure in 3D. Without one, the app shows what one on top
@@ -817,9 +817,9 @@ pub struct Arm {
     /// The arm's planning group in MoveIt, for `motion = "moveit"`.
     #[serde(default = "moveit_group")]
     pub moveit_group: String,
-    /// Cameras that look at the work, which also measure depth: one table, or
-    /// several with a `name` each. Without one, the app shows what a camera
-    /// behind the arm would see.
+    /// Cameras that look at the work, which also measure depth unless
+    /// `depth = false`: one table, or several with a `name` each. Without
+    /// one, the app shows what a camera behind the arm would see.
     #[serde(rename = "camera", default, deserialize_with = "one_or_many")]
     pub cameras: Vec<Camera>,
 }
@@ -1036,7 +1036,8 @@ impl Default for Inertial {
 }
 
 /// A camera on the robot. It sees colours and, as depth and stereo cameras
-/// do, how far away everything is.
+/// do, how far away everything is; with `depth = false`, as a webcam, only
+/// colours.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {
@@ -1054,9 +1055,13 @@ pub struct Camera {
     /// Pixels across and down.
     #[serde(default = "Camera::default_size")]
     pub size: [usize; 2],
-    /// The farthest it measures, in metres.
+    /// The farthest it measures, or for a colour camera sees, in metres.
     #[serde(default = "Camera::default_range")]
     pub range: f64,
+    /// Whether it measures how far away everything is, as depth and stereo
+    /// cameras do. A plain colour camera, such as a USB webcam, does not.
+    #[serde(default = "Camera::default_depth")]
+    pub depth: bool,
     /// Its depth also serves as a laser scanner, from its middle row, for a
     /// robot without one: as depthimage_to_laserscan makes one in ROS. The
     /// robot then avoids obstacles and draws maps with it.
@@ -1088,6 +1093,10 @@ impl Camera {
         8.0
     }
 
+    fn default_depth() -> bool {
+        true
+    }
+
     /// One at `position` that looks `tilt` degrees down, and is usual
     /// otherwise.
     pub fn at(position: [f64; 3], tilt: f64) -> Self {
@@ -1098,6 +1107,7 @@ impl Camera {
             fov: Self::default_fov(),
             size: Self::default_size(),
             range: Self::default_range(),
+            depth: true,
             scan: false,
             name: "camera".into(),
             connected: true,
@@ -1717,7 +1727,8 @@ impl RobotConfig {
             if lidars.is_empty() {
                 let lidar_3d = lidars_3d.iter().find(|l| l.scan);
                 let first = first_connected(lidars_3d.as_slice());
-                let made = match (lidar_3d, cameras.iter().find(|c| c.scan)) {
+                let scans = cameras.iter().find(|c| c.scan && c.depth);
+                let made = match (lidar_3d, scans) {
                     (Some(l), _) => made_scanner(l),
                     (None, Some(camera)) => Some(Lidar::from_camera(camera)),
                     (None, None) => first.and_then(made_scanner),
@@ -1798,6 +1809,11 @@ impl RobotConfig {
                 c.range.is_finite() && c.range > 0.0,
                 "{at}.range is {}; it must be more than 0",
                 c.range
+            );
+            ensure!(
+                c.depth || !c.scan,
+                "{at}.scan is true, but it has depth = false: only a camera that measures \
+                 depth can serve as a laser scanner"
             );
             // As a scanner, it measures from 0.2 m on, straight ahead.
             ensure!(
@@ -2226,6 +2242,24 @@ mod tests {
         let near = "{ position = [0.3, 0.0, 0.3], range = 0.1, scan = true }";
         let scans = RobotConfig::change(&blind, "type.mobile", "camera", near);
         assert!(scans.is_err());
+    }
+
+    #[test]
+    fn a_camera_measures_depth_unless_told_not_to() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let usual = "{ position = [0.3, 0.0, 0.3] }";
+        let with = RobotConfig::change(amr, "type.mobile", "camera", usual)?;
+        assert!(RobotConfig::parse(&with)?.camera().0.depth);
+        let webcam = "{ position = [0.3, 0.0, 0.3], depth = false }";
+        let with = RobotConfig::change(amr, "type.mobile", "camera", webcam)?;
+        assert!(!RobotConfig::parse(&with)?.camera().0.depth);
+        // Without depth it cannot serve as a scanner.
+        let blind = RobotConfig::remove(amr, "type.mobile", "lidar")?;
+        let scans = "{ position = [0.3, 0.0, 0.3], depth = false, scan = true }";
+        let error = RobotConfig::change(&blind, "type.mobile", "camera", scans).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("camera.scan is true"), "{error}");
+        Ok(())
     }
 
     #[test]

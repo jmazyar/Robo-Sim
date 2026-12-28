@@ -11,7 +11,7 @@ use crate::theme::orange;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Offer;
-use robo_msgs::{RobotConfig, RobotKind, SensorKind, Topics};
+use robo_msgs::{RobotConfig, RobotKind, SensorKind, Topics, first_connected};
 
 /// Something that the robot must send.
 struct Need {
@@ -541,7 +541,10 @@ fn new_sensors<'a>(
         out.push(("camera", "a camera", topic));
     }
     let pictures = fitting(real, &["/Image"], true);
+    // A colour camera first, such as a webcam, sends no depth.
+    let colour_only = first_connected(cfg.cameras()).is_some_and(|c| !c.depth);
     if cfg.topics.depth.is_empty()
+        && !colour_only
         && let Some(o) = pictures.into_iter().find(|o| o.topic.contains("depth"))
     {
         out.push(("depth", "a depth camera", o.topic.as_str()));

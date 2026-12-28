@@ -33,6 +33,7 @@ mod shop;
 mod terminal;
 mod text_menu;
 mod theme;
+mod toolbar;
 mod tools;
 mod update;
 mod view;
@@ -264,6 +265,11 @@ pub struct Show {
     quit: bool,
     /// A text box has the keyboard, so keys type rather than do shortcuts.
     typing: bool,
+    /// The buttons over the 3D view, from View > Toolbar.
+    toolbar: bool,
+    /// A plain click on the floor sends the robot, as Ctrl+click does: from
+    /// the toolbar.
+    click_to_send: bool,
 }
 
 /// The user guide, for Help > User guide and F1.
@@ -451,6 +457,8 @@ fn main() -> anyhow::Result<()> {
             restart: false,
             quit: false,
             typing: false,
+            toolbar: true,
+            click_to_send: false,
         })
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()
@@ -527,8 +535,9 @@ fn main() -> anyhow::Result<()> {
                 real::window,
                 sensors::asked,
                 voice::window,
-                // The windows that dock, and the 3D view's place.
-                dock::dock,
+                // The windows that dock, and the 3D view's place. Then the
+                // buttons over the view, where it now is.
+                (dock::dock, toolbar::toolbar).chain(),
                 pad::pad,
                 arm::window,
                 settings::window,
@@ -729,6 +738,8 @@ fn shortcuts(
     if pressed(egui::Key::Escape) {
         if options.place_robot {
             options.place_robot = false;
+        } else if show.click_to_send {
+            show.click_to_send = false;
         } else if show.about {
             show.about = false;
         } else if show.keys {

@@ -21,9 +21,11 @@ pub struct Look {
     /// Red, green, blue and opacity, row by row from the top left.
     pub rgba: Vec<u8>,
     /// How far ahead of the camera each pixel is, in metres, as depth cameras
-    /// measure it. 0 where nothing was measured.
+    /// measure it. 0 where nothing was measured. Empty for a camera that only
+    /// sees colours.
     pub depth: Vec<f32>,
-    /// Every pixel that was measured, in the world. z is up.
+    /// Every pixel that was measured, in the world. z is up. Empty for a
+    /// camera that only sees colours.
     pub points: Vec<[f32; 3]>,
     /// The scene's named things in the picture, the largest first.
     pub things: Vec<Thing>,
@@ -57,7 +59,8 @@ pub struct Thing {
 }
 
 impl Simulation {
-    /// What `camera` sees now. The robot itself is not seen.
+    /// What `camera` sees now. The robot itself is not seen. A camera
+    /// without depth measures no depth and no points.
     pub fn look(&self, camera: &Camera) -> Look {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(camera.position);
@@ -66,6 +69,7 @@ impl Simulation {
         let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
         let light = Vector::from(LIGHT).normalize();
         let range = camera.range as f32;
+        let measures = camera.depth;
         let rows = |rows: Range<usize>| {
             let stops = |h: ColliderHandle, c: &Collider| self.stops_light(h, c);
             let filter = QueryFilter::new().predicate(&stops);
@@ -89,6 +93,9 @@ impl Simulation {
                             if self.names.contains_key(&id) {
                                 add(&mut named, id, ([u, v], [u, v], 1));
                             }
+                            if !measures {
+                                continue;
+                            }
                             if self.reflects(id) {
                                 part.depth.push(distance * along.x);
                                 part.points.push((origin + dir * distance).to_array());
@@ -98,7 +105,9 @@ impl Simulation {
                         }
                         None => {
                             part.rgba.extend(SKY);
-                            part.depth.push(0.0);
+                            if measures {
+                                part.depth.push(0.0);
+                            }
                         }
                     }
                 }

@@ -12,6 +12,10 @@ version.
 - **Zoom into the sensors.** In **Robot → Sensors…**, each view fills its share of the window. The mouse wheel zooms toward the pointer, a drag moves the picture, and a double-click or **Fit** shows all of it. **+ Add a view** is at the top. A double-click on the 3D view shows the whole scene again, as at the start.
 - **Map with a 3D lidar.** A robot without a laser scanner now maps, finds itself and avoids obstacles with its 3D lidar, with the ring of points around the lidar's height, as `pointcloud_to_laserscan` does in ROS. Also on a real robot, until it sends scans of its own.
 - **Settings read well.** The section tree in **Settings** no longer writes over itself.
+- **Plain colour cameras.** **Robot → Choose sensors…** has a new kind, **Camera (colour only)**, such as a USB webcam, a Logitech C920 or C270, a Raspberry Pi Camera or an Arducam. It is `depth = false` in the robot file. The simulation draws no depth for it, which is lighter, and the Sensors window shows only its picture.
+- **Buttons that bring their window.** The side panel's **Navigation…**, the Welcome window's **Tell it what to do**, and the buttons that open the Sensors, Navigation and Drive pad windows from other windows now bring that window to the front, also when it is a tab behind others.
+- **The robot stays in the scene.** The floor's edges have fences that nothing sees: a robot, or what it pushes, stops there instead of falling off, and drones fly no higher than 30 m. A goal outside the floor is refused, and a robot that still gets out goes back to its start, with a message.
+- **A toolbar on the 3D view.** Buttons at the top of the view do what keys did before, each saying its key when you point at it: **STOP**, pause and continue, one step, start again, the speed, the whole scene, following the robot, zooming, a view from above, **Click to send**, which lets a plain click send the robot, **Put it somewhere**, and the Drive pad or the arm window. **«** folds it, and **View → Toolbar** hides it. The keys still work.
 
 ## v0.0.3
 

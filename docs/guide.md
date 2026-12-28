@@ -30,6 +30,8 @@ The menus at the top hold everything. **File → Save project** keeps the robot,
 
 Turn the view with the right mouse button, move it with the middle button, and zoom with the wheel. A double-click shows the whole scene again, as at the start. **Space** stops the robot at any time. (but not while you type in a box).
 
+The toolbar at the top of the 3D view has a button for each of these, so you need no keys: **STOP**, pause and continue, one step, start again, the speed, the whole scene, following the robot, zooming in and out, a view from above, **Click to send**, which makes a plain click on the floor send the robot until you turn it off or press **Esc**, **Put it somewhere**, and the Drive pad or the arm window. Point at a button to see what it does and its key. **«** folds the toolbar, and **View → Toolbar** hides it.
+
 **Run** in the menu bar pauses the simulation (**P**), moves it one step (**.**), sets its speed, and starts it again (**R** or **F5**), which asks first, since the map drawn so far is lost. **Ctrl+S** saves the project and **Ctrl+O** opens one (**Cmd** on a Mac), **F1** opens this guide, and **Esc** stops **Put it somewhere…** or closes a small window. A greyed-out menu item says why when you point at it. The menu bar also shows the open project's name, with **•** while something is not saved. When the side panel is hidden, its messages show at the bottom right of the view.
 
 The app asks before work is lost: quitting with changes to the program or the scene, closing the scene editor with changes, or starting the run again. Most things that throw work away offer **Undo** for a while: deleting scenes, clearing the steps, unticking a sensor, and the AI's fix of a program. Next time, the app starts with the robot and the scene you used last.
@@ -52,7 +54,7 @@ In the view:
 | Scroll | the view zooms |
 | Double-click | the whole scene shows again |
 
-A plain click never moves the robot, so you can look around freely, also on a touchpad. The panel lists these keys and clicks too, and **Help → Keyboard shortcuts** all of them. **Scene → Scene editor…** opens the scene editor. A click on the view closes an open menu, and does nothing else.
+A plain click never moves the robot, so you can look around freely, also on a touchpad. The robot cannot leave the floor: fences that no sensor sees stop it at the edge, a goal outside the floor is refused, and a robot that gets out anyway goes back to its start. The panel lists these keys and clicks too, and **Help → Keyboard shortcuts** all of them. **Scene → Scene editor…** opens the scene editor. A click on the view closes an open menu, and does nothing else.
 
 ## 2. Choose your robot
 

@@ -22,6 +22,10 @@ pub(crate) const ROBOT: u128 = 1;
 pub(crate) const HELD: u128 = 2;
 /// Marks things made of metal, which a magnet takes.
 pub(crate) const METAL: u128 = 3;
+/// Marks the fences around the floor and the lid above it: they keep the
+/// robot, and what it pushes, in the scene. No sensor sees them, and they
+/// are not drawn.
+pub(crate) const FENCE: u128 = 4;
 
 /// Like real drivers, robots stop when no command came for this long.
 const COMMAND_TIMEOUT: f64 = 0.5;

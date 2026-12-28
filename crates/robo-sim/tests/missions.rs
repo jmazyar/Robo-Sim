@@ -815,6 +815,14 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
     );
     // The top left looks over the box, at nothing.
     assert_eq!(look.depth[0], 0.0);
+    // A camera that only sees colours measures nothing.
+    let webcam = robo_msgs::Camera {
+        depth: false,
+        ..camera
+    };
+    let colours = sim.look(&webcam);
+    assert_eq!(colours.rgba, look.rgba);
+    assert!(colours.depth.is_empty() && colours.points.is_empty());
     let (lidar, own) = cfg.lidar_3d().unwrap();
     assert!(!own);
     let points = sim.sweep(&lidar);

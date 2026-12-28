@@ -14,7 +14,7 @@ use robo_msgs::{
 };
 use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::{Goal, Suite};
-use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
+use robo_sim::{Faults, LEFT_SCENE, Runner, STEPS_PER_SECOND, Scene, Simulation};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,6 +171,9 @@ impl Session {
     /// With `tell`, its brain is told where it now stands; without, it has
     /// to find itself, as when somebody carries a real robot away.
     pub fn put(&mut self, at: [f64; 3], tell: bool) {
+        if self.off_floor(&Goal::At(at)) {
+            return;
+        }
         if let Mode::Simulated { run, .. } = &mut self.mode {
             let to = [at[0] as f32, at[1] as f32];
             let text = match (run.put(to, at[2] as f32, tell), tell) {
@@ -446,6 +449,19 @@ impl Session {
         self.moving.iter().map(|(_, slides)| *slides).collect()
     }
 
+    /// Whether `goal` is outside the floor of the simulation, where the robot
+    /// cannot go, and says so if it is. Arms reach where they can.
+    fn off_floor(&mut self, goal: &Goal) -> bool {
+        let Some([x, y, _]) = goal.point() else {
+            return false;
+        };
+        let on = self.is_real() || self.is_arm() || self.sim().on_floor([x as f32, y as f32]);
+        if !on {
+            self.notice = Some("That is outside the scene.".into());
+        }
+        !on
+    }
+
     fn pose_for(&self, position: [f64; 3]) -> Pose {
         let mut goal = Pose::at(position);
         if self.is_arm() {
@@ -474,7 +490,7 @@ impl Session {
     /// Does this one goal, instead of what it does now. It becomes the only
     /// step, and steps that were built are put aside, to bring them back.
     pub fn go_to(&mut self, goal: Goal) {
-        if self.can_move() {
+        if self.can_move() && !self.off_floor(&goal) {
             self.record(goal);
             self.start_over(vec![goal]);
             self.run_mission();
@@ -524,7 +540,7 @@ impl Session {
     /// Does these goals, one after the other, instead of what it does now,
     /// and leaves the steps as they are, as a patrol does.
     pub fn run_goals(&mut self, goals: &[Goal]) {
-        if !self.can_move() {
+        if !self.can_move() || goals.iter().any(|g| self.off_floor(g)) {
             return;
         }
         for goal in goals {
@@ -591,7 +607,7 @@ impl Session {
     /// Does this after what it does now, if anything. It is added after the
     /// steps: a robot that does nothing does only this one.
     pub fn then(&mut self, next: Goal) {
-        if !self.can_move() {
+        if !self.can_move() || self.off_floor(&next) {
             return;
         }
         self.record(next);
@@ -940,6 +956,9 @@ impl Session {
             if let Some(why) = run.failed.take() {
                 self.error = Some(format!("The mission stopped: {why}."));
             }
+            if run.sim.take_rescued() {
+                self.notice = Some(LEFT_SCENE.into());
+            }
             let reached = run.brain.state() == State::Reached;
             let more = !run.goals.is_empty();
             if let Some(p) = run.goal.as_ref().and_then(Step::pose) {
@@ -1046,5 +1065,15 @@ mod tests {
         assert!(session.has_later());
         session.remove_step(0);
         assert_eq!(points(&session.mission), points(&[B]));
+    }
+
+    #[test]
+    fn goals_outside_the_scene_are_refused() {
+        let mut session = session();
+        session.mission = vec![A];
+        session.go_to(Goal::At([15.0, 0.0, 0.0]));
+        assert_eq!(points(&session.mission), points(&[A]));
+        let told = session.notice.as_deref();
+        assert_eq!(told, Some("That is outside the scene."));
     }
 }

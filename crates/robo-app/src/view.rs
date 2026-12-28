@@ -293,7 +293,7 @@ pub fn rebuild(
 
 /// The view of the whole scene, or of an arm's reach: where the camera
 /// starts, and where a double-click on the view takes it back.
-fn home(session: &Session) -> Orbit {
+pub fn home(session: &Session) -> Orbit {
     match session.arm.map(|a| a.reach) {
         Some(reach) => {
             let r = reach as f32;
@@ -435,6 +435,7 @@ pub fn move_camera(
     options: Res<Options>,
     seen: Res<Seen>,
     session: Res<Session>,
+    show: Res<Show>,
     mut pressed: Local<Option<(Vec2, bool)>>,
     mut clicked: Local<Option<(Instant, Vec2)>>,
 ) {
@@ -448,7 +449,8 @@ pub fn move_camera(
     let command = keys.any_pressed(COMMAND);
     // A click without a drag, as the button comes up: two of them close
     // together, at about the same place, show the whole scene again.
-    let click = buttons.just_released(MouseButton::Left) && over;
+    // Not while a click sends the robot, from the toolbar: two quick goals.
+    let click = buttons.just_released(MouseButton::Left) && over && !show.click_to_send;
     if click && let Some((from, false)) = *pressed {
         let again = clicked.is_some_and(|(when, at)| {
             when.elapsed() < DOUBLE_CLICK && at.distance(from) < DRAG * 2.0
@@ -596,7 +598,9 @@ pub fn click_goal(
         return;
     };
     let dragged = (window.cursor_position()).is_none_or(|now| now.distance(from) > DRAG);
-    if !keys.any_pressed(COMMAND) {
+    // From the toolbar, a plain click sends it too. A drag still turns the view.
+    let send = keys.any_pressed(COMMAND) || (show.click_to_send && !dragged);
+    if !send {
         // A plain drag turned the view.
         if !dragged {
             show.click_hint = Some(Instant::now());

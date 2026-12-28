@@ -828,7 +828,9 @@ impl Guest {
         let (camera, _) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
         let look = runner.sim.look(&camera);
         let size = [look.width, look.height];
-        let mut out = picture(size, &look.rgba, Some(look.depth.as_slice()), &camera);
+        // A colour camera, such as a webcam, measures no depth.
+        let depth = camera.depth.then_some(look.depth.as_slice());
+        let mut out = picture(size, &look.rgba, depth, &camera);
         let things: Vec<Value> = (look.things.iter())
             .map(|t| json!({"name": t.name, "area": t.area, "pixels": t.pixels}))
             .collect();
@@ -1156,8 +1158,9 @@ impl Real {
             Some(Ok(d)) if [d.width, d.height] == size && !d.metres.is_empty() => Some(&d.metres),
             _ => None,
         };
-        // Only for the first camera.
-        let depth = depth.filter(|_| first).map(|d| d.as_slice());
+        // Only for the first camera, if it measures depth.
+        let depth = depth.filter(|_| first && camera.depth);
+        let depth = depth.map(|d| d.as_slice());
         Ok(picture(size, &shown.rgba, depth, &camera))
     }
 

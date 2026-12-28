@@ -40,6 +40,7 @@ const PANEL_MAX: f32 = 640.0;
 /// Of the buttons that fold the side panel and bring it back.
 const FOLD_BUTTON: f32 = 20.0;
 const SIDE: &str = "The panel on the left. Hidden, a strip with » brings it back.";
+const TOOLBAR: &str = "Buttons over the 3D view to stop, pause, move the view and send the robot";
 /// Where the side panel ends, for the windows right of it.
 const PANEL_EDGE: &str = "side panel edge";
 const HIDE_PANEL: &str = "Hide the side panel, for more room. Drag its edge to make it wider \
@@ -381,7 +382,10 @@ pub fn panel(
                 }
             }
             Some(Start::Edit) => editor.start(&mut session, &mut options),
-            Some(Start::Program) => show.program = true,
+            Some(Start::Program) => {
+                show.program = true;
+                crate::dock::bring_to_front(ctx, "Program");
+            }
             Some(Start::Real) => real.show(Purpose::Drive),
             Some(Start::Close) | None => {}
         }
@@ -1143,6 +1147,8 @@ impl Menus<'_> {
                 self.files.1.panel_hidden = !side;
                 self.files.0.save_settings(&self.files.1);
             }
+            ui.checkbox(&mut self.show.toolbar, "Toolbar")
+                .on_hover_text(TOOLBAR);
             ui.menu_button("Windows", |ui| self.windows(ui));
             ui.separator();
             if tip(ui, None, "Settings…", SETTINGS) {
@@ -1704,7 +1710,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &
     ui.add_space(4.0);
     let limits = crate::pad::limits(&session.cfg.kind);
     let sideways = limits.is_some_and(|l| l.aside > 0.0);
-    let keys = sending_keys(session.is_arm(), sideways, session.is_real());
+    let keys = sending_keys(session.is_arm(), sideways);
     egui::Grid::new("sending")
         .num_columns(2)
         .spacing([12.0, 3.0])
@@ -1715,16 +1721,19 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &
                 ui.end_row();
             }
         });
+    ui.weak(MORE_KEYS);
     let full = egui::vec2(ui.available_width(), 0.0);
     let button = egui::Button::new("Navigation…").min_size(full);
     if ui.add(button).on_hover_text(NAVIGATION).clicked() {
         show.navigation = true;
+        front(ui, "Navigation");
     }
 }
 
 /// The keys and clicks that send and drive the robot, for the panel: what to
-/// press, and what it does. Help > Keyboard shortcuts lists them all.
-fn sending_keys(arm: bool, sideways: bool, real: bool) -> Vec<(&'static str, &'static str)> {
+/// press, and what it does. The toolbar over the 3D view has buttons for the
+/// rest, and Help > Keyboard shortcuts lists them all.
+fn sending_keys(arm: bool, sideways: bool) -> Vec<(&'static str, &'static str)> {
     let mut keys = if arm {
         vec![
             (SEND, "Move the tool there, at the height above"),
@@ -1742,14 +1751,11 @@ fn sending_keys(arm: bool, sideways: bool, real: bool) -> Vec<(&'static str, &'s
         keys.push(("Q, E", "Step sideways"));
     }
     keys.push(("Space", "Stop"));
-    if !real {
-        keys.push(("P", "Pause or continue"));
-        keys.push(("R", "Start again"));
-    }
-    keys.push(("Drag", "Turn the view"));
-    keys.push(("Shift+drag", "Move the view"));
     keys
 }
+
+const MORE_KEYS: &str = "The buttons over the 3D view pause, start again and move the view. \
+                         Help > Keyboard shortcuts lists all keys.";
 
 const PUT: &str = "Click where it is to stand, and drag the way it is to face. Hold Shift as \
                    you let go to keep that from it: can it find itself?";
@@ -2391,18 +2397,19 @@ mod tests {
 
     #[test]
     fn the_panel_lists_the_real_keys() {
-        let wheels = sending_keys(false, true, false);
-        let keys = ["Arrows, W A S D", "Q, E", "Space", "P", "R"];
+        let wheels = sending_keys(false, true);
+        let keys = ["Arrows, W A S D", "Q, E", "Space"];
         for key in [SEND, ADD_STOP, AIM].into_iter().chain(keys) {
             assert!(has(&wheels, key), "{key} is missing");
         }
-        // Pausing and starting again are for the simulation.
-        let connected = sending_keys(false, false, true);
-        for key in ["P", "R", "Q, E"] {
-            assert!(!has(&connected, key), "{key} does nothing here");
+        // Pausing and starting again are buttons over the 3D view.
+        for key in ["P", "R"] {
+            assert!(!has(&wheels, key), "{key} is on the toolbar");
         }
+        let straight = sending_keys(false, false);
+        assert!(!has(&straight, "Q, E"), "it cannot step sideways");
         // An arm's tool goes where it is sent, and keys do not drive it.
-        let arm = sending_keys(true, true, false);
+        let arm = sending_keys(true, true);
         assert!(has(&arm, SEND) && has(&arm, ADD_STOP));
         for key in [AIM, "Arrows, W A S D", "Q, E"] {
             assert!(!has(&arm, key), "{key} is not for arms");

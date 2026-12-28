@@ -635,10 +635,15 @@ impl ToRobot {
         });
         let scanned = from_cloud.and_then(|l| clouds.iter().find(|(name, _)| *name == l.name));
         let scanned = scanned.map_or("", |(_, topic)| topic.as_str());
+        // A colour camera, such as a webcam, sends no depth.
+        let depth_topic = match cfg.camera() {
+            (camera, _) if camera.depth => topics.depth.trim().to_owned(),
+            _ => String::new(),
+        };
         // Otherwise, a depth camera may serve.
-        let depth_scans = from_cloud.is_none() && !topics.depth.trim().is_empty();
+        let depth_scans = from_cloud.is_none() && !depth_topic.is_empty();
         let depth_scan = match cfg.camera() {
-            (camera, true) if camera.scan && depth_scans => {
+            (camera, true) if camera.scan && camera.depth && depth_scans => {
                 let lidar = robo_msgs::Lidar::from_camera(&camera);
                 Some((camera, lidar))
             }
@@ -663,7 +668,7 @@ impl ToRobot {
             map: maybe(&link, &topics.map, true)?,
             camera: Camera::listen(&link, main_topic(&cameras))?,
             cameras: others(&cameras, |t| Camera::listen(&link, t))?,
-            depth: match topics.depth.trim() {
+            depth: match depth_topic.as_str() {
                 "" => None,
                 topic => {
                     let unpack = |p: Image| {

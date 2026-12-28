@@ -29,13 +29,22 @@ struct Kind {
 }
 
 /// In the order that the window lists them.
-static KINDS: [Kind; 7] = [
+static KINDS: [Kind; 8] = [
     Kind {
         key: "camera",
         name: "Camera with depth (RGB-D or stereo)",
         short: "Camera",
         about: "Sees colours and how far everything is. Python programs find things with it, and its depth can serve as the laser scanner.",
         ros: "ROS 2: sensor_msgs/Image: /camera/camera/color/image_raw and /camera/camera/depth/image_rect_raw (RealSense), /zed/zed_node/depth/depth_registered (ZED), /oak/stereo/image_raw (OAK-D).",
+        other: "Elsewhere: Unitree: the front camera through the SDK's VideoClient. MAVLink drones: a video stream.",
+    },
+    // Not a key of the robot's file: a camera with depth = false.
+    Kind {
+        key: "colour_camera",
+        name: "Camera (colour only)",
+        short: "Colour camera",
+        about: "Sees colours only, as a webcam does: it measures no depth. Python programs find things in its pictures, by their colours or with an AI model, but not how far away they are, and it cannot serve as the laser scanner.",
+        ros: "ROS 2: sensor_msgs/Image or CompressedImage: /image_raw (usb_cam, v4l2_camera), /camera/image_raw (camera_ros on a Raspberry Pi).",
         other: "Elsewhere: Unitree: the front camera through the SDK's VideoClient. MAVLink drones: a video stream.",
     },
     Kind {
@@ -185,6 +194,22 @@ const CAMERAS: [(&str, f64, [usize; 2], f64); 8] = [
     ("Azure Kinect", 75.0, [160, 144], 5.5),
 ];
 
+/// Colour cameras, which measure no depth: how wide they see, in degrees
+/// across, and pixels as simulated, as wide for their height as the real
+/// pictures. The first is no model in particular.
+const COLOUR_CAMERAS: [(&str, f64, [usize; 2]); 7] = [
+    ("Generic USB webcam", 60.0, [160, 120]),
+    ("Logitech C920", 70.4, [192, 108]),
+    ("Logitech C270", 49.0, [160, 90]),
+    ("Raspberry Pi Camera Module 3", 66.0, [192, 108]),
+    ("Raspberry Pi Camera Module 3 Wide", 102.0, [192, 108]),
+    ("Raspberry Pi Camera Module 2", 62.2, [160, 120]),
+    ("Arducam OV5647", 54.0, [160, 120]),
+];
+
+/// How far a colour camera sees, in metres: past it, the sky shows.
+const COLOUR_RANGE: f64 = 20.0;
+
 /// Thermal cameras: how wide they see, and pixels. The first is no model in
 /// particular.
 const THERMALS: [(&str, f64, [usize; 2]); 5] = [
@@ -229,6 +254,14 @@ impl Part {
             Part::Range(_) => "ranges",
             Part::Imu(_) => "imu",
             Part::Bumper => "bumper",
+        }
+    }
+
+    /// The kind it is shown as: a colour camera apart from depth cameras.
+    fn shown_key(&self) -> &'static str {
+        match self {
+            Part::Camera(c) => c.list_key("camera"),
+            _ => self.key(),
         }
     }
 
@@ -535,10 +568,12 @@ fn row<T: Fitted>(
         w.kept.open = None;
     }
     let mut edit = None;
+    // A colour camera is shown as a kind of its own, with its own models.
+    let list = s.list_key(key);
     let header = state.show_header(ui, |ui| {
         name(ui, w.kept, key, all, i, &mut edit);
-        ui.weak(kind(key).short);
-        let model = s.model(key).and_then(|m| model_name(key, m));
+        ui.weak(kind(list).short);
+        let model = s.model(key).and_then(|m| model_name(list, m));
         ui.weak(model.unwrap_or("own measures"));
         let mut on = s.connected();
         let connected = ui.checkbox(&mut on, "Connected").on_hover_text(CONNECTED);
@@ -636,13 +671,14 @@ fn details<T: Fitted>(
     edit: &mut Option<Edit>,
 ) {
     let s = &all[i];
-    let kind = kind(key);
+    let list = s.list_key(key);
+    let kind = kind(list);
     ui.label(kind.about);
     ui.weak(kind.ros);
     ui.weak(kind.other);
     ui.horizontal(|ui| {
         ui.label("Like");
-        if let Some(m) = like(ui, ("fit_like", key, i), key, s.model(key)) {
+        if let Some(m) = like(ui, ("fit_like", key, i), list, s.model(key)) {
             *edit = Some(Edit::Model(m));
         }
     });
@@ -816,7 +852,7 @@ fn taken_off(ui: &mut egui::Ui, cfg: &RobotConfig, w: &mut Window<'_>) {
         }
         ui.horizontal(|ui| {
             ui.label(part.name());
-            ui.weak(kind(part.key()).short);
+            ui.weak(kind(part.shown_key()).short);
             if ui.small_button("Put back").on_hover_text(BACK).clicked() {
                 back = Some(i);
             }
@@ -839,7 +875,7 @@ fn kind(key: &str) -> &'static Kind {
 /// more: an arm only cameras, and any robot only one IMU and one bumper.
 fn can_add(cfg: &RobotConfig, key: &str) -> bool {
     match (&cfg.kind, key) {
-        (RobotKind::Arm(_), key) => key == "camera",
+        (RobotKind::Arm(_), key) => matches!(key, "camera" | "colour_camera"),
         (_, "imu") => cfg.imu().is_none(),
         (RobotKind::Mobile(m), "bumper") => !m.bumper,
         (_, "bumper") => false,
@@ -885,6 +921,7 @@ fn scanning(cfg: &RobotConfig) -> bool {
 fn model_name(key: &str, i: usize) -> Option<&'static str> {
     match key {
         "camera" => CAMERAS.get(i).map(|m| m.0),
+        "colour_camera" => COLOUR_CAMERAS.get(i).map(|m| m.0),
         "thermal" => THERMALS.get(i).map(|m| m.0),
         "lidar" => SCANNERS.get(i).map(|m| m.0),
         "lidar_3d" => LIDARS_3D.get(i).map(|m| m.0),
@@ -897,6 +934,11 @@ fn model_name(key: &str, i: usize) -> Option<&'static str> {
 fn short_name(model: &str) -> &'static str {
     match model {
         "Generic depth camera" => "camera",
+        "Generic USB webcam" => "webcam",
+        "Logitech C920" => "c920",
+        "Logitech C270" => "c270",
+        m if m.starts_with("Raspberry Pi Camera") => "picam",
+        "Arducam OV5647" => "arducam",
         "Generic thermal camera" => "thermal",
         "Generic laser scanner" => "lidar",
         "Generic 3D lidar" => "lidar_3d",
@@ -932,13 +974,13 @@ fn new_part(cfg: &RobotConfig, key: &'static str, model: usize) -> Option<Part> 
     let taken = positions(cfg);
     let name = model_name(key, model).map_or(key, short_name).to_owned();
     let part = match (key, body(cfg)) {
-        ("camera" | "thermal", Some([front, top, _])) => {
-            let tilt = if key == "camera" { 10.0 } else { 0.0 };
+        ("camera" | "colour_camera" | "thermal", Some([front, top, _])) => {
+            let tilt = if key == "thermal" { 0.0 } else { 10.0 };
             let at = free([round(front), 0.0, round(top)], &taken, 0.06);
             camera(key, at, tilt, model, name)
         }
         // An arm's looks at its work from behind it.
-        ("camera", None) => {
+        ("camera" | "colour_camera", None) => {
             let at = free([-0.6, 0.0, 1.0], &taken, 0.06);
             camera(key, at, 40.0, model, name)
         }
@@ -983,16 +1025,18 @@ fn new_part(cfg: &RobotConfig, key: &'static str, model: usize) -> Option<Part> 
     Some(part)
 }
 
-/// A new camera of `key`, like model `model`.
+/// A new camera of `key`, like model `model`. A colour camera measures no
+/// depth.
 fn camera(key: &str, at: [f64; 3], tilt: f64, model: usize, name: String) -> Part {
     let mut c = Camera::at(at, tilt);
+    c.depth = key != "colour_camera";
+    let key = match key {
+        "thermal" => "thermal",
+        _ => "camera",
+    };
     c.take_model(key, model);
     c.name = name;
-    if key == "thermal" {
-        Part::Thermal(c)
-    } else {
-        Part::Camera(c)
-    }
+    c.part(key)
 }
 
 /// Where the robot's sensors sit.
@@ -1112,6 +1156,11 @@ trait Fitted: Clone + Sensor {
     fn place(&self) -> Place;
     fn set_place(&mut self, place: Place);
     fn connected_mut(&mut self) -> &mut bool;
+    /// Whose models it takes and what the window calls it: its kind's
+    /// `key`, or another for a colour camera.
+    fn list_key(&self, key: &'static str) -> &'static str {
+        key
+    }
     /// Which model of its kind it is, by its measures.
     fn model(&self, key: &str) -> Option<usize>;
     /// Takes the measures of model `i` of its kind. Where it sits stays.
@@ -1141,10 +1190,20 @@ impl Fitted for Camera {
     fn connected_mut(&mut self) -> &mut bool {
         &mut self.connected
     }
+    fn list_key(&self, key: &'static str) -> &'static str {
+        if key == "camera" && !self.depth {
+            "colour_camera"
+        } else {
+            key
+        }
+    }
+    /// A colour camera's among colour cameras, so that it stays one.
     fn model(&self, key: &str) -> Option<usize> {
         let (fov, size) = (self.fov, self.size);
         if key == "thermal" {
             (THERMALS.iter()).position(|m| near(m.1, fov) && m.2 == size)
+        } else if !self.depth {
+            (COLOUR_CAMERAS.iter()).position(|m| near(m.1, fov) && m.2 == size)
         } else {
             (CAMERAS.iter()).position(|m| near(m.1, fov) && m.2 == size)
         }
@@ -1154,12 +1213,17 @@ impl Fitted for Camera {
             if let Some(&(_, fov, size)) = THERMALS.get(i) {
                 (self.fov, self.size, self.range) = (fov, size, 30.0);
             }
+        } else if !self.depth {
+            if let Some(&(_, fov, size)) = COLOUR_CAMERAS.get(i) {
+                (self.fov, self.size, self.range) = (fov, size, COLOUR_RANGE);
+            }
         } else if let Some(&(_, fov, size, range)) = CAMERAS.get(i) {
             (self.fov, self.size, self.range) = (fov, size, range);
         }
     }
+    /// Only a camera that measures depth can serve as the scanner.
     fn scan(&self, key: &str) -> Option<bool> {
-        (key == "camera").then_some(self.scan)
+        (key == "camera" && self.depth).then_some(self.scan)
     }
     fn set_scan(&mut self, on: bool) {
         self.scan = on;
@@ -1361,8 +1425,14 @@ fn camera_text(c: &Camera, usual: &str) -> String {
     let (tilt, fov, range, scan) = (c.tilt, c.fov, c.range, c.scan);
     let mut parts = vec![
         format!("position = [{x:?}, {y:?}, {z:?}], tilt = {tilt:?}, fov = {fov:?}"),
-        format!("size = [{w}, {h}], range = {range:?}, scan = {scan}"),
+        format!("size = [{w}, {h}], range = {range:?}"),
     ];
+    // A colour camera, such as a webcam, measures no depth, so cannot scan.
+    if c.depth {
+        parts.push(format!("scan = {scan}"));
+    } else {
+        parts.push("depth = false".to_owned());
+    }
     if c.yaw != 0.0 {
         parts.push(format!("yaw = {:?}", c.yaw));
     }
@@ -1493,6 +1563,35 @@ mod tests {
     }
 
     #[test]
+    fn a_webcam_is_added_as_a_camera_without_depth() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(AMR)?;
+        let webcam = new_part(&cfg, "colour_camera", 0).expect("a webcam");
+        let text = after(AMR, &add_change(&cfg, webcam))?;
+        assert!(text.contains("depth = false"), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        let c = &cfg.cameras()[0];
+        assert_eq!(c.name, "webcam");
+        assert!(!c.depth && !c.scan);
+        assert_eq!(c.model("camera"), Some(0));
+        assert_eq!(c.list_key("camera"), "colour_camera");
+        // It cannot serve as the scanner.
+        assert_eq!(c.scan("camera"), None);
+        // Another model keeps it a colour camera.
+        let change = edited(cfg.cameras(), "camera", 0, Edit::Model(1));
+        let cfg = RobotConfig::parse(&after(&text, &change)?)?;
+        let c = &cfg.cameras()[0];
+        assert!(!c.depth);
+        assert_eq!((c.fov, c.size), (70.4, [192, 108]));
+        assert_eq!(c.model("camera"), Some(1));
+        // A depth camera stays one, and an arm carries webcams too.
+        let realsense = new_part(&cfg, "camera", 1).expect("a camera");
+        assert!(matches!(&realsense, Part::Camera(c) if c.depth));
+        let arm = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        assert!(can_add(&arm, "colour_camera"));
+        Ok(())
+    }
+
+    #[test]
     fn a_renamed_sensor_keeps_its_name() -> anyhow::Result<()> {
         let cfg = RobotConfig::parse(TWO)?;
         let change = edited(cfg.cameras(), "camera", 1, Edit::Name("back_cam".into()));
@@ -1560,7 +1659,7 @@ mod tests {
 
     #[test]
     fn every_model_has_a_usable_name() {
-        for key in ["camera", "thermal", "lidar", "lidar_3d", "ranges"] {
+        for key in ["camera", "colour_camera", "thermal", "lidar", "lidar_3d", "ranges"] {
             let mut i = 0;
             while let Some(model) = model_name(key, i) {
                 let short = short_name(model);

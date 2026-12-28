@@ -171,6 +171,7 @@ pub(super) fn readings(ui: &mut egui::Ui, session: &Session, this: &mut RealWind
         ui.label("The camera, the depth camera and 3D points have a window of their own.");
         if ui.button("Sensors…").clicked() {
             this.show_sensors = true;
+            crate::dock::bring_to_front(ui.ctx(), "Sensors");
         }
     });
 }

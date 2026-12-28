@@ -373,6 +373,9 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 Ok(None) => cfg.camera().0,
                 Err(problem) => return none(shown, problem),
             };
+            if tile.view == View::Depth && !camera.depth {
+                return none(shown, NO_DEPTH.to_owned());
+            }
             let look = sim.look(&camera);
             // The simulated camera also knows how far each pixel is.
             let picture = Arc::new(Picture {
@@ -575,9 +578,14 @@ fn from_robot(session: &Session, robot: &RealRobot, tile: &Tile, shown: &mut Sho
             return;
         }
     };
+    let colour_only = first_connected(cfg.cameras()).is_some_and(|c| !c.depth);
     let topic = match (tile.view, own) {
         (View::Depth, Some(_)) => {
             shown.problem = Some("Only its first camera sends depth.".to_owned());
+            return;
+        }
+        (View::Depth, None) if colour_only => {
+            shown.problem = Some(NO_DEPTH.to_owned());
             return;
         }
         (view, Some(name)) => topic_of(cfg, view.kind(), name),
@@ -832,11 +840,24 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
         if skip {
             continue;
         }
-        let names: Vec<&str> = (sensors.iter())
+        let mut names: Vec<&str> = (sensors.iter())
             .filter(|s| s.kind == view.kind() && s.connected)
             .map(|s| s.name.as_str())
             .collect();
-        if names.len() < 2 || (real && view == View::Depth) {
+        // Cameras that see only colours have no depth to show.
+        let cameras = names.len();
+        if view == View::Depth {
+            names.retain(|name| measures_depth(cfg, name));
+        }
+        let some_colour_only = names.len() < cameras;
+        if view == View::Depth {
+            let first = first_connected(cfg.cameras());
+            let none = some_colour_only && names.is_empty();
+            if none || (real && first.is_some_and(|c| !c.depth)) {
+                continue;
+            }
+        }
+        if (names.len() < 2 && !some_colour_only) || (real && view == View::Depth) {
             all.push(Tile {
                 view,
                 sensor: String::new(),
@@ -851,6 +872,26 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
         }
     }
     all
+}
+
+/// Whether the camera called `name` measures depth. One that the robot's
+/// file does not have, which the simulation makes up, does.
+fn measures_depth(cfg: &RobotConfig, name: &str) -> bool {
+    let camera = cfg.cameras().iter().find(|c| c.name == name);
+    camera.is_none_or(|c| c.depth)
+}
+
+/// How wide the camera called `name` sees, in degrees, and whether it
+/// measures depth: the first connected one, or the made-up one, without a
+/// name.
+fn camera_lens(cfg: &RobotConfig, name: &str) -> (f64, bool) {
+    match pick(cfg.cameras(), name, "camera") {
+        Ok(Some(camera)) => (camera.fov, camera.depth),
+        _ => {
+            let (camera, _) = cfg.camera();
+            (camera.fov, camera.depth)
+        }
+    }
 }
 
 /// One view: what it shows, chosen above it, with × to take it away.
@@ -897,11 +938,10 @@ fn view(
         View::Cloud => cloud(ui, shown, true),
         View::Camera | View::Depth | View::Thermal => {
             if let Some(picture) = shown.picture.clone() {
-                let fov = match pick(session.cfg.cameras(), &tile.sensor, "camera") {
-                    Ok(Some(camera)) => camera.fov,
-                    _ => session.cfg.camera().0.fov,
-                };
-                show_picture(ui, shown, &picture, fov);
+                let (fov, depth) = camera_lens(&session.cfg, &tile.sensor);
+                let colour_only = tile.view == View::Camera && !depth;
+                let why = colour_only.then_some(COLOUR_ONLY);
+                show_picture(ui, shown, &picture, fov, why);
             }
         }
     }
@@ -913,6 +953,10 @@ const NO_CAMERA: &str =
 const NO_THERMAL: &str = "The robot's file has no thermal camera, so this is what one in the \
      place of its camera would feel: people are warm, the rest is as warm as the room.";
 const DEPTH: &str = "Light is near, dark is far, black is nothing measured.";
+const NO_DEPTH: &str = "This camera sees only colours, as a webcam does: it measures no depth. \
+                        Its table in the robot's file says depth = false.";
+const COLOUR_ONLY: &str = "This camera sees only colours, so it cannot measure how far things \
+                           are. A depth camera can.";
 const NO_LIDAR: &str = "Arms have no 3D lidar.";
 const MADE_UP_LIDAR: &str =
     "The robot's file has no 3D lidar, so this is what one on top of it would measure.";
@@ -1014,13 +1058,23 @@ const ZOOM: &str = "The wheel comes nearer, a drag moves, a double-click shows i
 
 /// The picture, as large as the room allows, and the distances in it, where
 /// they are known: under the mouse, and between two clicked points. The
-/// wheel or a pinch comes nearer, and a drag moves it.
-fn show_picture(ui: &mut egui::Ui, shown: &mut Shown, picture: &Arc<Picture>, fov: f64) {
+/// wheel or a pinch comes nearer, and a drag moves it. `why_not` tells why
+/// nothing can be measured in it, where that needs saying.
+fn show_picture(
+    ui: &mut egui::Ui,
+    shown: &mut Shown,
+    picture: &Arc<Picture>,
+    fov: f64,
+    why_not: Option<&str>,
+) {
     let size = [picture.width, picture.height];
     let measured = picture.metres.len() == size[0] * size[1] && size[0] > 0;
     // The words at the bottom, and the picture in the room above them.
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         notes(ui, shown, size, measured);
+        if let Some(why) = why_not.filter(|_| !measured) {
+            ui.weak(why);
+        }
         picture_in_room(ui, shown, picture, fov, measured);
     });
 }
@@ -1410,5 +1464,32 @@ mod tests {
         assert_eq!(sample(&many[..100], MOST_DRAWN).count(), 100);
         assert_eq!(sample(&many[..0], MOST_DRAWN).count(), 0);
         assert_eq!(sample(many.as_slice(), 0).count(), 1);
+    }
+
+    #[test]
+    fn a_colour_camera_has_no_depth_view() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let depth_views = |cameras: &str, real: bool| -> anyhow::Result<Vec<Tile>> {
+            let text = RobotConfig::change(amr, "type.mobile", "camera", cameras)?;
+            let cfg = RobotConfig::parse(&text)?;
+            let all = choices(&cfg, &cfg.sensors(), real);
+            assert!(all.iter().any(|t| t.view == View::Camera));
+            Ok(all.into_iter().filter(|t| t.view == View::Depth).collect())
+        };
+        let webcam = "{ position = [0.3, 0.0, 0.3], depth = false }";
+        assert!(depth_views(webcam, false)?.is_empty());
+        assert!(depth_views(webcam, true)?.is_empty());
+        let both = "[{ name = \"webcam\", position = [0.3, 0.0, 0.3], depth = false }, \
+                    { name = \"d435\", position = [0.3, 0.0, 0.4] }]";
+        let d435 = Tile {
+            view: View::Depth,
+            sensor: "d435".into(),
+        };
+        assert_eq!(depth_views(both, false)?, [d435]);
+        // A real robot's depth comes only from its first camera.
+        assert!(depth_views(both, true)?.is_empty());
+        let (fov, depth) = camera_lens(&RobotConfig::parse(amr)?, "");
+        assert!(depth && fov > 0.0, "the made-up camera measures depth");
+        Ok(())
     }
 }

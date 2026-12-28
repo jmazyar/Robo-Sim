@@ -1184,6 +1184,18 @@ class Test(unittest.TestCase):
         self.assertIn("The crate is at", done.stdout)
 
 
+class PictureTest(unittest.TestCase):
+    def test_a_colour_camera_measures_no_distance(self):
+        data = {"width": 4, "height": 2, "rgb": base64.b64encode(bytes(24)).decode(),
+                "depth": None, "fov": 60.0, "position": [0, 0, 0], "tilt": 0.0,
+                "things": [{"name": "crate", "area": [0, 0, 2, 2], "pixels": 4}]}
+        picture = robosim.Picture(data, ((0.0, 0.0, 0.0), 0.0), False)
+        self.assertIsNone(picture.depth)
+        self.assertIsNone(picture.distance(1, 1))
+        self.assertIsNone(picture.place(1, 1))
+        self.assertEqual(picture.pixel(1, 1), (0, 0, 0))
+
+
 class HuggingFaceTest(unittest.TestCase):
     """robosim.HuggingFace with stand-ins for transformers and Pillow, so that
     nothing is downloaded."""
