@@ -69,7 +69,7 @@ rate = 0.9
 goals = [[0.5, 0.2, 0.3], { line = [0.5, 0.2, 0.12] }, "close", [0.5, -0.2, 0.3], "open"]
 ```
 
-Three more goals work for every robot. `{ wait = 2.0 }` stands still for that many seconds, more than 0 and at most 600. `{ say = "hello" }` says the words; in a test suite they are only noted. `{ find = "crate" }` turns on the spot until the camera sees a thing whose name holds the word, as the scene's **Name** gives it, and not hidden behind something; after a full turn without it, the run fails with "found no 'crate'". A robot without a camera in its file looks with one at its front, as in the simulation. Arms do not turn, so they cannot find:
+Three more goals work for every robot. `{ wait = 2.0 }` stands still for that many seconds, more than 0 and at most 600. `{ say = "hello" }` says the words; in a test suite they are only noted. `{ find = "crate" }` turns on the spot until the camera sees a thing whose name holds the word, as the scene's **Name** gives it, and not hidden behind something; after a full turn without it, the run fails with "found no 'crate'". A robot without a camera in its file looks with one at its front, as in the simulation. A walking robot sits down with `"sit"` and stands up with `"stand"`, and `{ pose = "up" }` moves the arm, also a carried one, to a pose of the robot file, or `"home"`. Arms do not turn, so they cannot find:
 
 ```toml
 goals = [[2.0, 1.0, 0.0], { find = "crate" }, { say = "I see the crate" }, { wait = 2.0 }]

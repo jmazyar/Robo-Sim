@@ -18,6 +18,9 @@ the app can drive: ROS 2, Unitree, Universal Robots, PX4, and the rest.
 goes there. `robosim.find(sim, "crate")` looks for a thing and goes to it.
 `robot.say(text)` speaks, and `robot.listen()` hears what is said.
 `robot.plot("speed", value)` draws a number in the app's Graphs window.
+`robot.sit()` and `robot.stand()` let a walking robot sit down and stand up,
+`robot.arm.pose("up")` moves an arm to a pose saved in its robot file, and
+`robot.photo("front")` saves a picture of a camera as a PNG file.
 
 `robot.arm` moves an arm: an arm robot's, or the arm that a wheeled or
 legged robot carries, such as a robot dog with an arm on its back. The robot
@@ -61,6 +64,7 @@ import subprocess
 import sys
 import threading
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 
 __all__ = [
@@ -812,6 +816,75 @@ class Robot:
         move with `move_tool`."""
         self._sim._ask("joints", positions=dict(positions), seconds=seconds)
 
+    def sit(self, wait=True):
+        """A walking robot, such as a robot dog, sits down. Other robots do
+        nothing. It sits once what it was told before is done, and steps until
+        it sits, unless wait=False. To drive again, it stands up first."""
+        self._sim._ask("sit")
+        if wait:
+            self._finish("sitting down")
+
+    def stand(self, wait=True):
+        """A walking robot that sits stands up again. Steps until it stands,
+        unless wait=False."""
+        self._sim._ask("stand")
+        if wait:
+            self._finish("standing up")
+
+    def pose(self, name, wait=True):
+        """Moves the arm, also the arm that the robot carries, to a pose by
+        its name: "home", or one of the arm's poses in the robot file, such as
+
+            [type.arm.poses]
+            up = [0, -1.2, 1.0, 0, 0.8, 0]   # an angle for each joint
+
+        The app's arm window saves the arm's pose of the moment with "Save
+        this pose…". Steps until the arm is there, unless wait=False."""
+        self._sim._ask("pose", name=str(name))
+        if wait:
+            self._finish(f"the pose {name!r}")
+
+    def _finish(self, what, timeout=60.0):
+        """Steps until the robot has done the steps that it was given, such
+        as sitting down. Raises RoboSimError if one failed, or if they took
+        longer than `timeout` seconds. Stops at the time limit too."""
+        end = self._sim.time + timeout
+        while self._sim._state.get("steps", 0) > 0:
+            if self._sim.time >= end:
+                raise RoboSimError(f"{what} took longer than {timeout:g} seconds")
+            if not self._sim.step(0.1):
+                return
+        failed = self._sim._state.get("failed")
+        if failed:
+            raise RoboSimError(failed)
+
+    def photo(self, *cameras):
+        """Takes a picture with each of these cameras, by name, now, and
+        saves each as a PNG file in the captures folder of Robo-Sim's data
+        folder, such as "Photo 2026-12-28 14-05-09 - front.png" (the time in
+        UTC). Without names: with every connected camera. Returns the paths
+        of the files.
+
+            paths = sim.robot.photo("front", "hand")
+            paths = sim.robot.photo()
+
+        A real robot's pictures are the newest that its cameras sent."""
+        names = [str(c) for c in cameras]
+        self._sim._ask("photo", **({"cameras": names} if names else {}))
+        state = self._sim._state
+        # Programs that the app starts run in its data folder.
+        folder = Path(state.get("captures") or Path.cwd() / "captures")
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H-%M-%S")
+        pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
+        paths = []
+        for data in state.get("photos") or []:
+            picture = Picture(data, pose, self.real)
+            path = _free_file(folder, f"Photo {stamp} - {_file_name(picture.name)}")
+            picture.save(path)
+            paths.append(str(path))
+        return paths
+
     def drive(self, forward=0.0, left=0.0, up=0.0, turn=0.0):
         """Keeps this speed until another command. Does not avoid obstacles.
         An arm that the robot carries holds its pose meanwhile."""
@@ -1063,6 +1136,12 @@ class Arm:
         """Moves joints to these angles, by name. Does not avoid obstacles, so
         only in a simulation: real arms move with `move_tool`."""
         self._robot.move_joints(positions, seconds)
+
+    def pose(self, name, wait=True):
+        """Moves it to a pose by its name: "home", or one of its poses in the
+        robot file, such as up = [0, -1.2, 1.0, 0, 0.8, 0] in [type.arm.poses].
+        See `Robot.pose`."""
+        self._robot.pose(name, wait)
 
     def stop(self):
         """Stops the arm, and the robot with it."""
@@ -1558,6 +1637,22 @@ def _value(answer, key):
         if isinstance(where, dict) and key in where:
             return where[key]
     return None
+
+
+def _file_name(name):
+    """A camera's name as part of a file name, on every computer."""
+    name = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in str(name or ""))
+    return name.strip(" .") or "camera"
+
+
+def _free_file(folder, stem):
+    """`stem`.png in `folder`, or with (2), (3) and so on if that is taken."""
+    path = folder / f"{stem}.png"
+    n = 2
+    while path.exists():
+        path = folder / f"{stem} ({n}).png"
+        n += 1
+    return path
 
 
 def _read_lines(stream, lines):

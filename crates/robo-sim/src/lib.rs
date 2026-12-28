@@ -21,8 +21,8 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::{Brain, State, make_brain};
 use robo_msgs::{
-    Camera, Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind,
-    Sensor, Sensors, Step, Twist, Words,
+    Camera, Cameras, Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig,
+    RobotKind, Sensor, Sensors, Step, Twist, Words,
 };
 use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
 use scene::{CEILING, FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
@@ -261,6 +261,44 @@ impl Simulation {
                 !body.is_dynamic()
                     || (body.linvel().length() < STILL && body.angvel().length() < STILL)
             })
+    }
+
+    /// A walking robot sits down if `sit`, or else stands up again, in a
+    /// second or so. False for other robots, which cannot.
+    pub fn set_sitting(&mut self, sit: bool) -> bool {
+        match &mut self.robot {
+            Robot::Legged(r) => {
+                r.sit(sit);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a walking robot sits, or is sitting down.
+    pub fn sitting(&self) -> bool {
+        matches!(&self.robot, Robot::Legged(r) if r.sits())
+    }
+
+    /// Whether a walking robot has sat down or stood up, as it was told.
+    /// Other robots always have.
+    pub fn settled(&self) -> bool {
+        match &self.robot {
+            Robot::Legged(r) => r.settled(),
+            _ => true,
+        }
+    }
+
+    /// A walking robot without a 3D model is drawn as its box, which gets
+    /// lower while it sits: which of `visuals` that is, and how much of its
+    /// height it has now, from 0 to 1. None for other robots.
+    pub fn squash(&self) -> Option<(usize, f32)> {
+        let Robot::Legged(r) = &self.robot else {
+            return None;
+        };
+        let (shape, share) = r.squash();
+        let i = self.plain().iter().position(|(id, _)| *id == shape)?;
+        Some((i, share))
     }
 
     /// Simulated seconds since the start.
@@ -782,7 +820,11 @@ impl Simulation {
                 skin.place(&links(arm, bodies))
             } else {
                 let (body, height) = self.robot.base();
-                skin.pose(bodies[body].position(), height)
+                let sunk = match &self.robot {
+                    Robot::Legged(r) => r.sunk(),
+                    _ => 0.0,
+                };
+                skin.pose(bodies[body].position(), height, sunk)
             }
         });
         let arm = match (&self.arm_skin, self.robot.carried()) {
@@ -965,6 +1007,9 @@ pub struct Runner {
     /// The words of `Step::Say`, for the app to speak. Test suites leave
     /// them.
     pub said: Vec<Words>,
+    /// The cameras of each `Step::Photo`, for the app to take the pictures
+    /// with. See `take_photos`.
+    pub photos: Vec<Cameras>,
     /// Why a step failed, such as a `Step::Find` that found nothing. The
     /// steps after it are dropped.
     pub failed: Option<String>,
@@ -979,6 +1024,8 @@ pub struct Runner {
 enum Own {
     /// Until this simulated time.
     Wait(f64),
+    /// Until a walking robot has sat down or stood up.
+    Posture,
     /// Turns until the camera sees it, or until it has turned `turned`
     /// radians, a full circle, or `until`, a simulated time, has come.
     /// `yaw`: its heading when it looked last.
@@ -1024,6 +1071,7 @@ impl Runner {
             tell: false,
             truth,
             said: Vec::new(),
+            photos: Vec::new(),
             failed: None,
             own: None,
             camera: cfg.camera().0,
@@ -1063,7 +1111,33 @@ impl Runner {
         match self.goal {
             None => false,
             Some(Step::Wait(_) | Step::Say(_) | Step::Find(_)) => self.own.is_none(),
+            Some(Step::Sit | Step::Stand | Step::Photo(_)) => self.own.is_none(),
             Some(_) => self.brain.state() == State::Reached,
+        }
+    }
+
+    /// The cameras of the `Step::Photo`s since this was last asked, for the
+    /// app to take the pictures with.
+    pub fn take_photos(&mut self) -> Vec<Cameras> {
+        std::mem::take(&mut self.photos)
+    }
+
+    /// Begins to sit down or to stand up. Other robots go on at once.
+    fn sit(&mut self, sit: bool) {
+        if self.sim.set_sitting(sit) {
+            self.own = Some(Own::Posture);
+        }
+    }
+
+    /// Sends the arm to its pose with this name, or says why it cannot.
+    fn pose(&mut self, name: Words) {
+        if let Err(why) = self.brain.go_to_pose(name.as_str()) {
+            // As the runner's own reasons are: from a small letter, without
+            // a full stop.
+            let why = why.trim_end_matches('.');
+            let mut letters = why.chars();
+            let first = letters.next().map(|c| c.to_ascii_lowercase());
+            self.fail(first.into_iter().chain(letters).collect());
         }
     }
 
@@ -1096,6 +1170,12 @@ impl Runner {
         match self.own? {
             Own::Wait(until) => {
                 if now >= until {
+                    self.own = None;
+                }
+                None
+            }
+            Own::Posture => {
+                if self.sim.settled() {
                     self.own = None;
                 }
                 None
@@ -1141,7 +1221,18 @@ impl Runner {
             None => self.sim.steps >= u64::from(STEPS_PER_SECOND / 2),
             Some(_) => self.done(),
         };
-        if ready && let Some(step) = self.goals.pop_front() {
+        if ready && let Some(mut step) = self.goals.pop_front() {
+            // A walking robot that sits stands up before it goes anywhere,
+            // or turns to look around.
+            let drives = match step {
+                Step::Go(_) | Step::Find(_) => true,
+                Step::Line(_) => self.sim.robot.arm().is_none(),
+                _ => false,
+            };
+            if drives && self.sim.sitting() {
+                self.goals.push_front(step);
+                step = Step::Stand;
+            }
             // Before it starts, which may fail at once.
             self.goal = Some(step);
             match step {
@@ -1152,6 +1243,10 @@ impl Runner {
                 Step::Wait(seconds) => self.own = Some(Own::Wait(self.sim.time() + seconds)),
                 Step::Say(words) => self.said.push(words),
                 Step::Find(words) => self.find(words),
+                Step::Sit => self.sit(true),
+                Step::Stand => self.sit(false),
+                Step::Pose(name) => self.pose(name),
+                Step::Photo(cameras) => self.photos.push(cameras),
             }
         }
         let mut sensors = self.sim.step();
@@ -1180,6 +1275,11 @@ impl Runner {
                 None => self.brain.think(now),
             };
             if let Some(cmd) = cmd {
+                // Driven while it sits, such as by hand, it stands up first.
+                let walks = matches!(&cmd, Command::Velocity(t) if *t != Twist::default());
+                if walks && self.own.is_none() && self.sim.sitting() {
+                    self.sim.set_sitting(false);
+                }
                 self.sim.command(&cmd)?;
             }
         }

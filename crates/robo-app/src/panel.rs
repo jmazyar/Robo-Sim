@@ -433,8 +433,8 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
         ),
         (
             "Fly a drone",
-            "A quadcopter on a course with gates. Open Navigation, on the left, and click its \
-             places to fly it from gate to gate.",
+            "A quadcopter on a course with gates. Open Navigation, on the left, and make a \
+             route through its places to fly it from gate to gate.",
             Start::Try("quadcopter", "drone_course"),
         ),
         (
@@ -772,7 +772,7 @@ const REPLAY: &str = "Play a ROS 2 recording of a robot, a bag, as if the robot 
 const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
 const RESET_LAYOUT: &str = "Programs, navigation, graphs and the terminal go below the 3D view \
                             again, and the other windows float";
-const NAVIGATION: &str = "Places to send it to, its steps, patrols, and the map that it draws";
+const NAVIGATION: &str = "A route of spots and places to go to, and the map that it draws";
 
 /// What each export is for.
 fn export_tip(format: Format) -> &'static str {
@@ -933,8 +933,10 @@ impl Menus<'_> {
                 front(ui, "Import");
             }
             if tip(ui, not_editing, "Map a real place…", MAP_PLACE) {
+                // The Map tab of the Navigation window, at its steps.
                 self.show.mapping = true;
-                front(ui, "Map a real place");
+                self.show.navigation = true;
+                front(ui, "Navigation");
             }
             if tip(ui, not_editing, "Map with a lidar in your hand…", BY_HAND) {
                 crate::feeds::open(ui.ctx(), crate::feeds::Which::Lidar);

@@ -128,6 +128,21 @@ pub enum Goal {
     Find {
         find: Words,
     },
+    /// A walking robot sits down or stands up, written "sit" or "stand".
+    Posture(Posture),
+    /// The arm goes to its pose with this name, written `{ pose = "up" }`:
+    /// "home", or one of the arm's `poses`.
+    Pose {
+        pose: Words,
+    },
+}
+
+/// How a walking robot stands: "sit" or "stand".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Posture {
+    Sit,
+    Stand,
 }
 
 /// For a gripper, and the same for every other tool: "close" or "on" turns it
@@ -152,6 +167,9 @@ impl Goal {
             Goal::Wait { wait } => Step::Wait(*wait),
             Goal::Say { say } => Step::Say(*say),
             Goal::Find { find } => Step::Find(*find),
+            Goal::Posture(Posture::Sit) => Step::Sit,
+            Goal::Posture(Posture::Stand) => Step::Stand,
+            Goal::Pose { pose } => Step::Pose(*pose),
         }
     }
 
@@ -160,6 +178,7 @@ impl Goal {
             Goal::At(p) | Goal::Line { line: p } | Goal::Facing { at: p, .. } => Some(*p),
             Goal::Hand(_) | Goal::Tool { .. } => None,
             Goal::Wait { .. } | Goal::Say { .. } | Goal::Find { .. } => None,
+            Goal::Posture(_) | Goal::Pose { .. } => None,
         }
     }
 }

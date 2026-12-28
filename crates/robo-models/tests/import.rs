@@ -277,7 +277,9 @@ fn an_arm_on_a_robot_dog_is_found() {
     let want = want + Vector3::from(legged.skin.origin);
     let mount = Vector3::from(arm.mount);
     let mount = Isometry3::new(mount, Vector3::z() * arm.mount_yaw.to_radians());
-    let got = (mount * Chain::of(arm).unwrap().tool(&q)).translation.vector;
+    let got = (mount * Chain::of(arm).unwrap().tool(&q))
+        .translation
+        .vector;
     assert!((got - want).norm() < 1e-3, "{got} is not {want}");
     fs::remove_dir_all(dir).unwrap();
 }

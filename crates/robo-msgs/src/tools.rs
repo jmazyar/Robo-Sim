@@ -13,6 +13,9 @@ pub const GRIPPER: &str = "gripper";
 /// The bare flange, of an arm without `[type.arm.gripper]`.
 pub const FLANGE: &str = "flange";
 
+/// The name of the arm's pose `home`, for `Step::Pose`.
+pub const HOME_POSE: &str = "home";
+
 /// Why a real arm does not change its tool.
 pub const NO_CHANGER: &str = "A real arm cannot change its tool by itself. If somebody changes \
                               it by hand, add changer = \"manual\" under [type.arm] in the \
@@ -302,7 +305,23 @@ impl Arm {
         names.join(", ")
     }
 
-    /// Unique names, a known start tool, and numbers that make sense.
+    /// The joint angles of the pose with this name: "home", or one of
+    /// `poses`. None if the arm has no such pose.
+    pub fn pose(&self, name: &str) -> Option<&[f64]> {
+        match name {
+            HOME_POSE => Some(&self.home),
+            _ => self.poses.get(name).map(Vec::as_slice),
+        }
+    }
+
+    /// The names of the arm's poses, "home" first, to say which there are.
+    pub fn pose_names(&self) -> Vec<&str> {
+        let named = self.poses.keys().map(String::as_str);
+        std::iter::once(HOME_POSE).chain(named).collect()
+    }
+
+    /// Unique names, a known start tool, poses with as many angles as
+    /// `home`, and numbers that make sense.
     pub(crate) fn check_tools(&self, section: &str) -> anyhow::Result<()> {
         let tools = self.tools();
         for (i, t) in tools.iter().enumerate() {
@@ -351,6 +370,24 @@ impl Arm {
                 tools.iter().any(|t| t.name == *name),
                 "{section}.start_tool is '{name}', but the tools are {}",
                 self.tool_names()
+            );
+        }
+        for (name, angles) in &self.poses {
+            let at = format!("{section}.poses.{name}");
+            ensure!(
+                name != HOME_POSE,
+                "{section}.poses: 'home' is the arm's home already; give the pose another name"
+            );
+            Words::new(name).with_context(|| format!("in {section}.poses"))?;
+            ensure!(
+                angles.len() == self.home.len(),
+                "{at} has {} angles, but home has {}: one for each joint",
+                angles.len(),
+                self.home.len()
+            );
+            ensure!(
+                angles.iter().all(|v| v.is_finite()),
+                "{at}: each angle must be a plain number"
             );
         }
         Ok(())
@@ -572,6 +609,27 @@ mod tests {
         assert!(pin.contains("at most 1"), "{pin}");
         let kindless = error("[[type.arm.tool]]\nname = \"thing\"\n");
         assert!(kindless.contains("needs a kind"), "{kindless}");
+    }
+
+    #[test]
+    fn poses_have_one_angle_per_joint() -> anyhow::Result<()> {
+        let a = arm(&format!("{ARM}[type.arm.poses]\nup = [1.0]\n"))?;
+        assert_eq!(a.pose("up"), Some(&[1.0][..]));
+        assert_eq!(a.pose("home"), Some(&[0.0][..]));
+        assert_eq!(a.pose("down"), None);
+        assert_eq!(a.pose_names(), ["home", "up"]);
+        let error = |poses: &str| {
+            let text = format!("{ARM}[type.arm.poses]\n{poses}\n");
+            let e = arm(&text).err();
+            e.map(|e| format!("{e:#}")).unwrap_or_default()
+        };
+        let long = error("up = [1.0, 2.0]");
+        assert!(long.contains("type.arm.poses.up has 2 angles"), "{long}");
+        let home = error("home = [1.0]");
+        assert!(home.contains("another name"), "{home}");
+        let blank = error("\" \" = [1.0]");
+        assert!(blank.contains("type.arm.poses"), "{blank}");
+        Ok(())
     }
 
     #[test]

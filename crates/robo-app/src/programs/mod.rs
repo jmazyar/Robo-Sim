@@ -26,7 +26,7 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_sim::scene::Place;
-use robo_sim::suite::{Goal, Hand};
+use robo_sim::suite::{Goal, Hand, Posture};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -887,7 +887,8 @@ impl Programs {
     ) -> anyhow::Result<()> {
         ensure!(!session.is_real(), REAL);
         install(folder)?;
-        let link = Link::new(new_guest(session, options)?, session.generation)?;
+        let guest = new_guest(session, options, folder)?;
+        let link = Link::new(guest, session.generation)?;
         let child = self.start(folder, args, Some(link.port()?), mission)?;
         session.paused = false;
         session.from_program = Default::default();
@@ -1257,8 +1258,8 @@ fn recorded(goals: &[Goal], session: &Session, options: &Options) -> String {
     for goal in goals {
         code += &format!("    {}\n", line(goal, session));
         match goal {
-            // Done when the line is.
-            Goal::Wait { .. } | Goal::Say { .. } => {}
+            // Done when the line is: sitting and poses wait by themselves.
+            Goal::Wait { .. } | Goal::Say { .. } | Goal::Posture(_) | Goal::Pose { .. } => {}
             Goal::Find { .. } => code += "        return False\n",
             _ => code += "    if not sim.run_until_done():\n        return False\n",
         }
@@ -1305,6 +1306,9 @@ fn line(goal: &Goal, session: &Session) -> String {
         Goal::Say { say } => format!("robot.say({:?})", say.as_str()),
         Goal::Find { find } => format!("if robot.find({:?}) is None:", find.as_str()),
         Goal::Line { .. } => format!("robot.move_tool({x}, {y}, {z}, straight=True)"),
+        Goal::Posture(Posture::Sit) => "robot.sit()".to_owned(),
+        Goal::Posture(Posture::Stand) => "robot.stand()".to_owned(),
+        Goal::Pose { pose } => format!("robot.arm.pose({:?})", pose.as_str()),
         _ if arm => format!("robot.move_tool({x}, {y}, {z})"),
         Goal::Facing { heading, .. } => {
             let way = number(heading.to_radians());

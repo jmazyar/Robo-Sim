@@ -1,49 +1,32 @@
-//! The Navigation window, which docks: the scene's places, the steps that the
-//! robot carries out, patrols from place to place, and the map that it draws.
-//! Each part is a section of [`tab`], so that more can be added there.
+//! The Navigation window, which docks. Three tabs at its top: Route, the
+//! stops that the robot goes to and what it does at each (see
+//! [`crate::route`]); Map, the map that it draws, and the steps to map a real
+//! place (see [`crate::mapping`]); and Settings, how it maps, finds where it
+//! is and plans its way.
 
 use crate::editor::Editor;
 use crate::files::write_atomic;
 use crate::importer::Importer;
-use crate::library::Angles;
+use crate::mapping::{Guide, Reach};
 use crate::panel::{Files, make_scene};
+use crate::real::RealWindow;
 use crate::session::Session;
 use crate::theme::orange;
-use crate::voice::Voice;
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::{Color32, RichText, Stroke};
-use robo_brain::{CELL, State, Workings};
-use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Planner, RobotConfig, Words};
-use robo_sim::scene::Place;
-use robo_sim::suite::{Goal, Hand, MAX_WAIT};
-use serde::{Deserialize, Serialize};
+use robo_brain::{CELL, Workings};
+use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Planner, RobotConfig};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const LISTENS: &str = "The app only listens to the robot now. Let it drive, in the real robot \
-                       window, to send it anywhere.";
-const EDITING: &str = "Close the scene editor to send the robot.";
-const NO_PLACES: &str = "This scene has no places yet. Scene > Scene editor… adds them, with \
-                         Marks > Place.";
-const LATER: &str = "Go there after what it does now";
-const NO_STEPS: &str = "No steps yet. Each goal that the robot is given becomes a step, and \
-                        \"then\" adds one after the others.";
-const RUN_AGAIN: &str = "Do all the steps again, from the first";
-const FORGET: &str = "Stop, and clear the steps. Undo brings them back.";
-const UNDO: &str = "Brings these steps back";
-const DISMISS: &str = "Forget them for good";
-const PATROL: &str = "Goes from place to place, round after round. Tick the stops, and put \
-                      them in order.";
-const TWO: &str = "Tick two places or more.";
-const DONE: &str = "The patrol is done.";
-const STOPPED: &str = "The patrol stopped, as the robot was stopped.";
-const RESTARTED: &str = "The patrol stopped, as the simulation started again.";
 const NO_LASER: &str = "This robot draws no map: it needs a laser scanner, a 3D lidar, or a \
                         depth camera used as a scanner.";
 const NO_MAP: &str = "No map yet. It grows from what the laser scanner sees as the robot drives.";
+const NO_ARM: &str = "An arm does not drive around, so it draws no map. Choose a robot on wheels \
+                      or legs to map a place.";
 const SAVE_MAP: &str = "In the format of ROS, so that the real robot can start from it and find \
                         where it stands";
 const LOAD_MAP: &str = "A map that a ROS robot drew, such as one from slam_toolbox: choose its \
@@ -53,6 +36,8 @@ const MAKE_SCENE: &str = "A new scene whose walls are this map, to practise in t
                           The simulation then starts in it.";
 const CLEAR: &str = "Forget the walls drawn so far. The robot stays where it is, and what its \
                      laser sees now is drawn again at once.";
+const REAL_PLACE: &str = "Step by step: map a real place with the robot, or with a lidar in your \
+                          hand, and make a scene of it to practise in";
 const METHODS: &str = "How the robot maps, finds where it is and plans its way. A change is \
                        saved in the robot's file, and the simulation starts again.";
 const METHODS_REAL: &str = "These come from the robot's file. A known map and a perfect place \
@@ -78,104 +63,137 @@ const PICTURE_HEIGHT: f32 = 260.0;
 const REDRAW: Duration = Duration::from_millis(500);
 /// How often to look whether the map is saved.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
-/// How long a patrol waits for the robot to start, in seconds, before it
-/// trusts the robot's state.
-const SETTLE: f64 = 1.5;
+
+/// The tabs at the top of the window.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Page {
+    #[default]
+    Route,
+    Map,
+    Settings,
+}
+
+impl Page {
+    const ALL: [Page; 3] = [Page::Route, Page::Map, Page::Settings];
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Route => "Route",
+            Page::Map => "Map",
+            Page::Settings => "Settings",
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Page::Route => "The spots and places to go to, in order, and what to do at each",
+            Page::Map => "The map that the robot draws, and how to map a real place",
+            Page::Settings => "How the robot maps, finds where it is and plans its way",
+        }
+    }
+}
 
 /// What the window remembers between frames.
 #[derive(Resource, Default)]
 pub struct Navigation {
-    patrol: Patrol,
+    /// The tab that shows.
+    page: Page,
     picture: Option<Picture>,
     saved: Option<Saved>,
-    /// The step to add, as chosen in the Steps section.
-    new_step: NewStep,
+    /// The steps to map a real place.
+    guide: Guide,
+    /// Unfold the steps to map a real place, once.
+    unfold: bool,
     /// Show what the methods of navigation try.
     workings: bool,
     /// The simulation that was last told about `workings`.
     told: Option<(u32, bool)>,
 }
 
-/// A patrol as a project keeps it: the stops by name, in order, those that
-/// are not ticked, the wait at each, the rounds, and whether it keeps going.
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PatrolPlan {
-    pub stops: Vec<String>,
-    pub off: Vec<String>,
-    pub wait: f64,
-    pub rounds: u32,
-    pub forever: bool,
-}
-
-impl Navigation {
-    /// The patrol as it is chosen in the window, if it has stops.
-    pub fn patrol_plan(&self) -> Option<PatrolPlan> {
-        let patrol = &self.patrol;
-        if patrol.stops.is_empty() {
-            return None;
-        }
-        let off = (patrol.stops.iter())
-            .filter(|(_, on)| !*on)
-            .map(|(name, _)| name.clone())
-            .collect();
-        Some(PatrolPlan {
-            stops: patrol.stops.iter().map(|(name, _)| name.clone()).collect(),
-            off,
-            wait: patrol.wait,
-            rounds: patrol.rounds,
-            forever: patrol.forever,
-        })
-    }
-
-    /// Chooses the patrol of a project, or the first one without. A patrol
-    /// that runs stops.
-    pub fn set_patrol(&mut self, plan: Option<&PatrolPlan>) {
-        self.patrol = plan.map(Patrol::of).unwrap_or_default();
-    }
-}
-
-/// The inside of the Navigation window.
+/// The inside of the Navigation window: its tabs, and the one chosen.
 #[allow(clippy::too_many_arguments)] // a system, which gets what it needs
 pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut nav: ResMut<Navigation>,
+    mut route: ResMut<crate::route::Route>,
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
     mut show: ResMut<Show>,
     mut files: ResMut<Files>,
     mut importer: ResMut<Importer>,
-    editor: Res<Editor>,
-    voice: Res<Voice>,
+    mut real: ResMut<RealWindow>,
+    mut editor: ResMut<Editor>,
 ) {
     let nav = &mut *nav;
     let session = &mut *session;
-    let angles = files.1.angles;
-    if editor.open {
-        ui.weak(EDITING);
-    } else if !session.can_move() {
-        ui.weak(LISTENS);
+    if std::mem::take(&mut show.open_map) {
+        nav.page = Page::Map;
     }
-    ui.add_enabled_ui(!editor.open && session.can_move(), |ui| {
-        section(ui, "Places", true, |ui| places(ui, session));
-        section(ui, "Steps", true, |ui| {
-            steps(ui, session, &mut nav.new_step, voice.things(), angles);
-        });
-        section(ui, "Patrol", false, |ui| nav.patrol.ui(ui, session));
-    });
-    if !session.is_arm() {
-        let open = std::mem::take(&mut show.open_map).then_some(true);
-        egui::CollapsingHeader::new(RichText::new("Map").strong())
-            .default_open(true)
-            .open(open)
-            .show(ui, |ui| {
-                map(ui, nav, session, &mut options, &mut files, &mut importer);
-            });
+    // Map a real place, from a menu: the Map tab, at its steps.
+    if std::mem::take(&mut show.mapping) {
+        nav.page = Page::Map;
+        nav.unfold = true;
+        nav.guide.jump();
     }
-    section(ui, "Methods", false, |ui| {
-        methods(ui, nav, session, &options);
+    ui.horizontal(|ui| {
+        for page in Page::ALL {
+            let text = RichText::new(page.title()).strong();
+            let tab = ui.selectable_value(&mut nav.page, page, text);
+            tab.on_hover_text(page.about());
+        }
     });
+    ui.separator();
+    match nav.page {
+        Page::Route => crate::route::ui(ui, &mut route, session, &files),
+        Page::Map => {
+            let mut reach = Reach {
+                session: &mut *session,
+                options: &mut options,
+                files: &mut files,
+                show: &mut show,
+                real: &mut real,
+                editor: &mut editor,
+            };
+            map_tab(ui, nav, &mut reach, &mut importer);
+        }
+        Page::Settings => methods(ui, nav, session, &options),
+    }
     tell_workings(nav, session);
+}
+
+/// The Map tab: the map's tools and picture, then the steps to map a real
+/// place, folded away until they are wanted.
+fn map_tab(
+    ui: &mut egui::Ui,
+    nav: &mut Navigation,
+    reach: &mut Reach<'_>,
+    importer: &mut Importer,
+) {
+    let unfold = std::mem::take(&mut nav.unfold);
+    if reach.session.is_arm() {
+        ui.weak(NO_ARM);
+        return;
+    }
+    let file = reach.options.map_file();
+    let there = is_saved(&mut nav.saved, &file);
+    map(
+        ui,
+        nav,
+        reach.session,
+        reach.options,
+        reach.files,
+        importer,
+        there,
+    );
+    ui.add_space(6.0);
+    let header = RichText::new("Map a real place").strong();
+    let response = egui::CollapsingHeader::new(header)
+        .default_open(false)
+        .open(unfold.then_some(true))
+        .show(ui, |ui| {
+            crate::mapping::steps(ui, &mut nav.guide, reach, there);
+        });
+    response.header_response.on_hover_text(REAL_PLACE);
 }
 
 /// How the robot maps, finds where it is and plans: a choice of each, which
@@ -283,612 +301,6 @@ fn tell_workings(nav: &mut Navigation, session: &mut Session) {
     nav.told = Some(wanted);
 }
 
-/// One part of the window, which folds away.
-fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    egui::CollapsingHeader::new(RichText::new(title).strong())
-        .default_open(open)
-        .show(ui, add);
-}
-
-/// The scene's places. A click sends the robot there; "then" after what it
-/// does now.
-fn places(ui: &mut egui::Ui, session: &mut Session) {
-    if session.places.is_empty() {
-        ui.weak(NO_PLACES);
-        return;
-    }
-    let mut chosen = None;
-    ui.horizontal_wrapped(|ui| {
-        for place in &session.places {
-            let go = ui.button(place.name.as_str()).on_hover_text("Go there now");
-            if go.clicked() {
-                chosen = Some((place.goal(), false));
-            }
-            let then = ui.small_button("then").on_hover_text(LATER);
-            if then.clicked() {
-                chosen = Some((place.goal(), true));
-            }
-            ui.add_space(6.0);
-        }
-    });
-    match chosen {
-        Some((goal, true)) => session.then(goal),
-        Some((goal, false)) => session.go_to(goal),
-        None => {}
-    }
-}
-
-/// The steps that the robot was given last, to do them again. Each can be
-/// removed, and another added: going to a place, waiting, saying words or
-/// finding a thing.
-fn steps(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    new: &mut NewStep,
-    things: &[String],
-    angles: Angles,
-) {
-    put_aside(ui, session);
-    if session.mission.is_empty() {
-        ui.weak(NO_STEPS);
-    } else {
-        let arm = session.is_arm();
-        let mut remove = None;
-        egui::Grid::new("steps").num_columns(3).show(ui, |ui| {
-            for (i, goal) in session.mission.iter().enumerate() {
-                ui.label(format!("{}", i + 1));
-                ui.label(step_text(goal, arm, angles));
-                let button = ui.small_button("✖").on_hover_text("Remove this step");
-                if button.clicked() {
-                    remove = Some(i);
-                }
-                ui.end_row();
-            }
-        });
-        if let Some(i) = remove {
-            session.remove_step(i);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Run again").on_hover_text(RUN_AGAIN).clicked() {
-                session.run_mission();
-            }
-            if ui.button("Clear").on_hover_text(FORGET).clicked() {
-                session.clear_steps();
-            }
-        });
-    }
-    add_step(ui, session, new, things);
-}
-
-/// Steps that were cleared, or that a new goal took the place of: why, with
-/// Undo to bring them back.
-fn put_aside(ui: &mut egui::Ui, session: &mut Session) {
-    let Some((old, why)) = &session.put_aside else {
-        return;
-    };
-    let count = match old.len() {
-        1 => "1 step was".to_owned(),
-        n => format!("{n} steps were"),
-    };
-    let (mut undo, mut forget) = (false, false);
-    ui.horizontal_wrapped(|ui| {
-        ui.weak(format!("{count} {why}."));
-        undo = ui.small_button("Undo").on_hover_text(UNDO).clicked();
-        forget = ui.small_button("✖").on_hover_text(DISMISS).clicked();
-    });
-    if undo {
-        session.bring_back();
-    } else if forget {
-        session.put_aside = None;
-    }
-}
-
-/// What the Steps section adds.
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Place,
-    Wait,
-    Say,
-    Find,
-}
-
-impl Kind {
-    const ALL: [Kind; 4] = [Kind::Place, Kind::Wait, Kind::Say, Kind::Find];
-
-    fn text(self) -> &'static str {
-        match self {
-            Kind::Place => "go to",
-            Kind::Wait => "wait",
-            Kind::Say => "say",
-            Kind::Find => "find",
-        }
-    }
-}
-
-/// The step to add, as chosen in the Steps section.
-struct NewStep {
-    kind: Kind,
-    /// The place to go to, in the scene's list.
-    place: usize,
-    /// How long to wait.
-    seconds: f64,
-    /// What to say, or the thing to find.
-    words: String,
-}
-
-impl Default for NewStep {
-    fn default() -> Self {
-        Self {
-            kind: Kind::Place,
-            place: 0,
-            seconds: 2.0,
-            words: String::new(),
-        }
-    }
-}
-
-impl NewStep {
-    /// The goal, if what was typed makes one.
-    fn goal(&self, places: &[Place]) -> Option<Goal> {
-        let words = Words::new(self.words.trim()).ok();
-        match self.kind {
-            Kind::Place => places.get(self.place).map(Place::goal),
-            Kind::Wait => Some(Goal::Wait { wait: self.seconds }),
-            Kind::Say => words.map(|say| Goal::Say { say }),
-            Kind::Find => words.map(|find| Goal::Find { find }),
-        }
-    }
-}
-
-/// Adds a step after the others: going to a place, waiting, saying words, or
-/// turning around until the camera sees a thing. `things`: the scene's.
-fn add_step(ui: &mut egui::Ui, session: &mut Session, new: &mut NewStep, things: &[String]) {
-    let places = session.places.len();
-    if places == 0 && new.kind == Kind::Place {
-        new.kind = Kind::Wait;
-    }
-    new.place = new.place.min(places.saturating_sub(1));
-    let mut add = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Then");
-        egui::ComboBox::from_id_salt("step kind")
-            .selected_text(new.kind.text())
-            .show_ui(ui, |ui| {
-                for kind in Kind::ALL {
-                    if kind != Kind::Place || places > 0 {
-                        ui.selectable_value(&mut new.kind, kind, kind.text());
-                    }
-                }
-            });
-        match new.kind {
-            Kind::Place => {
-                egui::ComboBox::from_id_salt("step place")
-                    .selected_text(session.places[new.place].name.as_str())
-                    .show_ui(ui, |ui| {
-                        for (i, place) in session.places.iter().enumerate() {
-                            ui.selectable_value(&mut new.place, i, place.name.as_str());
-                        }
-                    });
-            }
-            Kind::Wait => {
-                let seconds = egui::DragValue::new(&mut new.seconds)
-                    .range(0.1..=MAX_WAIT)
-                    .speed(0.1)
-                    .suffix(" s");
-                ui.add(seconds);
-            }
-            Kind::Say | Kind::Find => {
-                let hint = match new.kind {
-                    Kind::Say => "hello",
-                    _ => "crate",
-                };
-                let field = egui::TextEdit::singleline(&mut new.words)
-                    .hint_text(hint)
-                    .char_limit(Words::MAX)
-                    .desired_width(110.0);
-                let response = ui.add(field);
-                crate::text_menu::menu(&response, true);
-                if new.kind == Kind::Find && !things.is_empty() {
-                    ui.menu_button("▾", |ui| {
-                        for thing in things {
-                            if ui.button(thing.as_str()).clicked() {
-                                new.words.clone_from(thing);
-                                ui.close();
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("The scene's things");
-                }
-            }
-        }
-        let goal = new.goal(&session.places);
-        let button = ui.add_enabled(goal.is_some(), egui::Button::new("Add"));
-        add = button.on_hover_text(hover(new.kind)).clicked();
-    });
-    if add && let Some(goal) = new.goal(&session.places) {
-        session.then(goal);
-    }
-}
-
-/// What adding a step of this kind does.
-fn hover(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Place => LATER,
-        Kind::Wait => "Stand still this long, after what it does now",
-        Kind::Say => "Say the words, after what it does now",
-        Kind::Find => {
-            "Turn on the spot until the camera sees it, after what it does now. A real robot \
-             needs a program to find things."
-        }
-    }
-}
-
-fn step_text(goal: &Goal, arm: bool, angles: Angles) -> String {
-    match goal {
-        Goal::At([x, y, z]) if arm => format!("Go to {x:.2} {y:.2} {z:.2}"),
-        Goal::Line { line: [x, y, z] } => format!("Straight to {x:.2} {y:.2} {z:.2}"),
-        Goal::At([x, y, _]) => format!("Go to {x:.1} {y:.1}"),
-        Goal::Facing {
-            at: [x, y, _],
-            heading,
-        } => format!("Go to {x:.1} {y:.1}, facing {}", angles.text(*heading)),
-        Goal::Hand(Hand::Close) => "Close the gripper".into(),
-        Goal::Hand(Hand::Open) => "Open the gripper".into(),
-        Goal::Tool { tool } => format!("Use the {tool}"),
-        Goal::Wait { wait } => format!("Wait {} s", number(*wait)),
-        Goal::Say { say } => format!("Say \"{say}\""),
-        Goal::Find { find } => format!("Find {}", with_article(find.as_str())),
-    }
-}
-
-/// Seconds as short as they go: 2, not 2.0.
-fn number(v: f64) -> String {
-    let text = format!("{v:.1}");
-    text.trim_end_matches(".0").to_owned()
-}
-
-/// "a crate" for "crate", and "the crate" as it is.
-fn with_article(thing: &str) -> String {
-    let words = thing.trim();
-    let first = words.split(' ').next().unwrap_or_default();
-    if ["a", "an", "the"]
-        .iter()
-        .any(|a| first.eq_ignore_ascii_case(a))
-    {
-        return words.to_owned();
-    }
-    let an = words.starts_with(['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U']);
-    format!("{} {words}", if an { "an" } else { "a" })
-}
-
-/// A patrol's stops and how it goes, as chosen in the window, and the patrol
-/// that runs.
-struct Patrol {
-    /// The scene's places in the order of the patrol, and whether each is a
-    /// stop.
-    stops: Vec<(String, bool)>,
-    /// The session that the places were listed for.
-    listed: Option<u32>,
-    /// Seconds to wait at each stop.
-    wait: f64,
-    rounds: u32,
-    /// Round after round, until it is stopped.
-    forever: bool,
-    run: Option<Run>,
-    /// Why the last patrol ended.
-    ended: Option<String>,
-}
-
-impl Default for Patrol {
-    fn default() -> Self {
-        Self {
-            stops: Vec::new(),
-            listed: None,
-            wait: 0.0,
-            rounds: 1,
-            forever: false,
-            run: None,
-            ended: None,
-        }
-    }
-}
-
-impl Patrol {
-    /// The patrol that `plan` keeps, with its places listed again when it
-    /// shows.
-    fn of(plan: &PatrolPlan) -> Self {
-        let stops = (plan.stops.iter())
-            .map(|name| (name.clone(), !plan.off.contains(name)))
-            .collect();
-        Self {
-            stops,
-            wait: plan.wait.clamp(0.0, 600.0),
-            rounds: plan.rounds.clamp(1, 1000),
-            forever: plan.forever,
-            ..Self::default()
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, session: &mut Session) {
-        if self.listed != Some(session.generation) {
-            self.listed = Some(session.generation);
-            list(&mut self.stops, &session.places);
-        }
-        if self.stops.is_empty() {
-            ui.weak(NO_PLACES);
-            return;
-        }
-        ui.weak(PATROL);
-        let running = self.run.is_some();
-        ui.add_enabled_ui(!running, |ui| self.settings(ui));
-        let ticked = self.stops.iter().filter(|(_, on)| *on).count();
-        ui.horizontal(|ui| {
-            if running {
-                if ui.button("Stop").clicked() {
-                    session.stop();
-                    self.run = None;
-                }
-            } else {
-                let start = ui.add_enabled(ticked >= 2, egui::Button::new("Start"));
-                if start.on_disabled_hover_text(TWO).clicked() {
-                    self.start(session);
-                }
-            }
-        });
-        if let Some(run) = &self.run {
-            ui.label(run.status());
-        } else if let Some(ended) = &self.ended {
-            ui.weak(ended.as_str());
-        }
-    }
-
-    /// The stops, their order, the wait and the rounds.
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        let last = self.stops.len() - 1;
-        let mut swap = None;
-        egui::Grid::new("patrol").num_columns(2).show(ui, |ui| {
-            for (i, (name, on)) in self.stops.iter_mut().enumerate() {
-                ui.checkbox(on, name.as_str());
-                ui.horizontal(|ui| {
-                    let up = ui.add_enabled(i > 0, egui::Button::new("⏶").small());
-                    if up.on_hover_text("Earlier").clicked() {
-                        swap = Some(i - 1);
-                    }
-                    let down = ui.add_enabled(i < last, egui::Button::new("⏷").small());
-                    if down.on_hover_text("Later").clicked() {
-                        swap = Some(i);
-                    }
-                });
-                ui.end_row();
-            }
-        });
-        if let Some(i) = swap {
-            self.stops.swap(i, i + 1);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Wait at each");
-            let wait = egui::DragValue::new(&mut self.wait)
-                .range(0.0..=600.0)
-                .speed(0.5)
-                .suffix(" s");
-            ui.add(wait);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Rounds");
-            let rounds = egui::DragValue::new(&mut self.rounds).range(1..=1000);
-            ui.add_enabled(!self.forever, rounds);
-            ui.checkbox(&mut self.forever, "Keep going");
-        });
-    }
-
-    /// Sends the robot to the first stop, or round all of them.
-    fn start(&mut self, session: &mut Session) {
-        let stops: Vec<(String, Goal)> = (self.stops.iter())
-            .filter(|(_, on)| *on)
-            .filter_map(|(name, _)| {
-                let place = session.places.iter().find(|p| p.name == *name)?;
-                Some((name.clone(), place.goal()))
-            })
-            .collect();
-        let wait = self.wait.max(0.0);
-        let Some(leg) = first_leg(stops.len(), wait > 0.0) else {
-            return;
-        };
-        let run = Run {
-            stops,
-            wait,
-            rounds: (!self.forever).then_some(self.rounds),
-            leg,
-            phase: GOING,
-            generation: session.generation,
-        };
-        run.send(session);
-        self.run = Some(run);
-        self.ended = None;
-    }
-}
-
-/// Keeps the order of the places that are still there, and adds new ones as
-/// stops at the end.
-fn list(stops: &mut Vec<(String, bool)>, places: &[Place]) {
-    stops.retain(|(name, _)| places.iter().any(|p| p.name == *name));
-    for place in places {
-        if !stops.iter().any(|(name, _)| *name == place.name) {
-            stops.push((place.name.clone(), true));
-        }
-    }
-}
-
-/// A patrol that runs.
-struct Run {
-    /// The stops, by name, as they were when it started.
-    stops: Vec<(String, Goal)>,
-    /// Seconds to wait at each.
-    wait: f64,
-    /// None to go on until it is stopped.
-    rounds: Option<u32>,
-    leg: Leg,
-    phase: Phase,
-    /// The session that it runs in.
-    generation: u32,
-}
-
-enum Phase {
-    /// On the way: whether the robot was seen moving, and for how many
-    /// seconds it has not been.
-    Going { moved: bool, still: f64 },
-    /// At a stop, for this many seconds more.
-    Waiting(f64),
-}
-
-const GOING: Phase = Phase::Going {
-    moved: false,
-    still: 0.0,
-};
-
-/// What a patrol does next.
-enum Next {
-    Stay,
-    Arrived,
-    Leg,
-    End(String),
-}
-
-impl Run {
-    /// Gives the robot the stops of this leg, instead of what it does now.
-    /// The steps stay as they are.
-    fn send(&self, session: &mut Session) {
-        let leg = &self.stops[self.leg.from..self.leg.to];
-        let goals: Vec<Goal> = leg.iter().map(|(_, goal)| *goal).collect();
-        session.run_goals(&goals);
-    }
-
-    /// Follows the robot for `dt` seconds. Returns why the patrol ended, if
-    /// it did.
-    fn follow(&mut self, session: &mut Session, dt: f64) -> Option<String> {
-        if session.generation != self.generation {
-            return Some(RESTARTED.into());
-        }
-        let state = session.view.state;
-        let next = match &mut self.phase {
-            Phase::Waiting(left) => {
-                *left -= dt;
-                if *left > 0.0 { Next::Stay } else { Next::Leg }
-            }
-            Phase::Going { moved, still } => {
-                if state == State::Moving {
-                    *moved = true;
-                    *still = 0.0;
-                } else {
-                    *still += dt;
-                }
-                // A goal is not taken at once, and a robot that is there
-                // already may never be seen moving.
-                let settled = *moved || *still > SETTLE;
-                match state {
-                    State::Blocked if settled => {
-                        let name = &self.stops[self.leg.from].0;
-                        Next::End(format!("The patrol stopped: there is no way to {name}."))
-                    }
-                    State::Idle if settled => Next::End(STOPPED.into()),
-                    State::Reached if settled && !session.has_later() => Next::Arrived,
-                    _ => Next::Stay,
-                }
-            }
-        };
-        match next {
-            Next::Stay => None,
-            Next::End(why) => Some(why),
-            Next::Arrived if self.wait > 0.0 => {
-                self.phase = Phase::Waiting(self.wait);
-                None
-            }
-            Next::Arrived | Next::Leg => {
-                let stops = self.stops.len();
-                let Some(leg) = next_leg(self.leg, stops, self.wait > 0.0, self.rounds) else {
-                    return Some(DONE.into());
-                };
-                self.leg = leg;
-                self.phase = GOING;
-                self.send(session);
-                None
-            }
-        }
-    }
-
-    /// Which round it is in, and where it goes.
-    fn status(&self) -> String {
-        let round = match self.rounds {
-            Some(n) => format!("Round {} of {n}", self.leg.round),
-            None => format!("Round {}", self.leg.round),
-        };
-        let name = &self.stops[self.leg.from].0;
-        match self.phase {
-            Phase::Waiting(left) => format!("{round}: waiting {left:.0} s at {name}"),
-            _ if self.leg.to - self.leg.from == 1 => format!("{round}: going to {name}"),
-            _ => format!("{round}: going round"),
-        }
-    }
-}
-
-/// A part of a patrol: the stops from `from` up to `to`, in a round that
-/// counts from 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Leg {
-    round: u32,
-    from: usize,
-    to: usize,
-}
-
-/// The first leg of a patrol of `stops` stops. Where it waits, each stop is a
-/// leg of its own; otherwise a leg is a whole round.
-fn first_leg(stops: usize, wait: bool) -> Option<Leg> {
-    (stops > 0).then_some(Leg {
-        round: 1,
-        from: 0,
-        to: if wait { 1 } else { stops },
-    })
-}
-
-/// The leg after `leg`, or None when the last round is done. `rounds` is
-/// None to go round for ever.
-fn next_leg(leg: Leg, stops: usize, wait: bool, rounds: Option<u32>) -> Option<Leg> {
-    if leg.to < stops {
-        return Some(Leg {
-            round: leg.round,
-            from: leg.to,
-            to: if wait { leg.to + 1 } else { stops },
-        });
-    }
-    let more = rounds.is_none_or(|n| leg.round < n);
-    let first = first_leg(stops, wait)?;
-    more.then_some(Leg {
-        round: leg.round + 1,
-        ..first
-    })
-}
-
-/// Leads the robot from stop to stop of a patrol. It does nothing while no
-/// patrol runs, or while the simulation is paused.
-pub fn patrol(mut nav: ResMut<Navigation>, mut session: ResMut<Session>, time: Res<Time<Real>>) {
-    if nav.patrol.run.is_none() || session.paused {
-        return;
-    }
-    let mut dt = time.delta_secs_f64();
-    if !session.is_real() {
-        dt *= session.pace;
-    }
-    let patrol = &mut nav.patrol;
-    let Some(run) = &mut patrol.run else {
-        return;
-    };
-    if let Some(why) = run.follow(&mut session, dt) {
-        patrol.ended = Some(why);
-        patrol.run = None;
-    }
-}
-
 /// Whether the map for the scene is saved, as last looked up.
 struct Saved {
     file: PathBuf,
@@ -913,7 +325,7 @@ fn is_saved(saved: &mut Option<Saved>, file: &Path) -> bool {
 }
 
 /// Saves, loads and clears the map, makes a scene of it, and shows it from
-/// above.
+/// above. `there`: the map of this scene is saved.
 fn map(
     ui: &mut egui::Ui,
     nav: &mut Navigation,
@@ -921,6 +333,7 @@ fn map(
     options: &mut Options,
     files: &mut Files,
     importer: &mut Importer,
+    there: bool,
 ) {
     if session.cfg.lidar().is_none() {
         ui.weak(NO_LASER);
@@ -947,7 +360,6 @@ fn map(
         }
     }
     let file = options.map_file();
-    let there = is_saved(&mut nav.saved, &file);
     let drawn = !session.view.map.is_empty();
     ui.horizontal_wrapped(|ui| {
         let save = ui.add_enabled(drawn, egui::Button::new("Save map"));
@@ -1154,65 +566,6 @@ fn draw_workings(painter: &egui::Painter, picture: &Picture, w: &Workings) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn patrols_go_round_in_order() {
-        // Without waiting, a leg is a whole round.
-        let first = first_leg(3, false).unwrap();
-        assert_eq!(first.from..first.to, 0..3);
-        let second = next_leg(first, 3, false, Some(2)).unwrap();
-        assert_eq!((second.round, second.from, second.to), (2, 0, 3));
-        assert_eq!(next_leg(second, 3, false, Some(2)), None);
-        assert_eq!(first_leg(0, false), None);
-        // Waiting at each stop, one stop at a time, round after round.
-        let mut leg = first_leg(3, true).unwrap();
-        let mut seen = vec![(leg.round, leg.from, leg.to)];
-        for _ in 0..4 {
-            leg = next_leg(leg, 3, true, None).unwrap();
-            seen.push((leg.round, leg.from, leg.to));
-        }
-        let expected = [(1, 0, 1), (1, 1, 2), (1, 2, 3), (2, 0, 1), (2, 1, 2)];
-        assert_eq!(seen, expected);
-        let last = Leg {
-            round: 2,
-            from: 2,
-            to: 3,
-        };
-        assert_eq!(next_leg(last, 3, true, Some(2)), None);
-    }
-
-    #[test]
-    fn patrol_stops_follow_the_places() {
-        let place = |name: &str| Place {
-            name: name.into(),
-            at: [0.0; 3],
-            heading: None,
-        };
-        let mut stops = vec![("b".to_owned(), false), ("gone".to_owned(), true)];
-        list(&mut stops, &[place("a"), place("b")]);
-        assert_eq!(stops, [("b".to_owned(), false), ("a".to_owned(), true)]);
-    }
-
-    #[test]
-    fn a_patrol_is_kept_as_it_was_chosen() {
-        let mut nav = Navigation::default();
-        assert_eq!(nav.patrol_plan(), None, "no stops yet");
-        let plan = PatrolPlan {
-            stops: vec!["b".into(), "a".into(), "c".into()],
-            off: vec!["a".into()],
-            wait: 5.0,
-            rounds: 0,
-            forever: true,
-        };
-        nav.set_patrol(Some(&plan));
-        let ticked: Vec<bool> = nav.patrol.stops.iter().map(|(_, on)| *on).collect();
-        assert_eq!(ticked, [true, false, true]);
-        let kept = nav.patrol_plan().unwrap();
-        assert_eq!(kept.rounds, 1, "one round at least");
-        assert_eq!((kept.stops, kept.off), (plan.stops, plan.off));
-        nav.set_patrol(None);
-        assert_eq!(nav.patrol_plan(), None);
-    }
 
     #[test]
     fn the_map_picture_is_made_again_only_when_needed() {

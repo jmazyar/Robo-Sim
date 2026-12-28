@@ -809,6 +809,11 @@ pub struct Arm {
     pub tool_rotation: [f64; 3],
     /// Joint angles at start-up, in the order of the URDF.
     pub home: Vec<f64>,
+    /// Joint angles with a name, which `Step::Pose` moves the arm to:
+    /// `[type.arm.poses]` with `up = [0, -1.2, 1.0, 0, 0.8, 0]`, one angle
+    /// per joint as for `home`. "home" itself is always there.
+    #[serde(default)]
+    pub poses: BTreeMap<String, Vec<f64>>,
     /// Fraction of the URDF's joint speed limits to use.
     pub speed: f64,
     /// Makes the first tool "gripper", instead of the bare flange.

@@ -12,7 +12,7 @@ use robo_models::serve::{Answer, Guest};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -135,9 +135,16 @@ impl Link {
     }
 }
 
-/// What answers a program: the robot and the scene shown now.
-pub(super) fn new_guest(session: &Session, options: &Options) -> anyhow::Result<Guest> {
-    Guest::new(session.cfg.clone(), options.scene()?)
+/// What answers a program: the robot and the scene shown now. Its photos go
+/// in the `captures` folder of Robo-Sim's data `folder`.
+pub(super) fn new_guest(
+    session: &Session,
+    options: &Options,
+    folder: &Path,
+) -> anyhow::Result<Guest> {
+    let mut guest = Guest::new(session.cfg.clone(), options.scene()?)?;
+    guest.save_photos_in(folder);
+    Ok(guest)
 }
 
 /// AI chat apps, such as Cursor, VS Code and Windsurf, that see and drive the
@@ -145,6 +152,8 @@ pub(super) fn new_guest(session: &Session, options: &Options) -> anyhow::Result<
 #[derive(Resource, Default)]
 pub struct Chats {
     link: Option<Link>,
+    /// Robo-Sim's data folder, where chat apps' photos go.
+    folder: PathBuf,
     /// What went wrong, or what was done.
     pub said: String,
 }
@@ -169,11 +178,12 @@ impl Chats {
     ) -> anyhow::Result<()> {
         ensure!(!session.is_real(), CHATS_REAL);
         install(folder)?;
-        let guest = new_guest(session, options)?;
+        let guest = new_guest(session, options, folder)?;
         let Ok(link) = Link::at(guest, CHAT_PORT, session.generation) else {
             bail!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
         };
         self.link = Some(link);
+        self.folder = folder.to_path_buf();
         self.said.clear();
         Ok(())
     }
@@ -224,7 +234,7 @@ pub fn serve_chats(
     if link.generation != session.generation {
         link.generation = session.generation;
         if let Some(stream) = &link.stream {
-            match new_guest(&session, &options) {
+            match new_guest(&session, &options, &chats.folder) {
                 Ok(guest) => link.guest = guest,
                 Err(e) => {
                     // It connects again, and starts afresh, when it next
@@ -246,7 +256,7 @@ pub fn serve_chats(
             return;
         }
         // Each chat starts afresh, with the robot and scene shown now.
-        match new_guest(&session, &options) {
+        match new_guest(&session, &options, &chats.folder) {
             Ok(guest) => link.guest = guest,
             Err(e) => chats.said = format!("{e:#}"),
         }

@@ -6,6 +6,7 @@ use crate::editor::Editor;
 use crate::library::Graphics;
 use crate::mount::Mount;
 use crate::panel::Files;
+use crate::route::{Route, RoutePlan};
 use crate::sensors::{Seen, tint};
 use crate::session::Session;
 use crate::{Options, Show};
@@ -70,6 +71,8 @@ pub enum Kept {
     Costmaps,
     Points,
     Clouds,
+    /// The route's spots, and lines from stop to stop.
+    Route,
 }
 
 /// What the kept overlays show now.
@@ -83,6 +86,8 @@ pub struct Drawn {
     points: Option<Instant>,
     /// The point clouds' version.
     clouds: u64,
+    /// The route's version, and the session whose places it goes to.
+    route: Option<(u64, u32)>,
 }
 
 #[derive(Component)]
@@ -141,6 +146,7 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
         Kept::Costmaps,
         Kept::Points,
         Kept::Clouds,
+        Kept::Route,
     ];
     for layer in layers {
         let gizmo = Gizmo {
@@ -345,6 +351,8 @@ pub fn move_shapes(
         return;
     }
     let poses = session.sim().poses();
+    // A sitting robot's box is lower.
+    let squash = session.sim().squash();
     for (shape, mut at) in &mut query {
         let Some((p, q)) = poses
             .get(shape.0)
@@ -354,7 +362,10 @@ pub fn move_shapes(
             continue;
         };
         // Things that stand still cost nothing to draw again.
-        let new = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
+        let mut new = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
+        if let Some((_, share)) = squash.filter(|s| s.0 == shape.0) {
+            new.scale.z = share;
+        }
         at.set_if_neq(new);
     }
 }
@@ -438,6 +449,7 @@ pub fn move_camera(
     session: Res<Session>,
     show: Res<Show>,
     mount: Res<Mount>,
+    route: Res<Route>,
     mut pressed: Local<Option<(Vec2, bool)>>,
     mut clicked: Local<Option<(Instant, Vec2)>>,
 ) {
@@ -448,13 +460,15 @@ pub fn move_camera(
     // Where the left button went down, and whether it was dragged since.
     // Not while a sensor's handle is dragged, in [`crate::mount::drag`].
     let busy = mount.busy();
-    let free = !editor.open && !options.place_robot && !busy;
+    let free = !editor.open && !options.place_robot && !route.marking && !busy;
     // A drag with Ctrl (Cmd on a Mac) is for the goal, in [`click_goal`].
     let command = keys.any_pressed(COMMAND);
     // A click without a drag, as the button comes up: two of them close
     // together, at about the same place, show the whole scene again.
-    // Not while a click sends the robot, from the toolbar: two quick goals.
-    let click = buttons.just_released(MouseButton::Left) && over && !show.click_to_send;
+    // Not while a click sends the robot, or adds a spot, from the toolbar:
+    // two quick goals.
+    let clicks = show.click_to_send || route.marking;
+    let click = buttons.just_released(MouseButton::Left) && over && !clicks;
     if click && let Some((from, false)) = *pressed {
         let again = clicked.is_some_and(|(when, at)| {
             when.elapsed() < DOUBLE_CLICK && at.distance(from) < DRAG * 2.0
@@ -527,6 +541,7 @@ pub fn click_goal(
     egui: Res<EguiWantsInput>,
     seen: Res<Seen>,
     mount: Res<Mount>,
+    mut route: ResMut<Route>,
     mut pressed: Local<Option<Vec3>>,
     mut click: Local<Option<Vec2>>,
     mut gizmos: Gizmos,
@@ -572,6 +587,32 @@ pub fn click_goal(
         {
             draw_drag(&mut gizmos, from, to);
         }
+        return;
+    }
+    // From the toolbar's Mark spots: a click adds a spot to the route, and a
+    // drag from it the way to face there. Esc ends it.
+    if route.marking {
+        let done = keys.just_pressed(KeyCode::Escape) || editor.open || session.is_arm();
+        if done {
+            route.marking = false;
+            *pressed = None;
+        } else if buttons.just_pressed(MouseButton::Left) && over {
+            *pressed = under_mouse(0.0);
+        } else if buttons.just_released(MouseButton::Left)
+            && let Some(from) = pressed.take()
+        {
+            let way = under_mouse(0.0).map_or(Vec3::ZERO, |to| to - from);
+            let turned = way.length() > 0.1;
+            let heading = turned.then(|| f64::from(way.y.atan2(way.x)).to_degrees());
+            let at = [f64::from(from.x), f64::from(from.y)];
+            route.add_spot(at, heading, &mut session);
+        }
+        if let Some(from) = *pressed
+            && let Some(to) = under_mouse(0.0)
+        {
+            draw_drag(&mut gizmos, from, to);
+        }
+        *click = None;
         return;
     }
     // A sensor's handle being dragged is no click on the floor.
@@ -646,11 +687,13 @@ pub const COMMAND: [KeyCode; 4] = [
 
 /// Draws the map, the costmaps and the 3D points again, but only when they
 /// have changed. They can have many thousands of lines.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_kept(
     session: Res<Session>,
     show: Res<Show>,
     seen: Res<Seen>,
     displays: Res<Displays>,
+    route: Res<Route>,
     mut drawn: Local<Drawn>,
     mut kept: Query<(&Kept, &mut Gizmo)>,
     mut drawings: ResMut<Assets<GizmoAsset>>,
@@ -682,6 +725,11 @@ pub fn draw_kept(
     if drawn.clouds != displays.version {
         drawn.clouds = displays.version;
         changed.push(Kept::Clouds);
+    }
+    let stops = Some((route.version(), session.generation));
+    if drawn.route != stops {
+        drawn.route = stops;
+        changed.push(Kept::Route);
     }
     for (layer, mut gizmo) in &mut kept {
         if !changed.contains(layer) {
@@ -717,6 +765,7 @@ pub fn draw_kept(
                     draw_cloud(&mut drawing, cloud.points(one), cloud.size);
                 }
             }
+            Kept::Route => draw_route(&mut drawing, &route.plan, &session.places),
         }
         gizmo.handle = drawings.add(drawing);
     }
@@ -727,6 +776,36 @@ fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// How high a spot's post is, at least, in metres, and where its name shows.
+const POST: f64 = 0.4;
+
+/// The route: its spots as rings with a post and the way to face there, and
+/// lines from stop to stop in order. Places have their flags already.
+fn draw_route(drawing: &mut GizmoAsset, plan: &RoutePlan, places: &[Place]) {
+    let color = Color::srgb(1.0, 0.77, 0.24);
+    let flat = Quat::from_rotation_x(FRAC_PI_2);
+    let floor = |x: f64, y: f64| point([x, y, 0.0]) + Vec3::Y * 0.04;
+    let mut last = None;
+    for mark in plan.marks(places) {
+        let [x, y, z] = mark.at;
+        let at = floor(x, y);
+        if let Some(before) = last {
+            drawing.line(before, at, color);
+        }
+        last = Some(at);
+        if mark.spot.is_none() {
+            continue;
+        }
+        drawing.circle(Isometry3d::new(at, flat), 0.18, color);
+        drawing.line(at, point([x, y, z.max(POST)]), color);
+        if let Some(heading) = mark.heading {
+            let (sin, cos) = heading.to_radians().sin_cos();
+            let to = floor(x + cos * 0.5, y + sin * 0.5);
+            drawing.arrow(at, to, color).with_tip_length(0.15);
+        }
     }
 }
 
@@ -919,8 +998,10 @@ pub fn name_marks(
     session: Res<Session>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
+    route: Res<Route>,
 ) -> Result {
-    if session.places.is_empty() && session.zones.is_empty() {
+    let marks = session.places.len() + session.zones.len() + route.labels().len();
+    if marks == 0 {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
@@ -937,9 +1018,11 @@ pub fn name_marks(
     let flag = |p: &Place| [p.at[0], p.at[1], p.at[2].max(FLAG as f32)];
     let places = (session.places.iter()).map(|p| (&p.name, flag(p)));
     let zones = (session.zones.iter()).map(|z| (&z.name, [z.at[0], z.at[1], 0.0]));
+    let post = POST as f32;
+    let spots = (route.labels().iter()).map(|(n, [x, y, z])| (n, [*x, *y, z.max(post)]));
     let painter = ctx.layer_painter(egui::LayerId::background());
     let font = egui::FontId::proportional(13.0);
-    for (name, [x, y, z]) in places.chain(zones) {
+    for (name, [x, y, z]) in places.chain(zones).chain(spots) {
         let spot = to_bevy() * Vec3::new(x, y, z + 0.1);
         let Ok(spot) = camera.world_to_viewport(at, spot) else {
             continue;

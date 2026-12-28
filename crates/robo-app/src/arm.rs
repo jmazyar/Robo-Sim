@@ -2,8 +2,10 @@
 //! where it should go, or a joint to turn it: the arm moves when the mouse is
 //! let go, around obstacles. A real arm waits for Move, so that one click
 //! never moves it. The same for an arm that a wheeled or legged robot
-//! carries: the picture is then from the arm's base on the robot.
+//! carries: the picture is then from the arm's base on the robot. A pose can
+//! be saved with a name in the robot's file, for a route to go back to it.
 
+use crate::files::write_atomic;
 use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
@@ -13,7 +15,7 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use robo_brain::kinematics::Chain;
-use robo_msgs::{Pose, Tool, ToolKind, ToolName};
+use robo_msgs::{Pose, RobotConfig, RobotKind, Tool, ToolKind, ToolName, Words};
 use robo_sim::suite::{Goal, Hand};
 use std::path::PathBuf;
 
@@ -40,6 +42,8 @@ const WAITS: &str = "Not sent yet. Check the shadow arm, then press Move.";
 const MOVE_HELP: &str = "At the Max. speed set on the Drive page of the real robot window. \
                          Space stops it.";
 const ASK_HOME: &str = "Move the arm home? It moves at once.";
+const SAVE_POSE: &str = "Keep the joint angles set now under a name, in the robot's file. A \
+                         route's stop can then move the arm to this pose.";
 
 /// For a real arm that somebody changes the tool of.
 const BY_HAND: &str = "The arm cannot change its tool itself: fit the tool by hand first, \
@@ -64,6 +68,8 @@ enum Order {
     UseTool(ToolName),
     /// The tool is turned on, or off.
     Switch(bool),
+    /// These joint angles are saved as a pose with this name.
+    SavePose(String, Vec<f64>),
 }
 
 /// What the window remembers between frames.
@@ -90,6 +96,8 @@ pub struct ArmWindow {
     held: bool,
     /// Home was pressed, and waits for Move or Cancel.
     ask_home: bool,
+    /// The name of a pose to save, while it is typed.
+    naming: Option<String>,
 }
 
 /// What the row of the tool shows.
@@ -212,6 +220,7 @@ pub fn window(
             let hand = if on { Hand::Close } else { Hand::Open };
             session.then(Goal::Hand(hand));
         }
+        Some(Order::SavePose(pose, q)) => save_pose(&mut session, &options, &pose, &q),
         None => {}
     }
     state.chain = Some((name, urdf, chain));
@@ -321,6 +330,46 @@ impl ArmWindow {
             } else {
                 order = Some(Order::Pose(pose(chain, home)));
             }
+        }
+        if let Some(o) = self.save_pose(ui, now) {
+            order = Some(o);
+        }
+        order
+    }
+
+    /// Save this pose…, which asks for a name: the joint angles set now,
+    /// or where the arm is.
+    fn save_pose(&mut self, ui: &mut egui::Ui, now: &[f64]) -> Option<Order> {
+        let Some(name) = &mut self.naming else {
+            let ask = ui.button("Save this pose…").on_hover_text(SAVE_POSE);
+            if ask.clicked() {
+                self.naming = Some(String::new());
+            }
+            return None;
+        };
+        let (mut order, mut done) = (None, false);
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            let field = egui::TextEdit::singleline(name)
+                .hint_text("up")
+                .char_limit(Words::MAX)
+                .desired_width(110.0);
+            let response = ui.add(field);
+            crate::text_menu::menu(&response, true);
+            let key = pose_key(name);
+            let why = key.as_ref().err().copied().unwrap_or_default();
+            let save = ui.add_enabled(key.is_ok(), egui::Button::new("Save"));
+            if save.on_disabled_hover_text(why).clicked()
+                && let Ok(key) = key
+            {
+                let q = self.angles.clone().unwrap_or_else(|| now.to_vec());
+                order = Some(Order::SavePose(key, q));
+                done = true;
+            }
+            done |= ui.button("Cancel").clicked();
+        });
+        if done {
+            self.naming = None;
         }
         order
     }
@@ -621,6 +670,76 @@ fn draw(
     }
 }
 
+/// A pose's name as the robot file's key: letters, digits, - and _, with
+/// spaces as _. Or why it cannot be one.
+fn pose_key(name: &str) -> Result<String, &'static str> {
+    let key = name.trim().replace(' ', "_");
+    let fits = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if key.is_empty() {
+        Err("Type a name first")
+    } else if key == robo_msgs::HOME_POSE {
+        Err("Home is the pose that the arm starts in: choose another name")
+    } else if key.len() > Words::MAX || !key.chars().all(fits) {
+        Err("Use only letters, digits, - and _")
+    } else {
+        Ok(key)
+    }
+}
+
+/// The table of the robot file that the arm is in: an arm robot's, or the
+/// arm that a wheeled or walking robot carries.
+fn arm_table(kind: &RobotKind) -> Option<&'static str> {
+    match kind {
+        RobotKind::Arm(_) => Some("type.arm"),
+        RobotKind::Mobile(m) if m.arm.is_some() => Some("type.mobile.arm"),
+        RobotKind::Legged(l) if l.arm.is_some() => Some("type.legged.arm"),
+        _ => None,
+    }
+}
+
+/// The text of a robot file with the pose `name`, at joint angles `q`, in
+/// the `poses` of the arm in `table`.
+fn with_pose(text: &str, table: &str, name: &str, q: &[f64]) -> anyhow::Result<String> {
+    let angles: Vec<String> = q.iter().map(|v| angle_text(*v)).collect();
+    let value = format!("[{}]", angles.join(", "));
+    RobotConfig::change(text, &format!("{table}.poses"), name, &value)
+}
+
+/// An angle as the robot file has it: 4 decimals at most, and never -0.
+fn angle_text(v: f64) -> String {
+    let v = (v * 1e4).round() / 1e4;
+    let v = if v == 0.0 { 0.0 } else { v };
+    format!("{v:?}")
+}
+
+/// Writes the pose into the robot's file. The simulation starts again with
+/// it; a real robot learns it the next time the app drives it.
+fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) {
+    let Some(table) = arm_table(&session.cfg.kind) else {
+        return;
+    };
+    let write = || -> anyhow::Result<()> {
+        let text = std::fs::read_to_string(&options.robot)?;
+        write_atomic(&options.robot, with_pose(&text, table, name, q)?)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        session.error = Some(format!("The pose was not saved: {e:#}"));
+        return;
+    }
+    let saved = format!("The pose '{name}' is saved in the robot's file");
+    if session.is_real() {
+        if let Some(arm) = session.cfg.arm_mut() {
+            arm.poses.insert(name.to_owned(), q.to_vec());
+        }
+        let text = format!("{saved}. The real robot can go to it once the app drives it again.");
+        session.notice = Some(text);
+    } else {
+        crate::restart(session, options);
+        session.notice = Some(format!("{saved}, and the simulation started again."));
+    }
+}
+
 /// Where the tool's tip is at joint angles `q`, and how it is turned.
 fn pose(chain: &Chain, q: &[f64]) -> Pose {
     let tool = chain.tool(q);
@@ -646,5 +765,35 @@ mod tests {
         };
         state.forget();
         assert!(!state.held && state.angles.is_none() && state.target.is_none());
+    }
+
+    #[test]
+    fn a_pose_is_written_into_the_arms_table() -> anyhow::Result<()> {
+        assert_eq!(pose_key(" look down "), Ok("look_down".to_owned()));
+        assert!(pose_key("home").is_err() && pose_key("").is_err());
+        assert!(pose_key("up?").is_err());
+        assert_eq!(angle_text(-0.000_01), "0.0");
+        assert_eq!(angle_text(1.234_567), "1.2346");
+        let arm6 = include_str!("../../../robots/arm6.toml");
+        let cfg = RobotConfig::parse(arm6)?;
+        let table = arm_table(&cfg.kind).expect("an arm");
+        assert_eq!(table, "type.arm");
+        let home = cfg.arm().expect("an arm").home.clone();
+        let mut up = home.clone();
+        up[1] -= 0.5;
+        let text = with_pose(arm6, table, "up", &up)?;
+        let again = with_pose(&text, table, "down", &home)?;
+        let cfg = RobotConfig::parse(&again)?;
+        let arm = cfg.arm().expect("an arm");
+        assert_eq!(arm.pose("down"), Some(home.as_slice()));
+        let saved = arm.pose("up").expect("saved");
+        assert!(saved.iter().zip(&up).all(|(a, b)| (a - b).abs() < 1e-3));
+        // Saved again, a pose takes the place of the old one.
+        let moved = with_pose(&again, table, "up", &home)?;
+        let cfg = RobotConfig::parse(&moved)?;
+        assert_eq!(cfg.arm().and_then(|a| a.pose("up")), Some(home.as_slice()));
+        let amr = include_str!("../../../robots/amr.toml");
+        assert_eq!(arm_table(&RobotConfig::parse(amr)?.kind), None);
+        Ok(())
     }
 }

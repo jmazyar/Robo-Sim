@@ -417,9 +417,8 @@ fn fresh(name: &str, taken: &BTreeSet<String>) -> String {
 /// at `mount` and `mount_yaw`.
 fn carry(body: &mut Model, base: &str, arm: &Arm, model: Model) -> anyhow::Result<Carried> {
     let Model { links, joints, .. } = model;
-    let names = |links: &[Link]| -> BTreeSet<String> {
-        links.iter().map(|l| l.name.clone()).collect()
-    };
+    let names =
+        |links: &[Link]| -> BTreeSet<String> { links.iter().map(|l| l.name.clone()).collect() };
     let mut taken = names(&body.links);
     taken.extend(names(&links));
     let renamed: BTreeMap<String, String> = (links.iter())

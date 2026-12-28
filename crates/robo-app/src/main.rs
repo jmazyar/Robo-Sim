@@ -29,6 +29,7 @@ mod projects;
 mod properties;
 mod pyenv;
 mod real;
+mod route;
 mod sensors;
 mod session;
 mod settings;
@@ -226,7 +227,7 @@ pub struct Show {
     about: bool,
     /// Opens the map's tools in the Navigation window once.
     open_map: bool,
-    /// The window with the places, the steps, patrols and the map.
+    /// The window with the route, the map and the navigation settings.
     navigation: bool,
     /// The window to choose the robot's sensors.
     fit: bool,
@@ -246,7 +247,7 @@ pub struct Show {
     ai: bool,
     /// The window for AI missions.
     missions: bool,
-    /// The steps to map a real place and make a scene of it.
+    /// Opens the Navigation window's Map tab once, at the steps to map a real place.
     mapping: bool,
     /// The window that runs commands.
     terminal: bool,
@@ -485,6 +486,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<terminal::Terminal>()
         .init_resource::<pyenv::PythonSetup>()
         .init_resource::<navigation::Navigation>()
+        .init_resource::<route::Route>()
         .init_resource::<settings::SettingsPage>()
         .init_resource::<projects::Projects>()
         .init_resource::<sources::Sources>()
@@ -501,7 +503,6 @@ fn main() -> anyhow::Result<()> {
                 icon::window_icon,
                 chrome::apply,
                 terminal::poll,
-                navigation::patrol,
                 close_requested,
                 remember_last,
                 sources::update,
@@ -516,7 +517,8 @@ fn main() -> anyhow::Result<()> {
                 editor::keys,
                 editor::mouse,
                 view::click_goal,
-                advance,
+                // The route follows what the robot did, and takes its photos.
+                (advance, route::follow).chain(),
                 (programs::serve, programs::serve_chats, missions::serve).chain(),
                 view::rebuild,
                 ApplyDeferred,
@@ -557,8 +559,8 @@ fn main() -> anyhow::Result<()> {
                 arm::window,
                 settings::window,
                 ai::window,
-                // The lidar and recording windows, which it opens.
-                (mapping::window, feeds::window).chain(),
+                // The lidar and recording windows.
+                feeds::window,
                 editor::window,
                 projects::window,
                 // Last, to see a quit asked anywhere in this frame.

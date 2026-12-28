@@ -184,6 +184,8 @@ If you mounted a gripper, set the distance from the flange to its tip in the rob
 
 Start the same Zenoh bridge on a computer in the robot's network, which is `192.168.123.x`: by cable, that computer needs [a fixed address](#a-fixed-address-for-this-computer) such as `192.168.123.99`. The robot must stand, in its normal walking mode. Its 3D scanner must be turned into a flat `scan`, for example with [pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan). Only the EDU versions accept commands from programs.
 
+A route's **Sit down** and **Stand up**, and `robot.sit()` and `robot.stand()`, use the sport API's Sit and RiseSit on the Go2 and B2. The app does not hear back whether the robot sat: it waits a moment and goes on. Other robots skip these steps, with a message.
+
 ## iRobot Create 3 and TurtleBot 4
 
 Both use ROS 2, so the bridge above is all they need. The Create 3 limits itself to 0.3 m/s, and keeps its own cliff sensors and bumper on. The brain does not read the Create 3's bumper over ROS 2 yet; only the simulated one uses it.
@@ -225,7 +227,7 @@ Write a small program that talks to your robot on one side and JSON on the other
 
 ## Map a room with a lidar in your hand
 
-No robot is needed to map a room: carry a laser scanner through it. Plug an RPLIDAR, such as an A1, A2, A3, C1, S1 or S2, into the computer by USB, and choose **Robot → Map with a lidar in your hand…**, or **Map with a lidar in your hand** on the Connect step of **Map a real place**. The window installs pyserial into [Robo-Sim's Python](python.md#robo-sims-own-python) when it is missing, and lists the serial ports. On Linux, your user may need to be in the `dialout` group; on Windows, install the CP210x driver of the lidar's USB adapter. Choose the port and the model, or **Find out by itself**, and **Start**.
+No robot is needed to map a room: carry a laser scanner through it. Plug an RPLIDAR, such as an A1, A2, A3, C1, S1 or S2, into the computer by USB, and choose **Robot → Map with a lidar in your hand…**, or **Map with a lidar in your hand** on the Connect step of **Map a real place**, in the **Map** tab of the Navigation window. The window installs pyserial into [Robo-Sim's Python](python.md#robo-sims-own-python) when it is missing, and lists the serial ports. On Linux, your user may need to be in the `dialout` group; on Windows, install the CP210x driver of the lidar's USB adapter. Choose the port and the model, or **Find out by itself**, and **Start**.
 
 The app opens the empty scene, and the map starts where the lidar is. Hold it still for a moment, then carry it level at waist height with your body behind it, walk and turn slowly, and come back to the start now and then so that the map closes. The window says when it lost track. **Save the map** keeps it, and **Make a practice scene from this map** opens it as a scene, **Mapped room**, to try a robot in.
 

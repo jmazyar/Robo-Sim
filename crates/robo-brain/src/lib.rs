@@ -27,6 +27,8 @@ use robo_msgs::{
 
 /// Without fresh sensor data for this long, the robot is told to stop.
 pub const SENSOR_TIMEOUT: f64 = 0.5;
+/// Why a robot without an arm cannot go to an arm's pose.
+pub const NO_ARM: &str = "This robot has no arm.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
@@ -72,6 +74,17 @@ pub trait Brain: Send + Sync {
     /// Fits an arm with another of the tools in its robot file, once it
     /// stands still.
     fn use_tool(&mut self, _name: ToolName) {}
+    /// Moves an arm to its pose with this name, once it stands still:
+    /// "home", or one of the arm's `poses`. Says why it cannot, such as for
+    /// a name that the arm does not know.
+    fn go_to_pose(&mut self, _name: &str) -> Result<(), String> {
+        Err(NO_ARM.into())
+    }
+    /// The joint angles of an arm's pose with this name, for an arm whose
+    /// motion something else plans, such as MoveIt.
+    fn pose_joints(&self, _name: &str) -> Result<JointState, String> {
+        Err(NO_ARM.into())
+    }
     /// The tool fitted to an arm now, and whether it is on.
     fn tool(&self) -> Option<Fitted> {
         None

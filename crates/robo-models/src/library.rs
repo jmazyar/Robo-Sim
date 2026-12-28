@@ -206,12 +206,7 @@ fn tool_among<'a>(model: &'a Model, tips: Vec<&'a str>) -> Option<&'a str> {
     Some(fixed.copied().unwrap_or(finger.parent.as_str()))
 }
 
-fn draft(
-    model: &Model,
-    name: &str,
-    kind: Kind,
-    arm: Option<&ArmPart>,
-) -> anyhow::Result<String> {
+fn draft(model: &Model, name: &str, kind: Kind, arm: Option<&ArmPart>) -> anyhow::Result<String> {
     let mut t = format!("name = {name:?}\nnotes = \"Imported. Check the values in this file.\"\n");
     if kind == Kind::Arm {
         let tool = tool_of(model).context("the model has no links")?;

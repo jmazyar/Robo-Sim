@@ -36,6 +36,10 @@ pub struct ArmBrain {
     joints: Option<Vec<f64>>,
     joints_at: f64,
     goal: Option<Pose>,
+    /// Joint angles to go to, such as those of a pose with a name.
+    joint_goal: Option<Vec<f64>>,
+    /// The poses with a name, "home" first.
+    poses: Vec<(String, Vec<f64>)>,
     /// The goal is reached along a straight line.
     straight: bool,
     stop: bool,
@@ -70,6 +74,17 @@ impl ArmBrain {
                 "the gripper needs one 'open' and one 'closed' position per joint"
             );
         }
+        for (name, angles) in &cfg.poses {
+            ensure!(
+                angles.len() == chain.limits.len(),
+                "the pose '{name}' has {} values, but the arm has {} joints",
+                angles.len(),
+                chain.limits.len()
+            );
+        }
+        let poses = (cfg.pose_names().into_iter())
+            .filter_map(|name| Some((name.to_owned(), cfg.pose(name)?.to_vec())))
+            .collect();
         let fitted = cfg.start_index();
         let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home, &cfg.tool_link)?;
         Ok(Self {
@@ -80,6 +95,8 @@ impl ArmBrain {
             joints: None,
             joints_at: f64::NEG_INFINITY,
             goal: None,
+            joint_goal: None,
+            poses,
             straight: false,
             stop: false,
             motion: None,
@@ -100,11 +117,10 @@ impl ArmBrain {
         self
     }
 
-    /// Around everything it knows about, its own links included.
-    fn plan(&self, from: &[f64], goal: &Pose) -> Result<Vec<Vec<f64>>, String> {
+    /// Where a motion from `from` begins: it may have stopped a little
+    /// closer to something than planned, and then it backs off first.
+    fn start_from(&self, from: &[f64]) -> Result<Vec<f64>, String> {
         let free = |q: &[f64]| self.body.is_free(q);
-        // It may have stopped a little closer to something than planned. Then
-        // it backs off first.
         let Some(start) = planner::nearest_free(from, free) else {
             let contact = self.body.contact(from, 1.0).unwrap_or_default();
             return Err(format!("Too close already: {contact}."));
@@ -112,6 +128,39 @@ impl ArmBrain {
         if let Some(contact) = self.body.contact(from, 0.3) {
             return Err(format!("Too close already: {contact}."));
         }
+        Ok(start)
+    }
+
+    /// To these joint angles, around everything it knows about, its own
+    /// links included.
+    fn plan_joints(&self, from: &[f64], to: &[f64]) -> Result<Vec<Vec<f64>>, String> {
+        let free = |q: &[f64]| self.body.is_free(q);
+        let start = self.start_from(from)?;
+        let beyond = (to.iter().zip(&self.chain.limits))
+            .find(|(q, l)| **q < l.min - ARRIVED || **q > l.max + ARRIVED);
+        if let Some((_, l)) = beyond {
+            let (min, max) = (l.min, l.max);
+            let name = &l.name;
+            return Err(format!(
+                "The pose is beyond what {name} can turn: {min:.2} to {max:.2} rad."
+            ));
+        }
+        if !free(to) {
+            let contact = self.body.contact(to, 1.0).unwrap_or_default();
+            return Err(format!("Something is in the way of the pose: {contact}."));
+        }
+        let mut path = planner::plan_by(self.planner, &start, to, &self.chain.limits, free)
+            .ok_or("There is no free way to the pose.")?;
+        if start != from {
+            path.insert(0, from.to_vec());
+        }
+        Ok(path)
+    }
+
+    /// Around everything it knows about, its own links included.
+    fn plan(&self, from: &[f64], goal: &Pose) -> Result<Vec<Vec<f64>>, String> {
+        let free = |q: &[f64]| self.body.is_free(q);
+        let start = self.start_from(from)?;
         let to = self.chain.solve(goal, &start, free).ok_or_else(|| {
             match self.chain.solve(goal, &start, |_| true) {
                 Some(q) => format!(
@@ -228,6 +277,16 @@ impl ArmBrain {
         Ok(self.trajectory(points))
     }
 
+    /// The joint angles of the pose with this name, or why there are none.
+    fn named(&self, name: &str) -> Result<&[f64], String> {
+        if let Some((_, q)) = self.poses.iter().find(|(n, _)| n == name) {
+            return Ok(q.as_slice());
+        }
+        let names: Vec<&str> = self.poses.iter().map(|(n, _)| n.as_str()).collect();
+        let names = names.join(", ");
+        Err(format!("This arm has no pose '{name}', only {names}."))
+    }
+
     /// A zero stamp in the header means "start now" to ROS controllers.
     fn trajectory(&self, points: Vec<JointTrajectoryPoint>) -> Command {
         Command::Trajectory(JointTrajectory {
@@ -250,8 +309,33 @@ impl Brain for ArmBrain {
 
     fn set_goal(&mut self, goal: Pose) {
         self.goal = Some(goal);
+        self.joint_goal = None;
         self.straight = false;
         self.state = State::Moving;
+    }
+
+    fn go_to_pose(&mut self, name: &str) -> Result<(), String> {
+        match self.named(name).map(<[f64]>::to_vec) {
+            Ok(q) => {
+                self.goal = None;
+                self.joint_goal = Some(q);
+                self.state = State::Moving;
+                Ok(())
+            }
+            Err(why) => {
+                self.reason = Some(why.clone());
+                self.state = State::Blocked;
+                Err(why)
+            }
+        }
+    }
+
+    fn pose_joints(&self, name: &str) -> Result<JointState, String> {
+        Ok(JointState {
+            name: self.chain.limits.iter().map(|l| l.name.clone()).collect(),
+            position: self.named(name)?.to_vec(),
+            ..Default::default()
+        })
     }
 
     fn set_line(&mut self, goal: Pose) {
@@ -311,6 +395,7 @@ impl Brain for ArmBrain {
 
     fn cancel(&mut self) {
         self.goal = None;
+        self.joint_goal = None;
         self.grip = None;
         self.switch = None;
         self.gripping = None;
@@ -352,6 +437,7 @@ impl Brain for ArmBrain {
         }
         if self.motion.is_none()
             && self.goal.is_none()
+            && self.joint_goal.is_none()
             && let Some(i) = self.switch.take()
         {
             // What the old tool held stays where it is.
@@ -364,6 +450,7 @@ impl Brain for ArmBrain {
         }
         if self.motion.is_none()
             && self.goal.is_none()
+            && self.joint_goal.is_none()
             && let Some(close) = self.grip.take()
         {
             let kind = self.tools[self.fitted].kind;
@@ -387,12 +474,19 @@ impl Brain for ArmBrain {
             self.state = State::Moving;
             return Some(Command::Gripper(close));
         }
-        if let Some(goal) = self.goal.take() {
-            let planned = if std::mem::take(&mut self.straight) {
+        let planned = if let Some(goal) = self.goal.take() {
+            Some(if std::mem::take(&mut self.straight) {
                 self.straight(&q, &goal, now)
             } else {
                 self.plan(&q, &goal).map(|stops| self.start(stops, now))
-            };
+            })
+        } else if let Some(to) = self.joint_goal.take() {
+            let stops = self.plan_joints(&q, &to);
+            Some(stops.map(|stops| self.start(stops, now)))
+        } else {
+            None
+        };
+        if let Some(planned) = planned {
             return match planned {
                 Ok(command) => {
                     self.reason = None;

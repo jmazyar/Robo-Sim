@@ -139,6 +139,11 @@ pub trait RobotLink: Send + Sync {
     fn say(&mut self, _text: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// A walking robot sits down if `sit`, or else stands up again, without
+    /// waiting. False if it cannot be told so through this connection.
+    fn sit(&mut self, _sit: bool) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Where the robot's parts are, from ROS's tf, if it sends them.
     fn frames(&self) -> Option<Frames> {
         None

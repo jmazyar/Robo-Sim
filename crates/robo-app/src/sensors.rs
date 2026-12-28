@@ -1892,6 +1892,11 @@ fn stamp(secs: u64) -> String {
     format!("{year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}")
 }
 
+/// The time now, in UTC, as a file's name can have it: 2026-12-28 14-05-09.
+pub(crate) fn stamp_now() -> String {
+    stamp(now_secs())
+}
+
 /// A capture's name: what it shows and when, without the letters that
 /// file names cannot have.
 fn capture_name(label: &str, stamp: &str) -> String {

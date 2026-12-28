@@ -198,6 +198,16 @@ impl Brain for Carrier {
         self.arm.use_tool(name);
     }
 
+    /// Joint angles need not know where the robot is.
+    fn go_to_pose(&mut self, name: &str) -> Result<(), String> {
+        self.work();
+        self.arm.go_to_pose(name)
+    }
+
+    fn pose_joints(&self, name: &str) -> Result<JointState, String> {
+        self.arm.pose_joints(name)
+    }
+
     fn tool(&self) -> Option<Fitted> {
         self.arm.tool()
     }

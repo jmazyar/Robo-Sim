@@ -727,7 +727,7 @@ mod tests {
     #[test]
     fn a_carried_lidar_finds_its_way_from_its_scans() {
         let mut carried = Carried::new();
-        let mut at = [-1.0, -0.5, 0.0];
+        let mut at: [f64; 3] = [-1.0, -0.5, 0.0];
         let mut found = Isometry2::identity();
         for i in 0..60 {
             if i >= 3 {

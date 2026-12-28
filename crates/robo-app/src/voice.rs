@@ -214,11 +214,6 @@ impl Voice {
         self.start(Kind::Listen, folder, &args)
     }
 
-    /// The names of the things in the scene, such as crate and person.
-    pub fn things(&self) -> &[String] {
-        &self.things
-    }
-
     /// Notes the things of the scene, once per session.
     fn look(&mut self, session: &Session, options: &Options) {
         if self.seen == Some(session.generation) {

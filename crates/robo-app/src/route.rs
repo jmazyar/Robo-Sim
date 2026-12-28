@@ -1,0 +1,1990 @@
+//! The route: stops, which are spots marked on the map or the scene's named
+//! places, with what the robot does at each, such as sitting, moving its arm
+//! or taking a photo, round after round. It is the Route tab of the
+//! Navigation window; its spots also show in the 3D view, where the toolbar's
+//! Mark spots adds them. Photos are saved in captures, one folder per run.
+
+use crate::Options;
+use crate::editor::Editor;
+use crate::library::Angles;
+use crate::panel::Files;
+use crate::session::Session;
+use crate::theme::orange;
+use bevy::prelude::*;
+use bevy_egui::egui;
+use egui::{Align2, Color32, FontId, RichText, Stroke};
+use robo_brain::{CELL, State};
+use robo_msgs::{Camera, Cameras, Pose, RobotConfig, RobotKind, Step, ToolName, Words};
+use robo_sim::scene::Place;
+use robo_sim::suite::{Goal, Hand, MAX_WAIT, Posture};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const ABOUT: &str = "A route is a list of stops: spots that you mark on the map, or the scene's \
+                     places. At each stop the robot can do things, such as sit, move its arm or \
+                     take a photo. Then it goes on to the next stop.";
+const ABOUT_ARM: &str = "A route for an arm: each stop is a list of things to do, such as \
+                         moving to a saved pose, gripping or taking a photo.";
+const MARK_HINT: &str = "Click on the map to add a spot. Drag from it to set the way the robot \
+                         faces there. Drag a spot to move it, right-click it to remove it.";
+const NO_STOPS: &str = "No stops yet. Click on the map, choose a place, or use Mark spots in \
+                        the 3D view's toolbar.";
+const NO_STOPS_ARM: &str = "No stops yet. Add one, then choose what the arm does there.";
+const ADD_PLACE: &str = "Add this place as the next stop";
+const MARK_PLACE: &str = "Opens the scene editor, where Marks > Place adds a place with a name. \
+                          Save the scene there to keep it.";
+const SPOT_HERE: &str = "A spot where the robot stands now, facing the way it faces";
+const HERE: &str = "A stop where the robot does not move: it only does what you list there";
+const KEEP: &str = "Give this spot a name, as a place of the scene. The scene editor opens \
+                    with it, to save the scene.";
+const START: &str = "The robot goes from stop to stop, and does what is listed at each";
+const STOP: &str = "Stops the robot and the route";
+const NOTHING: &str = "Add stops first.";
+const LISTENS: &str = "The app only listens to the robot now. Let it drive, in the real robot \
+                       window, to run a route.";
+const FOREVER: &str = "Round after round, until you press Stop";
+const DONE: &str = "The route is done.";
+const STOPPED: &str = "The route was stopped.";
+const TAKEN_OVER: &str = "The route stopped, as the robot was stopped or given something else \
+                          to do.";
+const FAILED: &str = "The route stopped, as a step could not be done.";
+const RESTARTED: &str = "The route stopped, as the simulation started again.";
+const NOT_SENT: &str = "The robot did not take the route's steps.";
+const RUNS: &str = "Stop the route first.";
+const OUTSIDE: &str = "That is outside the scene.";
+const MARKING: &str = "In the scene editor, Marks > Place adds a place. Save the scene to keep \
+                       it.";
+
+/// Where photos go, in the data folder.
+const CAPTURES: &str = "captures";
+/// The height of the map's picture, in points.
+const PICTURE_HEIGHT: f32 = 260.0;
+/// How often a growing map is drawn again, at most.
+const REDRAW: Duration = Duration::from_millis(500);
+/// How near the mouse must be to a spot, in points, to take it.
+const NEAR: f32 = 10.0;
+/// How far the mouse must be dragged, in points, to set a way to face.
+const TURN_DRAG: f32 = 8.0;
+/// How long, in seconds, the robot must be seen still after it took its last
+/// step, before the round counts as done.
+const SETTLE: f64 = 1.5;
+
+/// The colours of the map's picture.
+const WALL: Color32 = Color32::from_rgb(191, 115, 255);
+const PATH: Color32 = Color32::from_rgb(51, 242, 128);
+const PLACE: Color32 = Color32::from_rgb(90, 166, 255);
+const ROBOT: Color32 = Color32::from_rgb(255, 150, 40);
+const SPOT: Color32 = Color32::from_rgb(255, 196, 60);
+
+/// What the robot does at a stop, after it arrives.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "SavedAction", into = "SavedAction")]
+pub enum Action {
+    /// A walking robot sits down.
+    Sit,
+    Stand,
+    /// The arm goes to this pose: "home", or one that was saved.
+    Arm(String),
+    /// A photo with the cameras of these names. None: every connected one.
+    Photo(Vec<String>),
+    /// Stands still for this many seconds.
+    Wait(f64),
+    Say(String),
+    /// The tool on, so that a gripper closes, or off, so that it lets go.
+    Grip(bool),
+    /// Fits the arm with the tool of this name.
+    Tool(String),
+    /// Turns until the camera sees a thing with this name.
+    Find(String),
+}
+
+/// An action as a project file has it: `do`, and what it needs.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SavedAction {
+    #[serde(rename = "do")]
+    what: String,
+    /// The pose, the tool, the words to say, or the thing to find.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cameras: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seconds: Option<f64>,
+}
+
+impl From<Action> for SavedAction {
+    fn from(action: Action) -> Self {
+        let named = |what: &str, name: String| SavedAction {
+            what: what.to_owned(),
+            name,
+            ..SavedAction::default()
+        };
+        match action {
+            Action::Sit => named("sit", String::new()),
+            Action::Stand => named("stand", String::new()),
+            Action::Arm(pose) => named("arm", pose),
+            Action::Photo(cameras) => SavedAction {
+                cameras,
+                ..named("photo", String::new())
+            },
+            Action::Wait(seconds) => SavedAction {
+                seconds: Some(seconds),
+                ..named("wait", String::new())
+            },
+            Action::Say(words) => named("say", words),
+            Action::Grip(true) => named("grip", String::new()),
+            Action::Grip(false) => named("let go", String::new()),
+            Action::Tool(tool) => named("tool", tool),
+            Action::Find(thing) => named("find", thing),
+        }
+    }
+}
+
+impl TryFrom<SavedAction> for Action {
+    type Error = String;
+
+    fn try_from(saved: SavedAction) -> Result<Self, String> {
+        Ok(match saved.what.as_str() {
+            "sit" => Action::Sit,
+            "stand" => Action::Stand,
+            "arm" => Action::Arm(saved.name),
+            "photo" => Action::Photo(saved.cameras),
+            "wait" => Action::Wait(saved.seconds.unwrap_or(1.0)),
+            "say" => Action::Say(saved.name),
+            "grip" => Action::Grip(true),
+            "let go" => Action::Grip(false),
+            "tool" => Action::Tool(saved.name),
+            "find" => Action::Find(saved.name),
+            other => return Err(format!("a route's action is '{other}', which is unknown")),
+        })
+    }
+}
+
+/// One stop of a route: a spot, with `at`, a place of the scene, with
+/// `place`, or neither, where the robot is then. Then what it does there.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Stop {
+    /// A spot on the floor: x, y and z.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// For a spot: the way to face there, in degrees. None for any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heading: Option<f64>,
+    /// A named place of the scene, instead of a spot.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub place: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+}
+
+/// Where a stop is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Where<'a> {
+    /// x, y and z, and the way to face there in degrees, if any.
+    Spot([f64; 3], Option<f64>),
+    Place(&'a str),
+    /// Where the robot is then: it does not move.
+    Here,
+}
+
+impl Stop {
+    pub fn spot(at: [f64; 3], heading: Option<f64>) -> Self {
+        Self {
+            at: Some(at),
+            heading,
+            ..Self::default()
+        }
+    }
+
+    pub fn place(name: &str) -> Self {
+        Self {
+            place: name.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    pub fn place_of(&self) -> Where<'_> {
+        match self.at {
+            _ if !self.place.is_empty() => Where::Place(&self.place),
+            Some(at) => Where::Spot(at, self.heading),
+            None => Where::Here,
+        }
+    }
+}
+
+/// A route as a project keeps it: how often it runs, and its stops.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RoutePlan {
+    /// How many rounds, unless it keeps going.
+    pub rounds: u32,
+    /// Round after round, until it is stopped.
+    pub forever: bool,
+    pub stops: Vec<Stop>,
+}
+
+impl Default for RoutePlan {
+    fn default() -> Self {
+        Self {
+            rounds: 1,
+            forever: false,
+            stops: Vec::new(),
+        }
+    }
+}
+
+/// A stop that shows on the map and in the 3D view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mark {
+    /// Its place in the route.
+    pub stop: usize,
+    /// x, y and z.
+    pub at: [f64; 3],
+    /// The way to face there, in degrees.
+    pub heading: Option<f64>,
+    /// For a spot, its number: 1 for "Spot 1".
+    pub spot: Option<usize>,
+}
+
+impl RoutePlan {
+    pub fn is_empty(&self) -> bool {
+        self.stops.is_empty()
+    }
+
+    /// The route that an old patrol makes: its ticked places in order,
+    /// waiting at each.
+    pub fn from_patrol(
+        stops: &[String],
+        off: &[String],
+        wait: f64,
+        rounds: u32,
+        forever: bool,
+    ) -> Self {
+        let ticked = stops.iter().filter(|name| !off.contains(name));
+        let waits = (wait > 0.0).then_some(Action::Wait(wait));
+        let stops = ticked
+            .map(|name| Stop {
+                actions: waits.clone().into_iter().collect(),
+                ..Stop::place(name)
+            })
+            .collect();
+        Self {
+            rounds: rounds.clamp(1, 1000),
+            forever,
+            stops,
+        }
+    }
+
+    /// The route that old steps make: a place to go becomes a spot, and the
+    /// steps after it what is done there. An arm's moves are left out: their
+    /// number is returned too.
+    pub fn from_goals(goals: &[Goal], arm: bool) -> (Self, usize) {
+        let mut plan = Self::default();
+        let mut left_out = 0;
+        for goal in goals {
+            let action = match *goal {
+                Goal::At(at) if !arm => {
+                    plan.stops.push(Stop::spot(at, None));
+                    continue;
+                }
+                Goal::Facing { at, heading } if !arm => {
+                    plan.stops.push(Stop::spot(at, Some(heading)));
+                    continue;
+                }
+                Goal::At(_) | Goal::Facing { .. } | Goal::Line { .. } => {
+                    left_out += 1;
+                    continue;
+                }
+                Goal::Hand(hand) => Action::Grip(matches!(hand, Hand::Close)),
+                Goal::Tool { tool } => Action::Tool(tool.to_string()),
+                Goal::Wait { wait } => Action::Wait(wait),
+                Goal::Say { say } => Action::Say(say.to_string()),
+                Goal::Find { find } => Action::Find(find.to_string()),
+                Goal::Posture(Posture::Sit) => Action::Sit,
+                Goal::Posture(Posture::Stand) => Action::Stand,
+                Goal::Pose { pose } => Action::Arm(pose.to_string()),
+            };
+            if plan.stops.is_empty() {
+                plan.stops.push(Stop::default());
+            }
+            if let Some(last) = plan.stops.last_mut() {
+                last.actions.push(action);
+            }
+        }
+        (plan, left_out)
+    }
+
+    /// The stops that have a place on the floor, in order: spots, and the
+    /// places of the scene that are there.
+    pub fn marks<'a>(&'a self, places: &'a [Place]) -> impl Iterator<Item = Mark> + 'a {
+        let mut spots = 0;
+        let stops = self.stops.iter().enumerate();
+        stops.filter_map(move |(stop, s)| match s.place_of() {
+            Where::Spot(at, heading) => {
+                spots += 1;
+                Some(Mark {
+                    stop,
+                    at,
+                    heading,
+                    spot: Some(spots),
+                })
+            }
+            Where::Place(name) => {
+                let place = places.iter().find(|p| p.name == name)?;
+                Some(Mark {
+                    stop,
+                    at: place.at.map(f64::from),
+                    heading: place.heading.map(f64::from),
+                    spot: None,
+                })
+            }
+            Where::Here => None,
+        })
+    }
+}
+
+/// What each stop is called, in order: "Spot 1", "Spot 2"… by the order of
+/// the spots, a place by its name, and a stop where the robot does not move
+/// "Stop 3", by its place in the route.
+pub fn stop_names(stops: &[Stop]) -> Vec<String> {
+    let mut spots = 0;
+    let named = stops.iter().enumerate();
+    named
+        .map(|(i, stop)| match stop.place_of() {
+            Where::Spot(..) => {
+                spots += 1;
+                format!("Spot {spots}")
+            }
+            Where::Place(name) => name.to_owned(),
+            Where::Here => format!("Stop {}", i + 1),
+        })
+        .collect()
+}
+
+/// The steps of a round, each with the stop that it is for.
+pub type Planned = Vec<(usize, Step)>;
+
+/// The steps of one round: going to each stop, then what is done there. Or
+/// why the route cannot run.
+pub fn round_steps(stops: &[Stop], places: &[Place], cfg: &RobotConfig) -> Result<Planned, String> {
+    let names = stop_names(stops);
+    let mut steps = Vec::new();
+    for (i, stop) in stops.iter().enumerate() {
+        let name = &names[i];
+        match stop.place_of() {
+            Where::Spot(at, heading) => {
+                let pose = match heading {
+                    Some(h) => Pose::facing(at, h.to_radians()),
+                    None => Pose::at(at),
+                };
+                steps.push((i, Step::Go(pose)));
+            }
+            Where::Place(place) => {
+                let Some(found) = places.iter().find(|p| p.name == place) else {
+                    return Err(format!("This scene has no place called '{place}'."));
+                };
+                steps.push((i, found.goal().step()));
+            }
+            Where::Here => {}
+        }
+        for action in &stop.actions {
+            let step = action_step(action, cfg);
+            let step = step.map_err(|why| format!("At {name}: {why}"))?;
+            steps.push((i, step));
+        }
+    }
+    Ok(steps)
+}
+
+/// The step that does `action`.
+fn action_step(action: &Action, cfg: &RobotConfig) -> Result<Step, String> {
+    let words = |text: &str, what: &str| {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(format!("{what} needs words."));
+        }
+        Words::new(text).map_err(|e| format!("{e:#}"))
+    };
+    Ok(match action {
+        Action::Sit => Step::Sit,
+        Action::Stand => Step::Stand,
+        Action::Arm(pose) => Step::Pose(words(pose, "Moving the arm")?),
+        Action::Photo(names) => Step::Photo(Cameras::of(names.iter().map(String::as_str), cfg)?),
+        Action::Wait(seconds) => Step::Wait(seconds.clamp(0.0, MAX_WAIT)),
+        Action::Say(text) => Step::Say(words(text, "Say")?),
+        Action::Grip(on) => Step::Grip(*on),
+        Action::Tool(tool) => Step::UseTool(ToolName::new(tool).map_err(|e| format!("{e:#}"))?),
+        Action::Find(thing) => Step::Find(words(thing, "Find")?),
+    })
+}
+
+/// Which stop the `n`-th photo of a round is taken at: that of its `n`-th
+/// photo step.
+fn photo_stop(steps: &[(usize, Step)], n: usize) -> Option<usize> {
+    let photos = steps.iter().filter(|(_, s)| matches!(s, Step::Photo(_)));
+    photos.map(|(stop, _)| *stop).nth(n)
+}
+
+/// A photo's file name, without its ending: "round 2 - Spot 1 - front".
+/// Letters that file names cannot have become "-".
+pub fn photo_name(round: Option<u32>, stop: &str, camera: &str) -> String {
+    let round = round.map(|r| format!("round {r}"));
+    let mut parts: Vec<&str> = round.as_deref().into_iter().collect();
+    parts.extend([stop, camera].into_iter().filter(|p| !p.trim().is_empty()));
+    let safe = |c: char| match c {
+        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+        c => c,
+    };
+    parts.join(" - ").chars().map(safe).collect()
+}
+
+/// The cameras that a photo uses, by name, after `camera` was ticked on or
+/// off. None means every one, as `all` are; the last one stays ticked.
+fn tick(names: &mut Vec<String>, all: &[String], camera: &str, on: bool) {
+    if names.is_empty() {
+        *names = all.to_vec();
+    }
+    if on && !names.iter().any(|n| n == camera) {
+        names.push(camera.to_owned());
+    } else if !on && names.len() > 1 {
+        names.retain(|n| n != camera);
+    }
+    if all.iter().all(|c| names.contains(c)) {
+        names.clear();
+    }
+}
+
+/// What the Route tab asks of [`follow`], which can open the scene editor.
+enum Asked {
+    /// Open the scene editor, to mark a place.
+    MarkPlace,
+    /// Turn the spot at this stop into a place with this name.
+    Keep(usize, String),
+}
+
+/// What the mouse holds on the map.
+#[derive(Clone, Copy)]
+enum Grab {
+    /// The spot at this stop.
+    Move(usize),
+    /// A new spot, from where the mouse went down.
+    New(egui::Pos2),
+}
+
+/// What the robot can do at a stop, as its file says.
+#[derive(Default)]
+struct Choices {
+    /// The session that it was found for, and how many poses its arm had: a
+    /// real robot's arm learns new ones without a new session.
+    found: Option<(u32, usize)>,
+    legged: bool,
+    /// It has an arm: it is one, or it carries one.
+    arm: bool,
+    /// It is an arm, which stands where it is bolted.
+    is_arm: bool,
+    /// The arm's poses: "home" first.
+    poses: Vec<String>,
+    tools: Vec<String>,
+    /// The connected cameras.
+    cameras: Vec<String>,
+}
+
+impl Choices {
+    fn refresh(&mut self, session: &Session) {
+        let cfg = &session.cfg;
+        let arm = cfg.arm();
+        let found = (session.generation, arm.map_or(0, |a| a.poses.len()));
+        if self.found == Some(found) {
+            return;
+        }
+        let poses = match arm {
+            Some(a) => a.pose_names().into_iter().map(str::to_owned).collect(),
+            None => Vec::new(),
+        };
+        let tools = arm.map(|a| a.tools()).unwrap_or_default();
+        let cameras = cfg.cameras().iter().filter(|c| c.connected);
+        *self = Self {
+            found: Some(found),
+            legged: matches!(cfg.kind, RobotKind::Legged(_)),
+            arm: arm.is_some(),
+            is_arm: session.is_arm(),
+            poses,
+            tools: tools.into_iter().map(|t| t.name).collect(),
+            cameras: cameras.map(|c| c.name.clone()).collect(),
+        };
+    }
+}
+
+/// A picture that a camera took, to save.
+struct Shot {
+    width: usize,
+    height: usize,
+    /// Red, green, blue and opacity.
+    rgba: Vec<u8>,
+}
+
+impl Shot {
+    fn save(&self, file: &Path) -> anyhow::Result<()> {
+        let (w, h) = (self.width, self.height);
+        anyhow::ensure!(self.rgba.len() == w * h * 4, "the picture is incomplete");
+        let colours = image::ExtendedColorType::Rgba8;
+        image::save_buffer(file, &self.rgba, w as u32, h as u32, colours)?;
+        Ok(())
+    }
+}
+
+/// What the threads that save photos report: a file saved, or why not.
+type Reports = Arc<Mutex<Vec<Result<PathBuf, String>>>>;
+
+/// Photos being saved, and where the last ones went.
+#[derive(Default)]
+struct Photos {
+    done: Reports,
+    /// How many are still being saved.
+    saving: usize,
+    /// The folder of the last photos, and how many were saved there.
+    saved: Option<(PathBuf, usize)>,
+    problem: Option<String>,
+}
+
+impl Photos {
+    /// Saves `shots` as PNG files in `folder`, on another thread.
+    fn save(&mut self, folder: PathBuf, shots: Vec<(String, Shot)>) {
+        if shots.is_empty() {
+            return;
+        }
+        self.saving += shots.len();
+        let done = Arc::clone(&self.done);
+        std::thread::spawn(move || {
+            let made = std::fs::create_dir_all(&folder).map_err(|e| format!("{e}"));
+            for (name, shot) in shots {
+                let saved = made.clone().and_then(|()| {
+                    let file = free(&folder, &name);
+                    shot.save(&file).map_err(|e| format!("{e:#}"))?;
+                    Ok(file)
+                });
+                if let Ok(mut done) = done.lock() {
+                    done.push(saved);
+                }
+            }
+        });
+    }
+
+    /// Takes what the threads reported.
+    fn collect(&mut self) {
+        if self.saving == 0 {
+            return;
+        }
+        let Ok(mut done) = self.done.lock() else {
+            return;
+        };
+        for saved in done.drain(..) {
+            self.saving = self.saving.saturating_sub(1);
+            let file = match saved {
+                Ok(file) => file,
+                Err(why) => {
+                    self.problem = Some(format!("A photo was not saved: {why}"));
+                    continue;
+                }
+            };
+            let folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
+            match &mut self.saved {
+                Some((known, count)) if *known == folder => *count += 1,
+                _ => self.saved = Some((folder, 1)),
+            }
+        }
+    }
+}
+
+/// `name`.png in `folder`, or with a number added if that is taken.
+fn free(folder: &Path, name: &str) -> PathBuf {
+    let with = |extra: String| folder.join(format!("{name}{extra}.png"));
+    let mut path = with(String::new());
+    let mut n = 2;
+    while path.exists() {
+        path = with(format!(" ({n})"));
+        n += 1;
+    }
+    path
+}
+
+/// The route, as chosen in the Route tab, and the run of it.
+#[derive(Resource, Default)]
+pub struct Route {
+    pub plan: RoutePlan,
+    /// A click on the floor of the 3D view adds a spot: from the toolbar.
+    pub marking: bool,
+    /// Counts up when the stops change, to draw them again.
+    version: u64,
+    run: Option<Run>,
+    /// Why the last run ended.
+    ended: Option<String>,
+    photos: Photos,
+    picture: Option<Picture>,
+    grab: Option<Grab>,
+    /// The stop whose spot is being named, to keep it as a place.
+    naming: Option<(usize, String)>,
+    asked: Option<Asked>,
+    choices: Choices,
+    /// The stops' names, and the spots' names where they are, made again
+    /// when the route or the scene changes.
+    names: Vec<String>,
+    labels: Vec<(String, [f32; 3])>,
+    /// The route's version and the session that they were made for.
+    refreshed: Option<(u64, u32)>,
+}
+
+impl Route {
+    /// Takes the route of a project, and stops the one that runs.
+    pub fn set_plan(&mut self, plan: RoutePlan) {
+        self.plan = plan;
+        self.run = None;
+        self.ended = None;
+        self.naming = None;
+        self.changed();
+    }
+
+    /// Counts up when the stops change: the 3D view draws them again then.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The spots' names, and where they are: x, y and z.
+    pub fn labels(&self) -> &[(String, [f32; 3])] {
+        &self.labels
+    }
+
+    fn changed(&mut self) {
+        self.version += 1;
+    }
+
+    /// Adds a stop after the others.
+    fn add(&mut self, stop: Stop) {
+        self.plan.stops.push(stop);
+        self.changed();
+    }
+
+    /// Adds a spot at x and y, facing `heading` degrees if it has one: from a
+    /// click on the map or in the 3D view.
+    pub fn add_spot(&mut self, [x, y]: [f64; 2], heading: Option<f64>, session: &mut Session) {
+        if self.run.is_some() {
+            session.notice = Some(RUNS.into());
+            return;
+        }
+        if !session.is_real() && !session.sim().on_floor([x as f32, y as f32]) {
+            session.notice = Some(OUTSIDE.into());
+            return;
+        }
+        let z = spot_height(session);
+        self.add(Stop::spot([x, y, z], heading));
+    }
+
+    /// Moves the spot of stop `i` to x and y.
+    fn move_spot(&mut self, i: usize, [x, y]: [f64; 2]) {
+        if let Some(Stop { at: Some(at), .. }) = self.plan.stops.get_mut(i) {
+            at[0] = x;
+            at[1] = y;
+            self.changed();
+        }
+    }
+
+    /// The spot nearest to `at` on the map, if one is near.
+    fn spot_near(&self, picture: &Picture, at: egui::Pos2) -> Option<usize> {
+        let mut nearest = None;
+        let mut best = NEAR;
+        for (i, stop) in self.plan.stops.iter().enumerate() {
+            if let Where::Spot([x, y, _], _) = stop.place_of() {
+                let far = picture.at([x, y]).distance(at);
+                if far < best {
+                    best = far;
+                    nearest = Some(i);
+                }
+            }
+        }
+        nearest
+    }
+
+    /// The names of the stops and the spots, made again only when the route
+    /// or the scene changed.
+    fn refresh(&mut self, session: &Session) {
+        self.choices.refresh(session);
+        let now = (self.version, session.generation);
+        if self.refreshed == Some(now) {
+            return;
+        }
+        self.refreshed = Some(now);
+        self.names = stop_names(&self.plan.stops);
+        self.labels.clear();
+        for mark in self.plan.marks(&session.places) {
+            if let Some(n) = mark.spot {
+                let at = mark.at.map(|v| v as f32);
+                self.labels.push((format!("Spot {n}"), at));
+            }
+        }
+    }
+
+    /// Starts the route from its first stop.
+    fn start(&mut self, session: &mut Session, data: &Path) {
+        let planned = round_steps(&self.plan.stops, &session.places, &session.cfg);
+        let steps = match planned {
+            Ok(steps) if steps.is_empty() => {
+                self.ended = Some(NOTHING.into());
+                return;
+            }
+            Ok(steps) => steps,
+            Err(why) => {
+                self.ended = Some(why);
+                return;
+            }
+        };
+        let stamp = crate::sensors::stamp_now();
+        let mut run = Run {
+            steps,
+            names: stop_names(&self.plan.stops),
+            round: 1,
+            rounds: (!self.plan.forever).then_some(self.plan.rounds.max(1)),
+            generation: session.generation,
+            orders: 0,
+            failures: 0,
+            left: usize::MAX,
+            moved: false,
+            still: 0.0,
+            photos: 0,
+            folder: data.join(CAPTURES).join(format!("Route {stamp}")),
+        };
+        self.photos.saved = None;
+        self.photos.problem = None;
+        if run.send(session) {
+            self.run = Some(run);
+            self.ended = None;
+        } else {
+            self.ended = Some(NOT_SENT.into());
+        }
+    }
+}
+
+/// How high a new spot is: a drone flies at the height it has now.
+fn spot_height(session: &Session) -> f64 {
+    match session.cfg.kind {
+        RobotKind::Drone(_) => session.pose().map_or(1.0, |p| p.position[2].max(0.5)),
+        _ => 0.0,
+    }
+}
+
+/// A route that runs.
+struct Run {
+    /// The steps of each round, and the stop that each is for.
+    steps: Planned,
+    /// The stops' names, as they were when it started.
+    names: Vec<String>,
+    /// From 1.
+    round: u32,
+    /// None to go on until it is stopped.
+    rounds: Option<u32>,
+    /// The session that it runs in.
+    generation: u32,
+    /// The session's orders and failures when the round was sent: when they
+    /// change, the robot was given something else, or a step failed.
+    orders: u32,
+    failures: u32,
+    /// How many steps waited when it looked last: the robot took one when
+    /// that changed.
+    left: usize,
+    /// Since the robot took a step: whether it was seen moving, and for how
+    /// many seconds it has been still.
+    moved: bool,
+    still: f64,
+    /// How many photos were taken in this round.
+    photos: usize,
+    /// Where its photos go.
+    folder: PathBuf,
+}
+
+impl Run {
+    /// Gives the robot the steps of a round, instead of what it does now.
+    fn send(&mut self, session: &mut Session) -> bool {
+        let steps = self.steps.iter().map(|(_, step)| *step).collect();
+        if !session.run_steps(steps) {
+            return false;
+        }
+        self.orders = session.orders;
+        self.failures = session.failures;
+        self.left = usize::MAX;
+        self.moved = false;
+        self.still = 0.0;
+        self.photos = 0;
+        true
+    }
+
+    /// Which of its steps the robot does now.
+    fn now(&self, session: &Session) -> usize {
+        let left = session.queued().min(self.steps.len());
+        self.steps.len().saturating_sub(left + 1)
+    }
+
+    /// The stop that the robot goes to, or is at, now.
+    fn current_stop(&self, session: &Session) -> Option<usize> {
+        self.steps.get(self.now(session)).map(|(stop, _)| *stop)
+    }
+
+    /// Follows the robot for `dt` seconds, and sends the next round when one
+    /// is done. Returns why the route ended, if it did.
+    fn follow(&mut self, session: &mut Session, dt: f64) -> Option<String> {
+        if session.generation != self.generation {
+            return Some(RESTARTED.into());
+        }
+        if session.failures != self.failures {
+            return Some(FAILED.into());
+        }
+        if session.orders != self.orders {
+            return Some(TAKEN_OVER.into());
+        }
+        let left = session.queued();
+        if left != self.left {
+            self.left = left;
+            self.moved = false;
+            self.still = 0.0;
+        }
+        let state = session.view.state;
+        if state == State::Moving {
+            self.moved = true;
+            self.still = 0.0;
+        } else {
+            self.still += dt;
+        }
+        // A step is not taken at once, and a robot that is there already
+        // may never be seen moving.
+        let settled = self.moved || self.still > SETTLE;
+        if state == State::Blocked && settled {
+            let stop = self.current_stop(session).and_then(|s| self.names.get(s));
+            let name = stop.map_or("the next stop", String::as_str);
+            return Some(format!("The route stopped: there is no way to {name}."));
+        }
+        if !settled || left > 0 || session.busy() || state == State::Moving {
+            return None;
+        }
+        if self.rounds.is_some_and(|n| self.round >= n) {
+            return Some(DONE.into());
+        }
+        self.round += 1;
+        if !self.send(session) {
+            return Some(NOT_SENT.into());
+        }
+        None
+    }
+
+    /// Which round it is in, and what the robot does: "Round 2 of 3: going
+    /// to Spot 2".
+    fn status(&self, session: &Session) -> String {
+        let Some((stop, step)) = self.steps.get(self.now(session)) else {
+            return String::new();
+        };
+        let name = self.names.get(*stop).map_or("", String::as_str);
+        let doing = doing(step, name);
+        match self.rounds {
+            Some(1) => capital(&doing),
+            Some(n) => format!("Round {} of {n}: {doing}", self.round),
+            None => format!("Round {}: {doing}", self.round),
+        }
+    }
+}
+
+/// What the robot does in `step` at the stop called `stop`: "going to Spot
+/// 2", "taking a photo at Spot 1".
+fn doing(step: &Step, stop: &str) -> String {
+    let what = match step {
+        Step::Go(_) | Step::Line(_) => return format!("going to {stop}"),
+        Step::Sit => "sitting down",
+        Step::Stand => "standing up",
+        Step::Pose(_) => "moving the arm",
+        Step::Photo(_) => "taking a photo",
+        Step::Wait(_) => "waiting",
+        Step::Say(_) => "speaking",
+        Step::Grip(true) => "gripping",
+        Step::Grip(false) => "letting go",
+        Step::UseTool(_) => "changing the tool",
+        Step::Find(_) => "looking around",
+    };
+    format!("{what} at {stop}")
+}
+
+/// `text` with its first letter capital.
+fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => String::new(),
+    }
+}
+
+/// Runs the route, saves the photos that its steps ask for, and opens the
+/// scene editor when the Route tab asks. It does little while no route runs.
+pub fn follow(
+    mut route: ResMut<Route>,
+    mut session: ResMut<Session>,
+    files: Res<Files>,
+    time: Res<Time<Real>>,
+    mut editor: ResMut<Editor>,
+    mut options: ResMut<Options>,
+) {
+    let route = &mut *route;
+    let session = &mut *session;
+    route.refresh(session);
+    if let Some(asked) = route.asked.take() {
+        ask(asked, route, session, &mut editor, &mut options);
+    }
+    take_photos(route, session, files.0.folder());
+    route.photos.collect();
+    if session.paused {
+        return;
+    }
+    let mut dt = time.delta_secs_f64();
+    if !session.is_real() {
+        dt *= session.pace;
+    }
+    let Some(run) = &mut route.run else {
+        return;
+    };
+    if let Some(why) = run.follow(session, dt) {
+        route.ended = Some(why);
+        route.run = None;
+    }
+}
+
+/// Opens the scene editor: to mark a place, or with the place that a spot
+/// becomes, which is then a stop of the route by its name.
+fn ask(
+    asked: Asked,
+    route: &mut Route,
+    session: &mut Session,
+    editor: &mut Editor,
+    options: &mut Options,
+) {
+    if !editor.open {
+        editor.start(session, options);
+    }
+    if !editor.open {
+        return;
+    }
+    let Asked::Keep(i, name) = asked else {
+        session.notice = Some(MARKING.into());
+        return;
+    };
+    let Some(stop) = route.plan.stops.get_mut(i) else {
+        return;
+    };
+    let Some(at) = stop.at else {
+        return;
+    };
+    let place = Place {
+        name: name.clone(),
+        at: at.map(|v| v as f32),
+        heading: stop.heading.map(|h| h as f32),
+    };
+    match options.scene() {
+        Ok(mut scene) => {
+            scene.places.push(place);
+            // The editor shows it as a change, to save.
+            options.edited = Some(scene);
+            let actions = std::mem::take(&mut stop.actions);
+            *stop = Stop {
+                actions,
+                ..Stop::place(&name)
+            };
+            route.changed();
+            let text = format!("'{name}' is a place now. Save the scene in the scene editor.");
+            session.notice = Some(text);
+        }
+        Err(e) => session.error = Some(format!("{e:#}")),
+    }
+}
+
+/// Takes the pictures that photo steps asked for, and saves them on another
+/// thread: in the route's folder, named by the round, the stop and the
+/// camera.
+fn take_photos(route: &mut Route, session: &mut Session, data: &Path) {
+    let asked = session.take_photos();
+    if asked.is_empty() {
+        return;
+    }
+    let mut shots = Vec::new();
+    let mut folder = None;
+    for cameras in asked {
+        let (stop, round) = match &mut route.run {
+            Some(run) => {
+                let stop = photo_stop(&run.steps, run.photos);
+                run.photos += 1;
+                folder = Some(run.folder.clone());
+                let name = stop.and_then(|s| run.names.get(s)).cloned();
+                (name.unwrap_or_default(), Some(run.round))
+            }
+            None => (String::new(), None),
+        };
+        for (camera, shot) in pictures(session, cameras, &mut route.photos.problem) {
+            shots.push((photo_name(round, &stop, &camera), shot));
+        }
+    }
+    let folder = folder.unwrap_or_else(|| {
+        let stamp = crate::sensors::stamp_now();
+        data.join(CAPTURES).join(format!("Photos {stamp}"))
+    });
+    route.photos.save(folder, shots);
+}
+
+/// What `cameras` see now, by their names. A robot without a camera in its
+/// file uses the one that it gets to try out. What cannot be taken is told
+/// in `problem`.
+fn pictures(
+    session: &Session,
+    cameras: Cameras,
+    problem: &mut Option<String>,
+) -> Vec<(String, Shot)> {
+    let cfg = &session.cfg;
+    let chosen = cameras.chosen(cfg);
+    if chosen.is_empty() {
+        let (camera, _) = cfg.camera();
+        return shot(session, &camera, true, problem).into_iter().collect();
+    }
+    let all = cfg.cameras();
+    let first = robo_msgs::first_connected(all).map(|c| c.name.as_str());
+    let mut shots = Vec::new();
+    for i in chosen {
+        let camera = &all[i];
+        let is_first = first == Some(camera.name.as_str());
+        shots.extend(shot(session, camera, is_first, problem));
+    }
+    shots
+}
+
+/// What `camera` sees now: in the simulation, or the real robot's latest
+/// picture from it. `first`: the robot's first connected camera, whose
+/// pictures a real robot sends apart from the others.
+fn shot(
+    session: &Session,
+    camera: &Camera,
+    first: bool,
+    problem: &mut Option<String>,
+) -> Option<(String, Shot)> {
+    let name = camera.name.clone();
+    let Some(robot) = session.real_robot() else {
+        let look = session.sim().look(camera);
+        let shot = Shot {
+            width: look.width,
+            height: look.height,
+            rgba: look.rgba,
+        };
+        return Some((name, shot));
+    };
+    let arrived = match robot.pictures.get(&camera.name) {
+        None if first => robot.picture.as_ref(),
+        other => other,
+    };
+    match arrived {
+        Some(Ok(picture)) => {
+            let shot = Shot {
+                width: picture.width,
+                height: picture.height,
+                rgba: picture.rgba.clone(),
+            };
+            Some((name, shot))
+        }
+        Some(Err(why)) => {
+            *problem = Some(format!("No photo from the camera '{name}': {why}"));
+            None
+        }
+        None => {
+            *problem = Some(format!("No photo from the camera '{name}': no picture yet."));
+            None
+        }
+    }
+}
+
+/// The Route tab: the map with the spots, the places, the stops with what is
+/// done at each, how often, Start and Stop, and where the photos went.
+pub fn ui(ui: &mut egui::Ui, route: &mut Route, session: &mut Session, files: &Files) {
+    route.refresh(session);
+    let running = route.run.is_some();
+    let is_arm = session.is_arm();
+    ui.weak(if is_arm { ABOUT_ARM } else { ABOUT });
+    if !is_arm {
+        map_picture(ui, route, session);
+        ui.add_enabled_ui(!running, |ui| places_row(ui, route, session));
+    }
+    ui.add_enabled_ui(!running, |ui| {
+        add_row(ui, route, session);
+        route.refresh(session);
+        stops(ui, route, files.1.angles);
+        how_often(ui, &mut route.plan);
+    });
+    ui.separator();
+    controls(ui, route, session, files.0.folder());
+    photos_note(ui, &mut route.photos);
+}
+
+/// The scene's places, each to add as a stop, and a way to mark more.
+fn places_row(ui: &mut egui::Ui, route: &mut Route, session: &Session) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Places:");
+        for place in &session.places {
+            let button = ui.button(place.name.as_str()).on_hover_text(ADD_PLACE);
+            if button.clicked() {
+                route.add(Stop::place(&place.name));
+            }
+        }
+        let mark = ui.button("+ Mark a place").on_hover_text(MARK_PLACE);
+        if mark.clicked() {
+            route.asked = Some(Asked::MarkPlace);
+        }
+    });
+}
+
+/// Stops that are not marked on the map: where the robot stands now, or
+/// where it is then.
+fn add_row(ui: &mut egui::Ui, route: &mut Route, session: &Session) {
+    ui.horizontal_wrapped(|ui| {
+        if !session.is_arm() {
+            let here = ui.button("+ Spot where it stands");
+            if here.on_hover_text(SPOT_HERE).clicked()
+                && let Some(pose) = session.pose()
+            {
+                let heading = pose.yaw().to_degrees();
+                route.add(Stop::spot(pose.position, Some(heading)));
+            }
+        }
+        let still = ui.button("+ Stop without moving").on_hover_text(HERE);
+        if still.clicked() {
+            route.add(Stop::default());
+        }
+    });
+}
+
+/// What can change in the list of stops.
+enum Change {
+    Earlier(usize),
+    Remove(usize),
+}
+
+/// The stops, in order, each with what is done there.
+fn stops(ui: &mut egui::Ui, route: &mut Route, angles: Angles) {
+    if route.plan.stops.is_empty() {
+        let empty = if route.choices.is_arm {
+            NO_STOPS_ARM
+        } else {
+            NO_STOPS
+        };
+        ui.weak(empty);
+        return;
+    }
+    let mut change = None;
+    for i in 0..route.plan.stops.len() {
+        ui.push_id(i, |ui| {
+            if let Some(c) = stop_row(ui, route, i, angles) {
+                change = Some(c);
+            }
+        });
+    }
+    match change {
+        Some(Change::Earlier(i)) if i > 0 => route.plan.stops.swap(i - 1, i),
+        Some(Change::Remove(i)) if i < route.plan.stops.len() => {
+            route.plan.stops.remove(i);
+            route.naming = None;
+        }
+        _ => return,
+    }
+    route.changed();
+}
+
+/// One stop: its name, where it is, buttons to move it up or remove it, and
+/// what is done there.
+fn stop_row(ui: &mut egui::Ui, route: &mut Route, i: usize, angles: Angles) -> Option<Change> {
+    let mut change = None;
+    let name = route.names.get(i).map_or("", String::as_str);
+    let stop = &route.plan.stops[i];
+    let spot = matches!(stop.place_of(), Where::Spot(..));
+    let mut keep = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(format!("{}. {name}", i + 1)).strong());
+        ui.weak(where_text(stop, angles));
+        let up = ui.add_enabled(i > 0, egui::Button::new("⏶").small());
+        if up.on_hover_text("Earlier in the route").clicked() {
+            change = Some(Change::Earlier(i));
+        }
+        let remove = ui.small_button("✖").on_hover_text("Remove this stop");
+        if remove.clicked() {
+            change = Some(Change::Remove(i));
+        }
+        if spot {
+            let named = ui.small_button("Keep as a place…").on_hover_text(KEEP);
+            keep = named.clicked();
+        }
+    });
+    if keep {
+        route.naming = Some((i, String::new()));
+    }
+    naming_row(ui, route, i);
+    let stop = &mut route.plan.stops[i];
+    actions(ui, &mut stop.actions, &route.choices);
+    change
+}
+
+/// Where a stop is, as text.
+fn where_text(stop: &Stop, angles: Angles) -> String {
+    match stop.place_of() {
+        Where::Spot([x, y, _], Some(heading)) => {
+            format!("x {x:.1}  y {y:.1}, facing {}", angles.text(heading))
+        }
+        Where::Spot([x, y, _], None) => format!("x {x:.1}  y {y:.1}"),
+        Where::Place(_) => "a place of the scene".to_owned(),
+        Where::Here => "where the robot is then".to_owned(),
+    }
+}
+
+/// The name for a spot that becomes a place, while it is asked for.
+fn naming_row(ui: &mut egui::Ui, route: &mut Route, i: usize) {
+    let Some((at, name)) = &mut route.naming else {
+        return;
+    };
+    if *at != i {
+        return;
+    }
+    let (mut keep, mut cancel) = (false, false);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Name:");
+        let field = egui::TextEdit::singleline(name)
+            .hint_text("Kitchen")
+            .desired_width(140.0);
+        let response = ui.add(field);
+        crate::text_menu::menu(&response, true);
+        let named = !name.trim().is_empty();
+        keep = ui.add_enabled(named, egui::Button::new("Keep")).clicked();
+        cancel = ui.button("Cancel").clicked();
+    });
+    if keep && let Some((i, name)) = route.naming.take() {
+        route.asked = Some(Asked::Keep(i, name.trim().to_owned()));
+    } else if cancel {
+        route.naming = None;
+    }
+}
+
+/// What is done at a stop, in order, each to change or remove, and a menu
+/// that adds more.
+fn actions(ui: &mut egui::Ui, actions: &mut Vec<Action>, choices: &Choices) {
+    let mut remove = None;
+    let mut earlier = None;
+    for (k, action) in actions.iter_mut().enumerate() {
+        ui.push_id(k, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(18.0);
+                action_editor(ui, action, choices);
+                let up = ui.add_enabled(k > 0, egui::Button::new("⏶").small());
+                if up.on_hover_text("Do it earlier").clicked() {
+                    earlier = Some(k);
+                }
+                let gone = ui.small_button("✖").on_hover_text("Do not do this");
+                if gone.clicked() {
+                    remove = Some(k);
+                }
+            });
+        });
+    }
+    if let Some(k) = earlier {
+        actions.swap(k - 1, k);
+    }
+    if let Some(k) = remove {
+        actions.remove(k);
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(18.0);
+        ui.menu_button("+ Do…", |ui| {
+            if let Some(action) = add_menu(ui, choices) {
+                actions.push(action);
+                ui.close();
+            }
+        })
+        .response
+        .on_hover_text("Add something for the robot to do here");
+    });
+}
+
+/// The menu of what the robot can do at a stop.
+fn add_menu(ui: &mut egui::Ui, choices: &Choices) -> Option<Action> {
+    let mut chosen = None;
+    if choices.legged {
+        if ui.button("Sit down").clicked() {
+            chosen = Some(Action::Sit);
+        }
+        if ui.button("Stand up").clicked() {
+            chosen = Some(Action::Stand);
+        }
+    }
+    if choices.arm {
+        ui.menu_button("Move the arm to a pose", |ui| {
+            for pose in &choices.poses {
+                if ui.button(pose_text(pose)).clicked() {
+                    chosen = Some(Action::Arm(pose.clone()));
+                }
+            }
+        });
+        if ui.button("Grip").clicked() {
+            chosen = Some(Action::Grip(true));
+        }
+        if ui.button("Let go").clicked() {
+            chosen = Some(Action::Grip(false));
+        }
+        if choices.tools.len() > 1 {
+            ui.menu_button("Use another tool", |ui| {
+                for tool in &choices.tools {
+                    if ui.button(tool.as_str()).clicked() {
+                        chosen = Some(Action::Tool(tool.clone()));
+                    }
+                }
+            });
+        }
+    }
+    if ui.button("Take a photo").clicked() {
+        chosen = Some(Action::Photo(Vec::new()));
+    }
+    if ui.button("Wait").clicked() {
+        chosen = Some(Action::Wait(2.0));
+    }
+    if ui.button("Say something").clicked() {
+        chosen = Some(Action::Say(String::new()));
+    }
+    if !choices.is_arm && ui.button("Find a thing").clicked() {
+        chosen = Some(Action::Find(String::new()));
+    }
+    chosen
+}
+
+/// "Home" for the arm's home, and a saved pose by its name.
+fn pose_text(pose: &str) -> &str {
+    if pose == robo_msgs::HOME_POSE {
+        "Home"
+    } else {
+        pose
+    }
+}
+
+/// One thing done at a stop, with what can be chosen for it.
+fn action_editor(ui: &mut egui::Ui, action: &mut Action, choices: &Choices) {
+    match action {
+        Action::Sit => {
+            ui.label("Sit down");
+        }
+        Action::Stand => {
+            ui.label("Stand up");
+        }
+        Action::Arm(pose) => {
+            ui.label("Move the arm to");
+            egui::ComboBox::from_id_salt("pose")
+                .selected_text(pose_text(pose).to_owned())
+                .show_ui(ui, |ui| {
+                    for name in &choices.poses {
+                        ui.selectable_value(pose, name.clone(), pose_text(name));
+                    }
+                });
+        }
+        Action::Photo(names) => {
+            ui.label("Take a photo");
+            if choices.cameras.len() > 1 {
+                for camera in &choices.cameras {
+                    let mut on = names.is_empty() || names.contains(camera);
+                    if ui.checkbox(&mut on, camera.as_str()).changed() {
+                        tick(names, &choices.cameras, camera, on);
+                    }
+                }
+            }
+        }
+        Action::Wait(seconds) => {
+            ui.label("Wait");
+            let field = egui::DragValue::new(seconds)
+                .range(0.1..=MAX_WAIT)
+                .speed(0.1)
+                .suffix(" s");
+            ui.add(field);
+        }
+        Action::Say(words) => text(ui, "Say", words, "hello"),
+        Action::Find(words) => text(ui, "Find", words, "crate"),
+        Action::Grip(true) => {
+            ui.label("Grip");
+        }
+        Action::Grip(false) => {
+            ui.label("Let go");
+        }
+        Action::Tool(tool) => {
+            ui.label("Use the tool");
+            egui::ComboBox::from_id_salt("tool")
+                .selected_text(tool.clone())
+                .show_ui(ui, |ui| {
+                    for name in &choices.tools {
+                        ui.selectable_value(tool, name.clone(), name.as_str());
+                    }
+                });
+        }
+    }
+}
+
+/// A label and a short text to type.
+fn text(ui: &mut egui::Ui, label: &str, words: &mut String, hint: &str) {
+    ui.label(label);
+    let field = egui::TextEdit::singleline(words)
+        .hint_text(hint)
+        .char_limit(Words::MAX)
+        .desired_width(140.0);
+    let response = ui.add(field);
+    crate::text_menu::menu(&response, true);
+}
+
+/// How often the route runs.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Once,
+    Rounds,
+    Forever,
+}
+
+impl How {
+    fn of(plan: &RoutePlan) -> Self {
+        match (plan.forever, plan.rounds) {
+            (true, _) => How::Forever,
+            (false, 0 | 1) => How::Once,
+            (false, _) => How::Rounds,
+        }
+    }
+}
+
+/// Once, a number of rounds, or until it is stopped.
+fn how_often(ui: &mut egui::Ui, plan: &mut RoutePlan) {
+    let mut how = How::of(plan);
+    let mut rounds = plan.rounds.max(2);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Run it");
+        ui.radio_value(&mut how, How::Once, "once");
+        ui.radio_value(&mut how, How::Rounds, "rounds:");
+        let field = egui::DragValue::new(&mut rounds).range(2..=1000);
+        ui.add_enabled(how == How::Rounds, field);
+        let forever = ui.radio_value(&mut how, How::Forever, "keep going");
+        forever.on_hover_text(FOREVER);
+    });
+    match how {
+        How::Once => (plan.rounds, plan.forever) = (1, false),
+        How::Rounds => (plan.rounds, plan.forever) = (rounds, false),
+        How::Forever => plan.forever = true,
+    }
+}
+
+/// Start or Stop, and what the route does now, or why it ended.
+fn controls(ui: &mut egui::Ui, route: &mut Route, session: &mut Session, data: &Path) {
+    ui.horizontal(|ui| {
+        if route.run.is_some() {
+            let stop = ui.button(RichText::new("⏹ Stop").color(orange()));
+            if stop.on_hover_text(STOP).clicked() {
+                session.stop();
+                route.run = None;
+                route.ended = Some(STOPPED.into());
+            }
+            return;
+        }
+        let ready = !route.plan.stops.is_empty() && session.can_move();
+        let start = egui::Button::new(RichText::new("▶ Start").strong());
+        let start = ui.add_enabled(ready, start).on_hover_text(START);
+        let why = if session.can_move() { NOTHING } else { LISTENS };
+        if start.on_disabled_hover_text(why).clicked() {
+            route.start(session, data);
+        }
+    });
+    if let Some(run) = &route.run {
+        ui.label(RichText::new(run.status(session)).strong());
+    } else if let Some(ended) = &route.ended {
+        ui.weak(ended.as_str());
+    }
+}
+
+/// Where the photos went, with a button that opens their folder, or why one
+/// was not saved.
+fn photos_note(ui: &mut egui::Ui, photos: &mut Photos) {
+    if photos.saving > 0 {
+        ui.weak("Saving photos…");
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+    let mut open = None;
+    if let Some((folder, count)) = &photos.saved {
+        ui.horizontal_wrapped(|ui| {
+            let name = folder.file_name().unwrap_or_default().to_string_lossy();
+            let text = match *count {
+                1 => format!("1 photo saved in captures/{name}"),
+                n => format!("{n} photos saved in captures/{name}"),
+            };
+            ui.label(text).on_hover_text(folder.display().to_string());
+            if ui.small_button("Open folder").clicked() {
+                open = Some(folder.clone());
+            }
+        });
+    }
+    if let Some(problem) = &photos.problem {
+        ui.colored_label(orange(), problem.as_str());
+    }
+    if let Some(folder) = open
+        && let Err(e) = crate::update::try_open(&folder)
+    {
+        let place = folder.display();
+        photos.problem = Some(format!("The folder cannot be opened ({e}). It is {place}"));
+    }
+}
+
+/// The floor seen from above, with the map's walls, kept until the map, the
+/// floor or the room for it changes.
+struct Picture {
+    /// The map that it shows.
+    map: Arc<Vec<[f64; 2]>>,
+    /// The size of the floor, in metres.
+    floor: [f32; 2],
+    /// Where it is drawn, in points.
+    rect: egui::Rect,
+    built: Instant,
+    /// The middle of what it shows, in metres.
+    middle: [f64; 2],
+    /// Points per metre.
+    scale: f32,
+    /// The walls, as one mesh.
+    walls: egui::Shape,
+}
+
+impl Picture {
+    /// Fits the floor and `map` into `rect`, with half a metre to spare.
+    fn new(map: Arc<Vec<[f64; 2]>>, floor: [f32; 2], rect: egui::Rect, built: Instant) -> Self {
+        let [fx, fy] = floor.map(|v| f64::from(v.max(2.0)) / 2.0);
+        let (mut low, mut high) = ([-fx, -fy], [fx, fy]);
+        for &[x, y] in map.iter() {
+            low = [low[0].min(x), low[1].min(y)];
+            high = [high[0].max(x), high[1].max(y)];
+        }
+        let size = [high[0] - low[0] + 1.0, high[1] - low[1] + 1.0];
+        let fit = |room: f32, metres: f64| room / metres as f32;
+        let scale = fit(rect.width(), size[0]).min(fit(rect.height(), size[1]));
+        let middle = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
+        let mut picture = Self {
+            map,
+            floor,
+            rect,
+            built,
+            middle,
+            scale,
+            walls: egui::Shape::Noop,
+        };
+        let side = (CELL as f32 * scale).max(1.5);
+        let mut mesh = egui::Mesh::default();
+        for p in picture.map.iter() {
+            let cell = egui::Rect::from_center_size(picture.at(*p), egui::vec2(side, side));
+            mesh.add_colored_rect(cell, WALL);
+        }
+        picture.walls = egui::Shape::mesh(mesh);
+        picture
+    }
+
+    /// Where the point `[x, y]` of the floor is drawn, with x to the right
+    /// and y up.
+    fn at(&self, [x, y]: [f64; 2]) -> egui::Pos2 {
+        let dx = (x - self.middle[0]) as f32 * self.scale;
+        let dy = (y - self.middle[1]) as f32 * self.scale;
+        self.rect.center() + egui::vec2(dx, -dy)
+    }
+
+    /// The point of the floor that is drawn at `at`.
+    fn floor_at(&self, at: egui::Pos2) -> [f64; 2] {
+        let d = (at - self.rect.center()) / self.scale.max(1e-3);
+        let (x, y) = (f64::from(d.x), f64::from(d.y));
+        [self.middle[0] + x, self.middle[1] - y]
+    }
+}
+
+/// The map, the floor and the room that a picture shows, and when it was
+/// made.
+type Shown<'a> = (&'a Arc<Vec<[f64; 2]>>, [f32; 2], egui::Rect, Instant);
+
+/// Whether the picture must be made again: another map, floor or room. A
+/// map that grows is drawn again twice a second at most, and one that was
+/// cleared at once.
+fn stale(
+    kept: Option<Shown<'_>>,
+    map: &Arc<Vec<[f64; 2]>>,
+    floor: [f32; 2],
+    rect: egui::Rect,
+    now: Instant,
+) -> bool {
+    let Some((shown, size, room, built)) = kept else {
+        return true;
+    };
+    if room != rect || size != floor {
+        return true;
+    }
+    if Arc::ptr_eq(shown, map) {
+        return false;
+    }
+    map.is_empty() || now.saturating_duration_since(built) >= REDRAW
+}
+
+/// The map from above, with the floor, the places, the route and the robot.
+/// A click adds a spot, a drag from it sets the way to face, a drag on a
+/// spot moves it, and a right-click removes it.
+fn map_picture(ui: &mut egui::Ui, route: &mut Route, session: &mut Session) {
+    let width = ui.available_width().max(120.0);
+    let size = egui::vec2(width, PICTURE_HEIGHT);
+    let running = route.run.is_some();
+    let sense = if running {
+        egui::Sense::hover()
+    } else {
+        egui::Sense::click_and_drag()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    if ui.is_rect_visible(rect) {
+        let floor = session.sim().floor();
+        let now = Instant::now();
+        let map = &session.view.map;
+        let kept = route.picture.as_ref();
+        let shown = kept.map(|p| (&p.map, p.floor, p.rect, p.built));
+        if stale(shown, map, floor, rect, now) {
+            route.picture = Some(Picture::new(map.clone(), floor, rect, now));
+        }
+        if let Some(picture) = route.picture.take() {
+            if !running {
+                mouse(ui, &response, &picture, route, session);
+            }
+            draw(ui, &picture, route, session);
+            route.picture = Some(picture);
+        }
+    }
+    if !running {
+        ui.weak(MARK_HINT);
+    }
+}
+
+/// What the mouse does on the map.
+fn mouse(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    picture: &Picture,
+    route: &mut Route,
+    session: &mut Session,
+) {
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    if response.drag_started()
+        && let Some(from) = ui.input(|i| i.pointer.press_origin())
+    {
+        route.grab = Some(match route.spot_near(picture, from) {
+            Some(i) => Grab::Move(i),
+            None => Grab::New(from),
+        });
+    }
+    if response.dragged()
+        && let (Some(Grab::Move(i)), Some(to)) = (route.grab, pointer)
+    {
+        route.move_spot(i, picture.floor_at(to));
+    }
+    if response.drag_stopped()
+        && let Some(Grab::New(from)) = route.grab.take()
+    {
+        let to = pointer.unwrap_or(from);
+        let heading = (to.distance(from) > TURN_DRAG).then(|| {
+            let ([x0, y0], [x1, y1]) = (picture.floor_at(from), picture.floor_at(to));
+            (y1 - y0).atan2(x1 - x0).to_degrees()
+        });
+        route.add_spot(picture.floor_at(from), heading, session);
+    }
+    let at = response.interact_pointer_pos().or(pointer);
+    if response.clicked()
+        && let Some(at) = at
+        && route.spot_near(picture, at).is_none()
+    {
+        route.add_spot(picture.floor_at(at), None, session);
+    }
+    if response.secondary_clicked()
+        && let Some(at) = at
+        && let Some(i) = route.spot_near(picture, at)
+    {
+        route.plan.stops.remove(i);
+        route.naming = None;
+        route.changed();
+    }
+}
+
+/// Draws the picture: the floor, the walls, the places, the route's stops
+/// joined in order, the spot being added, and the robot with its way.
+fn draw(ui: &egui::Ui, picture: &Picture, route: &Route, session: &Session) {
+    let painter = ui.painter_at(picture.rect);
+    let looks = ui.visuals();
+    painter.rect_filled(picture.rect, 4.0, looks.extreme_bg_color);
+    let [fx, fy] = picture.floor.map(|v| f64::from(v) / 2.0);
+    let floor = egui::Rect::from_two_pos(picture.at([-fx, -fy]), picture.at([fx, fy]));
+    painter.rect_filled(floor, 0.0, looks.faint_bg_color);
+    painter.add(picture.walls.clone());
+    let flat = |p: &[f64; 3]| picture.at([p[0], p[1]]);
+    for pair in session.view.path.windows(2) {
+        painter.line_segment([flat(&pair[0]), flat(&pair[1])], Stroke::new(2.0, PATH));
+    }
+    for place in &session.places {
+        let at = picture.at([f64::from(place.at[0]), f64::from(place.at[1])]);
+        painter.circle_filled(at, 3.5, PLACE);
+    }
+    let current = route.run.as_ref().and_then(|r| r.current_stop(session));
+    let mut last = None;
+    for mark in route.plan.marks(&session.places) {
+        let at = flat(&mark.at);
+        if let Some(before) = last {
+            painter.line_segment([before, at], Stroke::new(1.5, SPOT));
+        }
+        last = Some(at);
+        if let Some(heading) = mark.heading {
+            let (sin, cos) = (heading.to_radians() as f32).sin_cos();
+            let ahead = at + egui::vec2(cos, -sin) * 14.0;
+            painter.line_segment([at, ahead], Stroke::new(2.0, SPOT));
+        }
+        let colour = if mark.spot.is_some() { SPOT } else { PLACE };
+        painter.circle_filled(at, 7.0, colour);
+        if current == Some(mark.stop) {
+            painter.circle_stroke(at, 10.0, Stroke::new(2.0, ROBOT));
+        }
+        if let Some(n) = mark.spot {
+            let font = FontId::proportional(10.0);
+            painter.text(at, Align2::CENTER_CENTER, n, font, Color32::BLACK);
+        }
+    }
+    if let Some(Grab::New(from)) = route.grab
+        && let Some(to) = ui.input(|i| i.pointer.latest_pos())
+    {
+        painter.circle_filled(from, 7.0, SPOT);
+        if to.distance(from) > TURN_DRAG {
+            painter.arrow(from, to - from, Stroke::new(2.0, SPOT));
+        }
+    }
+    if let Some(pose) = session.pose() {
+        let at = flat(&pose.position);
+        let (sin, cos) = (pose.yaw() as f32).sin_cos();
+        painter.circle_filled(at, 5.0, ROBOT);
+        let ahead = at + egui::vec2(cos, -sin) * 12.0;
+        painter.line_segment([at, ahead], Stroke::new(2.0, ROBOT));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(name: &str, at: [f32; 3], heading: Option<f32>) -> Place {
+        Place {
+            name: name.into(),
+            at,
+            heading,
+        }
+    }
+
+    /// A walking robot with two cameras, front and back.
+    fn dog() -> RobotConfig {
+        let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+                    max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n\
+                    [[type.legged.camera]]\nname = \"front\"\nposition = [0.3, 0.0, 0.3]\n\
+                    [[type.legged.camera]]\nname = \"back\"\nposition = [-0.3, 0.0, 0.3]\n";
+        RobotConfig::parse(text).unwrap()
+    }
+
+    fn route() -> Vec<Stop> {
+        vec![
+            Stop {
+                actions: vec![Action::Sit, Action::Photo(vec!["back".into()])],
+                ..Stop::spot([1.0, 2.0, 0.0], Some(90.0))
+            },
+            Stop::place("Kitchen"),
+            Stop {
+                actions: vec![Action::Wait(2.0)],
+                ..Stop::spot([3.0, 0.0, 0.0], None)
+            },
+            Stop {
+                actions: vec![Action::Stand],
+                ..Stop::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn spots_are_named_by_their_order() {
+        let names = stop_names(&route());
+        assert_eq!(names, ["Spot 1", "Kitchen", "Spot 2", "Stop 4"]);
+        let places = [place("Kitchen", [5.0, 5.0, 0.0], Some(180.0))];
+        let plan = RoutePlan {
+            stops: route(),
+            ..RoutePlan::default()
+        };
+        let marks: Vec<Mark> = plan.marks(&places).collect();
+        let spots: Vec<_> = marks.iter().map(|m| (m.stop, m.spot)).collect();
+        assert_eq!(spots, [(0, Some(1)), (1, None), (2, Some(2))]);
+        assert_eq!(marks[1].heading, Some(180.0));
+        // A place that is not in the scene is not drawn.
+        assert_eq!(plan.marks(&[]).count(), 2);
+    }
+
+    #[test]
+    fn a_round_goes_to_each_stop_then_does_what_is_listed() {
+        let places = [place("Kitchen", [5.0, 5.0, 0.0], None)];
+        let steps = round_steps(&route(), &places, &dog()).unwrap();
+        let stops: Vec<usize> = steps.iter().map(|(stop, _)| *stop).collect();
+        assert_eq!(stops, [0, 0, 0, 1, 2, 2, 3]);
+        let Step::Go(first) = steps[0].1 else {
+            panic!("it goes to the first spot first");
+        };
+        assert!((first.yaw() - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(steps[1].1, Step::Sit);
+        assert_eq!(steps[2].1, Step::Photo(Cameras(2)));
+        let kitchen = steps[3].1.pose().map(|p| p.position);
+        assert_eq!(kitchen, Some([5.0, 5.0, 0.0]));
+        assert_eq!(steps[5].1, Step::Wait(2.0));
+        assert_eq!(steps[6].1, Step::Stand);
+        assert_eq!(photo_stop(&steps, 0), Some(0));
+        assert_eq!(photo_stop(&steps, 1), None);
+        // A place that is gone, or a camera that is not there, is told.
+        let missing = round_steps(&route(), &[], &dog()).unwrap_err();
+        assert!(missing.contains("Kitchen"), "{missing}");
+        let side = vec![Stop {
+            actions: vec![Action::Photo(vec!["side".into()])],
+            ..Stop::default()
+        }];
+        let wrong = round_steps(&side, &[], &dog()).unwrap_err();
+        assert!(wrong.starts_with("At Stop 1: "), "{wrong}");
+        let silent = vec![Stop {
+            actions: vec![Action::Say("  ".into())],
+            ..Stop::default()
+        }];
+        assert!(round_steps(&silent, &[], &dog()).is_err());
+    }
+
+    #[test]
+    fn the_status_tells_what_the_robot_does() {
+        let photo = Step::Photo(Cameras::all());
+        assert_eq!(doing(&photo, "Spot 1"), "taking a photo at Spot 1");
+        let go = Step::Go(Pose::at([1.0, 0.0, 0.0]));
+        assert_eq!(doing(&go, "Spot 2"), "going to Spot 2");
+        assert_eq!(capital("going to Spot 2"), "Going to Spot 2");
+    }
+
+    #[test]
+    fn photos_are_named_by_round_stop_and_camera() {
+        let name = photo_name(Some(2), "Spot 1", "front");
+        assert_eq!(name, "round 2 - Spot 1 - front");
+        assert_eq!(photo_name(None, "", "camera"), "camera");
+        let safe = photo_name(Some(1), "Lab: A/B", "cam");
+        assert_eq!(safe, "round 1 - Lab- A-B - cam");
+    }
+
+    #[test]
+    fn cameras_stay_ticked_until_one_is_left() {
+        let all = ["front".to_owned(), "back".to_owned()];
+        let mut names = Vec::new();
+        tick(&mut names, &all, "back", false);
+        assert_eq!(names, ["front"]);
+        tick(&mut names, &all, "front", false);
+        assert_eq!(names, ["front"], "the last one stays");
+        tick(&mut names, &all, "back", true);
+        assert!(names.is_empty(), "all of them");
+    }
+
+    #[test]
+    fn an_old_patrol_becomes_a_route() {
+        let stops = ["b".to_owned(), "a".to_owned(), "c".to_owned()];
+        let plan = RoutePlan::from_patrol(&stops, &["a".to_owned()], 5.0, 0, true);
+        let names: Vec<&str> = plan.stops.iter().map(|s| s.place.as_str()).collect();
+        assert_eq!(names, ["b", "c"]);
+        assert_eq!(plan.stops[0].actions, [Action::Wait(5.0)]);
+        assert_eq!((plan.rounds, plan.forever), (1, true));
+        let still = RoutePlan::from_patrol(&stops, &[], 0.0, 3, false);
+        assert!(still.stops.iter().all(|s| s.actions.is_empty()));
+        assert_eq!(still.rounds, 3);
+    }
+
+    #[test]
+    fn old_steps_become_a_route() -> anyhow::Result<()> {
+        let goals = [
+            Goal::Say {
+                say: Words::new("start")?,
+            },
+            Goal::At([1.0, 2.0, 0.0]),
+            Goal::Wait { wait: 1.5 },
+            Goal::Posture(Posture::Sit),
+            Goal::Facing {
+                at: [3.0, 0.0, 0.0],
+                heading: 90.0,
+            },
+            Goal::Hand(Hand::Close),
+            Goal::Pose {
+                pose: Words::new("up")?,
+            },
+            Goal::Line {
+                line: [0.4, 0.0, 0.3],
+            },
+        ];
+        let (plan, left_out) = RoutePlan::from_goals(&goals, false);
+        assert_eq!(left_out, 1);
+        let wheres: Vec<Where> = plan.stops.iter().map(Stop::place_of).collect();
+        let expected = [
+            Where::Here,
+            Where::Spot([1.0, 2.0, 0.0], None),
+            Where::Spot([3.0, 0.0, 0.0], Some(90.0)),
+        ];
+        assert_eq!(wheres, expected);
+        assert_eq!(plan.stops[0].actions, [Action::Say("start".into())]);
+        assert_eq!(plan.stops[1].actions, [Action::Wait(1.5), Action::Sit]);
+        let last = [Action::Grip(true), Action::Arm("up".into())];
+        assert_eq!(plan.stops[2].actions, last);
+        let (arm, left_out) = RoutePlan::from_goals(&goals, true);
+        assert_eq!((arm.stops.len(), left_out), (1, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_route_reads_as_it_was_written() -> anyhow::Result<()> {
+        let mut stops = route();
+        stops[1].actions = vec![
+            Action::Arm("up".into()),
+            Action::Grip(false),
+            Action::Tool("suction".into()),
+            Action::Find("red crate".into()),
+            Action::Say("hello".into()),
+            Action::Photo(Vec::new()),
+        ];
+        let plan = RoutePlan {
+            rounds: 3,
+            forever: false,
+            stops,
+        };
+        let text = toml::to_string(&plan)?;
+        assert_eq!(toml::from_str::<RoutePlan>(&text)?, plan, "{text}");
+        let wrong = "[[stops]]\n[[stops.actions]]\ndo = \"dance\"\n";
+        assert!(toml::from_str::<RoutePlan>(wrong).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_map_picture_is_made_again_only_when_needed() {
+        let map = Arc::new(vec![[1.0, 2.0]]);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
+        let built = Instant::now();
+        let (soon, later) = (built + Duration::from_millis(100), built + REDRAW);
+        let floor = [10.0, 8.0];
+        let kept = Some((&map, floor, rect, built));
+        assert!(stale(None, &map, floor, rect, soon));
+        assert!(!stale(kept, &map, floor, rect, later), "the same map");
+        let grown = Arc::new(vec![[1.0, 2.0], [3.0, 4.0]]);
+        assert!(
+            !stale(kept, &grown, floor, rect, soon),
+            "twice a second at most"
+        );
+        assert!(stale(kept, &grown, floor, rect, later));
+        assert!(stale(kept, &map, [12.0, 8.0], rect, soon), "another floor");
+        let picture = Picture::new(grown, floor, rect, built);
+        let back = picture.floor_at(picture.at([3.0, -2.0]));
+        assert!((back[0] - 3.0).abs() < 1e-4 && (back[1] + 2.0).abs() < 1e-4);
+        assert!(rect.contains(picture.at([5.0, 4.0])), "the floor's corner");
+    }
+}

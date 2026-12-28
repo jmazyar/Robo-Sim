@@ -603,6 +603,18 @@ pub enum Step {
     /// Turns on the spot until its camera sees a thing with this name, such
     /// as "crate", or until it has turned a full circle.
     Find(Words),
+    /// A walking robot sits down, and stays still until it stands up again.
+    /// Other robots go on at once.
+    Sit,
+    /// A walking robot stands up again. A `Go` while it sits stands it up
+    /// by itself first.
+    Stand,
+    /// The arm, the robot's own or the one that it carries, goes to the pose
+    /// with this name: "home", or one of the arm's `poses`.
+    Pose(Words),
+    /// Takes a picture with these cameras now. The runner or the driver only
+    /// reports it; the app takes and saves the pictures.
+    Photo(Cameras),
 }
 
 impl Step {
@@ -611,7 +623,77 @@ impl Step {
             Step::Go(p) | Step::Line(p) => Some(p),
             Step::Grip(_) | Step::UseTool(_) => None,
             Step::Wait(_) | Step::Say(_) | Step::Find(_) => None,
+            Step::Sit | Step::Stand | Step::Pose(_) | Step::Photo(_) => None,
         }
+    }
+}
+
+/// Some of the robot's cameras: bit i is the i-th camera of
+/// `RobotConfig::cameras()`. None at all means every connected camera.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Cameras(pub u32);
+
+impl Cameras {
+    /// The most cameras that can be told apart.
+    pub const MAX: usize = 32;
+
+    /// Every connected camera.
+    pub fn all() -> Self {
+        Self(0)
+    }
+
+    /// Whether it means every connected camera.
+    pub fn is_all(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The cameras of `cfg` with these names. No names: every connected
+    /// camera. An unknown name gives a reason that lists the cameras there
+    /// are.
+    pub fn of<'a>(
+        names: impl IntoIterator<Item = &'a str>,
+        cfg: &RobotConfig,
+    ) -> Result<Self, String> {
+        let all = cfg.cameras();
+        let mut chosen = Self::all();
+        for name in names {
+            let Some(i) = all.iter().position(|c| c.name() == name) else {
+                let known: Vec<&str> = all.iter().map(|c| c.name()).collect();
+                if known.is_empty() {
+                    return Err("This robot has no camera.".into());
+                }
+                let known = known.join(", ");
+                return Err(format!("There is no camera '{name}', only {known}."));
+            };
+            chosen = chosen.with(i);
+        }
+        Ok(chosen)
+    }
+
+    /// These and the i-th camera too, if i is below `MAX`.
+    pub fn with(self, i: usize) -> Self {
+        if i < Self::MAX {
+            Self(self.0 | (1 << i))
+        } else {
+            self
+        }
+    }
+
+    /// Whether the i-th camera is one of them. Every camera is, for `all`.
+    pub fn contains(self, i: usize) -> bool {
+        self.is_all() || (i < Self::MAX && self.0 & (1 << i) != 0)
+    }
+
+    /// Where in `cfg.cameras()` the cameras are that take a picture: for
+    /// `all`, every connected one.
+    pub fn chosen(self, cfg: &RobotConfig) -> Vec<usize> {
+        let mut taken = Vec::new();
+        for (i, c) in cfg.cameras().iter().enumerate() {
+            if self.contains(i) && (!self.is_all() || c.connected()) {
+                taken.push(i);
+            }
+        }
+        taken
     }
 }
 
@@ -645,6 +727,23 @@ macro_rules! say {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cameras_are_chosen_by_name() {
+        let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+                    max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n\
+                    [[type.legged.camera]]\nname = \"front\"\nposition = [0.3, 0.0, 0.3]\n\
+                    [[type.legged.camera]]\nname = \"back\"\nposition = [-0.3, 0.0, 0.3]\n";
+        let cfg = RobotConfig::parse(text).unwrap();
+        let back = Cameras::of(["back"], &cfg).unwrap();
+        assert_eq!(back, Cameras(2));
+        assert!(back.contains(1) && !back.contains(0));
+        assert_eq!(back.chosen(&cfg), [1]);
+        assert_eq!(Cameras::of([], &cfg), Ok(Cameras::all()));
+        assert_eq!(Cameras::all().chosen(&cfg), [0, 1]);
+        let wrong = Cameras::of(["side"], &cfg).unwrap_err();
+        assert_eq!(wrong, "There is no camera 'side', only front, back.");
+    }
 
     #[test]
     fn twist_is_byte_identical_to_ros() {

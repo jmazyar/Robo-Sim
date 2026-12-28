@@ -82,6 +82,18 @@ robot.arm.move_tool(1.2, 0.4, 0.6)
 robot.arm.grip(True)
 ```
 
+### Sit, stand, poses and photos
+
+A walking robot sits down with `robot.sit()` and stands up again with `robot.stand()`; other robots do nothing. Driving, or any goal, stands it up first. `robot.arm.pose("up")`, or `robot.pose("up")`, moves the arm to a pose by its name: `"home"`, or one saved in the robot file under `poses` (see [Add a robot](add-a-robot.md#an-arm-on-a-robot)), such as with **Save this pose…** in the app's arm window. `robot.photo("front", "hand")` takes a picture with each of these cameras now and saves it as a PNG in the `captures` folder of `Robo-Sim Data`, named after the time (in UTC) and the camera; `robot.photo()` uses every camera. It returns the paths of the files. Each call steps until it is done, unless `wait=False`.
+
+```python
+robot.navigate_to("Shelf")
+robot.sit()
+robot.arm.pose("up")
+paths = robot.photo("hand")
+robot.stand()
+```
+
 ## Seeing, and one program for both places
 
 ```python

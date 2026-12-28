@@ -1,19 +1,19 @@
 //! Projects: the robot, the scene and the program, with the program's task,
-//! where the real robot is, the steps and the patrol, kept together in one
+//! where the real robot is, and the route, kept together in one
 //! .robosim file, so that work is taken up again in one step. Projects go in
 //! the data folder's projects folder unless another one is chosen.
 
 use crate::browse::{self, Browser};
 use crate::files::write_atomic;
-use crate::navigation::{Navigation, PatrolPlan};
 use crate::panel::{Files, use_pair};
 use crate::programs::Programs;
+use crate::route::{Route, RoutePlan};
 use crate::session::Session;
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use robo_msgs::{ToolName, Words};
-use robo_sim::suite::{Goal, Hand};
+use robo_sim::suite::{Goal, Hand, Posture};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -40,12 +40,41 @@ struct Project {
     /// Where the real robot answers, and its ROS namespace.
     address: String,
     namespace: String,
-    /// The patrol chosen in the Navigation window, if it had stops.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    patrol: Option<PatrolPlan>,
-    /// The steps of the Navigation window, in order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// A patrol, as older projects kept it: it opens as the route.
+    #[serde(skip_serializing)]
+    patrol: Option<OldPatrol>,
+    /// Steps, as older projects kept them: they open as the route when there
+    /// is no patrol.
+    #[serde(skip_serializing)]
     steps: Vec<SavedStep>,
+    /// The route of the Navigation window.
+    #[serde(skip_serializing_if = "RoutePlan::is_empty")]
+    route: RoutePlan,
+}
+
+/// A patrol as older projects kept it: the stops by name, in order, those
+/// that were not ticked, the wait at each, the rounds, and whether it kept
+/// going.
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+struct OldPatrol {
+    stops: Vec<String>,
+    off: Vec<String>,
+    wait: f64,
+    rounds: u32,
+    forever: bool,
+}
+
+/// The route that an older project's patrol makes, or else its steps. Also
+/// how many steps were left out: an arm's moves.
+fn old_route(patrol: Option<&OldPatrol>, steps: &[Goal], arm: bool) -> (RoutePlan, usize) {
+    if let Some(p) = patrol {
+        let plan = RoutePlan::from_patrol(&p.stops, &p.off, p.wait, p.rounds, p.forever);
+        if !plan.is_empty() {
+            return (plan, 0);
+        }
+    }
+    RoutePlan::from_goals(steps, arm)
 }
 
 /// A step as a project file has it: a place to go to, `at`, with a
@@ -72,9 +101,17 @@ struct SavedStep {
     say: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     find: Option<String>,
+    /// "sit" or "stand".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posture: Option<String>,
+    /// An arm's pose, by its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pose: Option<String>,
 }
 
 impl SavedStep {
+    /// Projects keep a route now: only the tests write steps.
+    #[cfg(test)]
     fn of(goal: &Goal) -> Self {
         let none = Self::default();
         match *goal {
@@ -117,6 +154,20 @@ impl SavedStep {
                 find: Some(find.to_string()),
                 ..none
             },
+            Goal::Posture(posture) => {
+                let posture = match posture {
+                    Posture::Sit => "sit",
+                    Posture::Stand => "stand",
+                };
+                Self {
+                    posture: Some(posture.to_owned()),
+                    ..none
+                }
+            }
+            Goal::Pose { pose } => Self {
+                pose: Some(pose.to_string()),
+                ..none
+            },
         }
     }
 
@@ -147,6 +198,17 @@ impl SavedStep {
             },
             Self { find: Some(f), .. } => Goal::Find {
                 find: Words::new(f)?,
+            },
+            Self {
+                posture: Some(p),
+                ..
+            } => match p.as_str() {
+                "sit" => Goal::Posture(Posture::Sit),
+                "stand" => Goal::Posture(Posture::Stand),
+                other => anyhow::bail!("a step's posture is '{other}', not \"sit\" or \"stand\""),
+            },
+            Self { pose: Some(p), .. } => Goal::Pose {
+                pose: Words::new(p)?,
             },
             _ => anyhow::bail!("a step says nothing to do"),
         };
@@ -181,14 +243,14 @@ pub fn window(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut programs: ResMut<Programs>,
-    mut nav: ResMut<Navigation>,
+    mut route: ResMut<Route>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let data = files.0.folder().to_owned();
     if let Some(ask) = show.project.take() {
         match (ask, projects.file.clone()) {
             (Ask::Save, Some(file)) => {
-                let saved = save(&file, &options, &mut files, &mut programs, &session, &nav);
+                let saved = save(&file, &options, &mut files, &mut programs, &route);
                 report(saved, &file, &mut session, "saved");
             }
             _ => projects.browser = Some(browser(ask, &projects, &data, &files)),
@@ -224,7 +286,7 @@ pub fn window(
         browse::remember(&mut files.1.recent_folders, folder.to_owned());
     }
     if saving {
-        let saved = save(&file, &options, &mut files, &mut programs, &session, &nav);
+        let saved = save(&file, &options, &mut files, &mut programs, &route);
         if saved.is_ok() {
             projects.file = Some(file.clone());
         }
@@ -236,12 +298,20 @@ pub fn window(
             &mut options,
             &mut files,
             &mut programs,
-            &mut nav,
+            &mut route,
         );
         if opened.is_ok() {
             projects.file = Some(file.clone());
         }
-        report(opened, &file, &mut session, "opened");
+        let left_out = opened.as_ref().map_or(0, |n| *n);
+        report(opened.map(|_| ()), &file, &mut session, "opened");
+        if left_out > 0 {
+            let text = format!(
+                "The project is opened. {left_out} of its old steps moved an arm's tool to a \
+                 point, which a route does not do: they were left out."
+            );
+            session.notice = Some(text);
+        }
     }
     files.0.save_settings(&files.1);
     Ok(())
@@ -289,15 +359,14 @@ fn report(done: anyhow::Result<()>, file: &Path, session: &mut Session, what: &s
     }
 }
 
-/// Writes the project in `file`, with the steps and the patrol. The program
-/// is saved first if it changed.
+/// Writes the project in `file`, with the route. The program is saved first
+/// if it changed.
 fn save(
     file: &Path,
     options: &Options,
     files: &mut Files,
     programs: &mut Programs,
-    session: &Session,
-    nav: &Navigation,
+    route: &Route,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         options.edited.is_none(),
@@ -314,8 +383,9 @@ fn save(
         task,
         address: settings.addresses.get(&robot).cloned().unwrap_or_default(),
         namespace: settings.namespace.clone(),
-        patrol: nav.patrol_plan(),
-        steps: session.mission.iter().map(SavedStep::of).collect(),
+        patrol: None,
+        steps: Vec::new(),
+        route: route.plan.clone(),
     };
     let text = toml::to_string(&project)?;
     if let Some(parent) = file.parent() {
@@ -326,17 +396,18 @@ fn save(
 }
 
 /// Opens the project in `file`: its robot and scene in the simulation, its
-/// program in the Program window, its real robot's address, and its steps
-/// and patrol. Everything is checked first: when something is wrong, or the
-/// simulation does not start, nothing changes.
+/// program in the Program window, its real robot's address, and its route.
+/// An older project's patrol or steps become the route. Everything is
+/// checked first: when something is wrong, or the simulation does not
+/// start, nothing changes. Returns how many old steps were left out.
 fn open_project(
     file: &Path,
     session: &mut Session,
     options: &mut Options,
     files: &mut Files,
     programs: &mut Programs,
-    nav: &mut Navigation,
-) -> anyhow::Result<()> {
+    route: &mut Route,
+) -> anyhow::Result<usize> {
     anyhow::ensure!(!session.is_real(), "disconnect the real robot first");
     let text = std::fs::read_to_string(file)?;
     let read = toml::from_str::<Project>(&text);
@@ -354,10 +425,15 @@ fn open_project(
     }
     files.1.namespace = project.namespace.clone();
     programs.open_project(&project.program, &project.task, &data);
+    let (plan, left_out) = if project.route.is_empty() {
+        old_route(project.patrol.as_ref(), &steps, session.is_arm())
+    } else {
+        (project.route, 0)
+    };
+    route.set_plan(plan);
     session.mission = steps;
     session.put_aside = None;
-    nav.set_patrol(project.patrol.as_ref());
-    Ok(())
+    Ok(left_out)
 }
 
 /// The path from the data folder, for one inside it.
@@ -378,17 +454,9 @@ mod tests {
             task: "Bring the cup to the kitchen".into(),
             address: "tcp/192.168.1.20:7447".into(),
             namespace: String::new(),
-            patrol: Some(PatrolPlan {
-                stops: vec!["Kitchen".into(), "Door".into()],
-                off: Vec::new(),
-                wait: 2.0,
-                rounds: 3,
-                forever: false,
-            }),
-            steps: vec![
-                SavedStep::of(&Goal::At([1.0, 2.0, 0.0])),
-                SavedStep::of(&Goal::Wait { wait: 1.5 }),
-            ],
+            patrol: None,
+            steps: Vec::new(),
+            route: RoutePlan::from_patrol(&["Kitchen".into()], &[], 2.0, 3, false),
         };
         let text = toml::to_string(&project)?;
         assert_eq!(toml::from_str::<Project>(&text)?, project);
@@ -402,6 +470,29 @@ mod tests {
         assert_eq!(project.robot, Path::new("robots/amr.toml"));
         assert!(project.steps.is_empty());
         assert_eq!(project.patrol, None);
+        assert!(project.route.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_projects_patrol_or_steps_become_its_route() -> anyhow::Result<()> {
+        let text = "robot = \"robots/amr.toml\"\nscene = \"scenes/home.toml\"\n\
+                    [patrol]\nstops = [\"Kitchen\", \"Door\"]\noff = [\"Door\"]\nwait = 2.0\n\
+                    rounds = 3\n[[steps]]\nat = [1.0, 2.0, 0.0]\n[[steps]]\nwait = 1.5\n";
+        let project = toml::from_str::<Project>(text)?;
+        let steps: Vec<Goal> = project.steps.iter().map(|s| s.goal().unwrap()).collect();
+        let (route, left_out) = old_route(project.patrol.as_ref(), &steps, false);
+        assert_eq!((route.stops.len(), route.rounds, left_out), (1, 3, 0));
+        assert_eq!(route.stops[0].place, "Kitchen");
+        // Without a patrol, the steps make it.
+        let (route, _) = old_route(None, &steps, false);
+        assert_eq!(route.stops.len(), 1);
+        assert_eq!(route.stops[0].at, Some([1.0, 2.0, 0.0]));
+        assert_eq!(route.stops[0].actions.len(), 1);
+        // Neither is written again.
+        let again = toml::to_string(&project)?;
+        assert!(!again.contains("patrol"), "{again}");
+        assert!(!again.contains("[[steps]]"), "{again}");
         Ok(())
     }
 
@@ -427,6 +518,11 @@ mod tests {
             },
             Goal::Find {
                 find: Words::new("red crate")?,
+            },
+            Goal::Posture(Posture::Sit),
+            Goal::Posture(Posture::Stand),
+            Goal::Pose {
+                pose: Words::new("up")?,
             },
         ];
         for goal in &goals {

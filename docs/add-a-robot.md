@@ -152,6 +152,14 @@ mount_yaw = 0.0             # degrees, + turns it left
 
 The arm moves with the robot, and the robot stands still while the arm moves. Keep the robot heavy enough that it does not tip over with the arm stretched out; [robots/amr_arm.toml](../robots/amr_arm.toml) is an example. **Robot → Robot properties… → Add an arm…** writes the table for you from an arm robot in your library, pointing at that robot's own URDF, so keep both robots' folders where they are.
 
+Poses with names, for routes and programs, go under `poses`, one angle for each joint, in radians. `home` is always there. **Save this pose…** in the app's arm window writes the joint angles of the moment here:
+
+```toml
+[type.legged.arm.poses]     # or [type.arm.poses] for an arm robot
+up = [0, -1.2, 1.0, 0, 0.8, 0]
+look_down = [0, -0.6, 1.4, 0, 1.2, 0]
+```
+
 Any sensor can sit on the arm: `on = "Link6"` names a link of the arm's URDF, and `on = "tool"` the tool point. Its `position`, `tilt` and `yaw` are then measured from that link, and it moves with the arm, such as an Orbbec Gemini on the wrist. In the tool's frame, z points out of the tool, so `tilt = -90` looks along it. This works on an arm robot too, for a camera in the hand. Cameras of a carried arm go in the robot's own list, `[[type.legged.camera]]` with `on`, not under the arm. A sensor on the arm cannot serve as the robot's laser scanner.
 
 Importing a robot dog with an arm, or a mobile manipulator, as walking or wheeled finds the arm by itself, a chain of four or more turning joints that ends high up, and writes it to `arm.urdf` with the arm table; check its `mount`. Links named like cameras become cameras, with `on` when they are on the arm. `robo-check` checks the `on` links and the mount. Exports put the arm on the body: URDF and MuJoCo exactly, Isaac Sim moving it with joint trajectories, and Gazebo at its start pose without moving it.

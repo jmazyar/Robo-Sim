@@ -130,6 +130,23 @@ enum Request {
     Plot {
         values: BTreeMap<String, f64>,
     },
+    /// A walking robot sits down; other robots do nothing. As a step: after
+    /// the steps before it. The answer's `steps` counts those still to do.
+    Sit,
+    /// A walking robot stands up again, as a step.
+    Stand,
+    /// The arm, its own or the one the robot carries, goes to a pose by its
+    /// name, as a step: "home", or one of the arm's `poses`.
+    Pose {
+        name: String,
+    },
+    /// Pictures of these cameras, by name, now, in the answer's `photos`; of
+    /// every connected camera without names. The answer's `captures` is the
+    /// folder to save them in, or null if that is not known.
+    Photo {
+        #[serde(default)]
+        cameras: Vec<String>,
+    },
 }
 
 fn one() -> u64 {
@@ -178,6 +195,7 @@ pub fn serve(data: &Path, input: impl BufRead, mut output: impl Write) -> anyhow
 fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<Value> {
     let request = serde_json::from_str(line).context("not a valid request")?;
     let [look, feel] = asked_cameras(&request);
+    let photo = asked_photos(&request);
     let (say, hear) = talks(&request);
     match request {
         Request::Start {
@@ -231,6 +249,14 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             Run::Real(run) => run.thermal(name.as_deref())?,
         };
     }
+    if let Some(names) = photo {
+        state["photos"] = match run {
+            Run::Sim(run) => run.photos(&names)?,
+            Run::Real(run) => run.photos(&names)?,
+        };
+        let captures = data.join("captures");
+        state["captures"] = json!(captures.to_string_lossy());
+    }
     if say {
         let spoken = match run {
             Run::Sim(_) => false,
@@ -257,6 +283,62 @@ fn asked_cameras(request: &Request) -> [Option<Option<String>>; 2] {
         Request::Feel { name } => [None, Some(name.clone())],
         _ => [None, None],
     }
+}
+
+/// The cameras that `photo` asks for, if it is `photo`.
+fn asked_photos(request: &Request) -> Option<Vec<String>> {
+    match request {
+        Request::Photo { cameras } => Some(cameras.clone()),
+        _ => None,
+    }
+}
+
+/// The cameras to take photos with: these, by name, or every connected one.
+/// None for a robot whose file has no camera: the one in its place.
+fn photo_cameras(robot: &RobotConfig, names: &[String]) -> anyhow::Result<Vec<Option<String>>> {
+    if !names.is_empty() {
+        return Ok(names.iter().cloned().map(Some).collect());
+    }
+    let all = robot.cameras();
+    if all.is_empty() {
+        return Ok(vec![None]);
+    }
+    let connected: Vec<Option<String>> = (all.iter())
+        .filter(|c| c.connected)
+        .map(|c| Some(c.name.clone()))
+        .collect();
+    ensure!(
+        !connected.is_empty(),
+        "none of the robot's cameras is connected"
+    );
+    Ok(connected)
+}
+
+/// The step that moves the arm to the pose called `name`, or why it cannot.
+fn pose_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
+    let arm = robot.arm().context("this robot has no arm")?;
+    let name = name.trim();
+    if arm.pose(name).is_none() {
+        let names = arm.pose_names().join(", ");
+        bail!("the arm has no pose '{name}'; its poses are {names}");
+    }
+    Ok(Step::Pose(robo_msgs::Words::new(name)?))
+}
+
+/// Gives the runner a step to do after those it has, such as sitting down.
+fn queue(runner: &mut Runner, step: Step) {
+    runner.manual = None;
+    runner.failed = None;
+    runner.goals.push_back(step);
+}
+
+/// How many steps the runner has yet to do, with the one it does now. The
+/// app forgets the last step once it began, so sitting down, or an arm on
+/// its way to a pose, counts as one too.
+fn steps_left(runner: &Runner) -> usize {
+    let doing = runner.goal.is_some() && !runner.done();
+    let busy = runner.busy() || runner.brain.state() == State::Moving;
+    runner.goals.len() + usize::from(doing || busy)
 }
 
 /// Whether a request is `say`, and whether it is `hear`.
@@ -706,6 +788,10 @@ impl Running {
     fn thermal(&self, name: Option<&str>) -> anyhow::Result<Value> {
         self.guest.thermal(&self.runner, &self.seen, name)
     }
+
+    fn photos(&self, names: &[String]) -> anyhow::Result<Value> {
+        self.guest.photos(&self.runner, &self.seen, names)
+    }
 }
 
 /// A scene file, a name in the data folder, or the text of a scene.
@@ -765,6 +851,8 @@ pub struct Guest {
     fresh: bool,
     /// For the answer to the last request, such as that `drive` was limited.
     note: Option<String>,
+    /// Where the program saves photos, if that is known.
+    captures: Option<PathBuf>,
 }
 
 impl Guest {
@@ -779,7 +867,14 @@ impl Guest {
             plotted: BTreeMap::new(),
             fresh: false,
             note: None,
+            captures: None,
         })
+    }
+
+    /// Tells the program to save its photos in the `captures` folder of
+    /// this data folder.
+    pub fn save_photos_in(&mut self, data: &Path) {
+        self.captures = Some(data.join("captures"));
     }
 
     /// Answers one line of the program. `seen` is what the sensors measured
@@ -801,6 +896,7 @@ impl Guest {
     ) -> anyhow::Result<Answer> {
         let request = serde_json::from_str(line).context("not a valid request")?;
         let [look, feel] = asked_cameras(&request);
+        let photo = asked_photos(&request);
         let (say, hear) = talks(&request);
         if let Some(seconds) = self.act(runner, seen, request)? {
             return Ok(Answer::After(seconds));
@@ -811,6 +907,11 @@ impl Guest {
         }
         if let Some(name) = feel {
             state["thermal"] = self.thermal(runner, seen, name.as_deref())?;
+        }
+        if let Some(names) = photo {
+            state["photos"] = self.photos(runner, seen, &names)?;
+            let captures = self.captures.as_ref().map(|c| c.to_string_lossy());
+            state["captures"] = json!(captures);
         }
         // A simulated robot has no speaker and hears nothing.
         if say {
@@ -891,6 +992,7 @@ impl Guest {
             }
             Request::Stop => {
                 runner.manual = None;
+                runner.forget_steps();
                 runner.brain.cancel();
             }
             Request::Faults { faults } => {
@@ -908,7 +1010,11 @@ impl Guest {
             }
             Request::Hear { seconds } => check_hearing(seconds)?,
             Request::Plot { values } => self.plot(values)?,
+            Request::Sit => queue(runner, Step::Sit),
+            Request::Stand => queue(runner, Step::Stand),
+            Request::Pose { name } => queue(runner, pose_step(&self.robot, &name)?),
             Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
+            Request::Photo { .. } => {}
         }
         Ok(None)
     }
@@ -990,6 +1096,17 @@ impl Guest {
         Ok(out)
     }
 
+    /// A picture of each camera that `photo` asks for, without depth.
+    fn photos(&self, runner: &Runner, seen: &Sensors, names: &[String]) -> anyhow::Result<Value> {
+        let mut photos = Vec::new();
+        for name in photo_cameras(&self.robot, names)? {
+            let mut photo = self.picture(runner, seen, name.as_deref())?;
+            photo["depth"] = Value::Null;
+            photos.push(photo);
+        }
+        Ok(json!(photos))
+    }
+
     fn move_joints(
         &self,
         runner: &mut Runner,
@@ -1059,6 +1176,8 @@ impl Guest {
             "ranges": ranges,
             "touching": touched,
             "places": self.scene.places,
+            "steps": steps_left(runner),
+            "failed": runner.failed,
         });
         add_sensors(&self.robot, seen, &mut state);
         add_tools(&self.robot, runner.brain.tool(), &mut state);
@@ -1264,10 +1383,24 @@ impl Real {
             }
             // Only the app draws them.
             Request::Plot { values } => check_plot(&values)?,
+            Request::Sit => self.later(Step::Sit),
+            Request::Stand => self.later(Step::Stand),
+            Request::Pose { name } => {
+                let step = pose_step(&self.robot, &name)?;
+                self.later(step);
+            }
+            Request::Photo { .. } => {}
         }
         // Commands go out at once.
         self.wait(0.0);
         Ok(())
+    }
+
+    /// Gives the robot a step to do after those it has.
+    fn later(&mut self, step: Step) {
+        self.allow_moving();
+        self.manual = None;
+        self.driver.go_later(step);
     }
 
     /// Turns the arm's tool on or off.
@@ -1331,6 +1464,28 @@ impl Real {
         Ok(out)
     }
 
+    /// The newest picture of each camera that `photo` asks for, without
+    /// depth. Of every camera, those that sent none yet are left out.
+    fn photos(&self, names: &[String]) -> anyhow::Result<Value> {
+        let every = names.is_empty();
+        let mut photos = Vec::new();
+        let mut missing = None;
+        for name in photo_cameras(&self.robot, names)? {
+            match self.picture(name.as_deref()) {
+                Ok(mut photo) => {
+                    photo["depth"] = Value::Null;
+                    photos.push(photo);
+                }
+                Err(e) if every => missing = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(e) = missing.filter(|_| photos.is_empty()) {
+            return Err(e);
+        }
+        Ok(json!(photos))
+    }
+
     fn state(&self) -> Value {
         let view = &self.report.view;
         let estimate = (view.pose.as_ref())
@@ -1340,6 +1495,12 @@ impl Real {
         let base = arm_base(&self.robot, known);
         let [odom, scan, joints, tool, imu, ranges] =
             readings(&self.seen, self.chain.as_ref(), base);
+        // Those still to do, with the one it does now. An arm robot keeps
+        // its last step as its goal once it is done.
+        let fixed = matches!(self.robot.kind, RobotKind::Arm(_));
+        let kept = fixed && self.report.later.is_empty() && view.state != State::Moving;
+        let now = self.report.goal.is_some() && !kept;
+        let steps = self.report.later.len() + usize::from(now);
         let mut state = json!({
             "robot": self.robot.name,
             "arm": arm_kind(&self.robot),
@@ -1361,6 +1522,7 @@ impl Real {
             "error": self.error,
             "driving": self.driving,
             "places": self.places,
+            "steps": steps,
         });
         add_sensors(&self.robot, &self.seen, &mut state);
         add_tools(&self.robot, view.tool, &mut state);
@@ -1826,6 +1988,8 @@ name = "crate"
              joints = [\"finger_left_joint\", \"finger_right_joint\"]\n\
              open = [0.05, 0.05]\n\
              closed = [0.036, 0.036]\n\
+             [type.mobile.arm.poses]\n\
+             up = [0.0, -1.2, 1.0, 0.0, 0.8, 0.0]\n\
              [[type.mobile.camera]]\n\
              name = \"hand\"\n\
              on = \"tool\"\n\
@@ -1904,6 +2068,148 @@ name = "crate"
         // The robot stood still.
         let [px, py, _] = point(&state["position"]);
         assert!(px.hypot(py) < 0.02, "{px} {py}");
+    }
+
+    /// A robot dog, in a file of its own.
+    fn dog() -> String {
+        let folder = std::env::temp_dir().join(format!("robo-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("dog.toml");
+        let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
+                    max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.5\n\
+                    [type.legged.lidar]\nposition = [0.2, 0.0, 0.3]\nrays = 360\n\
+                    min_range = 0.1\nrange = 12.0\n";
+        std::fs::write(&file, text).unwrap();
+        file.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn sits_and_stands() {
+        for robot in [dog(), "amr".to_owned()] {
+            let requests = [
+                json!({"do": "start", "robot": robot, "scene": "empty"}),
+                json!({"do": "sit"}),
+                json!({"do": "step", "seconds": 4}),
+                json!({"do": "stand"}),
+                json!({"do": "step", "seconds": 4}),
+                json!({"do": "go", "to": [1, 0, 0]}),
+                json!({"do": "step", "seconds": 10}),
+            ];
+            let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+            let replies = talk(&lines.join("\n"));
+            assert!(replies.iter().all(|r| r["ok"] == true), "{replies:?}");
+            let state = |i: usize| &replies[i]["state"];
+            assert_eq!(state(0)["steps"], 0);
+            // Until it starts.
+            assert_eq!(state(1)["steps"], 1);
+            for i in [2, 4] {
+                assert_eq!(state(i)["steps"], 0, "{}", state(i));
+                assert!(state(i)["failed"].is_null(), "{}", state(i));
+            }
+            // It stood up again, and walks.
+            assert_eq!(state(6)["status"], "reached", "{}", state(6));
+        }
+    }
+
+    #[test]
+    fn moves_the_arm_to_named_poses() {
+        let requests = [
+            json!({"do": "start", "robot": carrier("poses"), "scene": "empty"}),
+            json!({"do": "pose", "name": "up"}),
+            json!({"do": "step", "seconds": 8}),
+            json!({"do": "pose", "name": "home"}),
+            json!({"do": "step", "seconds": 8}),
+            json!({"do": "pose", "name": "wave"}),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        assert!(replies[..5].iter().all(|r| r["ok"] == true), "{replies:?}");
+        let joint = |i: usize| replies[i]["state"]["joints"]["joint_2"].as_f64();
+        let up = joint(2).unwrap_or_default();
+        assert!((up + 1.2).abs() < 0.02, "{up}");
+        let home = joint(4).unwrap_or_default();
+        assert!((home + 0.3).abs() < 0.02, "{home}");
+        assert_eq!(replies[4]["state"]["steps"], 0);
+        let error = replies[5]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("its poses are home, up"), "{error}");
+        // An arm robot without poses has its home; a robot without an arm none.
+        let replies = talk(
+            r#"{"do":"start","robot":"arm6","scene":"name = \"Text\"\nfloor = [5.0, 5.0]\n"}
+            {"do":"pose","name":"home"}
+            {"do":"pose","name":"up"}
+            {"do":"start","robot":"amr","scene":"empty"}
+            {"do":"pose","name":"home"}"#,
+        );
+        assert_eq!(replies[1]["ok"], true, "{replies:?}");
+        let error = replies[2]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("pose 'up'; its poses are home"), "{error}");
+        let error = replies[4]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("has no arm"), "{error}");
+    }
+
+    #[test]
+    fn takes_photos_with_its_cameras() {
+        let photo = |cameras: &[&str]| json!({"do": "photo", "cameras": cameras});
+        let requests = [
+            json!({"do": "start", "robot": "amr_two_cameras", "scene": "empty"}),
+            json!({"do": "photo"}),
+            photo(&["rear"]),
+            photo(&["side"]),
+            json!({"do": "start", "robot": "amr_arm", "scene": "empty"}),
+            photo(&[]),
+        ];
+        let lines: Vec<String> = requests.iter().map(Value::to_string).collect();
+        let replies = talk(&lines.join("\n"));
+        let names = |i: usize| -> Vec<Value> {
+            let photos = replies[i]["state"]["photos"].as_array().cloned();
+            let photos = photos.unwrap_or_default();
+            photos.iter().map(|p| p["name"].clone()).collect()
+        };
+        assert!(replies[0]["state"].get("photos").is_none());
+        // Every connected camera, or those named.
+        assert_eq!(names(1), [json!("front"), json!("rear")]);
+        assert_eq!(names(2), [json!("rear")]);
+        let error = replies[3]["error"].as_str().unwrap_or_default();
+        assert!(error.contains("its cameras are front, rear"), "{error}");
+        assert_eq!(names(5), [json!("front"), json!("hand")]);
+        // The pixels, without depth, and where to save them.
+        let first = &replies[1]["state"]["photos"][0];
+        let [w, h] = ["width", "height"].map(|k| first[k].as_u64().unwrap() as usize);
+        assert_eq!(first["rgb"].as_str().unwrap().len(), w * h * 4);
+        assert!(first["depth"].is_null());
+        let captures = replies[1]["state"]["captures"].as_str().unwrap();
+        assert!(captures.ends_with("captures"), "{captures}");
+    }
+
+    /// The same, in the app.
+    #[test]
+    fn a_program_in_the_app_sits_and_takes_photos() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
+        let mut seen = Sensors::default();
+        let mut ask = |line: &str| match guest.answer(&mut runner, &mut seen, line) {
+            Answer::Now(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
+            Answer::After(_) => panic!("{line} waited"),
+        };
+        let sit = ask(r#"{"do":"sit"}"#);
+        assert_eq!(sit["state"]["steps"], 1, "{sit}");
+        let photo = ask(r#"{"do":"photo"}"#);
+        assert_eq!(photo["state"]["photos"].as_array().map(Vec::len), Some(1));
+        // Unless the app tells it, the program saves them where it is.
+        assert!(photo["state"]["captures"].is_null());
+        let stop = ask(r#"{"do":"stop"}"#);
+        assert_eq!(stop["state"]["steps"], 0, "{stop}");
+        guest.save_photos_in(Path::new("data"));
+        let photo = r#"{"do":"photo"}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, photo) else {
+            panic!("photo waited");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let captures = reply["state"]["captures"].as_str().unwrap_or_default();
+        assert!(captures.ends_with("captures"), "{reply}");
     }
 
     #[test]

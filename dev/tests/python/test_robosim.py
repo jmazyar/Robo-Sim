@@ -1013,6 +1013,106 @@ class Test(unittest.TestCase):
                                  {"do": "look", "name": "rear"},
                                  {"do": "feel", "name": "front"}])
 
+    def test_sits_stands_and_moves_the_arm_to_poses(self):
+        plan = {"until": 1.0, "failed": None}
+
+        def state_at(now):
+            return {
+                "time": now, "status": "idle", "real": False, "arm": "carried",
+                "position": [0, 0, 0], "tool": [0.4, 0.0, 0.3],
+                "steps": 1 if now < plan["until"] else 0, "failed": plan["failed"],
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation("amr_arm", "empty") as sim:
+                robot = sim.robot
+                # It steps until it sits.
+                robot.sit()
+                self.assertGreaterEqual(sim.time, 1.0)
+                robot.stand(wait=False)
+                robot.arm.pose("up")
+                plan.update(until=10.0, failed="the arm could not get to the pose 'up'")
+                with self.assertRaisesRegex(robosim.RoboSimError, "could not get to"):
+                    robot.pose("up")
+                plan.update(until=1e9, failed=None)
+                with self.assertRaisesRegex(robosim.RoboSimError, "took longer than 1 seconds"):
+                    robot._finish("waiting", timeout=1)
+        steps = [r for r in asked if r["do"] != "step"]
+        self.assertEqual(steps[1:], [{"do": "sit"}, {"do": "stand"},
+                                     {"do": "pose", "name": "up"},
+                                     {"do": "pose", "name": "up"}])
+
+    def test_sits_and_moves_the_arm_in_robo_serve(self):
+        with robosim.Simulation("amr_arm", "empty") as sim:
+            robot = sim.robot
+            # A wheeled robot does not sit, and goes on at once.
+            robot.sit()
+            robot.stand()
+            robot.arm.pose("home")
+            with self.assertRaisesRegex(robosim.RoboSimError, "no pose 'wave'"):
+                robot.arm.pose("wave")
+        with robosim.Simulation("amr", "empty") as sim:
+            with self.assertRaisesRegex(robosim.RoboSimError, "no arm"):
+                sim.robot.pose("home")
+
+    def test_takes_photos(self):
+        def photo(name, width):
+            rgb = base64.b64encode(bytes(range(3 * width * 2))).decode()
+            return {"width": width, "height": 2, "rgb": rgb, "depth": None, "fov": 60.0,
+                    "position": [0, 0, 0], "tilt": 0.0, "name": name, "things": []}
+
+        with tempfile.TemporaryDirectory() as folder:
+            captures = Path(folder) / "data" / "captures"
+
+            def state_at(now):
+                return {"time": now, "status": "idle", "real": False, "estimate": None,
+                        "position": [0, 0, 0], "captures": str(captures),
+                        "photos": [photo("front", 4), photo("rear/left", 3)]}
+
+            with stand_in_app(state_at) as asked:
+                with robosim.Simulation() as sim:
+                    paths = sim.robot.photo()
+                    again = sim.robot.photo("rear", "front")
+            self.assertEqual(asked[1:], [{"do": "photo"},
+                                         {"do": "photo", "cameras": ["rear", "front"]}])
+            self.assertEqual(len(set(paths + again)), 4)
+            for path in paths + again:
+                path = Path(path)
+                self.assertEqual(path.parent, captures)
+                self.assertTrue(path.name.startswith("Photo "), path.name)
+                data = path.read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            # The camera's name, as a file's name can have it.
+            self.assertTrue(paths[0].endswith(" - front.png"), paths[0])
+            self.assertTrue(paths[1].endswith(" - rear_left.png"), paths[1])
+            width, height = struct.unpack(">II", Path(paths[1]).read_bytes()[16:24])
+            self.assertEqual((width, height), (3, 2))
+            # A name that is taken gets a number.
+            taken = robosim._free_file(captures, Path(paths[0]).stem)
+            self.assertFalse(taken.exists(), taken)
+            self.assertRegex(taken.name, r" \(\d+\)\.png$")
+
+    def test_photos_without_a_data_folder_are_saved_here(self):
+        rgb = base64.b64encode(bytes(6)).decode()
+        shot = {"width": 1, "height": 2, "rgb": rgb, "fov": 60.0, "position": [0, 0, 0],
+                "tilt": 0.0, "name": None, "things": []}
+
+        def state_at(now):
+            return {"time": now, "status": "idle", "real": False, "estimate": None,
+                    "position": [0, 0, 0], "captures": None, "photos": [shot]}
+
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            os.chdir(folder)
+            try:
+                with stand_in_app(state_at):
+                    with robosim.Simulation() as sim:
+                        [path] = sim.robot.photo()
+            finally:
+                os.chdir(here)
+            self.assertEqual(Path(path).parent, Path(folder).resolve() / "captures")
+            self.assertTrue(path.endswith(" - camera.png"), path)
+
     def test_examples_wait_for_a_real_robots_position(self):
         import io
         import types

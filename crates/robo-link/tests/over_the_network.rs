@@ -590,7 +590,9 @@ fn one_connection_drives_the_base_and_moves_the_arm() {
     });
     let measured = Sensors {
         joints: Some(JointState {
-            name: ["left_wheel", "joint_1", "joint_2"].map(String::from).into(),
+            name: ["left_wheel", "joint_1", "joint_2"]
+                .map(String::from)
+                .into(),
             position: vec![5.0, 0.1, 0.2],
             ..Default::default()
         }),

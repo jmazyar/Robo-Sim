@@ -10,7 +10,8 @@ use robo_link::{
     Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
 };
 use robo_msgs::{
-    Arm, Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist, Words,
+    Arm, Cameras, Imu, LaserScan, Odometry, Pose, RobotConfig, RobotKind, Sensors, Step, Twist,
+    Words,
 };
 use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::{Goal, Suite};
@@ -20,8 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Why steps were put aside, to bring them back: "3 steps were …".
-pub const CLEARED: &str = "cleared";
+/// Why steps were put aside: "3 steps were …".
 pub const REPLACED: &str = "put aside for the new goal";
 
 /// Why an arm that a robot carries does not move to a place yet.
@@ -90,6 +90,10 @@ pub struct RealRobot {
     /// Whether the robot file names topics for a microphone and a speaker.
     pub microphone: bool,
     pub speaker: bool,
+    /// How many steps wait after the one that it does now.
+    pub steps_left: usize,
+    /// It does a step that goes nowhere now, such as waiting.
+    pub doing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +152,14 @@ pub struct Session {
     said: Vec<Words>,
     /// The thing that a Find step of the simulated robot looks for now.
     finding: Option<Words>,
+    /// The cameras that Photo steps asked to take pictures with, until
+    /// taken.
+    photos: Vec<Cameras>,
+    /// Counts up each time the robot is given something else to do, or is
+    /// stopped: a route sees so that it was taken over.
+    pub orders: u32,
+    /// Counts up each time a step of the simulated robot fails.
+    pub failures: u32,
 }
 
 impl Session {
@@ -320,6 +332,9 @@ impl Session {
             moving,
             said: Vec::new(),
             finding: None,
+            photos: Vec::new(),
+            orders: 0,
+            failures: 0,
         })
     }
 
@@ -398,6 +413,15 @@ impl Session {
             self.said.append(&mut run.said);
         }
         std::mem::take(&mut self.said)
+    }
+
+    /// The cameras that Photo steps asked to take pictures with since this
+    /// was last asked: the app takes the pictures.
+    pub fn take_photos(&mut self) -> Vec<Cameras> {
+        if let Mode::Simulated { run, .. } = &mut self.mode {
+            self.photos.append(&mut run.take_photos());
+        }
+        std::mem::take(&mut self.photos)
     }
 
     /// What the real robot's microphone heard since this was last asked.
@@ -596,48 +620,23 @@ impl Session {
         }
     }
 
-    /// Stops, and puts the steps aside, to bring them back.
-    pub fn clear_steps(&mut self) {
-        self.stop();
-        let old = std::mem::take(&mut self.mission);
-        if !old.is_empty() {
-            self.put_aside = Some((old, CLEARED));
+    /// Does these steps, one after the other, instead of what it does now,
+    /// and leaves the steps of the mission as they are, as a route does.
+    /// Returns whether it took them: not while it only listens, nor with a
+    /// goal outside the scene.
+    pub fn run_steps(&mut self, steps: Vec<Step>) -> bool {
+        if !self.can_move() || steps.is_empty() {
+            return false;
         }
-    }
-
-    /// Brings back the steps that were put aside, instead of the ones there
-    /// now. Those are put aside in turn if they were built, not one click.
-    pub fn bring_back(&mut self) {
-        let Some((old, _)) = self.put_aside.take() else {
-            return;
-        };
-        let now = std::mem::replace(&mut self.mission, old);
-        if now.len() > 1 {
-            self.put_aside = Some((now, REPLACED));
+        for step in &steps {
+            if let Some(p) = step.pose()
+                && self.off_floor(&Goal::At(p.position))
+            {
+                return false;
+            }
         }
-    }
-
-    /// Stops, and removes the step at `index`. The steps that were put aside
-    /// are forgotten, as the steps were changed by hand.
-    pub fn remove_step(&mut self, index: usize) {
-        if index < self.mission.len() {
-            self.stop();
-            self.mission.remove(index);
-            self.put_aside = None;
-        }
-    }
-
-    /// Does these goals, one after the other, instead of what it does now,
-    /// and leaves the steps as they are, as a patrol does.
-    pub fn run_goals(&mut self, goals: &[Goal]) {
-        if !self.can_move() || goals.iter().any(|g| self.off_floor(g)) {
-            return;
-        }
-        for goal in goals {
-            self.record(*goal);
-        }
-        let steps = goals.iter().map(|g| self.step_for(g)).collect();
         self.send_steps(steps);
+        true
     }
 
     /// Moves an arm's tool to `pose`, turned as the pose says, as when its
@@ -654,6 +653,7 @@ impl Session {
 
     /// Gives the robot these steps, instead of what it does now.
     fn send(&mut self, steps: Vec<Step>) {
+        self.orders = self.orders.wrapping_add(1);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.manual = None;
@@ -713,6 +713,7 @@ impl Session {
             return self.send_steps(vec![goal]);
         }
         let now = self.goal.map(Step::Go);
+        self.orders = self.orders.wrapping_add(1);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.goal = run.goal.or(now);
@@ -732,11 +733,20 @@ impl Session {
         }
     }
 
-    /// Whether goals wait after the current one.
-    pub fn has_later(&self) -> bool {
+    /// How many steps wait after the one that it does now.
+    pub fn queued(&self) -> usize {
         match &self.mode {
-            Mode::Simulated { run, .. } => !run.goals.is_empty(),
-            Mode::Real { about, .. } => !about.later.is_empty(),
+            Mode::Simulated { run, .. } => run.goals.len(),
+            Mode::Real { about, .. } => about.steps_left,
+        }
+    }
+
+    /// Whether it does a step now that goes nowhere, such as waiting, sitting
+    /// down or looking around.
+    pub fn busy(&self) -> bool {
+        match &self.mode {
+            Mode::Simulated { run, .. } => run.busy(),
+            Mode::Real { about, .. } => about.doing,
         }
     }
 
@@ -771,6 +781,9 @@ impl Session {
             });
         }
         self.by_hand |= twist.is_some();
+        if twist.is_some() {
+            self.orders = self.orders.wrapping_add(1);
+        }
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 if twist.is_some() {
@@ -818,6 +831,7 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
+        self.orders = self.orders.wrapping_add(1);
         self.goal = None;
         self.finding = None;
         match &mut self.mode {
@@ -985,6 +999,9 @@ impl Session {
                     None => None,
                 };
                 self.said.extend(report.said);
+                self.photos.extend(report.photos);
+                let steps_left = report.later.len();
+                let doing = (report.goal.as_ref()).is_some_and(|s| s.pose().is_none());
                 if let Some(file) = report.saved {
                     self.notice = Some(format!("The map was saved as {}", file.display()));
                 }
@@ -1013,6 +1030,8 @@ impl Session {
                     sound,
                     microphone: report.microphone,
                     speaker: report.speaker,
+                    steps_left,
+                    doing,
                 };
                 if report.error.is_some() {
                     self.error = report.error;
@@ -1045,6 +1064,7 @@ impl Session {
         self.measure();
         if let Mode::Simulated { run, .. } = &mut self.mode {
             if let Some(why) = run.failed.take() {
+                self.failures = self.failures.wrapping_add(1);
                 self.error = Some(format!("The mission stopped: {why}."));
             }
             if run.sim.take_rescued() {
@@ -1154,11 +1174,11 @@ mod tests {
         // Busy, the next one waits for its turn.
         session.then(A);
         assert_eq!(session.mission.len(), 4);
-        assert!(session.has_later());
+        assert!(session.queued() > 0);
     }
 
     #[test]
-    fn steps_that_were_built_can_be_brought_back() {
+    fn steps_that_were_built_are_put_aside_for_a_new_goal() {
         let mut session = session();
         session.mission = vec![A, B];
         session.go_to(C);
@@ -1168,32 +1188,27 @@ mod tests {
         // Another click keeps the steps that were built.
         session.go_to(A);
         assert_eq!(session.put_aside.as_ref().unwrap().0.len(), 2);
-        session.bring_back();
-        assert_eq!(points(&session.mission), points(&[A, B]));
-        assert!(session.put_aside.is_none(), "one click is not kept");
-        // Cleared, they come back the same way, until new steps are added.
-        session.clear_steps();
-        assert!(session.mission.is_empty());
-        assert_eq!(session.put_aside.as_ref().unwrap().1, CLEARED);
-        session.bring_back();
-        assert_eq!(session.mission.len(), 2);
-        session.clear_steps();
-        session.then(C);
-        assert!(session.put_aside.is_none());
-        assert_eq!(session.mission.len(), 1);
     }
 
     #[test]
-    fn a_patrol_leaves_the_steps_alone() {
+    fn a_route_leaves_the_steps_alone_and_is_seen_taken_over() {
         let mut session = session();
         session.mission = vec![A, B];
-        session.run_goals(&[C, A]);
+        let steps = [C, A].iter().map(Goal::step).collect();
+        assert!(session.run_steps(steps));
+        let orders = session.orders;
         assert_eq!(points(&session.mission), points(&[A, B]));
         assert!(session.put_aside.is_none());
         assert_eq!(session.goal.map(|g| g.position), C.point());
-        assert!(session.has_later());
-        session.remove_step(0);
-        assert_eq!(points(&session.mission), points(&[B]));
+        assert_eq!(session.queued(), 2, "none is taken yet");
+        assert!(!session.busy());
+        // Outside the scene, nothing is taken.
+        let far = vec![Goal::At([15.0, 0.0, 0.0]).step()];
+        assert!(!session.run_steps(far));
+        assert_eq!(session.orders, orders);
+        session.stop();
+        assert_ne!(session.orders, orders, "stopped");
+        assert_eq!(session.queued(), 0);
     }
 
     #[test]

@@ -150,6 +150,22 @@ fn request(model: Model, id: i64, t: &Twist) -> Request {
     }
 }
 
+/// Sitting down, or standing up from sitting, in the sport API: only the
+/// robot dogs have it. None for the humanoids.
+fn posture(model: Model, id: i64, sit: bool) -> Option<Request> {
+    // Sit and RiseSit.
+    let api_id = match model {
+        Model::Go2 if sit => 1009,
+        Model::Go2 => 1010,
+        Model::G1 | Model::H1 => return None,
+    };
+    Some(Request {
+        id,
+        api_id,
+        ..Default::default()
+    })
+}
+
 impl RobotLink for Unitree {
     fn sensors(&mut self) -> Sensors {
         Sensors {
@@ -170,6 +186,15 @@ impl RobotLink for Unitree {
         self.sent += 1;
         let msg = request(self.model, self.sent, t);
         self.link.publish(self.model.requests(), &msg, false)
+    }
+
+    fn sit(&mut self, sit: bool) -> anyhow::Result<bool> {
+        let Some(msg) = posture(self.model, self.sent + 1, sit) else {
+            return Ok(false);
+        };
+        self.sent += 1;
+        self.link.publish(self.model.requests(), &msg, false)?;
+        Ok(true)
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {
@@ -205,5 +230,13 @@ mod tests {
         assert_eq!(v, json!({"x": 0.5, "y": 0.0, "z": -0.25}));
         assert_eq!(request(Model::Go2, 8, &Twist::default()).api_id, 1003);
         assert_eq!(decode::<Request>(&bytes).unwrap(), r);
+    }
+
+    #[test]
+    fn robot_dogs_sit_and_stand_up() {
+        let sit = posture(Model::Go2, 3, true).map(|r| (r.id, r.api_id));
+        assert_eq!(sit, Some((3, 1009)));
+        assert_eq!(posture(Model::Go2, 4, false).map(|r| r.api_id), Some(1010));
+        assert!(posture(Model::G1, 5, true).is_none() && posture(Model::H1, 5, false).is_none());
     }
 }

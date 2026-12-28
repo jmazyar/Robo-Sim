@@ -1,11 +1,12 @@
 //! Buttons over the 3D view for what is otherwise done with keys or clicks
 //! that are hard to find: stop, pause, one step, start again, the speed, the
-//! view, sensor coverage, and sending the robot. Each tells its key when the
-//! pointer rests on it, and does what the key does. Whether it is folded or
-//! hidden is kept for the next start.
+//! view, sensor coverage, sending the robot and marking spots for its route.
+//! Each tells its key when the pointer rests on it, and does what the key
+//! does. Whether it is folded or hidden is kept for the next start.
 
 use crate::editor::Editor;
 use crate::panel::Files;
+use crate::route::Route;
 use crate::session::Session;
 use crate::view::{Orbit, SEND};
 use crate::{Options, Picture, Show};
@@ -49,6 +50,9 @@ const PLACE: &str = "Put the robot somewhere: click where it is to stand, and dr
 const PAD: &str = "Arrows on the screen that drive it. Keys: arrows or W A S D, Q and E \
                    sideways.";
 const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
+const MARK: &str = "While on, a click on the floor adds a spot to the route, in the Route tab \
+                    of the Navigation window. Drag from it to set the way the robot faces \
+                    there. Esc stops.";
 const COVERAGE: &str = "Show what each sensor covers: where its cameras look, how far its \
                         lasers reach. Also in View > Sensor coverage.";
 
@@ -58,6 +62,7 @@ const NOT_EDITING: &str = "Close the scene editor first";
 const NOT_PAUSED: &str = "Pause first";
 const ONLY_WATCHES: &str = "It only watches the real robot, and does not drive it";
 const ARM_STAYS: &str = "An arm stays where the scene puts it";
+const ARM_ROUTE: &str = "An arm's route has no spots: its stops are where it stands";
 
 /// What a button of the toolbar asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +77,7 @@ enum Ask {
     Zoom(f32),
     Top,
     Send,
+    Mark,
     Place,
     Pad,
     Arm,
@@ -84,6 +90,8 @@ struct Now {
     pace: f64,
     follow: bool,
     send: bool,
+    /// A click on the floor adds a spot to the route.
+    marking: bool,
     placing: bool,
     arm: bool,
     /// The drive pad, or the arm's window, is open.
@@ -98,10 +106,11 @@ struct Now {
     /// Why the robot cannot be sent, or driven by hand.
     send_not: Option<&'static str>,
     place_not: Option<&'static str>,
+    mark_not: Option<&'static str>,
 }
 
 impl Now {
-    fn of(session: &Session, show: &Show, options: &Options, editing: bool) -> Self {
+    fn of(session: &Session, show: &Show, options: &Options, marking: bool, editing: bool) -> Self {
         let real = session.is_real().then_some(NOT_REAL);
         let editor = editing.then_some(NOT_EDITING);
         let time = real.or(editor);
@@ -112,6 +121,7 @@ impl Now {
             pace: session.pace,
             follow: show.follow,
             send: show.click_to_send,
+            marking,
             placing: options.place_robot,
             arm,
             pad: if arm { show.arm } else { show.pad },
@@ -121,6 +131,7 @@ impl Now {
             step: time.or((!session.paused).then_some(NOT_PAUSED)),
             send_not: editor.or(watching),
             place_not: time.or(arm.then_some(ARM_STAYS)),
+            mark_not: editor.or(arm.then_some(ARM_ROUTE)),
         }
     }
 }
@@ -128,6 +139,7 @@ impl Now {
 /// The toolbar, at the top of the 3D view in its middle, wherever the view
 /// is docked. Hidden with the view, and from View > Toolbar. It folds away
 /// to one button, with STOP beside it. Not in pictures for the README.
+#[allow(clippy::too_many_arguments)]
 pub fn toolbar(
     mut contexts: EguiContexts,
     mut session: ResMut<Session>,
@@ -136,6 +148,7 @@ pub fn toolbar(
     editor: Res<Editor>,
     mut orbit: Single<&mut Orbit, With<Camera3d>>,
     (mut files, picture, mut started): (ResMut<Files>, Option<Res<Picture>>, Local<bool>),
+    mut route: ResMut<Route>,
 ) -> Result {
     if picture.is_some() {
         return Ok(());
@@ -148,7 +161,7 @@ pub fn toolbar(
     let Some(view) = crate::dock::view_rect(ctx) else {
         return Ok(());
     };
-    let now = Now::of(&session, &show, &options, editor.open);
+    let now = Now::of(&session, &show, &options, route.marking, editor.open);
     let mut folded = files.1.toolbar_folded;
     let mut asked = None;
     egui::Area::new("toolbar".into())
@@ -171,7 +184,14 @@ pub fn toolbar(
         files.0.save_settings(&files.1);
     }
     if let Some(ask) = asked {
-        apply(ask, &mut session, &mut show, &mut options, &mut orbit);
+        apply(
+            ask,
+            &mut session,
+            &mut show,
+            &mut options,
+            &mut orbit,
+            &mut route,
+        );
         ctx.request_repaint();
     }
     Ok(())
@@ -196,6 +216,7 @@ fn apply(
     show: &mut Show,
     options: &mut Options,
     orbit: &mut Orbit,
+    route: &mut Route,
 ) {
     match ask {
         Ask::Stop => session.stop(),
@@ -209,8 +230,23 @@ fn apply(
         Ask::Zoom(by) => orbit.distance = zoomed(orbit.distance, by),
         // As high as the mouse can turn it.
         Ask::Top => orbit.pitch = FRAC_PI_2 - 0.01,
-        Ask::Send => show.click_to_send = !show.click_to_send,
-        Ask::Place => options.place_robot = !options.place_robot,
+        Ask::Send => {
+            show.click_to_send = !show.click_to_send;
+            route.marking &= !show.click_to_send;
+        }
+        // The Route tab shows the spots as they are added.
+        Ask::Mark => {
+            route.marking = !route.marking;
+            if route.marking {
+                show.click_to_send = false;
+                options.place_robot = false;
+                show.navigation = true;
+            }
+        }
+        Ask::Place => {
+            options.place_robot = !options.place_robot;
+            route.marking &= !options.place_robot;
+        }
         Ask::Pad => show.pad = !show.pad,
         Ask::Arm => show.arm = !show.arm,
         Ask::Coverage => show.coverage = !show.coverage,
@@ -330,6 +366,9 @@ fn buttons(ui: &mut egui::Ui, now: &Now, folded: &mut bool) -> Option<Ask> {
         let why = now.send_not.unwrap_or_default();
         if send.on_disabled_hover_text(why).clicked() {
             asked = Some(Ask::Send);
+        }
+        if add(ui, toggle(now.marking, "📌 Mark spots"), MARK, now.mark_not) {
+            asked = Some(Ask::Mark);
         }
         if add(ui, toggle(now.placing, "📍"), PLACE, now.place_not) {
             asked = Some(Ask::Place);

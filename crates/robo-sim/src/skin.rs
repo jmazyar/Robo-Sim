@@ -3,6 +3,7 @@
 
 use crate::{Visual, triangulate};
 use anyhow::Context;
+use nalgebra::{Matrix3, Matrix3xX, Vector3};
 use rapier3d::prelude::*;
 use robo_brain::kinematics::Skeleton;
 use robo_msgs::{Gait, RobotConfig, RobotKind};
@@ -20,6 +21,20 @@ struct Part {
     color: [f32; 3],
 }
 
+/// A leg of a model that walks: the link of its foot, and the joints that
+/// move it, by their place in the skeleton.
+struct Leg {
+    foot: usize,
+    joints: Vec<usize>,
+}
+
+/// How many times the legs are bent closer to where the feet should be.
+const BEND_ROUNDS: usize = 12;
+/// How far a joint is turned to see how the foot moves, in rad.
+const NUDGE: f64 = 1e-4;
+/// Keeps the bending calm where a leg is nearly straight.
+const DAMPING: f64 = 1e-4;
+
 pub(crate) struct Skin {
     skeleton: Skeleton,
     parts: Vec<Part>,
@@ -31,6 +46,8 @@ pub(crate) struct Skin {
     effort: f32,
     phase: f64,
     last: Option<(Vector, Vector)>,
+    /// The legs of a robot that walks, which bend while it sits.
+    legs: Vec<Leg>,
 }
 
 const LIGHT: [f32; 3] = [0.85, 0.87, 0.90];
@@ -47,13 +64,55 @@ impl Skin {
         let Some(model) = &skin.model else {
             return Ok(None);
         };
-        Ok(Some(Self {
+        let mut out = Self {
             origin: Vector::from(skin.origin.map(|v| v as f32)),
             posture: skin.pose.clone(),
             gait,
             top_speed: speed as f32,
             ..Self::load(model)?
-        }))
+        };
+        if matches!(cfg.kind, RobotKind::Legged(_)) {
+            out.legs = out.find_legs();
+        }
+        Ok(Some(out))
+    }
+
+    /// The legs: the joints above each of the lowest links that have none
+    /// below them, which are the feet.
+    fn find_legs(&self) -> Vec<Leg> {
+        let joints: Vec<(usize, usize, bool)> = self.skeleton.joints().collect();
+        let rest = self.skeleton.poses(|name| self.rest(name));
+        let leaves: Vec<usize> = (0..rest.len())
+            .filter(|l| !joints.iter().any(|(parent, _, _)| parent == l))
+            .collect();
+        let z = |l: &usize| rest[*l].translation.vector.z;
+        let low = leaves.iter().map(z).fold(f64::INFINITY, f64::min);
+        let high = leaves.iter().map(z).fold(f64::NEG_INFINITY, f64::max);
+        let mut legs = Vec::new();
+        for &foot in &leaves {
+            if z(&foot) > low + 0.25 * (high - low) {
+                continue;
+            }
+            let (mut moving, mut link) = (Vec::new(), foot);
+            while let Some(i) = joints.iter().position(|(_, child, _)| *child == link) {
+                if joints[i].2 {
+                    moving.push(i);
+                }
+                link = joints[i].0;
+            }
+            if !moving.is_empty() {
+                legs.push(Leg {
+                    foot,
+                    joints: moving,
+                });
+            }
+        }
+        legs
+    }
+
+    /// The angle of a joint while the robot stands still.
+    fn rest(&self, name: &str) -> f64 {
+        self.posture.get(name).copied().unwrap_or(0.0)
     }
 
     /// The model of a URDF, such as an arm's, whose links are placed by
@@ -109,6 +168,7 @@ impl Skin {
             effort: 0.0,
             phase: 0.0,
             last: None,
+            legs: Vec::new(),
         })
     }
 
@@ -126,18 +186,23 @@ impl Skin {
     }
 
     /// The pose of every visual of a robot that walks, drives or flies.
-    /// `height` is that of `body` above the floor.
-    pub fn pose(&self, body: &Pose, height: f32) -> Vec<Pose> {
+    /// `height` is that of `body` above the floor when it stands, and `sunk`
+    /// how much lower it is now, as when it sits: the legs bend for it.
+    pub fn pose(&self, body: &Pose, height: f32, sunk: f32) -> Vec<Pose> {
         let root = *body * Pose::from_translation(self.origin - Vector::Z * height);
-        let links = self.skeleton.poses(|name| {
-            let rest = self.posture.get(name).copied().unwrap_or(0.0);
-            let Some(j) = self.gait.joints.iter().find(|j| j.name == name) else {
-                return rest;
-            };
-            let (sin, cos) = (std::f64::consts::TAU * (self.phase + j.phase)).sin_cos();
-            // The leg is in the air while it moves forward.
-            rest + f64::from(self.effort) * (j.swing * sin + j.lift * cos.max(0.0))
-        });
+        let angles: Vec<f64> = (self.skeleton.names())
+            .map(|name| {
+                let rest = self.rest(name);
+                let Some(j) = self.gait.joints.iter().find(|j| j.name == name) else {
+                    return rest;
+                };
+                let (sin, cos) = (std::f64::consts::TAU * (self.phase + j.phase)).sin_cos();
+                // The leg is in the air while it moves forward.
+                rest + f64::from(self.effort) * (j.swing * sin + j.lift * cos.max(0.0))
+            })
+            .collect();
+        let angles = self.crouch(angles, f64::from(sunk));
+        let links = self.skeleton.poses_by(|i| angles[i]);
         let links: Vec<Pose> = links
             .iter()
             .map(|l| {
@@ -152,12 +217,51 @@ impl Skin {
         self.place(&links)
     }
 
+    /// Bends the legs so that the feet stay where they were while the body
+    /// is `sunk` metres lower, as when a robot dog sits down.
+    fn crouch(&self, mut angles: Vec<f64>, sunk: f64) -> Vec<f64> {
+        if sunk <= 0.0 {
+            return angles;
+        }
+        let start = self.skeleton.poses_by(|i| angles[i]);
+        for leg in &self.legs {
+            let foot = |a: &[f64]| self.skeleton.poses_by(|i| a[i])[leg.foot].translation;
+            let goal = start[leg.foot].translation.vector + Vector3::z() * sunk;
+            for _ in 0..BEND_ROUNDS {
+                let now = foot(&angles).vector;
+                let miss = goal - now;
+                if miss.norm() < 1e-4 {
+                    break;
+                }
+                // How the foot moves as each joint turns.
+                let mut moves = Matrix3xX::<f64>::zeros(leg.joints.len());
+                for (k, &j) in leg.joints.iter().enumerate() {
+                    angles[j] += NUDGE;
+                    moves.set_column(k, &((foot(&angles).vector - now) / NUDGE));
+                    angles[j] -= NUDGE;
+                }
+                // Damped least squares.
+                let square = &moves * moves.transpose() + Matrix3::identity() * DAMPING;
+                let Some(inverse) = square.try_inverse() else {
+                    break;
+                };
+                let turn = moves.transpose() * (inverse * miss);
+                for (k, &j) in leg.joints.iter().enumerate() {
+                    angles[j] += turn[k];
+                }
+            }
+        }
+        angles
+    }
+
     /// Steps as fast as the body moves.
     pub fn animate(&mut self, body: &Pose, dt: f32) {
         if self.gait.period <= 0.0 || dt <= 0.0 {
             return;
         }
-        let now = (body.translation, body.rotation * Vector::X);
+        // Sitting down or getting up takes no steps.
+        let at = body.translation;
+        let now = (Vector::new(at.x, at.y, 0.0), body.rotation * Vector::X);
         if let Some(last) = self.last.replace(now) {
             // Turning on the spot also takes steps.
             let moved = (now.0 - last.0).length() + 0.3 * (now.1 - last.1).length();

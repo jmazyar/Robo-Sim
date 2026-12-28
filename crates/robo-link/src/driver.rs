@@ -8,9 +8,9 @@ use crate::{
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
 use robo_msgs::{
-    Command, Connection, Driving, Header, Mapping, Motion, Obstacle, OccupancyGrid, Pose,
-    PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind, Sensors, Slam, Step,
-    Twist, Words, limits,
+    Cameras, Command, Connection, Driving, Header, JointState, Mapping, Motion, Obstacle,
+    OccupancyGrid, Pose, PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind,
+    Sensors, Slam, Step, Twist, Words, limits,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -36,6 +36,12 @@ const NO_SPEAKER: &str = "This robot has no speaker: its topic is speech in [top
 const MANUAL: f64 = 0.3;
 /// The brain's map, which is large, is shown again at most this often.
 const MAP_EVERY: f64 = 0.5;
+/// How long a walking robot takes to sit down or to stand up, in seconds. It
+/// does not walk meanwhile.
+const POSTURE_TIME: f64 = 3.0;
+/// Said when a walking robot cannot be told to sit or stand.
+const NO_SITTING: &str = "This robot cannot be told to sit or stand through its connection, so \
+                          that step was skipped.";
 
 /// Turns and shifts positions from the robot's own origin, which is often where
 /// it was switched on, to the one of the scene.
@@ -171,6 +177,9 @@ pub struct Report {
     pub speaker: bool,
     /// The words of `Step::Say` since the last report, for the app to speak.
     pub said: Vec<Words>,
+    /// The cameras of each `Step::Photo` since the last report, for the app
+    /// to take the pictures with.
+    pub photos: Vec<Cameras>,
 }
 
 /// How to drive.
@@ -259,6 +268,9 @@ impl Driver {
             goal: None,
             later: VecDeque::new(),
             waits_until: 0.0,
+            legged: false,
+            sitting: false,
+            posture_until: 0.0,
             manual: None,
             limits: None,
             moving: false,
@@ -351,6 +363,7 @@ impl Driver {
         let saved = shared.report.saved.take();
         let sound = shared.report.sound.take();
         let said = std::mem::take(&mut shared.report.said);
+        let photos = std::mem::take(&mut shared.report.photos);
         Report {
             sensors,
             error,
@@ -358,6 +371,7 @@ impl Driver {
             saved,
             sound,
             said,
+            photos,
             ..shared.report.clone()
         }
     }
@@ -405,6 +419,11 @@ struct Work {
     later: VecDeque<Step>,
     /// When the `Step::Wait` of now is over, on the clock of `start`.
     waits_until: f64,
+    /// A walking robot, whether it sits or sits down, and until when it
+    /// sits down or gets up, on the clock of `start`.
+    legged: bool,
+    sitting: bool,
+    posture_until: f64,
     manual: Option<(Twist, f64)>,
     /// The fastest it may go each way when moved directly. None: not at all.
     limits: Option<limits::Limits>,
@@ -546,6 +565,7 @@ impl Work {
                     Next::Stopped => command = None,
                     Next::End => return self.halt(),
                 }
+                command = self.posture_first(command, now, &mut error);
                 if let Some(command) = command {
                     if let Command::Velocity(t) = &command {
                         self.moving = *t != Twist::default();
@@ -568,7 +588,8 @@ impl Work {
                 }
                 let reached = match self.goal {
                     Some(Step::Wait(_)) => now >= self.waits_until,
-                    Some(Step::Say(_)) => true,
+                    Some(Step::Say(_) | Step::Photo(_)) => true,
+                    Some(Step::Sit | Step::Stand) => now >= self.posture_until,
                     _ if self.elsewhere() => self.navigation == Some(Navigation::Reached),
                     _ => self.brain.state() == State::Reached,
                 };
@@ -723,7 +744,17 @@ impl Work {
         }
     }
 
-    fn begin(&mut self, step: Step) {
+    fn begin(&mut self, mut step: Step) {
+        // A walking robot that sits stands up before it goes anywhere.
+        let drives = match step {
+            Step::Go(_) => true,
+            Step::Line(_) => !self.arm && !self.carries_arm,
+            _ => false,
+        };
+        if drives && self.sitting {
+            self.later.push_front(step);
+            step = Step::Stand;
+        }
         let began = match (step, self.mover(&step)) {
             (Step::Go(pose) | Step::Line(pose), Some(Mover::Nav2)) => {
                 self.navigate(&pose);
@@ -731,6 +762,11 @@ impl Work {
             }
             (Step::Go(pose) | Step::Line(pose), Some(Mover::MoveIt(straight))) => {
                 self.move_arm(&pose, straight);
+                true
+            }
+            (Step::Pose(name), Some(Mover::MoveIt(_))) => {
+                let joints = self.brain.pose_joints(name.as_str());
+                self.move_joints(joints, false);
                 true
             }
             _ => self.begin_here(step),
@@ -767,6 +803,15 @@ impl Work {
                 self.waits_until = self.start.elapsed().as_secs_f64() + seconds;
             }
             Step::Say(words) => crate::lock(&self.shared).report.said.push(words),
+            Step::Photo(cameras) => crate::lock(&self.shared).report.photos.push(cameras),
+            Step::Sit | Step::Stand => return self.posture(step == Step::Sit),
+            Step::Pose(name) => {
+                if let Err(why) = self.brain.go_to_pose(name.as_str()) {
+                    crate::lock(&self.shared).report.error = Some(why);
+                    self.stop();
+                    return false;
+                }
+            }
             Step::Find(words) => {
                 crate::lock(&self.shared).report.error = Some(format!(
                     "A real robot needs a detector to find '{words}'. A program can, such as \
@@ -777,6 +822,54 @@ impl Work {
             }
         }
         true
+    }
+
+    /// A walking robot sits down if `sit`, or else stands up, if its
+    /// connection can tell it to; one that cannot skips the step and says
+    /// so. Other robots go on at once. False if it failed.
+    fn posture(&mut self, sit: bool) -> bool {
+        if !self.legged {
+            return true;
+        }
+        match self.robot.sit(sit) {
+            Ok(true) => {
+                self.sitting = sit;
+                self.posture_until = self.start.elapsed().as_secs_f64() + POSTURE_TIME;
+            }
+            Ok(false) => crate::lock(&self.shared).report.notice = Some(NO_SITTING.into()),
+            Err(e) => {
+                crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
+                self.stop();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Keeps a walking robot from walking while it sits down or gets up,
+    /// and stands it up first when it is to walk while it sits, such as by
+    /// hand or to a goal.
+    fn posture_first(
+        &mut self,
+        command: Option<Command>,
+        now: f64,
+        error: &mut Option<String>,
+    ) -> Option<Command> {
+        if !matches!(command, Some(Command::Velocity(_))) {
+            return command;
+        }
+        let walks = command != Some(Command::Velocity(Twist::default()));
+        if self.sitting && walks {
+            self.sitting = false;
+            match self.robot.sit(false) {
+                Ok(_) => self.posture_until = now + POSTURE_TIME,
+                Err(e) => *error = Some(format!("{e:#}")),
+            }
+        }
+        if self.sitting || now < self.posture_until {
+            return None;
+        }
+        command
     }
 
     /// Gives a goal in the scene to Nav2: on the robot's map, if it is known
@@ -807,7 +900,13 @@ impl Work {
     /// Gives an arm's goal to MoveIt, in the joint values that the brain
     /// works out.
     fn move_arm(&mut self, pose: &Pose, straight: bool) {
-        let sent = match self.brain.joints_for(pose) {
+        let joints = self.brain.joints_for(pose);
+        self.move_joints(joints, straight);
+    }
+
+    /// Gives joint values to MoveIt, or tells why there are none.
+    fn move_joints(&mut self, joints: Result<JointState, String>, straight: bool) {
+        let sent = match joints {
             Ok(joints) => (self.robot.move_arm(&joints, straight)).map_err(|e| format!("{e:#}")),
             Err(why) => Err(why),
         };
@@ -820,7 +919,7 @@ impl Work {
     /// Whether Nav2 or MoveIt does the step of now.
     fn elsewhere(&self) -> bool {
         match &self.goal {
-            Some(step @ (Step::Go(_) | Step::Line(_))) => {
+            Some(step @ (Step::Go(_) | Step::Line(_) | Step::Pose(_))) => {
                 self.mover(step).is_some_and(|m| m != Mover::App)
             }
             // The brain moves the arm that a robot carries.
@@ -843,6 +942,7 @@ impl Work {
         self.moveit_moves = cfg.motion() == Motion::MoveIt;
         self.changes_tools = cfg.arm().is_some_and(|a| a.changer.is_some());
         self.carries_arm = cfg.carried_arm().is_some();
+        self.legged = matches!(cfg.kind, RobotKind::Legged(_));
         self.position = cfg.position();
         self.mapping = cfg.mapping();
         self.slam = cfg.roles.slam;
@@ -1094,6 +1194,15 @@ impl Roles {
     /// arm robot's, or the arm that the robot carries. A robot without an
     /// arm goes along a `Line` as along a `Go`.
     fn mover(self, step: &Step) -> Option<Mover> {
+        // Only an arm goes to a pose: its own motion planning moves it, if
+        // it has one.
+        if let Step::Pose(_) = step {
+            return Some(if self.moveit {
+                Mover::MoveIt(false)
+            } else {
+                Mover::App
+            });
+        }
         let straight = match step {
             Step::Go(_) => false,
             Step::Line(_) => true,
@@ -1174,6 +1283,14 @@ mod tests {
         let moveit = roles(false, true, false);
         assert_eq!(moveit.mover(&go), Some(Mover::MoveIt(false)));
         assert_eq!(roles(false, false, false).mover(&Step::Grip(true)), None);
+        // Poses go to MoveIt if it moves the arm, and never to Nav2.
+        let up = Step::Pose(Words::new("up").unwrap());
+        let by_moveit = Some(Mover::MoveIt(false));
+        assert_eq!(roles(true, true, true).mover(&up), by_moveit);
+        assert_eq!(roles(true, false, true).mover(&up), Some(Mover::App));
+        for step in [Step::Sit, Step::Stand, Step::Photo(Cameras::all())] {
+            assert_eq!(roles(true, true, true).mover(&step), None);
+        }
     }
 
     #[test]

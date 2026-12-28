@@ -688,8 +688,8 @@ fn row<T: Fitted>(
     });
     let open = header.is_open();
     let (_, head, body) = header.body(|ui| details(ui, w, key, all, i, &mut edit));
-    let pointed = head.response.contains_pointer()
-        || body.is_some_and(|b| b.response.contains_pointer());
+    let pointed =
+        head.response.contains_pointer() || body.is_some_and(|b| b.response.contains_pointer());
     if pointed {
         w.pointed = Some((key, i));
     } else if open && w.opened.is_none() {
