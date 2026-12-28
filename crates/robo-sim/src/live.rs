@@ -68,7 +68,7 @@ pub struct Live(Arc<Mutex<Feeds>>);
 impl Live {
     /// Changes the measurements, such as with [`Feeds::set_picture`].
     pub fn edit<T>(&self, change: impl FnOnce(&mut Feeds) -> T) -> T {
-        change(&mut *self.feeds())
+        change(&mut self.feeds())
     }
 
     fn feeds(&self) -> MutexGuard<'_, Feeds> {

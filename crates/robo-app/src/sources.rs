@@ -803,7 +803,10 @@ fn topic_field(
     let Some(topic) = given else {
         return false;
     };
-    choosing.sources.typing.remove(&key(&choosing.robot, kind, name));
+    choosing
+        .sources
+        .typing
+        .remove(&key(&choosing.robot, kind, name));
     choosing.choose(kind, name, Source::Topic { topic });
     true
 }

@@ -1863,9 +1863,10 @@ fn keep_recording(ui: &egui::Ui, data: &Path, shown: &mut Shown, frame: Option<F
     let Some(frame) = frame else {
         return;
     };
-    let due = recording.last.as_ref().is_none_or(|(at, last)| {
-        at.elapsed() >= RECORD_EVERY && !last.same(&frame)
-    });
+    let due = recording
+        .last
+        .as_ref()
+        .is_none_or(|(at, last)| at.elapsed() >= RECORD_EVERY && !last.same(&frame));
     if !due {
         return;
     }
@@ -2073,7 +2074,10 @@ fn video_notes(ui: &mut egui::Ui, data: &Path, recorded: &mut Recorded) -> Optio
             }
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("Making the video: {done} of {} frames", recorded.frames));
+                ui.label(format!(
+                    "Making the video: {done} of {} frames",
+                    recorded.frames
+                ));
             });
         }
         Video::Made(file) => {
