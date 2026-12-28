@@ -1129,3 +1129,28 @@ fn two_cameras_give_two_pictures() {
     assert_eq!(names(&front), ["crate"]);
     assert_eq!(names(&rear), ["table"]);
 }
+
+/// A person, made of legs, arms, a body and a head, is seen once, whole.
+#[test]
+fn a_person_is_seen_once() {
+    let (cfg, mut scene) = load("amr_two_cameras", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    scene.cylinders.push(CylinderItem {
+        pos: [3.0, 0.0, 0.9],
+        radius: 0.25,
+        height: 1.8,
+        surface: Surface::Plain,
+        mass: None,
+        metal: false,
+        color: None,
+        name: Some("person".into()),
+        person: true,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    });
+    let sim = Simulation::new(&cfg, &scene).unwrap();
+    let look = sim.look(&cfg.cameras()[0]);
+    let names: Vec<&str> = look.things.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["person"]);
+}

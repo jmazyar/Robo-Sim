@@ -158,7 +158,7 @@ impl Simulation {
             look.depth.extend(part.depth);
             look.points.extend(part.points);
             for (id, area) in named {
-                add(&mut seen, id, area);
+                add(&mut seen, self.whole(id), area);
             }
         }
         look.things = (seen.into_iter())
@@ -175,6 +175,17 @@ impl Simulation {
                 .then_with(|| a.name.cmp(&b.name))
         });
         look
+    }
+
+    /// The thing that `id` is part of, such as a person's leg: the first named
+    /// part of its body, so that a person is seen once, whole.
+    fn whole(&self, id: ColliderHandle) -> ColliderHandle {
+        let Some(body) = self.world.colliders.get(id).and_then(Collider::parent) else {
+            return id;
+        };
+        let parts = self.world.bodies[body].colliders();
+        let named = parts.iter().find(|c| self.names.contains_key(c));
+        named.copied().unwrap_or(id)
     }
 
     /// Whether `camera` sees a thing called `words`, such as "crate": the

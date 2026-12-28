@@ -627,6 +627,9 @@ pub fn names(
     let painter = ctx.layer_painter(egui::LayerId::background());
     let frame = Frame::of(&session);
     let drag = mount.drag.as_ref();
+    // Where names are written already: sensors close together, such as a
+    // camera under a 3D lidar, get their names one above the other.
+    let mut taken: Vec<egui::Pos2> = Vec::new();
     each(&session.cfg, |mut mark| {
         let grip = (mark.key, mark.i);
         let dragged = drag.filter(|d| d.grip == grip);
@@ -641,7 +644,11 @@ pub fn names(
         if !view.contains(spot) {
             return;
         }
-        let spot = egui::pos2(spot.x * scale, spot.y * scale);
+        let mut spot = egui::pos2(spot.x * scale, spot.y * scale);
+        while taken.iter().any(|t| near(*t, spot)) {
+            spot.y -= LINE;
+        }
+        taken.push(spot);
         let [r, g, b] = mark.rgb.map(|c| (c * 255.0) as u8);
         let color = egui::Color32::from_rgb(r, g, b);
         match dragged {
@@ -669,6 +676,14 @@ fn where_text(name: &str, d: &Drag) -> String {
 }
 
 /// Text with a shadow, so that it reads on any background.
+/// The height of a name, in points.
+const LINE: f32 = 14.0;
+
+/// Whether names written at `a` and `b` would cover each other.
+fn near(a: egui::Pos2, b: egui::Pos2) -> bool {
+    (a.y - b.y).abs() < LINE && (a.x - b.x).abs() < 80.0
+}
+
 fn label(painter: &egui::Painter, at: egui::Pos2, text: &str, color: egui::Color32) {
     let font = egui::FontId::proportional(12.0);
     let bottom = egui::Align2::CENTER_BOTTOM;

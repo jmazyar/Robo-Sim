@@ -330,9 +330,12 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// When the points last changed.
+    /// When the points last changed, while the window measures them. Out of
+    /// sight it measures nothing, so its points would stay where the robot
+    /// was: then there are none.
     pub fn changed(&self) -> Option<Instant> {
-        self.changed
+        let measures = self.looked.is_some_and(|at| at.elapsed() < UNSEEN);
+        self.changed.filter(|_| measures)
     }
 
     /// The mouse is over the Sensors window, which may be docked in front of
