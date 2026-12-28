@@ -174,6 +174,10 @@ impl Brain for Carrier {
         self.base.set_keep_out(areas);
     }
 
+    fn set_others(&mut self, others: &[[f64; 3]]) {
+        self.base.set_others(others);
+    }
+
     fn cancel(&mut self) {
         self.base.cancel();
         self.arm.cancel();

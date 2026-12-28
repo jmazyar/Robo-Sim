@@ -39,7 +39,7 @@ A robot's 3D model is only for show. The physics uses simple shapes: a box on wh
 
 ### Several robots
 
-A scene can hold up to 8 robots, each with a brain of its own, added with **Scene → Add a robot here…**. They share one physics world: they bump into each other, and see each other with their laser scanners, cameras and other sensors, as they see anything that moves. An arm that a robot carries passes through nothing but its own robot. A robot cannot be put down where another one stands. Each robot more makes the simulation slower.
+A scene can hold up to 8 robots, each with a brain of its own, added with **Scene → Add a robot here…**. They share one physics world: they bump into each other, and see each other with their laser scanners, cameras and other sensors, as they see anything that moves. Twice a second, each brain is also told where the other robots really are, and plans its way around them with the room it gives people, more for a robot that moves fast. Robots on the ground keep clear of each other, and drones of other drones. An added arm robot knows what stands around its own base. An arm that a robot carries passes through nothing but its own robot. A robot cannot be put down where another one stands. Each robot more makes the simulation slower. Every robot's route runs at the same time, whichever robot the panel has chosen.
 
 ## Sensors
 

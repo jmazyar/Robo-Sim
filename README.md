@@ -274,7 +274,7 @@ It exits with 0 only if enough runs succeeded, so it can guard your own project.
 - The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. On a saved map it can find where it stands by itself, but in a room that looks the same from two places it says it cannot tell. It does not recognize a place after a long way around on a new map. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
 - Arms avoid the obstacles in the scene file. Their camera is only for watching, so they don't notice anything else.
 - Robots without a laser scanner know the scene file, and with a bumper also what they bump into.
-- Several robots in one scene see each other only with their sensors: they don't plan around each other's ways, and they work in the simulation only, not with real robots, test suites or exports.
+- Several robots in one scene work in the simulation, test suites and exports, not with real robots.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
 - In the simulation, a closed gripper takes what is at its tool point, without the physics of fingers and friction. What it holds is not part of the arm's collision check.
 - Simulated cameras see plain colours, without textures or shadows, and only the shapes used for physics. They and 3D lidars are only for watching: the brain does not use them. There is only one robot at a time.

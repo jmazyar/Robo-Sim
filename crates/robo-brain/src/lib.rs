@@ -60,6 +60,11 @@ pub trait Brain: Send + Sync {
     /// Areas to keep out of, though nothing is there: x and y of the centre,
     /// the length along x, and the width along y.
     fn set_keep_out(&mut self, _areas: &[[f64; 4]]) {}
+    /// Other robots around it, which move: x and y of each on the map, and
+    /// how far around that it takes room, in metres. Paths keep clear of
+    /// them, as of people. A simulation with several robots tells each one
+    /// now and then; until then there are none.
+    fn set_others(&mut self, _others: &[[f64; 3]]) {}
     fn cancel(&mut self);
     /// Starts from a map, such as one that was saved before. Positions are
     /// then on that map.

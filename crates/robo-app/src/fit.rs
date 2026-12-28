@@ -3,12 +3,12 @@
 //! or on a link of its arm, and whether it is connected. It writes the
 //! robot's file, so nobody has to edit it by hand.
 
+use crate::Options;
 use crate::files::write_atomic;
 use crate::panel::Files;
 use crate::properties::{ChosenFile, restart_keeping_notice, told_apart};
 use crate::session::Session;
 use crate::sources::{self, Choosing, Sources};
-use crate::Options;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;

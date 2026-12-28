@@ -4,7 +4,7 @@
 use crate::robots::Robot;
 use crate::{Carry, Noise, STEPS_PER_SECOND, Scene, Simulation, give_truth};
 use robo_brain::{Brain, State, make_brain};
-use robo_msgs::{Camera, Cameras, Command, RobotConfig, Sensors, Step, Twist, Words};
+use robo_msgs::{Camera, Cameras, Command, RobotConfig, RobotKind, Sensors, Step, Twist, Words};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
@@ -65,6 +65,10 @@ const LOOK_TURN: f64 = 0.4;
 
 /// The brain thinks at 20 Hz.
 const THINK_EVERY: u64 = 12;
+
+/// With several robots, each brain hears where the others are twice a
+/// second.
+const OTHERS_EVERY: u64 = STEPS_PER_SECOND as u64 / 2;
 
 /// A brain made for `cfg`, which knows what is in the way in `scene`.
 fn brain_for(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Box<dyn Brain>> {
@@ -381,7 +385,15 @@ impl Runner {
         scene: &Scene,
         start: [f32; 3],
     ) -> anyhow::Result<usize> {
-        let mut brain = brain_for(cfg, scene)?;
+        // An arm's obstacles are from its base, which stands at its own start.
+        let own = match cfg.kind {
+            RobotKind::Arm(_) => Some(Scene {
+                start,
+                ..scene.clone()
+            }),
+            _ => None,
+        };
+        let mut brain = brain_for(cfg, own.as_ref().unwrap_or(scene))?;
         // Robots are not in the true map, so it is the same without it.
         let truth = give_truth(&mut *brain, cfg, &self.sim)?;
         let i = self.sim.add_robot(cfg, start)?;
@@ -472,6 +484,10 @@ impl Runner {
             pilot.before(&mut self.sim);
         }
         self.sim.step_world();
+        // A robot alone has no others to hear of.
+        if !self.crew.is_empty() && self.sim.steps.is_multiple_of(OTHERS_EVERY) {
+            self.tell_others();
+        }
         let sensors = self.sim.measure(0);
         let sensors = self.lead.after(&mut self.sim, sensors)?;
         for pilot in &mut self.crew {
@@ -479,6 +495,33 @@ impl Runner {
             others(pilot.after(&mut self.sim, seen)?);
         }
         Ok(sensors)
+    }
+
+    /// Tells each brain where the other robots really are, and how much room
+    /// they take, so that it plans around them. Robots on the ground keep
+    /// clear of each other, and drones of other drones. A robot that moves
+    /// takes more room, as it goes on until they are told again.
+    fn tell_others(&mut self) {
+        let sim = &self.sim;
+        let ahead = OTHERS_EVERY as f64 / f64::from(STEPS_PER_SECOND);
+        let robots: Vec<(bool, [f64; 3])> = (0..sim.robots())
+            .map(|i| {
+                let truth = sim.truth_of(i);
+                let [x, y, _] = truth.pose.position;
+                let [vx, vy, _] = truth.twist.linear;
+                let room = f64::from(sim.bodies[i].radius) + ahead * vx.hypot(vy);
+                let flies = matches!(sim.bodies[i].robot, Robot::Drone(_));
+                (flies, [x, y, room])
+            })
+            .collect();
+        for pilot in std::iter::once(&mut self.lead).chain(&mut self.crew) {
+            let (flies, _) = robots[pilot.robot];
+            let others: Vec<[f64; 3]> = (robots.iter().enumerate())
+                .filter(|&(i, (f, _))| i != pilot.robot && *f == flies)
+                .map(|(_, (_, at))| *at)
+                .collect();
+            pilot.brain.set_others(&others);
+        }
     }
 
     /// Picks the robot up now and puts it down up to `far` metres away, where

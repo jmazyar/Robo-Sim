@@ -2,7 +2,8 @@
 //! others' sensors.
 
 use robo_brain::State;
-use robo_msgs::{Command, LaserScan, Pose, RobotConfig, Twist};
+use robo_msgs::{Command, LaserScan, Pose, RobotConfig, Twist, Words};
+use robo_sim::suite::{Goal, Suite};
 use robo_sim::{MOST_ROBOTS, Runner, STEPS_PER_SECOND, Scene, Simulation};
 
 fn load(robot: &str, scene: &str) -> (RobotConfig, Scene) {
@@ -177,4 +178,101 @@ fn a_runner_steps_every_robot() {
     }
     assert!(odoms[0] > 0);
     assert_eq!(odoms[0], odoms[1]);
+}
+
+/// The AMR without its laser scanner: it sees nothing coming, and knows of
+/// other robots only from where the simulation says they are.
+fn blind_amr() -> RobotConfig {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let file = format!("{root}/robots/amr.toml");
+    let text = std::fs::read_to_string(file).unwrap();
+    let blind: Vec<&str> = text.lines().filter(|l| !l.starts_with("lidar")).collect();
+    RobotConfig::parse(&blind.join("\n")).unwrap()
+}
+
+/// Two robots that drive at each other plan around each other, and pass
+/// without touching.
+#[test]
+fn two_robots_cross_paths_without_touching() {
+    let (_, mut scene) = load("amr", "empty");
+    let cfg = blind_amr();
+    scene.start = [-3.0, 0.0, 0.0];
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let other = run.add_robot(&cfg, &scene, [3.0, 0.3, 180.0]).unwrap();
+    for _ in 0..STEPS_PER_SECOND / 2 {
+        run.step().unwrap();
+    }
+    let goals = [[4.0, 0.0, 0.0], [-4.0, 0.3, 0.0]];
+    run.lead.brain.set_goal(Pose::at(goals[0]));
+    run.pilot_mut(other).brain.set_goal(Pose::at(goals[1]));
+    let reached = |run: &Runner, i| run.pilot(i).brain.state() == State::Reached;
+    let end = run.sim.time() + 40.0;
+    while run.sim.time() < end && !(reached(&run, 0) && reached(&run, other)) {
+        run.step().unwrap();
+        assert!(!run.sim.robot_touches_obstacle_of(0), "they touched");
+    }
+    // Each passed the other on its way.
+    for (i, goal) in goals.into_iter().enumerate() {
+        let at = run.sim.truth_of(i).pose.position;
+        let why = run.pilot(i).brain.reason();
+        assert!(reached(&run, i), "robot {i} at {at:?}: {why:?}");
+        assert!(apart([goal[0], goal[1]], at) < 0.3, "robot {i} at {at:?}");
+    }
+}
+
+/// An arm added beside the first robot keeps clear of what stands around
+/// its own base, not around the first robot's start.
+#[test]
+fn an_added_arm_knows_what_is_around_it() {
+    let (amr, _) = load("amr", "empty");
+    let (arm, _) = load("arm6", "empty");
+    let text = "name = \"Bench\"\nfloor = [10.0, 10.0]\n\
+                [[box]]\npos = [2.5, 0.3, 0.2]\nsize = [0.3, 0.04, 0.4]\n";
+    let scene = Scene::parse(text).unwrap();
+    let mut run = Runner::new(&amr, &scene).unwrap();
+    let near = run.add_robot(&arm, &scene, [2.0, 0.0, 0.0]).unwrap();
+    let far = run.add_robot(&arm, &scene, [-2.0, 0.0, 0.0]).unwrap();
+    for _ in 0..STEPS_PER_SECOND / 2 {
+        run.step().unwrap();
+    }
+    // Pointing down, in front of the arm's base, where the near one has a
+    // thin wall.
+    let goal = Pose {
+        position: [0.45, 0.3, 0.25],
+        orientation: [0.0, 1.0, 0.0, 0.0],
+    };
+    let free = run.pilot(far).brain.joints_for(&goal);
+    assert!(free.is_ok(), "{free:?}");
+    let blocked = run.pilot(near).brain.joints_for(&goal);
+    assert!(blocked.is_err(), "the box is there");
+}
+
+/// A test suite can have more robots, each with its own goals. The run
+/// succeeds when every robot reached all of them.
+#[test]
+fn a_suite_runs_several_robots() {
+    let text = "name = \"Two\"\nrobot = \"amr.toml\"\nscene = \"empty.toml\"\n\
+                goals = [[3.0, 0.0, 0.0]]\n[[other]]\nname = \"helper\"\n\
+                goals = [[3.0, 3.0, 0.0], { say = \"done\" }]\n";
+    let mut suite: Suite = toml::from_str(text).unwrap();
+    // The other robot's file is beside the suite's robot.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    suite.robot = format!("{root}/robots/amr.toml").into();
+    suite.runs = 1;
+    let scene = "name = \"Two\"\nfloor = [20.0, 20.0]\n\
+                 [[robot]]\nname = \"helper\"\nfile = \"amr\"\nstart = [0.0, 3.0, 0.0]\n";
+    let scene = Scene::parse(scene).unwrap();
+    let (cfg, _) = load("amr", "empty");
+    let out = suite.run(&cfg, &scene, 1).unwrap();
+    assert!(out.success, "{:?}", out.problem);
+    assert_eq!(out.goals_reached, 3);
+    // A goal that the other robot cannot reach fails the run, and says so.
+    let find = Words::new("unicorn").unwrap();
+    suite.others[0].goals = vec![Goal::Find { find }];
+    let out = suite.run(&cfg, &scene, 1).unwrap();
+    let problem = out.problem.unwrap_or_default();
+    assert_eq!(problem, "robot 'helper': found no 'unicorn'");
+    // Not in the scene, it needs a file and a start.
+    suite.others[0].name = "stranger".into();
+    assert!(suite.run(&cfg, &scene, 1).is_err());
 }

@@ -183,6 +183,7 @@ impl RealWindow {
                     never_in: Some(z.name.clone()),
                 })
                 .collect(),
+            others: Vec::new(),
         };
         let finished = Arc::new(AtomicU64::new(0));
         let (send, done) = channel();

@@ -3,9 +3,10 @@
 //! repeated exactly.
 
 use crate::scene::{BoxItem, Scene, Surface, Zone};
-use crate::{Carry, Faults, Noise, Runner, STEPS_PER_SECOND, Simulation};
+use crate::robots::Robot;
+use crate::{Carry, Faults, MOST_ROBOTS, Noise, Runner, STEPS_PER_SECOND, Simulation};
 use anyhow::{Context, ensure};
-use robo_brain::{State, kinematics::Chain};
+use robo_brain::{Brain, State, kinematics::Chain};
 use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Navigation, Planner};
 use robo_msgs::{Pose, RobotConfig, RobotKind, Step, ToolName, Words};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,51 @@ pub struct Suite {
     /// What must hold too, such as where a box ends up.
     #[serde(default)]
     pub expect: Vec<Expect>,
+    /// More robots in every run, written `[[other]]`, each with goals of its
+    /// own.
+    #[serde(default, rename = "other")]
+    pub others: Vec<Other>,
+}
+
+/// Another robot in every run, written `[[other]]` with its `name` and its
+/// `goals`, which it visits one after the other while the first robot visits
+/// its own. It is the scene's `[[robot]]` with that name, made from the robot
+/// file of that name beside the suite's robot file, unless `file`, relative
+/// to the suite file, and `start` say otherwise. Its start does not vary.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Other {
+    pub name: String,
+    pub file: Option<PathBuf>,
+    /// x and y in metres, and the heading in degrees.
+    pub start: Option<[f32; 3]>,
+    #[serde(default)]
+    pub goals: Vec<Goal>,
+}
+
+/// Where `other` starts: as the suite says, or else as the scene does.
+fn other_start(other: &Other, scene: &Scene) -> Option<[f32; 3]> {
+    (other.start).or_else(|| scene.robot(&other.name).map(|r| r.start))
+}
+
+/// The robot file called `name` in the folder `robots`: `name.toml`, or
+/// `robot.toml` in a folder of that name.
+fn robot_file(robots: &Path, name: &str) -> PathBuf {
+    let name = name.trim();
+    let inside = robots.join(name).join("robot.toml");
+    match inside.is_file() {
+        true => inside,
+        false => robots.join(format!("{name}.toml")),
+    }
+}
+
+/// Why a robot's brain has not reached its goal yet, if it knows.
+fn slow(brain: &dyn Brain) -> &str {
+    brain.reason().unwrap_or(match brain.state() {
+        State::Blocked => "no way to the goal",
+        State::NoSensors => "no sensor data",
+        _ => "too slow",
+    })
 }
 
 /// Something that a run must do besides reaching its goals, written as
@@ -381,6 +427,11 @@ impl Suite {
         let folder = path.parent().unwrap_or(Path::new("."));
         suite.robot = folder.join(&suite.robot);
         suite.scene = folder.join(&suite.scene);
+        for other in &mut suite.others {
+            if let Some(file) = &mut other.file {
+                *file = folder.join(&*file);
+            }
+        }
         ensure!(suite.runs > 0, "a suite needs at least one run");
         ensure!(!suite.goals.is_empty(), "a suite needs at least one goal");
         ensure!(
@@ -427,26 +478,42 @@ impl Suite {
             "vary.boxes must be at most {MAX_BOXES}, not {}",
             v.boxes
         );
-        for (i, goal) in self.goals.iter().enumerate() {
-            let heading = match goal {
-                Goal::Facing { heading, .. } => *heading,
-                _ => 0.0,
-            };
-            let point = goal.point().unwrap_or_default();
+        check_goals(&self.goals, "")?;
+        ensure!(
+            self.others.len() < MOST_ROBOTS,
+            "a suite takes up to {} other robots",
+            MOST_ROBOTS - 1
+        );
+        for (i, other) in self.others.iter().enumerate() {
+            let name = other.name.trim();
+            ensure!(!name.is_empty(), "other robot {}: it needs a name", i + 1);
+            let same = |o: &Other| o.name.trim().eq_ignore_ascii_case(name);
             ensure!(
-                point.iter().all(|v| v.is_finite()) && heading.is_finite(),
-                "goal {}: its x, y, z and heading must not hold inf or nan",
-                i + 1
+                !self.others[..i].iter().any(same),
+                "two other robots are called '{name}'"
             );
-            if let Goal::Wait { wait } = goal {
-                ensure!(
-                    wait.is_finite() && *wait > 0.0 && *wait <= MAX_WAIT,
-                    "goal {}: wait must be more than 0 and at most {MAX_WAIT} seconds, not {wait}",
-                    i + 1
-                );
-            }
+            let start = other.start.unwrap_or_default();
+            ensure!(
+                start.iter().all(|v| v.is_finite()),
+                "robot '{name}': its start must not hold inf or nan"
+            );
+            check_goals(&other.goals, &format!("robot '{name}', "))?;
         }
         Ok(())
+    }
+
+    /// The robot of `other`, and where it starts: see `Other`.
+    fn other_robot(&self, other: &Other, scene: &Scene) -> anyhow::Result<(RobotConfig, [f32; 3])> {
+        let name = other.name.trim();
+        let file = (other.file.clone()).or_else(|| {
+            let robots = self.robot.parent().unwrap_or(Path::new("."));
+            scene.robot(name).map(|r| robot_file(robots, &r.file))
+        });
+        let (Some(file), Some(start)) = (file, other_start(other, scene)) else {
+            anyhow::bail!("robot '{name}' is not in the scene, so it needs a file and a start");
+        };
+        let cfg = RobotConfig::load(&file).with_context(|| format!("robot '{name}'"))?;
+        Ok((cfg, start))
     }
 
     /// Sets up the run with this seed.
@@ -500,6 +567,11 @@ impl Suite {
         runner.sim.set_seed(seed);
         runner.sim.set_faults(self.faults);
         runner.lead.goals = self.goals.iter().map(Goal::step).collect();
+        for other in &self.others {
+            let (cfg, start) = self.other_robot(other, &scene)?;
+            let i = runner.add_robot(&cfg, &scene, start)?;
+            runner.pilot_mut(i).goals = other.goals.iter().map(Goal::step).collect();
+        }
         if self.vary.carry > 0.0 {
             let mut random = Noise::new(seed ^ 0xca22);
             // Early in the mission, while there is still a way to go.
@@ -514,15 +586,18 @@ impl Suite {
         Ok(Run { scene, runner })
     }
 
-    /// The start and the goals, where nothing may be put.
+    /// The starts and the goals, where nothing may be put.
     fn kept(&self, scene: &Scene) -> Vec<[f32; 2]> {
+        let starts = (self.others.iter())
+            .filter_map(|o| other_start(o, scene))
+            .map(|s| [s[0], s[1]]);
+        let goals = (self.goals.iter())
+            .chain(self.others.iter().flat_map(|o| &o.goals))
+            .filter_map(Goal::point)
+            .map(|g| [g[0] as f32, g[1] as f32]);
         std::iter::once([scene.start[0], scene.start[1]])
-            .chain(
-                self.goals
-                    .iter()
-                    .filter_map(Goal::point)
-                    .map(|g| [g[0] as f32, g[1] as f32]),
-            )
+            .chain(starts)
+            .chain(goals)
             .collect()
     }
 
@@ -632,15 +707,12 @@ impl Suite {
         let mut touching = false;
         let mut lost = false;
         let mut at = run.sim.truth().pose.position;
+        // How many goals of each other robot were checked.
+        let mut checked = vec![0; self.others.len()];
         'goals: for (i, goal) in self.goals.iter().enumerate() {
             loop {
                 if run.sim.time() >= self.pass.max_time {
-                    let brain = &run.lead.brain;
-                    let why = brain.reason().unwrap_or(match brain.state() {
-                        State::Blocked => "no way to the goal",
-                        State::NoSensors => "no sensor data",
-                        _ => "too slow",
-                    });
+                    let why = slow(&*run.lead.brain);
                     out.problem = Some(format!("goal {} not reached in time: {why}", i + 1));
                     break 'goals;
                 }
@@ -651,7 +723,7 @@ impl Suite {
                     // Carried, not driven.
                     at = run.sim.truth().pose.position;
                 }
-                let touches = run.sim.robot_touches_obstacle();
+                let touches = touched(&run.sim);
                 out.collisions += u32::from(touches && !touching);
                 touching = touches;
                 let now = run.sim.truth().pose.position;
@@ -671,6 +743,11 @@ impl Suite {
                 }
                 if let Some(why) = run.lead.failed.take() {
                     out.problem = Some(format!("goal {}: {why}", i + 1));
+                    break 'goals;
+                }
+                let why = self.check_others(&run, &mut checked, &mut out);
+                if why.is_some() {
+                    out.problem = why;
                     break 'goals;
                 }
                 if run.done() {
@@ -713,6 +790,29 @@ impl Suite {
                 break;
             }
         }
+        // The other robots reach their goals too.
+        let all_done = |checked: &[usize]| {
+            let mut each = checked.iter().zip(&self.others);
+            each.all(|(c, o)| *c == o.goals.len())
+        };
+        while out.problem.is_none() && !all_done(&checked) {
+            if run.sim.time() >= self.pass.max_time {
+                out.problem = Some(self.late(&run, &checked));
+                break;
+            }
+            run.step()?;
+            let touches = touched(&run.sim);
+            out.collisions += u32::from(touches && !touching);
+            touching = touches;
+            let why = if out.collisions > self.pass.max_collisions {
+                Some("touched something".into())
+            } else if let Some(why) = broken(&expect, &run.sim, false) {
+                Some(why)
+            } else {
+                self.check_others(&run, &mut checked, &mut out)
+            };
+            out.problem = why;
+        }
         out.time = run.sim.time();
         if out.problem.is_none() && !expect.is_empty() {
             // What was let go of comes to rest.
@@ -723,6 +823,59 @@ impl Suite {
         }
         out.success = out.problem.is_none();
         Ok(out)
+    }
+
+    /// Checks the goals that the other robots reached since the last call,
+    /// and counts them in `out`. Says what went wrong, if anything.
+    /// `checked`: how many goals of each were checked.
+    fn check_others(
+        &self,
+        run: &Runner,
+        checked: &mut [usize],
+        out: &mut Outcome,
+    ) -> Option<String> {
+        for (k, other) in self.others.iter().enumerate() {
+            let (i, name) = (k + 1, other.name.trim());
+            let pilot = run.pilot(i);
+            if let Some(why) = &pilot.failed {
+                return Some(format!("robot '{name}': {why}"));
+            }
+            // The goals that it took so far; the last of them is its goal now.
+            let taken = other.goals.len() - pilot.goals.len();
+            if checked[k] >= taken || !pilot.done() {
+                continue;
+            }
+            checked[k] = taken;
+            out.goals_reached += 1;
+            let (Goal::At(goal) | Goal::Facing { at: goal, .. }) = other.goals[taken - 1] else {
+                continue;
+            };
+            let at = run.sim.truth_of(i).pose.position;
+            // An arm's goals are from its base, which its brain knows best.
+            let reached = match run.sim.bodies[i].robot {
+                Robot::Arm(_) => continue,
+                Robot::Drone(_) => at,
+                _ => [at[0], at[1], goal[2]],
+            };
+            let error = distance(reached, goal);
+            out.error = out.error.max(error);
+            if error > self.pass.tolerance {
+                let far = format!("robot '{name}' stopped {error:.2} m from goal {taken}");
+                return Some(far);
+            }
+        }
+        None
+    }
+
+    /// Which other robot did not reach its goals in time, and why.
+    fn late(&self, run: &Runner, checked: &[usize]) -> String {
+        let mut each = self.others.iter().enumerate();
+        let Some((k, other)) = each.find(|(k, o)| checked[*k] < o.goals.len()) else {
+            return "too slow".into();
+        };
+        let why = slow(&*run.pilot(k + 1).brain);
+        let (name, goal) = (other.name.trim(), checked[k] + 1);
+        format!("robot '{name}': goal {goal} not reached in time: {why}")
     }
 
     /// Runs the seeds from `first` on, several at once. Counts in `finished`.
@@ -815,6 +968,36 @@ impl Suite {
             compare: Vec::new(),
         }
     }
+}
+
+/// Whether the numbers of `goals` make sense. `who` comes before each
+/// message, such as "robot 'helper', ".
+fn check_goals(goals: &[Goal], who: &str) -> anyhow::Result<()> {
+    for (i, goal) in goals.iter().enumerate() {
+        let heading = match goal {
+            Goal::Facing { heading, .. } => *heading,
+            _ => 0.0,
+        };
+        let point = goal.point().unwrap_or_default();
+        ensure!(
+            point.iter().all(|v| v.is_finite()) && heading.is_finite(),
+            "{who}goal {}: its x, y, z and heading must not hold inf or nan",
+            i + 1
+        );
+        if let Goal::Wait { wait } = goal {
+            ensure!(
+                wait.is_finite() && *wait > 0.0 && *wait <= MAX_WAIT,
+                "{who}goal {}: wait must be more than 0 and at most {MAX_WAIT} seconds, not {wait}",
+                i + 1
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether any robot touches something, such as another robot.
+fn touched(sim: &Simulation) -> bool {
+    (0..sim.robots()).any(|i| sim.robot_touches_obstacle_of(i))
 }
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {

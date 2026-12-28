@@ -96,6 +96,7 @@ fn robots_keep_out_of_zones() {
             expect("robot", Some("dock"), None),
             expect("robot", None, Some("Middle")),
         ],
+        others: Vec::new(),
     };
     let out = suite.run(&cfg, &scene, 1).unwrap();
     assert!(out.success, "{:?}", out.problem);

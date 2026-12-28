@@ -1177,7 +1177,9 @@ fn pictures(
     let chosen = cameras.chosen(cfg);
     if chosen.is_empty() {
         let (camera, _) = cfg.camera();
-        return shot(session, i, &camera, true, problem).into_iter().collect();
+        return shot(session, i, &camera, true, problem)
+            .into_iter()
+            .collect();
     }
     let all = cfg.cameras();
     let first = robo_msgs::first_connected(all).map(|c| c.name.as_str());
@@ -1940,6 +1942,22 @@ mod tests {
                 ..Stop::default()
             },
         ]
+    }
+
+    #[test]
+    fn each_robot_keeps_a_route_of_its_own() {
+        let mut route = Route::default();
+        let mine = RoutePlan {
+            stops: vec![Stop::place("Door")],
+            ..RoutePlan::default()
+        };
+        let others = BTreeMap::from([("helper".to_owned(), mine.clone())]);
+        route.set_plans(RoutePlan::default(), others);
+        // The first robot's shows, and the helper's is kept to save.
+        assert!(route.plan.is_empty());
+        assert_eq!(route.plan_of("helper"), Some(&mine));
+        assert_eq!(route.other_plans().len(), 1);
+        assert!(route.plan_of(MAIN).is_some_and(RoutePlan::is_empty));
     }
 
     #[test]

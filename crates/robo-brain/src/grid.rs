@@ -91,6 +91,9 @@ pub(crate) struct Way<'a> {
     /// The path it is on.
     pub current: &'a [[f64; 2]],
     pub keep_out: &'a [[f64; 4]],
+    /// Other robots: x and y of each, and how far around that it takes
+    /// room. See `Brain::set_others`.
+    pub others: &'a [[f64; 3]],
 }
 
 #[derive(Clone)]
@@ -298,6 +301,7 @@ impl GridMap {
             radius,
             current,
             keep_out,
+            others: &[],
         };
         self.search(&way, Planner::AStar, None)
     }
@@ -314,7 +318,7 @@ impl GridMap {
         if way.keep_out.iter().any(|a| inside(*a)) {
             return Err(NoWay::KeptOut);
         }
-        let cost = self.cost_map(way.radius, start, way.keep_out);
+        let cost = self.cost_map(way, start);
         if cost[goal.1 * N + goal.0] == u8::MAX {
             return Err(NoWay::TooClose);
         }
@@ -500,24 +504,9 @@ impl GridMap {
     }
 
     /// 255 is forbidden; lower values make cells close to walls less attractive.
-    fn cost_map(&self, radius: f64, start: Cell, keep_out: &[[f64; 4]]) -> Vec<u8> {
-        // `at` is where the wall is within its cell.
-        let stamp = |comfort: f64, top: f64, at: [f64; 2]| {
-            let reach = ((radius + comfort) / CELL).ceil() as i32;
-            let mut stamp = Vec::new();
-            for dy in -reach..=reach {
-                for dx in -reach..=reach {
-                    let d = (f64::from(dx) * CELL - at[0]).hypot(f64::from(dy) * CELL - at[1]);
-                    if d <= radius {
-                        stamp.push((dx, dy, u8::MAX));
-                    } else if d < radius + comfort {
-                        let v = top * (1.0 - (d - radius) / comfort);
-                        stamp.push((dx, dy, v as u8));
-                    }
-                }
-            }
-            stamp
-        };
+    fn cost_map(&self, way: &Way, start: Cell) -> Vec<u8> {
+        let (radius, keep_out) = (way.radius, way.keep_out);
+        let stamp = |comfort: f64, top: f64, at: [f64; 2]| ring(radius, comfort, top, at);
         let mut cost = vec![0u8; N * N];
         let mut apply = |(cx, cy): Cell, stamp: &[(i32, i32, u8)]| {
             for &(dx, dy, v) in stamp {
@@ -553,6 +542,23 @@ impl GridMap {
                 apply(*c, &people);
             }
         }
+        // Other robots: never closer than both together, and kept as far
+        // away as people beyond that. A robot that is already closer may
+        // still go anywhere, though away is cheaper, or neither could move.
+        for &[x, y, room] in way.others {
+            let Some(c) = self.cell([x, y]) else {
+                continue;
+            };
+            let middle = self.center(c);
+            let at = [x - middle[0], y - middle[1]];
+            let apart = radius + room;
+            let stamp = if (way.from[0] - x).hypot(way.from[1] - y) > apart {
+                ring(apart, MOVING_COMFORT, 60.0, at)
+            } else {
+                ring(0.0, apart + MOVING_COMFORT, 120.0, at)
+            };
+            apply(c, &stamp);
+        }
         // Areas to keep out of are walls, unless the robot is in one already:
         // then it may cross it on its way out, though not for free.
         for &area in keep_out {
@@ -577,6 +583,26 @@ impl GridMap {
         }
         cost
     }
+}
+
+/// What a wall costs the cells around it, from its cell: those within
+/// `radius` are forbidden (255), and those up to `comfort` farther less
+/// attractive, up to `top`. `at` is where the wall is within its cell.
+fn ring(radius: f64, comfort: f64, top: f64, at: [f64; 2]) -> Vec<(i32, i32, u8)> {
+    let reach = ((radius + comfort) / CELL).ceil() as i32;
+    let mut stamp = Vec::new();
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let d = (f64::from(dx) * CELL - at[0]).hypot(f64::from(dy) * CELL - at[1]);
+            if d <= radius {
+                stamp.push((dx, dy, u8::MAX));
+            } else if d < radius + comfort {
+                let v = top * (1.0 - (d - radius) / comfort);
+                stamp.push((dx, dy, v as u8));
+            }
+        }
+    }
+    stamp
 }
 
 /// The same way, with a point at least in every cell, as the driving
@@ -647,6 +673,26 @@ mod tests {
         let zone = [[0.0, 0.0, 4.0, 4.0]];
         let path = map.plan([0.0, 0.0], [5.0, 0.0], 0.3, &[], &zone).unwrap();
         assert!(path.iter().any(|p| p[0] > 2.5));
+    }
+
+    #[test]
+    fn keeps_clear_of_other_robots() {
+        let map = GridMap::around([0.0, 0.0]);
+        let others = [[2.0, 0.0, 0.4]];
+        let way = |from: [f64; 2]| Way {
+            from,
+            to: [4.0, 0.0],
+            radius: 0.3,
+            current: &[],
+            keep_out: &[],
+            others: &others,
+        };
+        let path = map.search(&way([0.0, 0.0]), Planner::AStar, None).unwrap();
+        let near = |p: &[f64; 2]| (p[0] - 2.0).hypot(p[1]);
+        assert!(path.iter().all(|p| near(p) > 0.65));
+        // Right beside it, it can still get away.
+        let away = map.search(&way([2.5, 0.0]), Planner::AStar, None);
+        assert!(away.is_ok(), "{away:?}");
     }
 
     #[test]

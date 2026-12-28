@@ -114,6 +114,7 @@ fn suites_wait_say_and_find() {
         faults: Faults::default(),
         pass: Pass::default(),
         expect: Vec::new(),
+        others: Vec::new(),
     };
     let out = suite.run(&cfg, &scene, 1).unwrap();
     assert!(out.success, "{:?}", out.problem);

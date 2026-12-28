@@ -79,6 +79,8 @@ pub struct Navigator {
     obstacles: Vec<Obstacle>,
     /// Areas that the path keeps out of, as `Brain::set_keep_out` gives them.
     keep_out: Vec<[f64; 4]>,
+    /// Other robots, as `Brain::set_others` gives them.
+    others: Vec<[f64; 3]>,
     /// The range sensors, and where their newest readings found something,
     /// in the robot's frame.
     range_sensors: Vec<RangeSensor>,
@@ -222,6 +224,7 @@ impl Navigator {
             height: 0.3,
             obstacles: Vec::new(),
             keep_out: Vec::new(),
+            others: Vec::new(),
             range_sensors: Vec::new(),
             near: Vec::new(),
             odoms: VecDeque::new(),
@@ -438,6 +441,12 @@ impl Brain for Navigator {
         self.keep_out = areas.to_vec();
         self.path.clear();
         self.planned_at = f64::NEG_INFINITY;
+    }
+
+    /// Plans take them in at the next plan, which comes soon.
+    fn set_others(&mut self, others: &[[f64; 3]]) {
+        self.others.clear();
+        self.others.extend_from_slice(others);
     }
 
     fn cancel(&mut self) {

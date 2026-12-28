@@ -13,8 +13,10 @@ use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use robo_msgs::{ToolName, Words};
+use robo_sim::scene::MAIN;
 use robo_sim::suite::{Goal, Hand, Posture};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// What the File menu asks for.
@@ -47,9 +49,13 @@ struct Project {
     /// is no patrol.
     #[serde(skip_serializing)]
     steps: Vec<SavedStep>,
-    /// The route of the Navigation window.
+    /// The route of the Navigation window: the first robot's. Older
+    /// projects have only this one.
     #[serde(skip_serializing_if = "RoutePlan::is_empty")]
     route: RoutePlan,
+    /// The routes of the scene's other robots, by their names.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    routes: BTreeMap<String, RoutePlan>,
 }
 
 /// A patrol as older projects kept it: the stops by name, in order, those
@@ -384,7 +390,8 @@ fn save(
         namespace: settings.namespace.clone(),
         patrol: None,
         steps: Vec::new(),
-        route: route.plan.clone(),
+        route: route.plan_of(MAIN).cloned().unwrap_or_default(),
+        routes: route.other_plans(),
     };
     let text = toml::to_string(&project)?;
     if let Some(parent) = file.parent() {
@@ -429,7 +436,7 @@ fn open_project(
     } else {
         (project.route, 0)
     };
-    route.set_plan(plan);
+    route.set_plans(plan, project.routes);
     session.mission = steps;
     session.put_aside = None;
     Ok(left_out)
@@ -446,6 +453,7 @@ mod tests {
 
     #[test]
     fn a_project_reads_as_it_was_written() -> anyhow::Result<()> {
+        let helper = RoutePlan::from_patrol(&["Door".into()], &[], 1.0, 2, true);
         let project = Project {
             robot: "robots/amr.toml".into(),
             scene: "scenes/home.toml".into(),
@@ -456,6 +464,7 @@ mod tests {
             patrol: None,
             steps: Vec::new(),
             route: RoutePlan::from_patrol(&["Kitchen".into()], &[], 2.0, 3, false),
+            routes: BTreeMap::from([("helper".into(), helper)]),
         };
         let text = toml::to_string(&project)?;
         assert_eq!(toml::from_str::<Project>(&text)?, project);
