@@ -184,7 +184,7 @@ If you mounted a gripper, set the distance from the flange to its tip in the rob
 
 Start the same Zenoh bridge on a computer in the robot's network, which is `192.168.123.x`: by cable, that computer needs [a fixed address](#a-fixed-address-for-this-computer) such as `192.168.123.99`. The robot must stand, in its normal walking mode. Its 3D scanner must be turned into a flat `scan`, for example with [pointcloud_to_laserscan](https://github.com/ros-perception/pointcloud_to_laserscan). Only the EDU versions accept commands from programs.
 
-A route's **Sit down** and **Stand up**, and `robot.sit()` and `robot.stand()`, use the sport API's Sit and RiseSit on the Go2 and B2. The app does not hear back whether the robot sat: it waits a moment and goes on. Other robots skip these steps, with a message.
+A route's **Sit down** and **Stand up**, and `robot.sit()` and `robot.stand()`, use the sport API's Sit and RiseSit on the Go2 and B2. The Go2 and B2 say whether they sit, and the step ends as soon as the robot reports it. If it does not within 10 s, the route or program stops and says why. Until the robot has sent its state, the app waits 3 s and goes on. Other robots, the humanoids G1 and H1 too, skip these steps, with a message. While a robot sits, the app does not know how far its body went down, so an arm it carries aims as if it stood: stand it up before moving the arm to points in the world.
 
 ## iRobot Create 3 and TurtleBot 4
 

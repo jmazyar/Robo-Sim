@@ -6,6 +6,7 @@ mod link;
 mod python;
 
 pub use link::{CHAT_PORT, Chats, serve_chats};
+pub(crate) use link::{add_pose, stopped};
 pub(crate) use python::{computer_python, install, python, python_path};
 
 use self::link::{Link, new_guest};
@@ -31,7 +32,6 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Programs to start from.
 const EXAMPLES: [Example; 7] = [
@@ -888,7 +888,7 @@ impl Programs {
         ensure!(!session.is_real(), REAL);
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
-        let link = Link::new(guest, session.generation)?;
+        let link = Link::new(guest, session)?;
         let child = self.start(folder, args, Some(link.port()?), mission)?;
         session.paused = false;
         session.from_program = Default::default();
@@ -1022,9 +1022,8 @@ impl Programs {
         if !self.unsaved() {
             return;
         }
-        let since = SystemTime::now().duration_since(UNIX_EPOCH);
-        let secs = since.map_or(0, |d| d.as_secs());
-        let name = format!("unsaved-{}.py", stamp(secs));
+        let now = stamp(chrono::Local::now().naive_local());
+        let name = format!("unsaved-{now}.py");
         let file = folder.join("programs").join(name);
         let kept = std::fs::create_dir_all(folder.join("programs"))
             .and_then(|()| write_atomic(&file, &self.code));
@@ -1351,24 +1350,12 @@ fn shown_path(file: &Path, data: &Path) -> String {
     inside.display().to_string()
 }
 
-/// A file name from the task's first words, such as find_the_crate.py.
-/// The time `secs` after 1970, in UTC, for a file name: 20261223-142500.
-fn stamp(secs: u64) -> String {
-    let (days, rest) = (secs / 86_400, secs % 86_400);
-    // From the days, as in Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let (era, of_era) = (z / 146_097, z % 146_097);
-    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    // Months from March, so that February comes last.
-    let march = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * march + 2) / 5 + 1;
-    let month = if march < 10 { march + 3 } else { march - 9 };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+/// The time `at`, for a file name: 20261223-142500.
+fn stamp(at: chrono::NaiveDateTime) -> String {
+    at.format("%Y%m%d-%H%M%S").to_string()
 }
 
+/// A file name from the task's first words, such as find_the_crate.py.
 fn file_name(task: &str) -> String {
     let name: String = (task.to_lowercase().chars())
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
@@ -1490,9 +1477,12 @@ mod tests {
 
     #[test]
     fn times_are_stamped() {
-        assert_eq!(stamp(0), "19700101-000000");
-        assert_eq!(stamp(951_782_400), "20000229-000000");
-        assert_eq!(stamp(1_700_000_000), "20231114-221320");
+        let leap = chrono::NaiveDate::from_ymd_opt(2000, 2, 29).unwrap();
+        let at = leap.and_hms_opt(0, 0, 0).unwrap();
+        assert_eq!(stamp(at), "20000229-000000");
+        let day = chrono::NaiveDate::from_ymd_opt(2023, 11, 14).unwrap();
+        let at = day.and_hms_opt(22, 13, 20).unwrap();
+        assert_eq!(stamp(at), "20231114-221320");
     }
 
     #[test]

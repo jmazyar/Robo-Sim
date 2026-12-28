@@ -280,6 +280,15 @@ impl Simulation {
         matches!(&self.robot, Robot::Legged(r) if r.sits())
     }
 
+    /// How far a walking robot's body has gone down to sit, in metres. 0 for
+    /// other robots.
+    pub fn sunk(&self) -> f32 {
+        match &self.robot {
+            Robot::Legged(r) => r.sunk(),
+            _ => 0.0,
+        }
+    }
+
     /// Whether a walking robot has sat down or stood up, as it was told.
     /// Other robots always have.
     pub fn settled(&self) -> bool {
@@ -1092,6 +1101,14 @@ impl Runner {
         Ok(())
     }
 
+    /// Gives the robot's arm the pose `name`, at joint angles `angles`, or
+    /// puts it in the place of the pose with that name, such as one just
+    /// saved in the robot's file: `Step::Pose` goes to it at once, without a
+    /// new runner. Says why it cannot, such as for a robot without an arm.
+    pub fn add_pose(&mut self, name: &str, angles: &[f64]) -> Result<(), String> {
+        self.brain.add_pose(name, angles)
+    }
+
     /// Drops the steps it has yet to do, and stops waiting or looking around.
     /// The brain goes on with its own goal.
     pub fn forget_steps(&mut self) {
@@ -1215,6 +1232,8 @@ impl Runner {
     }
 
     pub fn step(&mut self) -> anyhow::Result<Option<Sensors>> {
+        // An arm that it carries is lower while it sits.
+        self.brain.set_drop(f64::from(self.sim.sunk()));
         // The robot must have seen something before it can plan.
         let ready = match self.goal {
             _ if self.own.is_some() => false,

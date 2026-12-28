@@ -21,6 +21,8 @@ pub const CHAT_PORT: u16 = 47447;
 /// The answer to a second chat app, while one is connected.
 const CHAT_BUSY: &str = "{\"ok\": false, \"error\": \"Another AI chat uses Robo-Sim now. \
                          Disconnect it in AI settings.\"}";
+/// How the app begins to say why a step of the simulated robot failed.
+const STOPPED: &str = "The mission stopped: ";
 const CHATS_REAL: &str = "A real robot is connected, so AI chats no longer drive here. Run \
                           robosim_mcp.py --real for it: see docs/chat-apps.md.";
 
@@ -38,17 +40,20 @@ pub(super) struct Link {
     /// The simulation that it drives, as [`Session::generation`] counts: a
     /// higher one is another simulation.
     pub(super) generation: u32,
+    /// The failed steps that the program was told of, as
+    /// [`Session::failures`] counts.
+    failures: u32,
 }
 
 impl Link {
     /// Listens on any free port, for a program that drives the simulation
-    /// of `generation`.
-    pub(super) fn new(guest: Guest, generation: u32) -> std::io::Result<Self> {
-        Self::at(guest, 0, generation)
+    /// of `session`.
+    pub(super) fn new(guest: Guest, session: &Session) -> std::io::Result<Self> {
+        Self::at(guest, 0, session)
     }
 
     /// Listens on `port`, or on any free one for 0.
-    fn at(guest: Guest, port: u16, generation: u32) -> std::io::Result<Self> {
+    fn at(guest: Guest, port: u16, session: &Session) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -58,8 +63,20 @@ impl Link {
             guest,
             until: None,
             closed: Arc::default(),
-            generation,
+            generation: session.generation,
+            failures: session.failures,
         })
+    }
+
+    /// Tells the program when a step failed since it last looked, and why:
+    /// the app takes that from the runner to show it.
+    fn hear_failures(&mut self, session: &Session) {
+        if session.failures == self.failures {
+            return;
+        }
+        self.failures = session.failures;
+        let why = why_stopped(session.error.as_deref().unwrap_or_default());
+        self.guest.step_failed(why.to_owned());
     }
 
     pub(super) fn port(&self) -> std::io::Result<u16> {
@@ -99,6 +116,7 @@ impl Link {
     /// Answers what the program asked, as far as the simulation has come.
     /// While `held`, its requests wait for their answers.
     pub(super) fn serve(&mut self, session: &mut Session, held: bool) {
+        self.hear_failures(session);
         if self.stream.is_none() {
             self.accept();
         }
@@ -147,6 +165,27 @@ pub(super) fn new_guest(
     Ok(guest)
 }
 
+/// What the app says when a step of the simulated robot failed, and why.
+pub(crate) fn stopped(why: &str) -> String {
+    format!("{STOPPED}{why}.")
+}
+
+/// Why a step failed, from what [`stopped`] said.
+fn why_stopped(error: &str) -> &str {
+    let why = error.strip_prefix(STOPPED).unwrap_or("a step failed");
+    why.strip_suffix('.').unwrap_or(why)
+}
+
+/// Adds a pose that the app saved to the robot of the running program and
+/// of the AI chat app, which keep a copy of their own, so that they can use
+/// it at once.
+pub(crate) fn add_pose(programs: &mut Programs, chats: &mut Chats, name: &str, q: &[f64]) {
+    let job = programs.job.as_mut().and_then(|job| job.link.as_mut());
+    for link in job.into_iter().chain(chats.link.as_mut()) {
+        link.guest.add_pose(name, q);
+    }
+}
+
 /// AI chat apps, such as Cursor, VS Code and Windsurf, that see and drive the
 /// robot in the view, one at a time.
 #[derive(Resource, Default)]
@@ -179,7 +218,7 @@ impl Chats {
         ensure!(!session.is_real(), CHATS_REAL);
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
-        let Ok(link) = Link::at(guest, CHAT_PORT, session.generation) else {
+        let Ok(link) = Link::at(guest, CHAT_PORT, session) else {
             bail!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
         };
         self.link = Some(link);
@@ -233,6 +272,7 @@ pub fn serve_chats(
     // place: the chat app goes on with the new one.
     if link.generation != session.generation {
         link.generation = session.generation;
+        link.failures = session.failures;
         if let Some(stream) = &link.stream {
             match new_guest(&session, &options, &chats.folder) {
                 Ok(guest) => link.guest = guest,
@@ -256,6 +296,7 @@ pub fn serve_chats(
             return;
         }
         // Each chat starts afresh, with the robot and scene shown now.
+        link.failures = session.failures;
         match new_guest(&session, &options, &chats.folder) {
             Ok(guest) => link.guest = guest,
             Err(e) => chats.said = format!("{e:#}"),
@@ -266,8 +307,25 @@ pub fn serve_chats(
         let _ = other.set_nonblocking(false);
         let _ = writeln!(other, "{CHAT_BUSY}");
     }
-    if !programs.runs() {
+    if programs.runs() {
+        // What fails is the program's.
+        link.failures = session.failures;
+    } else {
         link.serve(&mut session, false);
         link.plot(&mut session);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_hear_why_a_step_failed() {
+        let said = stopped("found no 'piano'");
+        assert_eq!(said, "The mission stopped: found no 'piano'.");
+        assert_eq!(why_stopped(&said), "found no 'piano'");
+        // When something else took its place.
+        assert_eq!(why_stopped("No map yet."), "a step failed");
     }
 }

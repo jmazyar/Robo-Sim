@@ -75,10 +75,16 @@ struct SportModeState {
     foot_speed_body: [f32; 12],
 }
 
+/// The `mode` of a `SportModeState` while the robot sits, after the sport
+/// API's Sit: "10. sit" in the list of modes of unitree_ros2's README.
+const SIT_MODE: u8 = 10;
+
 pub(crate) struct Unitree {
     link: Link,
     model: Model,
     state: Latest<SportModeState>,
+    /// The `mode` of the last `SportModeState`.
+    mode: Option<u8>,
     scan: Latest<LaserScan>,
     goal: Latest<PoseStamped>,
     sent: i64,
@@ -95,6 +101,7 @@ impl Unitree {
         };
         Ok(Self {
             state: link.latest(model.state())?,
+            mode: None,
             scan: link.latest(&cfg.topics.scan)?,
             goal: link.latest(&cfg.topics.goal)?,
             arm,
@@ -166,10 +173,23 @@ fn posture(model: Model, id: i64, sit: bool) -> Option<Request> {
     })
 }
 
+/// Whether a robot dog sits, by the `mode` it reported last. None for the
+/// humanoids, which do not sit, and whose modes mean other things.
+fn sits(model: Model, mode: Option<u8>) -> Option<bool> {
+    match model {
+        Model::Go2 => mode.map(|m| m == SIT_MODE),
+        Model::G1 | Model::H1 => None,
+    }
+}
+
 impl RobotLink for Unitree {
     fn sensors(&mut self) -> Sensors {
+        let state = self.state.take();
+        if let Some(s) = &state {
+            self.mode = Some(s.mode);
+        }
         Sensors {
-            odom: self.state.take().map(|s| odometry(&s)),
+            odom: state.map(|s| odometry(&s)),
             scan: self.scan.take(),
             joints: self.arm.as_mut().and_then(ArmPart::joints),
             ..Default::default()
@@ -195,6 +215,10 @@ impl RobotLink for Unitree {
         self.sent += 1;
         self.link.publish(self.model.requests(), &msg, false)?;
         Ok(true)
+    }
+
+    fn sitting(&self) -> Option<bool> {
+        sits(self.model, self.mode)
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {
@@ -238,5 +262,17 @@ mod tests {
         assert_eq!(sit, Some((3, 1009)));
         assert_eq!(posture(Model::Go2, 4, false).map(|r| r.api_id), Some(1010));
         assert!(posture(Model::G1, 5, true).is_none() && posture(Model::H1, 5, false).is_none());
+    }
+
+    #[test]
+    fn robot_dogs_say_whether_they_sit() {
+        assert_eq!(sits(Model::Go2, Some(10)), Some(true));
+        // Balance stand, and walking.
+        assert_eq!(sits(Model::Go2, Some(1)), Some(false));
+        assert_eq!(sits(Model::Go2, Some(3)), Some(false));
+        // Nothing came yet.
+        assert_eq!(sits(Model::Go2, None), None);
+        assert_eq!(sits(Model::G1, Some(10)), None);
+        assert_eq!(sits(Model::H1, Some(10)), None);
     }
 }

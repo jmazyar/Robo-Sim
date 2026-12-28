@@ -5461,6 +5461,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_egui",
+ "chrono",
  "clap",
  "egui_dock",
  "image",

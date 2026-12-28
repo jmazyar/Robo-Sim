@@ -8,6 +8,7 @@
 use crate::files::write_atomic;
 use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
+use crate::programs::{Chats, Programs};
 use crate::session::Session;
 use crate::theme::orange;
 use crate::{Options, Show};
@@ -121,6 +122,7 @@ pub fn window(
     mut options: ResMut<Options>,
     files: Res<Files>,
     mut state: Local<ArmWindow>,
+    (mut programs, mut chats): (ResMut<Programs>, ResMut<Chats>),
 ) -> Result {
     // An arm robot, or the arm that a wheeled or legged robot carries.
     let Some(arm) = session.cfg.arm() else {
@@ -220,7 +222,12 @@ pub fn window(
             let hand = if on { Hand::Close } else { Hand::Open };
             session.then(Goal::Hand(hand));
         }
-        Some(Order::SavePose(pose, q)) => save_pose(&mut session, &options, &pose, &q),
+        Some(Order::SavePose(pose, q)) => {
+            if save_pose(&mut session, &options, &pose, &q) {
+                // A program or chat app that runs now keeps a copy of its own.
+                crate::programs::add_pose(&mut programs, &mut chats, &pose, &q);
+            }
+        }
         None => {}
     }
     state.chain = Some((name, urdf, chain));
@@ -712,11 +719,12 @@ fn angle_text(v: f64) -> String {
     format!("{v:?}")
 }
 
-/// Writes the pose into the robot's file. The simulation starts again with
-/// it; a real robot learns it the next time the app drives it.
-fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) {
+/// Writes the pose into the robot's file, and gives it to the robot that
+/// runs now, simulated or real: it knows the pose at once, with no new
+/// start. True if it took the pose.
+fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) -> bool {
     let Some(table) = arm_table(&session.cfg.kind) else {
-        return;
+        return false;
     };
     let write = || -> anyhow::Result<()> {
         let text = std::fs::read_to_string(&options.robot)?;
@@ -725,19 +733,16 @@ fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) {
     };
     if let Err(e) = write() {
         session.error = Some(format!("The pose was not saved: {e:#}"));
-        return;
+        return false;
     }
     let saved = format!("The pose '{name}' is saved in the robot's file");
-    if session.is_real() {
-        if let Some(arm) = session.cfg.arm_mut() {
-            arm.poses.insert(name.to_owned(), q.to_vec());
-        }
-        let text = format!("{saved}. The real robot can go to it once the app drives it again.");
-        session.notice = Some(text);
-    } else {
-        crate::restart(session, options);
-        session.notice = Some(format!("{saved}, and the simulation started again."));
+    if let Err(why) = session.add_pose(name, q) {
+        let later = "the robot can go to it once the simulation starts again";
+        session.error = Some(format!("{saved}, but {later}: {why}"));
+        return false;
     }
+    session.notice = Some(format!("{saved}: the robot can go to it now."));
+    true
 }
 
 /// Where the tool's tip is at joint angles `q`, and how it is turned.

@@ -21,7 +21,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How often a simulated sensor measures, and real points are placed.
 const EVERY: Duration = Duration::from_millis(250);
@@ -1867,34 +1867,15 @@ enum Video {
     Failed(String),
 }
 
-/// The seconds since 1970 began, now.
-fn now_secs() -> u64 {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |d| d.as_secs())
-}
-
-/// The time `secs` after 1970 began, in UTC, as a file's name can have it:
+/// The time now, in local time, as a file's name can have it:
 /// 2026-12-28 14-05-09.
-fn stamp(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rest = secs % 86_400;
-    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
-    // From days to a date, as in Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let of_era = z - era * 146_097;
-    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let m = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * m + 2) / 5 + 1;
-    let month = if m < 10 { m + 3 } else { m - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!("{year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}")
+pub(crate) fn stamp_now() -> String {
+    stamp(chrono::Local::now().naive_local())
 }
 
-/// The time now, in UTC, as a file's name can have it: 2026-12-28 14-05-09.
-pub(crate) fn stamp_now() -> String {
-    stamp(now_secs())
+/// The time `at` as a file's name can have it: 2026-12-28 14-05-09.
+fn stamp(at: chrono::NaiveDateTime) -> String {
+    at.format("%Y-%m-%d %H-%M-%S").to_string()
 }
 
 /// A capture's name: what it shows and when, without the letters that
@@ -1965,7 +1946,7 @@ fn capture_buttons(ui: &mut egui::Ui, data: &Path, tile: &Tile, shown: &mut Show
 /// when done.
 fn save_once(data: &Path, tile: &Tile, frame: Frame, shown: &mut Shown) {
     let folder = data.join(CAPTURES);
-    let name = capture_name(&tile.label(), &stamp(now_secs()));
+    let name = capture_name(&tile.label(), &stamp_now());
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
         let save = || -> anyhow::Result<PathBuf> {
@@ -1983,7 +1964,7 @@ fn save_once(data: &Path, tile: &Tile, frame: Frame, shown: &mut Shown) {
 /// Starts to record what `tile` shows, into a new folder in captures.
 fn start_recording(data: &Path, tile: &Tile) -> Recording {
     let captures = data.join(CAPTURES);
-    let name = capture_name(&tile.label(), &stamp(now_secs()));
+    let name = capture_name(&tile.label(), &stamp_now());
     let folder = free(&captures, &name, "");
     let (to_writer, frames) = mpsc::channel::<(PathBuf, Frame)>();
     let (tell, problems) = mpsc::channel();
@@ -2509,9 +2490,10 @@ mod tests {
 
     #[test]
     fn captures_are_named_by_what_and_when() {
-        assert_eq!(stamp(0), "1970-01-01 00-00-00");
-        assert_eq!(stamp(1_798_416_000), "2026-12-28 00-00-00");
-        assert_eq!(stamp(951_868_799), "2000-02-29 23-59-59");
+        let leap = chrono::NaiveDate::from_ymd_opt(2000, 2, 29).unwrap();
+        let at = leap.and_hms_opt(23, 59, 9).unwrap();
+        assert_eq!(stamp(at), "2000-02-29 23-59-09");
+        assert_eq!(stamp_now().len(), "2000-02-29 23-59-09".len());
         let at = "2026-12-28 14-05-09";
         let name = capture_name("Camera", at);
         assert_eq!(name, "Camera 2026-12-28 14-05-09");

@@ -158,7 +158,7 @@ pub struct Session {
     /// Counts up each time the robot is given something else to do, or is
     /// stopped: a route sees so that it was taken over.
     pub orders: u32,
-    /// Counts up each time a step of the simulated robot fails.
+    /// Counts up each time a step of the robot fails.
     pub failures: u32,
 }
 
@@ -476,6 +476,27 @@ impl Session {
     /// Whether the robot has an arm: it is one, or it carries one.
     pub fn has_arm(&self) -> bool {
         self.cfg.arm().is_some()
+    }
+
+    /// Gives the robot's arm the pose `name`, at joint angles `q`, or puts it
+    /// in the place of the pose with that name, such as one just saved in the
+    /// robot's file. The robot, the Route tab and programs started from now
+    /// on know it at once. Says why the simulated arm cannot take it; a real
+    /// robot's brain says so in a notice.
+    pub fn add_pose(&mut self, name: &str, q: &[f64]) -> Result<(), String> {
+        let added = match &mut self.mode {
+            Mode::Simulated { run, .. } => run.add_pose(name, q),
+            Mode::Real { driver, .. } => {
+                driver.add_pose(name, q);
+                Ok(())
+            }
+        };
+        if added.is_ok()
+            && let Some(arm) = self.cfg.arm_mut()
+        {
+            arm.poses.insert(name.to_owned(), q.to_vec());
+        }
+        added
     }
 
     /// Where a link of the robot's arm is in the world now, z up: its
@@ -1036,6 +1057,12 @@ impl Session {
                 if report.error.is_some() {
                     self.error = report.error;
                 }
+                // The driver ends the steps when one fails, and says why
+                // once: a route and a running program hear of it.
+                if let Some(why) = report.failed {
+                    self.failures = self.failures.wrapping_add(1);
+                    self.error = Some(crate::programs::stopped(&why));
+                }
                 if report.notice.is_some() {
                     self.notice = report.notice;
                 }
@@ -1063,9 +1090,10 @@ impl Session {
         }
         self.measure();
         if let Mode::Simulated { run, .. } = &mut self.mode {
+            // A running program hears why through the count and the error.
             if let Some(why) = run.failed.take() {
                 self.failures = self.failures.wrapping_add(1);
-                self.error = Some(format!("The mission stopped: {why}."));
+                self.error = Some(crate::programs::stopped(&why));
             }
             if run.sim.take_rescued() {
                 self.notice = Some(LEFT_SCENE.into());

@@ -218,7 +218,7 @@ impl Skin {
     }
 
     /// Bends the legs so that the feet stay where they were while the body
-    /// is `sunk` metres lower, as when a robot dog sits down.
+    /// is `sunk` metres lower, as when a walking robot sits down.
     fn crouch(&self, mut angles: Vec<f64>, sunk: f64) -> Vec<f64> {
         if sunk <= 0.0 {
             return angles;

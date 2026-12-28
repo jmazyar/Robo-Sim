@@ -69,6 +69,10 @@ pub trait Brain: Send + Sync {
     /// Trusts odometry alone, and does not correct it with what the laser
     /// scanner sees.
     fn trust_odometry(&mut self) {}
+    /// How far the robot's body is now below where it is when it stands, in
+    /// metres, such as while a walking robot sits. An arm that it carries is
+    /// that much lower too. 0 until told.
+    fn set_drop(&mut self, _metres: f64) {}
     /// Closes the gripper if true, opens it if false, once it stands still.
     fn grip(&mut self, _close: bool) {}
     /// Fits an arm with another of the tools in its robot file, once it
@@ -83,6 +87,12 @@ pub trait Brain: Send + Sync {
     /// The joint angles of an arm's pose with this name, for an arm whose
     /// motion something else plans, such as MoveIt.
     fn pose_joints(&self, _name: &str) -> Result<JointState, String> {
+        Err(NO_ARM.into())
+    }
+    /// Gives an arm the pose `name`, at joint angles `angles`, or puts it in
+    /// the place of the pose with that name, such as one just saved in the
+    /// robot's file. Says why it cannot.
+    fn add_pose(&mut self, _name: &str, _angles: &[f64]) -> Result<(), String> {
         Err(NO_ARM.into())
     }
     /// The tool fitted to an arm now, and whether it is on.

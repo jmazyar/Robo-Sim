@@ -4,8 +4,8 @@
 
 use robo_brain::State;
 use robo_msgs::{
-    Camera, Command, JointTrajectory, JointTrajectoryPoint, Pose, RobotConfig, RobotKind, Step,
-    Time, Twist,
+    Camera, Command, JointTrajectory, JointTrajectoryPoint, Localization, Pose, RobotConfig,
+    RobotKind, Step, Time, Twist,
 };
 use robo_sim::{Runner, STEPS_PER_SECOND, Scene, Simulation};
 
@@ -109,6 +109,66 @@ fn a_line_moves_the_tool_while_the_robot_stands() {
     assert!(off < 0.02, "the tool stopped {off} m from the goal");
     let moved = distance(run.sim.truth().pose.position, robot);
     assert!(moved < 0.02, "the robot moved {moved} m");
+}
+
+/// A walking robot as big as a Go2 that carries the same arm on its back.
+fn dog_with_arm() -> RobotConfig {
+    let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
+                max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n\
+                [type.legged.lidar]\nposition = [0.2, 0.0, 0.3]\nrays = 360\n\
+                min_range = 0.1\nrange = 12.0\n";
+    let mut dog = RobotConfig::parse(text).unwrap();
+    let (cfg, _) = load();
+    let mut arm = cfg.carried_arm().expect("an arm").clone();
+    arm.mount = [0.15, 0.0, 0.4];
+    let RobotKind::Legged(legged) = &mut dog.kind else {
+        panic!("a walking robot");
+    };
+    legged.arm = Some(arm);
+    dog
+}
+
+/// Steps until the steps are all done, for at most `seconds`.
+fn finish(run: &mut Runner, seconds: f64) {
+    let end = run.sim.time() + seconds;
+    while run.sim.time() < end && !(run.goals.is_empty() && run.done()) {
+        run.step().unwrap();
+    }
+}
+
+/// While a walking robot sits, its body and the arm on it are lower, and a
+/// line step still brings the tool to the point in the world.
+#[test]
+fn a_sitting_robot_reaches_with_its_arm() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_arm();
+    // So that only the arm's aim counts, not where the robot thinks it is.
+    cfg.navigation.localization = Localization::Perfect;
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    for _ in 0..STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    let standing = tip(&run.sim);
+    run.goals = vec![Step::Sit].into();
+    finish(&mut run, 10.0);
+    // Let the body settle.
+    for _ in 0..STEPS_PER_SECOND / 2 {
+        run.step().unwrap();
+    }
+    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.sim.sitting());
+    let from = tip(&run.sim);
+    let sank = standing[2] - from[2];
+    assert!(sank > 0.1, "the arm went down only {sank} m");
+    let goal = [from[0] + 0.15, from[1] + 0.05, from[2] + 0.05];
+    run.goals = vec![Step::Line(Pose::at(goal))].into();
+    finish(&mut run, 15.0);
+    let state = run.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+    let off = distance(tip(&run.sim), goal);
+    assert!(off < 0.02, "the tool stopped {off} m from the goal");
+    // It did not stand up for it.
+    assert!(run.sim.sitting());
 }
 
 /// A camera on the tool goes where the tool goes, and looks from there.

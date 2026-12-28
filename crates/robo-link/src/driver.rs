@@ -28,6 +28,8 @@ const UNASKED: &str = "No request came for 2 s: the app or the program did not r
 /// After this long without any measurement, the robot must not go on by itself
 /// when the connection is back: nobody expects it to move then.
 const UNHEARD: f64 = 2.0;
+/// Said then.
+const UNHEARD_WHY: &str = "Nothing was heard from the robot, so its mission was ended.";
 const NO_ANSWER: &str = "no answer came. Check that the chosen SLAM package runs on the robot";
 /// How long the robot's SLAM has to answer, such as after saving its map.
 const SLAM_ANSWER: Duration = Duration::from_secs(30);
@@ -36,9 +38,12 @@ const NO_SPEAKER: &str = "This robot has no speaker: its topic is speech in [top
 const MANUAL: f64 = 0.3;
 /// The brain's map, which is large, is shown again at most this often.
 const MAP_EVERY: f64 = 0.5;
-/// How long a walking robot takes to sit down or to stand up, in seconds. It
-/// does not walk meanwhile.
+/// How long a walking robot takes to sit down or to stand up, in seconds,
+/// when its connection does not tell. It does not walk meanwhile.
 const POSTURE_TIME: f64 = 3.0;
+/// How long a walking robot whose connection tells its posture may take to
+/// sit down or to stand up, in seconds.
+const POSTURE_TIMEOUT: f64 = 10.0;
 /// Said when a walking robot cannot be told to sit or stand.
 const NO_SITTING: &str = "This robot cannot be told to sit or stand through its connection, so \
                           that step was skipped.";
@@ -165,6 +170,10 @@ pub struct Report {
     pub status: Option<String>,
     pub can_land: bool,
     pub error: Option<String>,
+    /// Why a step failed, such as a goal, sitting or standing, a pose, a
+    /// tool or a search: the steps after it were dropped then. Reported once
+    /// per failure. A step skipped with only a `notice` did not fail.
+    pub failed: Option<String>,
     /// What went well, such as an answer of the robot's SLAM.
     pub notice: Option<String>,
     pub offers: Vec<Offer>,
@@ -209,6 +218,7 @@ enum Order {
     SetPose([f64; 3]),
     Slam(SlamOrder),
     Say(String),
+    AddPose(String, Vec<f64>),
 }
 
 struct Shared {
@@ -270,7 +280,7 @@ impl Driver {
             waits_until: 0.0,
             legged: false,
             sitting: false,
-            posture_until: 0.0,
+            posture: None,
             manual: None,
             limits: None,
             moving: false,
@@ -307,6 +317,13 @@ impl Driver {
 
     pub fn go_later(&self, step: Step) {
         self.order(Order::Later(step));
+    }
+
+    /// Gives the arm the pose `name`, at joint angles `angles`, or puts it
+    /// in the place of the pose with that name, such as one just saved in
+    /// the robot file. `Report::notice` says why, if it cannot.
+    pub fn add_pose(&self, name: &str, angles: &[f64]) {
+        self.order(Order::AddPose(name.to_owned(), angles.to_vec()));
     }
 
     /// Saves the map that the brain drew, as `path` (YAML) and an image.
@@ -360,6 +377,7 @@ impl Driver {
         let sensors = std::mem::take(&mut shared.report.sensors);
         let error = shared.report.error.take();
         let notice = shared.report.notice.take();
+        let failed = shared.report.failed.take();
         let saved = shared.report.saved.take();
         let sound = shared.report.sound.take();
         let said = std::mem::take(&mut shared.report.said);
@@ -368,6 +386,7 @@ impl Driver {
             sensors,
             error,
             notice,
+            failed,
             saved,
             sound,
             said,
@@ -419,11 +438,12 @@ struct Work {
     later: VecDeque<Step>,
     /// When the `Step::Wait` of now is over, on the clock of `start`.
     waits_until: f64,
-    /// A walking robot, whether it sits or sits down, and until when it
-    /// sits down or gets up, on the clock of `start`.
+    /// A walking robot, whether it sits or sits down, and the posture it
+    /// was told to take, sitting if true, with when, on the clock of
+    /// `start`, until it has it.
     legged: bool,
     sitting: bool,
-    posture_until: f64,
+    posture: Option<(bool, f64)>,
     manual: Option<(Twist, f64)>,
     /// The fastest it may go each way when moved directly. None: not at all.
     limits: Option<limits::Limits>,
@@ -532,21 +552,24 @@ impl Work {
                 self.set_goals(vec![Step::Go(frame.place(&goal.pose))]);
             }
             let mut error = error_from_map.take();
+            self.follow_posture(now, &mut error);
             // Sense at 100 Hz, think at 20 Hz.
             if self.driving && tick.is_multiple_of(5) {
                 let unattended = {
                     let shared = crate::lock(&self.shared);
                     shared.polled_at.elapsed().as_secs_f64() > UNATTENDED
                 };
-                if unattended && (self.goal.is_some() || self.manual.is_some()) {
+                if unattended && self.goal.is_some() {
+                    self.fail(UNASKED);
+                    error = Some(UNASKED.into());
+                } else if unattended && self.manual.is_some() {
                     self.stop();
                     error = Some(UNASKED.into());
                 }
                 let silent = heard_at.is_none_or(|t| now - t > UNHEARD);
                 if silent && self.goal.is_some() {
-                    self.stop();
-                    error =
-                        Some("Nothing was heard from the robot, so its mission was ended.".into());
+                    self.fail(UNHEARD_WHY);
+                    error = Some(UNHEARD_WHY.into());
                 }
                 let mut command = self.brain.think(now);
                 if self.nav2_drives {
@@ -583,13 +606,14 @@ impl Work {
                     && self.goal.is_some()
                 {
                     error = Some(why.clone());
+                    crate::lock(&self.shared).report.failed = Some(why.clone());
                     self.goal = None;
                     self.later.clear();
                 }
                 let reached = match self.goal {
                     Some(Step::Wait(_)) => now >= self.waits_until,
                     Some(Step::Say(_) | Step::Photo(_)) => true,
-                    Some(Step::Sit | Step::Stand) => now >= self.posture_until,
+                    Some(Step::Sit | Step::Stand) => self.posture.is_none(),
                     _ if self.elsewhere() => self.navigation == Some(Navigation::Reached),
                     _ => self.brain.state() == State::Reached,
                 };
@@ -704,6 +728,11 @@ impl Work {
                     }
                 }
                 Ok(Order::Slam(order)) => self.order_slam(&order),
+                Ok(Order::AddPose(name, angles)) => {
+                    if let Err(why) = self.brain.add_pose(&name, &angles) {
+                        crate::lock(&self.shared).report.notice = Some(why);
+                    }
+                }
                 Ok(Order::Say(text)) => {
                     let error = match self.robot.say(&text) {
                         Ok(true) => None,
@@ -791,11 +820,14 @@ impl Work {
     fn begin_here(&mut self, step: Step) -> bool {
         match step {
             Step::Go(pose) => self.brain.set_goal(pose),
+            // The brain is not told how far a sitting robot's body went down
+            // (`Brain::set_drop`): connections do not report it, so the goals
+            // of an arm that it carries are from where it is when it stands.
             Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
             Step::UseTool(_) if !self.changes_tools => {
                 crate::lock(&self.shared).report.error = Some(robo_msgs::NO_CHANGER.into());
-                self.stop();
+                self.fail(robo_msgs::NO_CHANGER);
                 return false;
             }
             Step::UseTool(name) => self.brain.use_tool(name),
@@ -807,17 +839,18 @@ impl Work {
             Step::Sit | Step::Stand => return self.posture(step == Step::Sit),
             Step::Pose(name) => {
                 if let Err(why) = self.brain.go_to_pose(name.as_str()) {
+                    self.fail(&why);
                     crate::lock(&self.shared).report.error = Some(why);
-                    self.stop();
                     return false;
                 }
             }
             Step::Find(words) => {
-                crate::lock(&self.shared).report.error = Some(format!(
+                let why = format!(
                     "A real robot needs a detector to find '{words}'. A program can, such as \
                      robot.find(\"{words}\", robosim.Yolo())."
-                ));
-                self.stop();
+                );
+                self.fail(&why);
+                crate::lock(&self.shared).report.error = Some(why);
                 return false;
             }
         }
@@ -834,12 +867,13 @@ impl Work {
         match self.robot.sit(sit) {
             Ok(true) => {
                 self.sitting = sit;
-                self.posture_until = self.start.elapsed().as_secs_f64() + POSTURE_TIME;
+                self.posture = Some((sit, self.start.elapsed().as_secs_f64()));
             }
             Ok(false) => crate::lock(&self.shared).report.notice = Some(NO_SITTING.into()),
             Err(e) => {
-                crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
-                self.stop();
+                let why = format!("{e:#}");
+                self.fail(&why);
+                crate::lock(&self.shared).report.error = Some(why);
                 return false;
             }
         }
@@ -862,14 +896,46 @@ impl Work {
         if self.sitting && walks {
             self.sitting = false;
             match self.robot.sit(false) {
-                Ok(_) => self.posture_until = now + POSTURE_TIME,
+                Ok(_) => self.posture = Some((false, now)),
                 Err(e) => *error = Some(format!("{e:#}")),
             }
         }
-        if self.sitting || now < self.posture_until {
+        if self.sitting || self.posture.is_some() {
             return None;
         }
         command
+    }
+
+    /// Follows a walking robot that sits down or stands up: it has, once its
+    /// connection reports so, or else after `POSTURE_TIME`. If it reports
+    /// otherwise for `POSTURE_TIMEOUT`, the mission ends and says why.
+    fn follow_posture(&mut self, now: f64, error: &mut Option<String>) {
+        if !self.legged {
+            return;
+        }
+        let reported = self.robot.sitting();
+        let Some((sit, since)) = self.posture else {
+            // Such as one that sat before the app connected.
+            if let Some(sits) = reported {
+                self.sitting = sits;
+            }
+            return;
+        };
+        match posture_reached(sit, reported, now - since) {
+            Ok(false) => {}
+            Ok(true) => self.posture = None,
+            Err(why) => {
+                // A step failed, unless it stood up only to be driven by hand.
+                if self.goal.is_some() || !self.later.is_empty() {
+                    self.fail(&why);
+                } else {
+                    self.stop();
+                }
+                *error = Some(why);
+                self.posture = None;
+                self.sitting = reported == Some(true);
+            }
+        }
     }
 
     /// Gives a goal in the scene to Nav2: on the robot's map, if it is known
@@ -925,6 +991,13 @@ impl Work {
             // The brain moves the arm that a robot carries.
             _ => self.nav2_drives && !self.carries_arm,
         }
+    }
+
+    /// Ends the mission, as a step of it failed: says why once, in
+    /// `Report::failed`, and drops the steps after it.
+    fn fail(&mut self, why: &str) {
+        crate::lock(&self.shared).report.failed = Some(why.to_owned());
+        self.stop();
     }
 
     fn stop(&mut self) {
@@ -1234,6 +1307,22 @@ fn shown<T>(arrived: anyhow::Result<T>) -> Result<Arc<T>, String> {
     arrived.map(Arc::new).map_err(|e| format!("{e:#}"))
 }
 
+/// Whether a walking robot told to sit if `sit`, or else to stand, has done
+/// so `waited` seconds later. `reported`: whether it says it sits, if its
+/// connection tells. Err: why the step failed.
+fn posture_reached(sit: bool, reported: Option<bool>, waited: f64) -> Result<bool, String> {
+    match reported {
+        None => Ok(waited >= POSTURE_TIME),
+        Some(sits) if sits == sit => Ok(true),
+        Some(_) if waited >= POSTURE_TIMEOUT => Err(format!(
+            "The robot did not report that it {} within {POSTURE_TIMEOUT} s, so its mission \
+             was ended.",
+            if sit { "sat down" } else { "stood up" }
+        )),
+        Some(_) => Ok(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,6 +1380,20 @@ mod tests {
         for step in [Step::Sit, Step::Stand, Step::Photo(Cameras::all())] {
             assert_eq!(roles(true, true, true).mover(&step), None);
         }
+    }
+
+    #[test]
+    fn a_robot_that_tells_its_posture_is_waited_for() {
+        // Without a word from the robot, it just waits a moment.
+        assert_eq!(posture_reached(true, None, 1.0), Ok(false));
+        assert_eq!(posture_reached(true, None, POSTURE_TIME), Ok(true));
+        // With one, until it says so, also before the moment is over.
+        assert_eq!(posture_reached(true, Some(true), 0.1), Ok(true));
+        assert_eq!(posture_reached(false, Some(false), 0.1), Ok(true));
+        assert_eq!(posture_reached(true, Some(false), POSTURE_TIME), Ok(false));
+        // And not for ever.
+        let late = posture_reached(false, Some(true), POSTURE_TIMEOUT);
+        assert!(late.is_err_and(|why| why.contains("stood up within 10 s")));
     }
 
     #[test]

@@ -35,6 +35,8 @@ xacro = "0.2"
 # Already in Cargo.lock, through tiff: for compressed camera pictures.
 zune-core = "0.5"
 zune-jpeg = "0.5"
+# Already in Cargo.lock: for file names in local time.
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 zenoh = { version = "1.10", default-features = false, features = ["transport_multilink", "transport_tcp", "transport_udp"] }
 
 # Physics in debug builds is unusably slow without this.

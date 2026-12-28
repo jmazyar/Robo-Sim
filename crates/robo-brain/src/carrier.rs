@@ -31,6 +31,9 @@ pub struct Carrier {
     /// Where the arm's base sits on the robot: from the floor below the
     /// robot's centre, x ahead, y left, z up.
     mount: Isometry3<f64>,
+    /// How far the robot's body, and the arm with it, is below where it is
+    /// when the robot stands, such as while it sits.
+    drop: f64,
     part: Part,
     /// The base is to be stopped, before the arm moves.
     halt: bool,
@@ -51,6 +54,7 @@ impl Carrier {
             base,
             arm: ArmBrain::new(arm)?.with(planner),
             mount: Isometry3::new(Vector3::new(x, y, z), turn),
+            drop: 0.0,
             part: Part::Base,
             halt: false,
             unplaced: false,
@@ -60,12 +64,13 @@ impl Carrier {
     }
 
     /// Where the arm's base is in the world, as far as the brain knows where
-    /// the robot is. Robots on the ground stand level.
+    /// the robot is. Robots on the ground stand level, and their body is
+    /// `drop` lower than its height in the robot file.
     fn arm_base(&self) -> Option<Isometry3<f64>> {
         let robot = self.base.pose()?;
         let [x, y, _] = robot.position;
         let turn = Vector3::z() * robot.yaw();
-        Some(Isometry3::new(Vector3::new(x, y, 0.0), turn) * self.mount)
+        Some(Isometry3::new(Vector3::new(x, y, -self.drop), turn) * self.mount)
     }
 
     /// The arm is to work now: the base stops, and the arm learns what is
@@ -188,6 +193,11 @@ impl Brain for Carrier {
         self.base.trust_odometry();
     }
 
+    /// Goals for the arm's tool are from where its base is then.
+    fn set_drop(&mut self, metres: f64) {
+        self.drop = metres;
+    }
+
     fn grip(&mut self, close: bool) {
         self.work();
         self.arm.grip(close);
@@ -206,6 +216,10 @@ impl Brain for Carrier {
 
     fn pose_joints(&self, name: &str) -> Result<JointState, String> {
         self.arm.pose_joints(name)
+    }
+
+    fn add_pose(&mut self, name: &str, angles: &[f64]) -> Result<(), String> {
+        self.arm.add_pose(name, angles)
     }
 
     fn tool(&self) -> Option<Fitted> {

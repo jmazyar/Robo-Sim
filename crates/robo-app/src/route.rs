@@ -164,7 +164,9 @@ impl TryFrom<SavedAction> for Action {
 }
 
 /// One stop of a route: a spot, with `at`, a place of the scene, with
-/// `place`, or neither, where the robot is then. Then what it does there.
+/// `place`, or neither, where the robot is then. Then what it does there. A
+/// spot kept as a place has both: its spot is used while the scene has no
+/// place of that name, as until the scene is saved.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Stop {
@@ -174,7 +176,7 @@ pub struct Stop {
     /// For a spot: the way to face there, in degrees. None for any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heading: Option<f64>,
-    /// A named place of the scene, instead of a spot.
+    /// A named place of the scene, instead of a spot or before it.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub place: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -205,6 +207,12 @@ impl Stop {
             place: name.to_owned(),
             ..Self::default()
         }
+    }
+
+    /// Makes this spot a place of the scene with this name, keeping the spot
+    /// for while the scene has no such place.
+    pub fn keep_as(&mut self, name: &str) {
+        self.place = name.to_owned();
     }
 
     pub fn place_of(&self) -> Where<'_> {
@@ -334,11 +342,15 @@ impl RoutePlan {
                 })
             }
             Where::Place(name) => {
-                let place = places.iter().find(|p| p.name == name)?;
+                let place = places.iter().find(|p| p.name == name);
+                let (at, heading) = match place {
+                    Some(p) => (p.at.map(f64::from), p.heading.map(f64::from)),
+                    None => (s.at?, s.heading),
+                };
                 Some(Mark {
                     stop,
-                    at: place.at.map(f64::from),
-                    heading: place.heading.map(f64::from),
+                    at,
+                    heading,
                     spot: None,
                 })
             }
@@ -376,18 +388,18 @@ pub fn round_steps(stops: &[Stop], places: &[Place], cfg: &RobotConfig) -> Resul
     for (i, stop) in stops.iter().enumerate() {
         let name = &names[i];
         match stop.place_of() {
-            Where::Spot(at, heading) => {
-                let pose = match heading {
-                    Some(h) => Pose::facing(at, h.to_radians()),
-                    None => Pose::at(at),
-                };
-                steps.push((i, Step::Go(pose)));
-            }
+            Where::Spot(at, heading) => steps.push((i, Step::Go(spot_pose(at, heading)))),
             Where::Place(place) => {
-                let Some(found) = places.iter().find(|p| p.name == place) else {
-                    return Err(format!("This scene has no place called '{place}'."));
+                let found = places.iter().find(|p| p.name == place);
+                let step = match (found, stop.at) {
+                    (Some(found), _) => found.goal().step(),
+                    // A spot kept as a place, before the scene is saved.
+                    (None, Some(at)) => Step::Go(spot_pose(at, stop.heading)),
+                    (None, None) => {
+                        return Err(format!("This scene has no place called '{place}'."));
+                    }
                 };
-                steps.push((i, found.goal().step()));
+                steps.push((i, step));
             }
             Where::Here => {}
         }
@@ -398,6 +410,14 @@ pub fn round_steps(stops: &[Stop], places: &[Place], cfg: &RobotConfig) -> Resul
         }
     }
     Ok(steps)
+}
+
+/// Where to go for a spot: x, y and z, facing `heading` degrees if any.
+fn spot_pose(at: [f64; 3], heading: Option<f64>) -> Pose {
+    match heading {
+        Some(h) => Pose::facing(at, h.to_radians()),
+        None => Pose::at(at),
+    }
 }
 
 /// The step that does `action`.
@@ -990,11 +1010,7 @@ fn ask(
             scene.places.push(place);
             // The editor shows it as a change, to save.
             options.edited = Some(scene);
-            let actions = std::mem::take(&mut stop.actions);
-            *stop = Stop {
-                actions,
-                ..Stop::place(&name)
-            };
+            stop.keep_as(&name);
             route.changed();
             let text = format!("'{name}' is a place now. Save the scene in the scene editor.");
             session.notice = Some(text);
@@ -1858,6 +1874,36 @@ mod tests {
             ..Stop::default()
         }];
         assert!(round_steps(&silent, &[], &dog()).is_err());
+    }
+
+    #[test]
+    fn a_spot_kept_as_a_place_works_before_the_scene_is_saved() -> anyhow::Result<()> {
+        let mut stop = Stop::spot([1.0, 2.0, 0.0], Some(90.0));
+        stop.actions.push(Action::Sit);
+        stop.keep_as("Desk");
+        let plan = RoutePlan {
+            stops: vec![stop],
+            ..RoutePlan::default()
+        };
+        assert_eq!(stop_names(&plan.stops), ["Desk"]);
+        // Not in the scene yet: it goes to its spot.
+        let steps = round_steps(&plan.stops, &[], &dog()).unwrap();
+        let Step::Go(spot) = steps[0].1 else {
+            panic!("it goes to the spot first");
+        };
+        assert_eq!(spot.position, [1.0, 2.0, 0.0]);
+        assert_eq!(steps[1].1, Step::Sit);
+        let marks: Vec<Mark> = plan.marks(&[]).collect();
+        assert_eq!((marks[0].at, marks[0].spot), ([1.0, 2.0, 0.0], None));
+        // Once the scene has it, the scene's place counts.
+        let places = [place("Desk", [4.0, 0.0, 0.0], None)];
+        let steps = round_steps(&plan.stops, &places, &dog()).unwrap();
+        let desk = steps[0].1.pose().map(|p| p.position);
+        assert_eq!(desk, Some([4.0, 0.0, 0.0]));
+        // A project saved in between opens with both.
+        let text = toml::to_string(&plan)?;
+        assert_eq!(toml::from_str::<RoutePlan>(&text)?, plan, "{text}");
+        Ok(())
     }
 
     #[test]

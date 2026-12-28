@@ -325,13 +325,6 @@ fn pose_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
     Ok(Step::Pose(robo_msgs::Words::new(name)?))
 }
 
-/// Gives the runner a step to do after those it has, such as sitting down.
-fn queue(runner: &mut Runner, step: Step) {
-    runner.manual = None;
-    runner.failed = None;
-    runner.goals.push_back(step);
-}
-
 /// How many steps the runner has yet to do, with the one it does now. The
 /// app forgets the last step once it began, so sitting down, or an arm on
 /// its way to a pose, counts as one too.
@@ -853,6 +846,9 @@ pub struct Guest {
     note: Option<String>,
     /// Where the program saves photos, if that is known.
     captures: Option<PathBuf>,
+    /// Why a step failed, once the app took that from the runner to show
+    /// it, until the program gives the next step.
+    failed: Option<String>,
 }
 
 impl Guest {
@@ -868,7 +864,31 @@ impl Guest {
             fresh: false,
             note: None,
             captures: None,
+            failed: None,
         })
+    }
+
+    /// Tells the program why a step failed, when the app took that from the
+    /// runner to show it: so the program sees it, as it would without the
+    /// app.
+    pub fn step_failed(&mut self, why: String) {
+        self.failed = Some(why);
+    }
+
+    /// Adds a pose to its robot's arm, such as one that the app just saved,
+    /// so that the program can move the arm to it by its name.
+    pub fn add_pose(&mut self, name: &str, angles: &[f64]) {
+        if let Some(arm) = self.robot.arm_mut() {
+            arm.poses.insert(name.to_owned(), angles.to_vec());
+        }
+    }
+
+    /// Gives the runner a step to do after those it has, such as sitting
+    /// down. A step that failed before is forgotten.
+    fn queue(&mut self, runner: &mut Runner, step: Step) {
+        runner.manual = None;
+        (runner.failed, self.failed) = (None, None);
+        runner.goals.push_back(step);
     }
 
     /// Tells the program to save its photos in the `captures` folder of
@@ -1010,9 +1030,12 @@ impl Guest {
             }
             Request::Hear { seconds } => check_hearing(seconds)?,
             Request::Plot { values } => self.plot(values)?,
-            Request::Sit => queue(runner, Step::Sit),
-            Request::Stand => queue(runner, Step::Stand),
-            Request::Pose { name } => queue(runner, pose_step(&self.robot, &name)?),
+            Request::Sit => self.queue(runner, Step::Sit),
+            Request::Stand => self.queue(runner, Step::Stand),
+            Request::Pose { name } => {
+                let step = pose_step(&self.robot, &name)?;
+                self.queue(runner, step);
+            }
             Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
             Request::Photo { .. } => {}
         }
@@ -1177,7 +1200,7 @@ impl Guest {
             "touching": touched,
             "places": self.scene.places,
             "steps": steps_left(runner),
-            "failed": runner.failed,
+            "failed": runner.failed.as_ref().or(self.failed.as_ref()),
         });
         add_sensors(&self.robot, seen, &mut state);
         add_tools(&self.robot, runner.brain.tool(), &mut state);
@@ -2210,6 +2233,55 @@ name = "crate"
         let reply: Value = serde_json::from_str(&reply).unwrap();
         let captures = reply["state"]["captures"].as_str().unwrap_or_default();
         assert!(captures.ends_with("captures"), "{reply}");
+    }
+
+    /// The app takes a failed step from the runner to show it, and tells
+    /// the program, which sees it until its next step.
+    #[test]
+    fn a_program_in_the_app_hears_why_a_step_failed() {
+        fn failed(g: &mut Guest, r: &mut Runner, s: &mut Sensors, line: &str) -> Value {
+            let Answer::Now(reply) = g.answer(r, s, line) else {
+                panic!("{line} waited");
+            };
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            reply["state"]["failed"].clone()
+        }
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
+        let mut seen = Sensors::default();
+        let sit = r#"{"do":"sit"}"#;
+        assert!(failed(&mut guest, &mut runner, &mut seen, sit).is_null());
+        guest.step_failed("found no 'piano'".to_owned());
+        let stop = r#"{"do":"stop"}"#;
+        let why = failed(&mut guest, &mut runner, &mut seen, stop);
+        assert_eq!(why, "found no 'piano'");
+        // The next step starts afresh.
+        assert!(failed(&mut guest, &mut runner, &mut seen, sit).is_null());
+    }
+
+    /// A pose that the app saved while the program runs.
+    #[test]
+    fn a_program_in_the_app_uses_poses_saved_meanwhile() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr_arm.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let home = robot.arm().and_then(|a| a.pose("home")).unwrap().to_vec();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
+        let mut seen = Sensors::default();
+        let wave = r#"{"do":"pose","name":"wave"}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, wave) else {
+            panic!("pose waited");
+        };
+        assert!(reply.contains("has no pose 'wave'"), "{reply}");
+        guest.add_pose("wave", &home);
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, wave) else {
+            panic!("pose waited");
+        };
+        assert!(reply.contains(r#""ok":true"#), "{reply}");
     }
 
     #[test]

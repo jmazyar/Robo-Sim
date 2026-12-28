@@ -93,19 +93,27 @@ fn listens_first_and_then_drives_to_the_same_places() {
     let report = driver.poll();
     assert!(report.error.unwrap().contains("did not respond"));
     assert!(report.goal.is_none());
+    // The step failed, which is said once.
+    let failed = report.failed.unwrap_or_default();
+    assert!(failed.contains("did not respond"), "{failed}");
+    assert_eq!(driver.poll().failed, None);
 
     // When the robot falls silent, the mission ends.
     driver.go(vec![Step::Go(Pose::at([8.0, 0.0, 0.0]))]);
     wait(&driver, 5, |r| r.goal.is_some());
     drop(practice);
     let start = Instant::now();
+    let mut failed = None;
     let error = loop {
-        if let Some(error) = driver.poll().error {
+        let report = driver.poll();
+        failed = failed.or(report.failed);
+        if let Some(error) = report.error {
             break error;
         }
         assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(error.contains("Nothing was heard"), "{error}");
+    assert!(failed.is_some_and(|why| why.contains("Nothing was heard")));
     assert!(driver.poll().goal.is_none());
 }

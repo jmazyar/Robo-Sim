@@ -19,6 +19,8 @@ const SWITCH_TIME: f64 = 0.2;
 const LINE_STEP: f64 = 0.01;
 /// The most that a joint may turn from one step of a line to the next, in rad.
 const LINE_JUMP: f64 = 0.2;
+/// Why a pose cannot be called "home".
+const HOME_TAKEN: &str = "'home' is the arm's home already: give the pose another name.";
 
 struct Motion {
     target: Vec<f64>,
@@ -336,6 +338,30 @@ impl Brain for ArmBrain {
             position: self.named(name)?.to_vec(),
             ..Default::default()
         })
+    }
+
+    fn add_pose(&mut self, name: &str, angles: &[f64]) -> Result<(), String> {
+        if name == robo_msgs::HOME_POSE {
+            return Err(HOME_TAKEN.into());
+        }
+        let joints = self.chain.limits.len();
+        if angles.len() != joints || angles.iter().any(|v| !v.is_finite()) {
+            return Err(format!(
+                "The pose '{name}' needs {joints} angles, one per joint."
+            ));
+        }
+        let q = angles.to_vec();
+        match self.poses.iter().position(|(n, _)| n == name) {
+            Some(i) => self.poses[i].1 = q,
+            None => {
+                // "home" stays first, and the others in the order of their
+                // names, as the robot's file has them.
+                let rest = &self.poses[1..];
+                let at = 1 + rest.partition_point(|(n, _)| n.as_str() < name);
+                self.poses.insert(at, (name.to_owned(), q));
+            }
+        }
+        Ok(())
     }
 
     fn set_line(&mut self, goal: Pose) {

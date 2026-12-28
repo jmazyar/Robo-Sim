@@ -64,7 +64,7 @@ import subprocess
 import sys
 import threading
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 __all__ = [
@@ -861,9 +861,9 @@ class Robot:
     def photo(self, *cameras):
         """Takes a picture with each of these cameras, by name, now, and
         saves each as a PNG file in the captures folder of Robo-Sim's data
-        folder, such as "Photo 2026-12-28 14-05-09 - front.png" (the time in
-        UTC). Without names: with every connected camera. Returns the paths
-        of the files.
+        folder, such as "Photo 2026-12-28 14-05-09 - front.png" (the time on
+        this computer). Without names: with every connected camera. Returns
+        the paths of the files.
 
             paths = sim.robot.photo("front", "hand")
             paths = sim.robot.photo()
@@ -875,7 +875,7 @@ class Robot:
         # Programs that the app starts run in its data folder.
         folder = Path(state.get("captures") or Path.cwd() / "captures")
         folder.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H-%M-%S")
+        stamp = datetime.now().strftime("%Y-%m-%d %H-%M-%S")
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
         paths = []
         for data in state.get("photos") or []:
