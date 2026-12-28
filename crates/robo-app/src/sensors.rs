@@ -1171,7 +1171,9 @@ fn cloud(ui: &mut egui::Ui, shown: &mut Shown, turnable: bool) {
             // The width of the view in metres, as near as it is.
             let side = room.x.min(room.y);
             let across = shown.reach * 2.0 / shown.orbit.zoom * room.x / side;
-            ui.weak(format!("Up is ahead. The view is {across:.1} m across. {ZOOM}"));
+            ui.weak(format!(
+                "Up is ahead. The view is {across:.1} m across. {ZOOM}"
+            ));
         }
         let room = ui.available_size().max(egui::Vec2::splat(120.0));
         let (rect, response) = ui.allocate_exact_size(room, egui::Sense::click_and_drag());

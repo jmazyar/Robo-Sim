@@ -581,7 +581,9 @@ pub fn dock(world: &mut World) {
     }
     let key = egui::Id::new(VIEW);
     ctx.data_mut(|d| match dock.view {
-        Some(view) => d.insert_temp(key, view),
+        Some(view) => {
+            d.insert_temp(key, view);
+        }
         None => d.remove::<egui::Rect>(key),
     });
     place_camera(world, dock.view, ctx.pixels_per_point());
