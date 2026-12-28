@@ -20,6 +20,8 @@ const CONNECT_WHY: &str = "The app draws the map from what the robot's laser sca
 const NO_LASER: &str = "This robot has nothing to map with: it needs a laser scanner, a 3D \
                         lidar, or a depth camera used as a scanner, in Robot > Choose sensors. A \
                         map from the robot's own SLAM still works: see the next step.";
+const BY_HAND: &str = "No robot? Carry a 2D lidar, such as an RPLIDAR, through the place by \
+                       hand, plugged into this computer by USB. The app draws the map from it.";
 const NO_ARM: &str = "An arm cannot map a place. Choose a robot on wheels or legs first.";
 const LET_IT_DRIVE: &str = "First let the robot move: on the Drive page of the real robot window, \
                             set a low Max. speed, tick that the area is clear, and press Let it \
@@ -169,6 +171,11 @@ fn connect(ui: &mut egui::Ui, session: &Session, real: &mut RealWindow) {
         ui.colored_label(green(), connected);
     } else if ui.button("Open the real robot window").clicked() {
         real.connect_to();
+    }
+    ui.add_space(4.0);
+    ui.weak(BY_HAND);
+    if ui.button("Map with a lidar in your hand…").clicked() {
+        crate::feeds::open(ui.ctx(), crate::feeds::Which::Lidar);
     }
 }
 

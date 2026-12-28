@@ -4,6 +4,7 @@
 use crate::displays::{DEPTH_COLOUR, Displays, LIDAR_COLOUR};
 use crate::editor::Editor;
 use crate::library::Graphics;
+use crate::mount::Mount;
 use crate::panel::Files;
 use crate::sensors::{Seen, tint};
 use crate::session::Session;
@@ -436,6 +437,7 @@ pub fn move_camera(
     seen: Res<Seen>,
     session: Res<Session>,
     show: Res<Show>,
+    mount: Res<Mount>,
     mut pressed: Local<Option<(Vec2, bool)>>,
     mut clicked: Local<Option<(Instant, Vec2)>>,
 ) {
@@ -444,7 +446,9 @@ pub fn move_camera(
     // drags are its own.
     let over = over_view(camera, &window, &egui) && !seen.has_mouse();
     // Where the left button went down, and whether it was dragged since.
-    let free = !editor.open && !options.place_robot;
+    // Not while a sensor's handle is dragged, in [`crate::mount::drag`].
+    let busy = mount.busy();
+    let free = !editor.open && !options.place_robot && !busy;
     // A drag with Ctrl (Cmd on a Mac) is for the goal, in [`click_goal`].
     let command = keys.any_pressed(COMMAND);
     // A click without a drag, as the button comes up: two of them close
@@ -472,7 +476,7 @@ pub fn move_camera(
     {
         *dragged |= now.distance(*from) > DRAG;
     }
-    if over {
+    if over && !busy {
         let left = matches!(*pressed, Some((_, true)));
         let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         if buttons.pressed(MouseButton::Right) || (left && !shift) {
@@ -522,6 +526,7 @@ pub fn click_goal(
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
     seen: Res<Seen>,
+    mount: Res<Mount>,
     mut pressed: Local<Option<Vec3>>,
     mut click: Local<Option<Vec2>>,
     mut gizmos: Gizmos,
@@ -569,7 +574,8 @@ pub fn click_goal(
         }
         return;
     }
-    if editor.open {
+    // A sensor's handle being dragged is no click on the floor.
+    if editor.open || mount.busy() {
         *click = None;
         return;
     }
@@ -631,7 +637,7 @@ pub fn click_goal(
 }
 
 /// Ctrl, or Cmd on a Mac: with a click, it sends the robot.
-const COMMAND: [KeyCode; 4] = [
+pub const COMMAND: [KeyCode; 4] = [
     KeyCode::ControlLeft,
     KeyCode::ControlRight,
     KeyCode::SuperLeft,

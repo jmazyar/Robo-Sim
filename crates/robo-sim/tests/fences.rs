@@ -18,23 +18,24 @@ fn position(sim: &Simulation) -> [f64; 3] {
     sim.truth().pose.position
 }
 
-/// A robot that drives at full speed toward the edge stops at it.
+/// A robot that drives at its top speed toward the edge stops at it.
 #[test]
 fn a_robot_stops_at_the_edge_of_the_floor() {
     let mut sim = near_the_edge();
+    // The AMR's top speed is 1.2 m/s.
     let ahead = Command::Velocity(Twist {
-        linear: [2.0, 0.0, 0.0],
+        linear: [1.2, 0.0, 0.0],
         ..Twist::default()
     });
     for _ in 0..6 * STEPS_PER_SECOND {
         sim.command(&ahead).unwrap();
         sim.step();
     }
+    assert!(!sim.take_rescued(), "the fence held it");
     let [x, y, z] = position(&sim);
-    assert!(x > 8.5, "it drove: x = {x}");
+    assert!(x > 9.0, "it drove: {x}, {y}, {z}");
     assert!(x < 10.0 && y.abs() < 10.0, "on the floor: {x}, {y}");
     assert!(z > -0.1, "not fallen: z = {z}");
-    assert!(!sim.take_rescued(), "the fence held it");
 }
 
 /// The laser scanner does not see the fences: on an empty floor it sees

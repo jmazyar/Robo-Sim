@@ -1,6 +1,7 @@
 //! What a camera and a 3D lidar on the robot measure, found by casting rays
 //! into the world. Robots without them in their file get one each to try out.
 
+use crate::live::fit;
 use crate::{Noise, Simulation};
 use rapier3d::prelude::*;
 use robo_msgs::{Camera, Lidar3d};
@@ -61,7 +62,39 @@ pub struct Thing {
 impl Simulation {
     /// What `camera` sees now. The robot itself is not seen. A camera
     /// without depth measures no depth and no points.
+    ///
+    /// A camera with a live picture from outside, such as a webcam's, shows
+    /// that instead, at its own size, with nothing of the scene named in it.
+    /// A depth camera still measures depth in the simulation.
     pub fn look(&self, camera: &Camera) -> Look {
+        let live = self.live.as_ref().and_then(|l| l.picture(&camera.name));
+        let Some(frame) = live else {
+            return self.traced(camera);
+        };
+        let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
+        let rgba = fit(&frame, width, height);
+        if !camera.depth {
+            return Look {
+                width,
+                height,
+                rgba,
+                ..Default::default()
+            };
+        }
+        Look {
+            rgba,
+            things: Vec::new(),
+            ..self.traced(camera)
+        }
+    }
+
+    /// Whether `camera` shows a live picture from outside.
+    pub fn is_live(&self, camera: &Camera) -> bool {
+        (self.live.as_ref()).is_some_and(|l| l.picture(&camera.name).is_some())
+    }
+
+    /// What `camera` sees of the simulated scene.
+    fn traced(&self, camera: &Camera) -> Look {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(camera.position);
         let turn = aim(rotation, camera);
@@ -147,7 +180,11 @@ impl Simulation {
     /// Whether `camera` sees a thing called `words`, such as "crate": the
     /// middle of one is in its view, and nothing hides it. Much cheaper than
     /// `look`: one ray for each thing of that name.
+    /// A camera with a live picture sees nothing of the scene.
     pub fn sees(&self, camera: &Camera, words: &str) -> bool {
+        if self.is_live(camera) {
+            return false;
+        }
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024) as f32);
         let (origin, rotation) = self.mount(camera.position);
         let back = aim(rotation, camera).inverse();

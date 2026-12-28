@@ -1,7 +1,9 @@
 //! What the robot's sensors measure, in up to four views side by side: its
 //! cameras, depth, thermal cameras, laser scanners from above, and 3D points
 //! that the mouse turns. A simulated robot gets them from the simulation, also
-//! when its file has no such sensors, and a real robot from its topics.
+//! when its file has no such sensors, and a real robot from its topics. Boxes
+//! show what the robot's detection sees in a simulated camera's picture, and
+//! each view saves what it shows, once or as a recording.
 
 use crate::real::{PictureView, RealWindow};
 use crate::session::{RealRobot, Session};
@@ -16,8 +18,10 @@ use robo_msgs::{
 };
 use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How often a simulated sensor measures, and real points are placed.
 const EVERY: Duration = Duration::from_millis(250);
@@ -35,6 +39,18 @@ const MOST_ZOOM: f32 = 20.0;
 const LEAST_TILE: egui::Vec2 = egui::vec2(160.0, 180.0);
 /// The room between views.
 const GAP: f32 = 8.0;
+/// Things that fewer pixels show are not recognized, as by robosim.Names(),
+/// which programs use to see in a simulation.
+const SMALLEST: usize = 30;
+/// The folder in Robo-Sim's data folder where pictures and recordings go.
+const CAPTURES: &str = "captures";
+/// A recording keeps at most one frame in this time: 10 a second.
+const RECORD_EVERY: Duration = Duration::from_millis(100);
+/// A recording stops by itself after this many frames, five minutes at 10
+/// a second,
+const MOST_FRAMES: usize = 3000;
+/// or after about this many bytes of pictures or points.
+const MOST_BYTES: usize = 2_000_000_000;
 
 /// What a view shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +242,63 @@ struct Shown {
     /// How the points are turned, or the scan moved, and how near they are.
     orbit: Orbit,
     drawn: Option<Drawn>,
+    /// What the robot's detection sees in the picture, as programs get it.
+    things: Vec<Spotted>,
+    /// The boxes around what it sees are not drawn.
+    hide_things: bool,
+    /// A picture being saved, and then where it went.
+    saving: Option<Inbox<Result<PathBuf, String>>>,
+    note: Option<Note>,
+    recording: Option<Recording>,
+    /// The last recording, once stopped.
+    recorded: Option<Recorded>,
+}
+
+/// Something that the robot's detection sees in a picture, as `see` and
+/// `find` get it in a simulation: its name, the pixels around it (left,
+/// top, and just past its right and bottom), and how far it is, where the
+/// camera measures that.
+#[derive(Clone, Debug, PartialEq)]
+struct Spotted {
+    name: String,
+    area: [usize; 4],
+    metres: Option<f32>,
+}
+
+/// The things that programs recognize in a simulated picture, with how far
+/// they are: those that at least SMALLEST pixels show.
+fn spotted(things: &[robo_sim::Thing], metres: &[f32], width: usize) -> Vec<Spotted> {
+    (things.iter())
+        .filter(|t| t.pixels >= SMALLEST)
+        .map(|t| Spotted {
+            name: t.name.clone(),
+            area: t.area,
+            metres: distance(t.area, metres, width),
+        })
+        .collect()
+}
+
+/// How far the thing in `area` of a picture `width` pixels wide is, as a
+/// program's Thing measures it: the middle one of the distances in the
+/// middle of its box. None without distances.
+fn distance(area: [usize; 4], metres: &[f32], width: usize) -> Option<f32> {
+    let height = metres.len() / width.max(1);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let [left, top, right, bottom] = area;
+    let (left, right) = (left.min(width - 1), right.clamp(1, width));
+    let (top, bottom) = (top.min(height - 1), bottom.clamp(1, height));
+    let du = right.saturating_sub(left) / 4;
+    let dv = bottom.saturating_sub(top) / 4;
+    let (first, last) = (left + du, right.saturating_sub(du).max(left + du + 1));
+    let mut near: Vec<f32> = Vec::new();
+    for v in top + dv..bottom.saturating_sub(dv).max(top + dv + 1) {
+        let row = metres.get(v * width + first..v * width + last);
+        near.extend(row.unwrap_or_default().iter().copied().filter(|d| *d > 0.0));
+    }
+    near.sort_by(f32::total_cmp);
+    near.get(near.len() / 2).copied()
 }
 
 /// Points as drawn last, and for what: they are drawn again only when they,
@@ -252,6 +325,8 @@ pub struct Seen {
     changed: Option<Instant>,
     /// The mouse was over the window when it was drawn last.
     mouse: bool,
+    /// Robo-Sim's data folder, where pictures and recordings are saved.
+    data: PathBuf,
 }
 
 impl Seen {
@@ -283,6 +358,9 @@ pub(crate) struct Moment {
     time: f64,
     robot: Pose,
     things: Vec<([f32; 3], [f32; 4])>,
+    /// How many live readings came, so that a live picture shows while the
+    /// robot rests.
+    live: u64,
 }
 
 impl Moment {
@@ -293,6 +371,7 @@ impl Moment {
             time: sim.time(),
             robot: sim.truth().pose,
             things: sim.poses(),
+            live: sim.live().map_or(0, robo_sim::Live::count),
         }
     }
 }
@@ -366,6 +445,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
     shown.picture = None;
     shown.points = Arc::default();
     shown.dots = Arc::default();
+    shown.things = Vec::new();
     match tile.view {
         View::Camera | View::Depth => {
             let camera = match pick(cfg.cameras(), &tile.sensor, "camera") {
@@ -377,6 +457,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 return none(shown, NO_DEPTH.to_owned());
             }
             let look = sim.look(&camera);
+            shown.things = spotted(&look.things, &look.depth, look.width);
             // The simulated camera also knows how far each pixel is.
             let picture = Arc::new(Picture {
                 width: look.width,
@@ -564,6 +645,10 @@ fn thermal_picture(heat: &robo_sim::Heat) -> Picture {
 fn from_robot(session: &Session, robot: &RealRobot, tile: &Tile, shown: &mut Shown, due: bool) {
     let cfg = &session.cfg;
     shown.problem = None;
+    // Only the simulation tells what is in a picture.
+    if !shown.things.is_empty() {
+        shown.things = Vec::new();
+    }
     if tile.view == View::Scan {
         if due {
             scan(session, tile, shown);
@@ -695,8 +780,12 @@ pub fn tab(
     options: Res<Options>,
     mut show: ResMut<Show>,
     mut seen: ResMut<Seen>,
+    files: Res<crate::panel::Files>,
 ) {
     seen.looked = Some(Instant::now());
+    if seen.data.as_os_str().is_empty() {
+        seen.data = files.0.folder().to_path_buf();
+    }
     let body = ui.clip_rect();
     let mouse = ui.ctx().pointer_latest_pos();
     seen.mouse = mouse.is_some_and(|at| body.contains(at));
@@ -765,6 +854,12 @@ fn contents(
     let cell = (area.size() - gaps) / egui::vec2(columns as f32, rows as f32);
     let step = cell + egui::Vec2::splat(GAP);
     let mut gone = None;
+    let around = Around {
+        session,
+        choices: &choices,
+        real,
+        data: &seen.data,
+    };
     let all = seen.tiles.iter_mut().zip(&mut seen.shown).enumerate();
     for (i, one) in all {
         let place = egui::vec2((i % columns) as f32, (i / columns) as f32);
@@ -775,7 +870,7 @@ fn contents(
             .layout(egui::Layout::top_down(egui::Align::Min));
         let mut inside = ui.new_child(builder);
         inside.shrink_clip_rect(rect);
-        if view(&mut inside, session, &choices, i, one, count > 1, real) {
+        if view(&mut inside, &around, i, one, count > 1) {
             gone = Some(i);
         }
     }
@@ -894,23 +989,33 @@ fn camera_lens(cfg: &RobotConfig, name: &str) -> (f64, bool) {
     }
 }
 
-/// One view: what it shows, chosen above it, with × to take it away.
-/// Returns whether it is to go.
+/// What every view needs to know.
+struct Around<'a> {
+    session: &'a Session,
+    /// What the views can show.
+    choices: &'a [Tile],
+    /// It is the real robot.
+    real: bool,
+    /// Robo-Sim's data folder, where captures go.
+    data: &'a Path,
+}
+
+/// One view: what it shows, chosen above it, with buttons to save it, and ×
+/// to take it away. Returns whether it is to go.
 fn view(
     ui: &mut egui::Ui,
-    session: &Session,
-    choices: &[Tile],
+    around: &Around,
     i: usize,
     (tile, shown): (&mut Tile, &mut Shown),
     removable: bool,
-    real: bool,
 ) -> bool {
+    let (session, real) = (around.session, around.real);
     let mut gone = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(("sensor view", i))
             .selected_text(tile.label())
             .show_ui(ui, |ui| {
-                for choice in choices {
+                for choice in around.choices {
                     ui.selectable_value(tile, choice.clone(), choice.label());
                 }
             });
@@ -922,11 +1027,25 @@ fn view(
             shown.orbit = Orbit::BEHIND;
             shown.lens = Lens::default();
         }
+        let detects = !real && matches!(tile.view, View::Camera | View::Depth);
+        if detects {
+            let mut on = !shown.hide_things;
+            let tick = ui.checkbox(&mut on, "Show what it sees");
+            if tick.on_hover_text(SEES).changed() {
+                shown.hide_things = !on;
+            }
+        }
+        capture_buttons(ui, around.data, tile, shown);
         if removable {
             let take = ui.small_button("×").on_hover_text("Take this view away");
             gone = take.clicked();
         }
     });
+    if shown.recording.is_some() {
+        let frame = Frame::of(tile.view, shown);
+        keep_recording(ui, around.data, shown, frame);
+    }
+    capture_notes(ui, around.data, shown);
     if let Some(about) = about(&session.cfg, tile.view, real) {
         ui.weak(about);
     }
@@ -964,6 +1083,9 @@ const SCAN: &str = "From above: up is ahead.";
 const NO_TOPIC: &str = "No topic is chosen for it yet. Choose it in Robot > Connect to a real \
                         robot…, on the Check page under Topics, or in the robot's file.";
 const FIT: &str = "See all of it again, as large as the room allows.";
+const SEES: &str = "Boxes around the things that the robot recognizes in this picture, with \
+                    their names, and how far they are when the camera measures depth: what \
+                    robot.see() and robot.find() get in a program in the simulation.";
 const ADD: &str = "Another view beside these, of another sensor or the same one: four at most.";
 const MOVE: &str = "Robot properties moves the sensors and writes their places into the \
                     robot's file. Robot > Choose sensors… adds and takes them away.";
@@ -1178,6 +1300,9 @@ fn picture_in_room(
     for (spot, _) in &shown.marks {
         painter.circle_filled(place(*spot), 4.0, mark);
     }
+    if !shown.hide_things {
+        draw_things(&painter, &shown.things, [w, h], place);
+    }
     if measured
         && !response.dragged()
         && let Some(pos) = response.hover_pos()
@@ -1187,6 +1312,43 @@ fn picture_in_room(
             None => "Nothing measured here".to_owned(),
         };
         response.on_hover_text_at_pointer(text);
+    }
+}
+
+/// Boxes around the things that the robot's detection sees, with their
+/// names, and how far they are where that is measured. `place`: where a
+/// spot of the picture, from 0 to 1 across and down, shows.
+fn draw_things(
+    painter: &egui::Painter,
+    things: &[Spotted],
+    [w, h]: [usize; 2],
+    place: impl Fn([f32; 2]) -> egui::Pos2,
+) {
+    let colour = Color32::from_rgb(80, 230, 120);
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let font = egui::FontId::proportional(12.0);
+    for thing in things {
+        let [left, top, right, bottom] = thing.area.map(|v| v as f32);
+        let min = place([left / w, top / h]);
+        let max = place([right / w, bottom / h]);
+        let rect = egui::Rect::from_min_max(min, max);
+        let stroke = egui::Stroke::new(2.0, colour);
+        painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Outside);
+        let text = match thing.metres {
+            Some(metres) => format!("{} {metres:.1} m", thing.name),
+            None => thing.name.clone(),
+        };
+        let galley = painter.layout_no_wrap(text, font.clone(), Color32::BLACK);
+        let size = galley.size() + egui::vec2(4.0, 0.0);
+        // Above the box, or inside it at the top of the view.
+        let above = rect.left_top() - egui::vec2(-2.0, size.y + 2.0);
+        let at = if above.y < painter.clip_rect().top() {
+            rect.left_top() + egui::vec2(2.0, 2.0)
+        } else {
+            above
+        };
+        painter.rect_filled(egui::Rect::from_min_size(at, size), 2.0, colour);
+        painter.galley(at + egui::vec2(2.0, 0.0), galley, Color32::BLACK);
     }
 }
 
@@ -1355,6 +1517,594 @@ fn robot_pose(session: &Session) -> Option<(Vec3, Quat)> {
     Some((Vec3::from(pose.position.map(|v| v as f32)), turn))
 }
 
+const SAVE_PICTURE: &str = "Save this picture as a PNG file in the folder captures, in Robo-Sim's \
+                            data folder. A depth picture is saved in colours: red is near, blue \
+                            is far.";
+const SAVE_SCAN: &str = "Save this scan as a CSV file in the folder captures, in Robo-Sim's data \
+                         folder: each point that it hit, in metres ahead, left and up from the \
+                         robot.";
+const SAVE_POINTS: &str = "Save these points as a PLY file in the folder captures, in Robo-Sim's \
+                           data folder, which 3D programs such as MeshLab or CloudCompare open. \
+                           They are where they are in the world, in metres.";
+const RECORD: &str = "Save each new picture of this view, up to 10 a second, in a new folder in \
+                      captures, until Stop. Scans and points are saved as files of their own.";
+const STOP_RECORDING: &str = "Stop recording. The files stay in their folder.";
+const MAKE_VIDEO: &str = "Make one MP4 video of the recorded pictures, next to their folder.";
+const NO_OPENCV: &str = "To make a video of them, Robo-Sim's Python needs OpenCV.";
+
+/// What a view measured, to save: a picture, a scan or 3D points.
+#[derive(Clone)]
+enum Frame {
+    /// With `true`, its distances are saved in colour.
+    Picture(Arc<Picture>, bool),
+    /// The points that a scan hit, ahead, left and up from the robot.
+    Scan(Arc<Vec<Dot>>),
+    /// Points in the world. z is up.
+    Points(Arc<Vec<[f32; 3]>>),
+}
+
+impl Frame {
+    /// What a view of `view` shows now, if anything.
+    fn of(view: View, shown: &Shown) -> Option<Self> {
+        let picture = |depth| shown.picture.clone().map(|p| Self::Picture(p, depth));
+        match view {
+            View::Camera | View::Thermal => picture(false),
+            View::Depth => picture(true),
+            View::Scan if !shown.dots.is_empty() => Some(Self::Scan(shown.dots.clone())),
+            View::Cloud if !shown.points.is_empty() => Some(Self::Points(shown.points.clone())),
+            View::Scan | View::Cloud => None,
+        }
+    }
+
+    /// Whether it is the very same measurement as `other`.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Picture(a, _), Self::Picture(b, _)) => Arc::ptr_eq(a, b),
+            (Self::Scan(a), Self::Scan(b)) => Arc::ptr_eq(a, b),
+            (Self::Points(a), Self::Points(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// The ending of its file's name.
+    fn ending(&self) -> &'static str {
+        match self {
+            Self::Picture(..) => "png",
+            Self::Scan(_) => "csv",
+            Self::Points(_) => "ply",
+        }
+    }
+
+    /// About how many bytes it takes.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Picture(picture, _) => picture.rgba.len(),
+            Self::Scan(dots) => dots.len() * 24,
+            Self::Points(points) => points.len() * 30,
+        }
+    }
+
+    /// Writes it into `file`.
+    fn save(&self, file: &Path) -> anyhow::Result<()> {
+        match self {
+            Self::Picture(picture, depth) => {
+                let (w, h) = (picture.width, picture.height);
+                let measured = *depth && picture.metres.len() == w * h;
+                let coloured = measured.then(|| depth_colours(&picture.metres));
+                let rgba = coloured.as_ref().unwrap_or(&picture.rgba);
+                anyhow::ensure!(
+                    w > 0 && rgba.len() == w * h * 4,
+                    "the picture is incomplete"
+                );
+                let colours = image::ExtendedColorType::Rgba8;
+                image::save_buffer(file, rgba, w as u32, h as u32, colours)?;
+            }
+            Self::Scan(dots) => {
+                let mut text = String::from("ahead_m,left_m,up_m\n");
+                for ([x, y, z], _) in dots.iter() {
+                    text.push_str(&format!("{x:.3},{y:.3},{z:.3}\n"));
+                }
+                std::fs::write(file, text)?;
+            }
+            Self::Points(points) => {
+                let count = points.len();
+                let mut text = format!("ply\nformat ascii 1.0\nelement vertex {count}\n");
+                text.push_str("property float x\nproperty float y\nproperty float z\n");
+                text.push_str("end_header\n");
+                for [x, y, z] in points.iter() {
+                    text.push_str(&format!("{x:.3} {y:.3} {z:.3}\n"));
+                }
+                std::fs::write(file, text)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Distances in colour, for a saved depth picture: red is near, through
+/// green, to blue far away, and black is nothing measured.
+fn depth_colours(metres: &[f32]) -> Vec<u8> {
+    let far = metres.iter().copied().fold(0.0, f32::max).max(0.01);
+    let colour = |m: f32| {
+        if m <= 0.0 {
+            return [0, 0, 0, 255];
+        }
+        let near = 2.0 - 2.0 * (m / far).min(1.0);
+        let [r, g, b] = tint(near).map(|c| (c * 255.0) as u8);
+        [r, g, b, 255]
+    };
+    metres.iter().flat_map(|m| colour(*m)).collect()
+}
+
+/// What another thread sends. In a mutex, as the window's resource must be
+/// Sync, which a receiver is not.
+struct Inbox<T>(Mutex<mpsc::Receiver<T>>);
+
+impl<T> Inbox<T> {
+    fn new(receiver: mpsc::Receiver<T>) -> Self {
+        Self(Mutex::new(receiver))
+    }
+
+    /// What came, if anything, without waiting.
+    fn try_recv(&mut self) -> Result<T, mpsc::TryRecvError> {
+        let receiver = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        receiver.try_recv()
+    }
+}
+
+/// What a view tells about the picture that it saved last.
+enum Note {
+    /// Saved in this file.
+    Saved(PathBuf),
+    /// It could not be saved, and why.
+    Problem(String),
+}
+
+/// A recording going on: each new frame of a view, as numbered files in a
+/// folder, written on another thread.
+struct Recording {
+    folder: PathBuf,
+    frames: usize,
+    bytes: usize,
+    /// When a frame was sent to be written last, and which.
+    last: Option<(Instant, Frame)>,
+    to_writer: mpsc::Sender<(PathBuf, Frame)>,
+    writer: JoinHandle<()>,
+    /// What went wrong in writing, which stops it.
+    problems: Inbox<String>,
+    /// It is of pictures, which make a video.
+    pictures: bool,
+    started: Instant,
+}
+
+/// A recording that was stopped.
+struct Recorded {
+    folder: PathBuf,
+    frames: usize,
+    /// Writing the last frames, until it is done.
+    writer: Option<JoinHandle<()>>,
+    problems: Inbox<String>,
+    /// Why it stopped by itself.
+    why: Option<String>,
+    video: Video,
+    /// How many frames a second it kept, for its video.
+    rate: f64,
+}
+
+/// Whether a video can be made of a recording, and how far that is.
+enum Video {
+    /// Only pictures make a video.
+    No,
+    /// Robo-Sim's Python lacks OpenCV.
+    NoOpenCv,
+    Can,
+    /// The helper that makes it, and how many frames it has done.
+    Making(Box<crate::helper::Helper>, u64),
+    Made(PathBuf),
+    Failed(String),
+}
+
+/// The seconds since 1970 began, now.
+fn now_secs() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| d.as_secs())
+}
+
+/// The time `secs` after 1970 began, in UTC, as a file's name can have it:
+/// 2026-12-28 14-05-09.
+fn stamp(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rest = secs % 86_400;
+    let (hour, minute, second) = (rest / 3600, rest / 60 % 60, rest % 60);
+    // From days to a date, as in Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let of_era = z - era * 146_097;
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let m = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * m + 2) / 5 + 1;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year}-{month:02}-{day:02} {hour:02}-{minute:02}-{second:02}")
+}
+
+/// A capture's name: what it shows and when, without the letters that
+/// file names cannot have.
+fn capture_name(label: &str, stamp: &str) -> String {
+    let safe = |c: char| match c {
+        '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+        c => c,
+    };
+    let clean: String = label.replace(": ", " - ").chars().map(safe).collect();
+    format!("{} {stamp}", clean.trim())
+}
+
+/// The name of a recording's frame number `n`.
+fn frame_name(n: usize, ending: &str) -> String {
+    format!("frame_{n:05}.{ending}")
+}
+
+/// `name` with `ending` in `folder`, or with a number added if that is
+/// taken already.
+fn free(folder: &Path, name: &str, ending: &str) -> PathBuf {
+    let with = |extra: String| folder.join(format!("{name}{extra}{ending}"));
+    let mut path = with(String::new());
+    let mut n = 2;
+    while path.exists() {
+        path = with(format!(" ({n})"));
+        n += 1;
+    }
+    path
+}
+
+/// The buttons that save what a view shows: once, or as a recording.
+fn capture_buttons(ui: &mut egui::Ui, data: &Path, tile: &Tile, shown: &mut Shown) {
+    let tip = match tile.view {
+        View::Scan => SAVE_SCAN,
+        View::Cloud => SAVE_POINTS,
+        View::Camera | View::Depth | View::Thermal => SAVE_PICTURE,
+    };
+    let frame = Frame::of(tile.view, shown);
+    let save = egui::Button::new("📷 Save").small();
+    let save = ui.add_enabled(frame.is_some(), save).on_hover_text(tip);
+    if save.on_disabled_hover_text("Nothing to save yet").clicked()
+        && let Some(frame) = frame
+    {
+        save_once(data, tile, frame, shown);
+    }
+    match shown.recording.take() {
+        Some(recording) => {
+            let text = RichText::new("⏹ Stop").color(orange());
+            let stop = egui::Button::new(text).small();
+            if ui.add(stop).on_hover_text(STOP_RECORDING).clicked() {
+                stop_recording(recording, data, shown, None);
+            } else {
+                shown.recording = Some(recording);
+            }
+        }
+        None => {
+            let record = ui.small_button("⏺ Record");
+            if record.on_hover_text(RECORD).clicked() {
+                shown.recording = Some(start_recording(data, tile));
+                shown.recorded = None;
+            }
+        }
+    }
+}
+
+/// Saves `frame` into captures, on another thread: it tells where it went
+/// when done.
+fn save_once(data: &Path, tile: &Tile, frame: Frame, shown: &mut Shown) {
+    let folder = data.join(CAPTURES);
+    let name = capture_name(&tile.label(), &stamp(now_secs()));
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let save = || -> anyhow::Result<PathBuf> {
+            std::fs::create_dir_all(&folder)?;
+            let file = free(&folder, &name, &format!(".{}", frame.ending()));
+            frame.save(&file)?;
+            Ok(file)
+        };
+        let _ = send.send(save().map_err(|e| format!("{e:#}")));
+    });
+    shown.saving = Some(Inbox::new(receive));
+    shown.note = None;
+}
+
+/// Starts to record what `tile` shows, into a new folder in captures.
+fn start_recording(data: &Path, tile: &Tile) -> Recording {
+    let captures = data.join(CAPTURES);
+    let name = capture_name(&tile.label(), &stamp(now_secs()));
+    let folder = free(&captures, &name, "");
+    let (to_writer, frames) = mpsc::channel::<(PathBuf, Frame)>();
+    let (tell, problems) = mpsc::channel();
+    let into = folder.clone();
+    let writer = std::thread::spawn(move || {
+        if let Err(e) = std::fs::create_dir_all(&into) {
+            let _ = tell.send(format!("The folder cannot be made: {e}"));
+            return;
+        }
+        for (file, frame) in frames {
+            if let Err(e) = frame.save(&file) {
+                let _ = tell.send(format!("{e:#}"));
+                return;
+            }
+        }
+    });
+    let pictures = matches!(tile.view, View::Camera | View::Depth | View::Thermal);
+    Recording {
+        folder,
+        frames: 0,
+        bytes: 0,
+        last: None,
+        to_writer,
+        writer,
+        problems: Inbox::new(problems),
+        pictures,
+        started: Instant::now(),
+    }
+}
+
+/// Sends `frame` to be written, if it is new and its time has come. Stops
+/// at the limits, or when writing went wrong.
+fn keep_recording(ui: &egui::Ui, data: &Path, shown: &mut Shown, frame: Option<Frame>) {
+    let Some(recording) = shown.recording.as_mut() else {
+        return;
+    };
+    // Again soon, for the next frame, also while nothing else moves.
+    ui.ctx().request_repaint_after(RECORD_EVERY);
+    if let Ok(problem) = recording.problems.try_recv() {
+        if let Some(recording) = shown.recording.take() {
+            stop_recording(recording, data, shown, Some(problem));
+        }
+        return;
+    }
+    let Some(frame) = frame else {
+        return;
+    };
+    let due = recording.last.as_ref().is_none_or(|(at, last)| {
+        at.elapsed() >= RECORD_EVERY && !last.same(&frame)
+    });
+    if !due {
+        return;
+    }
+    recording.frames += 1;
+    recording.bytes += frame.bytes();
+    let name = frame_name(recording.frames, frame.ending());
+    let file = recording.folder.join(name);
+    let _ = recording.to_writer.send((file, frame.clone()));
+    recording.last = Some((Instant::now(), frame));
+    let full = recording.frames >= MOST_FRAMES || recording.bytes >= MOST_BYTES;
+    if full && let Some(recording) = shown.recording.take() {
+        let why = "It stopped by itself at the size limit.".to_owned();
+        stop_recording(recording, data, shown, Some(why));
+    }
+}
+
+/// Stops a recording: the writer finishes the frames it has, and a video
+/// can be made of pictures. `why`: why it stopped by itself. `data`: where
+/// Robo-Sim's Python is, to know whether it has OpenCV.
+fn stop_recording(recording: Recording, data: &Path, shown: &mut Shown, why: Option<String>) {
+    let Recording {
+        folder,
+        frames,
+        to_writer,
+        writer,
+        problems,
+        pictures,
+        last,
+        started,
+        ..
+    } = recording;
+    drop(to_writer);
+    let took = last.map_or(Duration::ZERO, |(at, _)| at.duration_since(started));
+    let video = if !pictures || frames == 0 {
+        Video::No
+    } else if crate::helper::missing(&["opencv-python"], data).is_empty() {
+        Video::Can
+    } else {
+        Video::NoOpenCv
+    };
+    shown.recorded = Some(Recorded {
+        folder,
+        frames,
+        writer: Some(writer),
+        problems,
+        why,
+        video,
+        rate: frame_rate(frames, took),
+    });
+}
+
+/// How many frames a second a recording kept, which took `took` from its
+/// start to its last frame: 10 at most, fewer when the view measured less
+/// often, so that its video runs as fast as what it saw.
+fn frame_rate(frames: usize, took: Duration) -> f64 {
+    let most = 1.0 / RECORD_EVERY.as_secs_f64();
+    let secs = took.as_secs_f64();
+    if frames < 2 || secs <= 0.0 {
+        return most;
+    }
+    ((frames - 1) as f64 / secs).clamp(1.0, most)
+}
+
+/// What a view tells about what it saved: where a picture went, how far a
+/// recording is, and its video.
+fn capture_notes(ui: &mut egui::Ui, data: &Path, shown: &mut Shown) {
+    if let Some(saving) = &mut shown.saving {
+        match saving.try_recv() {
+            Ok(done) => {
+                shown.saving = None;
+                shown.note = Some(match done {
+                    Ok(file) => Note::Saved(file),
+                    Err(problem) => Note::Problem(problem),
+                });
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after(RECORD_EVERY);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => shown.saving = None,
+        }
+    }
+    let mut open = None;
+    match &shown.note {
+        Some(Note::Saved(file)) => {
+            ui.horizontal_wrapped(|ui| {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                let saved = ui.label(format!("Saved in captures as {name}"));
+                saved.on_hover_text(file.display().to_string());
+                if ui.small_button("Open folder").clicked() {
+                    open = file.parent().map(Path::to_path_buf);
+                }
+            });
+        }
+        Some(Note::Problem(problem)) => {
+            ui.colored_label(orange(), format!("Not saved: {problem}"));
+        }
+        None => {}
+    }
+    if let Some(recording) = &shown.recording {
+        let text = format!("⏺ Recording: {} frames", recording.frames);
+        ui.label(RichText::new(text).color(orange()));
+    }
+    if let Some(recorded) = shown.recorded.as_mut() {
+        open = recorded_notes(ui, data, recorded).or(open);
+    }
+    if let Some(folder) = open
+        && let Err(e) = crate::update::try_open(&folder)
+    {
+        let place = folder.display();
+        let problem = format!("The folder cannot be opened ({e}). It is {place}");
+        shown.note = Some(Note::Problem(problem));
+    }
+}
+
+/// What a stopped recording tells, and its video. Returns a folder to open.
+fn recorded_notes(ui: &mut egui::Ui, data: &Path, recorded: &mut Recorded) -> Option<PathBuf> {
+    let mut open = None;
+    let writing = recorded.writer.as_ref().is_some_and(|w| !w.is_finished());
+    if writing {
+        ui.ctx().request_repaint_after(RECORD_EVERY);
+    } else if let Some(writer) = recorded.writer.take() {
+        let _ = writer.join();
+    }
+    if let Ok(problem) = recorded.problems.try_recv() {
+        recorded.why = Some(format!("Not all was saved: {problem}"));
+    }
+    if let Some(why) = &recorded.why {
+        ui.colored_label(orange(), why);
+    }
+    ui.horizontal_wrapped(|ui| {
+        let name = recorded.folder.file_name().unwrap_or_default();
+        let name = name.to_string_lossy();
+        let frames = recorded.frames;
+        let text = if writing {
+            format!("Saving {frames} frames in captures/{name}…")
+        } else {
+            format!("Recorded {frames} frames in captures/{name}")
+        };
+        let place = recorded.folder.display().to_string();
+        ui.label(text).on_hover_text(place);
+        if ui.small_button("Open folder").clicked() {
+            open = Some(recorded.folder.clone());
+        }
+    });
+    if writing {
+        return open;
+    }
+    video_notes(ui, data, recorded).or(open)
+}
+
+/// Offers to make a video of the recorded pictures, and tells how that
+/// goes. Returns a folder to open.
+fn video_notes(ui: &mut egui::Ui, data: &Path, recorded: &mut Recorded) -> Option<PathBuf> {
+    let mut open = None;
+    let mut next = None;
+    match &mut recorded.video {
+        Video::No => {}
+        Video::Can => {
+            let make = ui.small_button("🎞 Make a video");
+            if make.on_hover_text(MAKE_VIDEO).clicked() {
+                next = Some(make_video(data, &recorded.folder, recorded.rate));
+            }
+        }
+        Video::NoOpenCv => {
+            ui.weak(NO_OPENCV);
+            ui.horizontal_wrapped(|ui| {
+                let busy = crate::helper::busy();
+                let button = egui::Button::new("Install OpenCV").small();
+                let install = ui.add_enabled(!busy, button);
+                if install.clicked() {
+                    crate::helper::install(&["opencv-python"], data);
+                }
+                let make = ui.small_button("Make a video");
+                if make.on_hover_text(MAKE_VIDEO).clicked() {
+                    let missing = crate::helper::missing(&["opencv-python"], data);
+                    if missing.is_empty() {
+                        next = Some(make_video(data, &recorded.folder, recorded.rate));
+                    }
+                }
+                if let Some(line) = crate::helper::installing() {
+                    ui.weak(line);
+                }
+                if busy {
+                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                }
+            });
+        }
+        Video::Making(helper, done) => {
+            ui.ctx().request_repaint_after(RECORD_EVERY);
+            // Before its messages: all that it said is in them once it ended.
+            // A line on its error output alone, such as a warning, is no end.
+            let ended = helper.ended();
+            for message in helper.take() {
+                let head = &message.head;
+                if head["kind"] == "done" {
+                    let file = head["file"].as_str().unwrap_or_default();
+                    next = Some(Video::Made(PathBuf::from(file)));
+                } else if let Some(n) = head["done"].as_u64() {
+                    *done = n;
+                }
+            }
+            if next.is_none() && ended {
+                let problem = helper.problem().unwrap_or_default();
+                next = Some(Video::Failed(problem));
+            }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Making the video: {done} of {} frames", recorded.frames));
+            });
+        }
+        Video::Made(file) => {
+            ui.horizontal_wrapped(|ui| {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                ui.label(format!("The video is captures/{name}"));
+                if ui.small_button("Open folder").clicked() {
+                    open = file.parent().map(Path::to_path_buf);
+                }
+            });
+        }
+        Video::Failed(problem) => {
+            ui.colored_label(orange(), format!("No video was made: {problem}"));
+        }
+    }
+    if let Some(next) = next {
+        recorded.video = next;
+    }
+    open
+}
+
+/// Starts the helper that makes an MP4 video of the pictures in `folder`,
+/// `rate` a second.
+fn make_video(data: &Path, folder: &Path, rate: f64) -> Video {
+    let args = [folder.display().to_string(), format!("{rate:.2}")];
+    match crate::helper::Helper::start("video", &args, data) {
+        Ok(helper) => Video::Making(Box::new(helper), 0),
+        Err(e) => Video::Failed(format!("{e:#}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1491,5 +2241,87 @@ mod tests {
         let (fov, depth) = camera_lens(&RobotConfig::parse(amr)?, "");
         assert!(depth && fov > 0.0, "the made-up camera measures depth");
         Ok(())
+    }
+
+    #[test]
+    fn boxes_show_what_programs_recognize_and_how_far() {
+        // A 10 x 10 picture: a crate in the middle at 2 m, nearer at its
+        // edges, and nothing measured elsewhere.
+        let (w, h) = (10, 10);
+        let mut metres = vec![0.0; w * h];
+        for v in 2..8 {
+            for u in 2..8 {
+                let edge = u == 2 || v == 2;
+                metres[v * w + u] = if edge { 1.0 } else { 2.0 };
+            }
+        }
+        let thing = |name: &str, area, pixels| robo_sim::Thing {
+            name: name.to_owned(),
+            area,
+            pixels,
+        };
+        let things = [
+            thing("crate", [2, 2, 8, 8], 36),
+            thing("cup", [0, 0, 2, 2], SMALLEST - 1),
+        ];
+        let seen = spotted(&things, &metres, w);
+        // Too small to recognize, as robosim.Names() leaves it out.
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].name, "crate");
+        assert_eq!(seen[0].area, [2, 2, 8, 8]);
+        // The middle of its box tells, not its edges.
+        assert_eq!(seen[0].metres, Some(2.0));
+        // A colour camera measures no distances.
+        assert_eq!(spotted(&things, &[], w)[0].metres, None);
+        // Nothing measured in the box.
+        assert_eq!(distance([0, 0, 2, 2], &metres, w), None);
+        // A box past the picture's edge stays inside it.
+        assert_eq!(distance([5, 5, 50, 50], &metres, w), Some(2.0));
+        assert_eq!(distance([0, 0, 1, 1], &[], 0), None);
+        assert_eq!(h, metres.len() / w);
+    }
+
+    #[test]
+    fn captures_are_named_by_what_and_when() {
+        assert_eq!(stamp(0), "1970-01-01 00-00-00");
+        assert_eq!(stamp(1_798_416_000), "2026-12-28 00-00-00");
+        assert_eq!(stamp(951_868_799), "2000-02-29 23-59-59");
+        let at = "2026-12-28 14-05-09";
+        let name = capture_name("Camera", at);
+        assert_eq!(name, "Camera 2026-12-28 14-05-09");
+        let name = capture_name("Camera: front/left?", at);
+        assert_eq!(name, "Camera - front-left- 2026-12-28 14-05-09");
+        assert_eq!(frame_name(7, "png"), "frame_00007.png");
+        // A name that is taken gets a number.
+        let name = format!("robo-sim-captures-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = free(&folder, "Camera", ".png");
+        assert_eq!(first, folder.join("Camera.png"));
+        std::fs::write(&first, b"").unwrap();
+        let second = free(&folder, "Camera", ".png");
+        assert_eq!(second, folder.join("Camera (2).png"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_video_runs_as_fast_as_its_view_measured() {
+        // 4 a second, as a simulated camera measures.
+        assert_eq!(frame_rate(9, Duration::from_secs(2)), 4.0);
+        // Never more than recorded, nor less than one.
+        assert_eq!(frame_rate(100, Duration::from_secs(1)), 10.0);
+        assert_eq!(frame_rate(3, Duration::from_secs(60)), 1.0);
+        assert_eq!(frame_rate(1, Duration::ZERO), 10.0);
+    }
+
+    #[test]
+    fn a_saved_depth_picture_is_red_near_and_blue_far() {
+        let rgba = depth_colours(&[0.0, 0.5, 4.0]);
+        assert_eq!(rgba.len(), 12);
+        assert_eq!(&rgba[..4], &[0, 0, 0, 255]);
+        let (near, far) = (&rgba[4..8], &rgba[8..]);
+        assert!(near[0] > near[2], "{near:?}");
+        assert!(far[2] > far[0], "{far:?}");
     }
 }

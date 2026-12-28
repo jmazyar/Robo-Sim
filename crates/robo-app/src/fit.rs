@@ -4,15 +4,18 @@
 //! hand.
 
 use crate::files::write_atomic;
+use crate::panel::Files;
 use crate::properties::told_apart;
 use crate::session::Session;
+use crate::sources::{self, Choosing, Sources};
 use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
 use egui::collapsing_header::CollapsingState;
 use robo_msgs::{
-    Camera, Inertial, Lidar, Lidar3d, RangeKind, RangeSensor, RobotConfig, RobotKind, Sensor,
+    Camera, Connection, Inertial, Lidar, Lidar3d, RangeKind, RangeSensor, RobotConfig, RobotKind,
+    Sensor,
 };
 use std::path::{Path, PathBuf};
 
@@ -378,6 +381,8 @@ struct Window<'a> {
     scanning: bool,
     kept: &'a mut Kept,
     change: Option<Change>,
+    /// Where cameras, scanners and the IMU take their measurements from.
+    live: Choosing<'a>,
 }
 
 /// The inside of the Choose sensors window, which docks.
@@ -386,11 +391,25 @@ pub fn tab(
     mut session: ResMut<Session>,
     options: Res<Options>,
     mut kept: Local<Kept>,
+    mut files: ResMut<Files>,
+    mut sources: ResMut<Sources>,
 ) {
-    contents(ui, &mut session, &options, &mut kept);
+    let live = Choosing {
+        sources: &mut sources,
+        files: &mut files,
+        robot: crate::library::id(&options.robot),
+        ros: session.cfg.connection == Connection::Ros2,
+    };
+    contents(ui, &mut session, &options, &mut kept, live);
 }
 
-fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, kept: &mut Kept) {
+fn contents(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &Options,
+    kept: &mut Kept,
+    live: Choosing<'_>,
+) {
     if session.is_real() {
         ui.label("Disconnect the real robot first: this changes the robot's file.");
         return;
@@ -407,6 +426,7 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, kept: &
         scanning: scanning(cfg),
         kept,
         change: None,
+        live,
     };
     ui.label(ABOUT);
     ui.add_space(4.0);
@@ -457,6 +477,28 @@ fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Cha
     }
     (kept.naming, kept.moving, kept.open) = (None, None, change.open);
     restart(session, options);
+}
+
+/// Moves sensor `i` of `key` to `place` in the robot's file and starts the
+/// robot again, as Move it does: for a sensor dragged in the 3D view.
+pub(crate) fn move_sensor(
+    session: &mut Session,
+    options: &Options,
+    key: &'static str,
+    i: usize,
+    place: [f64; 5],
+) {
+    let cfg = &session.cfg;
+    let edit = Edit::Place(place);
+    let change = match key {
+        "camera" if i < cfg.cameras().len() => edited(cfg.cameras(), key, i, edit),
+        "thermal" if i < cfg.thermals().len() => edited(cfg.thermals(), key, i, edit),
+        "lidar" if i < file_lidars(cfg).len() => edited(file_lidars(cfg), key, i, edit),
+        "lidar_3d" if i < cfg.lidars_3d().len() => edited(cfg.lidars_3d(), key, i, edit),
+        "ranges" if i < cfg.ranges().len() => edited(cfg.ranges(), key, i, edit),
+        _ => return,
+    };
+    commit(session, options, &mut Kept::default(), change);
 }
 
 /// The row at the top: which kind of sensor to add and which model, and
@@ -549,6 +591,18 @@ fn single(ui: &mut egui::Ui, w: &mut Window<'_>, part: Part, about: &str) {
             });
         }
     });
+    if matches!(part, Part::Imu(_)) {
+        sources::choose(ui, &mut w.live, sources::Kind::Imu, "imu", false);
+    }
+}
+
+/// The kind of live source that a sensor of `key` can take, if any.
+fn live_kind(key: &str) -> Option<sources::Kind> {
+    match key {
+        "camera" => Some(sources::Kind::Camera),
+        "lidar" => Some(sources::Kind::Scanner),
+        _ => None,
+    }
 }
 
 /// One sensor: its name, kind and model, whether it is connected, and when
@@ -582,6 +636,9 @@ fn row<T: Fitted>(
         }
         if ui.small_button("Remove").on_hover_text(REMOVE).clicked() {
             edit = Some(Edit::Remove);
+        }
+        if let Some(live) = live_kind(key) {
+            sources::badge(ui, &w.live, live, s.name());
         }
     });
     header.body(|ui| details(ui, w, key, all, i, &mut edit));
@@ -690,6 +747,10 @@ fn details<T: Fitted>(
         }
     }
     place(ui, w.kept, key, i, now, T::LOOKS, edit);
+    if let Some(live) = live_kind(key) {
+        let depth = list != "colour_camera";
+        sources::choose(ui, &mut w.live, live, s.name(), depth);
+    }
     let offered = w.may_scan && now[3] == 0.0;
     if let Some(mut on) = s.scan(key)
         && offered
@@ -1659,7 +1720,14 @@ mod tests {
 
     #[test]
     fn every_model_has_a_usable_name() {
-        for key in ["camera", "colour_camera", "thermal", "lidar", "lidar_3d", "ranges"] {
+        for key in [
+            "camera",
+            "colour_camera",
+            "thermal",
+            "lidar",
+            "lidar_3d",
+            "ranges",
+        ] {
             let mut i = 0;
             while let Some(model) = model_name(key, i) {
                 let short = short_name(model);

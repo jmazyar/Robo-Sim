@@ -3,6 +3,7 @@
 //! faster than real time.
 
 mod faults;
+pub mod live;
 mod look;
 mod robots;
 pub mod scene;
@@ -10,6 +11,7 @@ mod skin;
 pub mod suite;
 
 pub use faults::Faults;
+pub use live::Live;
 pub use look::{Heat, Look, ROOM, Thing};
 pub use robots::{Stroke, ToolView};
 pub use scene::Scene;
@@ -76,6 +78,9 @@ pub struct Simulation {
     /// Whether the robot left the scene and was put back at its start since
     /// `take_rescued` was called last.
     rescued: bool,
+    /// Measurements from outside, such as a webcam's pictures, that some of
+    /// the sensors give instead of their own.
+    live: Option<Live>,
 }
 
 /// Something to draw: a triangle mesh attached to a moving frame.
@@ -103,6 +108,7 @@ impl Simulation {
                 Robot::Legged(LeggedSim::new(l, &mut world, start, &mut colors))
             }
         };
+        scene::fence(&mut world, scene.floor);
         let skin = Skin::of(cfg)?;
         let edge = scene.floor.map(|f| f / 2.0 + OFF_SCENE);
         let mut home: Vec<_> = (robot.bodies(&world).into_iter())
@@ -146,7 +152,19 @@ impl Simulation {
             home,
             edge,
             rescued: false,
+            live: None,
         })
+    }
+
+    /// Lets the sensors that `live` has measurements for give those instead
+    /// of their own, or with none, their own again.
+    pub fn set_live(&mut self, live: Option<Live>) {
+        self.live = live;
+    }
+
+    /// The measurements from outside that the sensors give, if any.
+    pub fn live(&self) -> Option<&Live> {
+        self.live.as_ref()
     }
 
     /// Call it before the first step. The same seed gives the same run.
@@ -296,6 +314,12 @@ impl Simulation {
         self.sensors.disturb_odom(&mut odom);
         out.odom = Some(odom);
         out.imu = self.imu(tick, Header::new(self.time(), "imu"));
+        if out.imu.is_some()
+            && let Some(live) = &self.live
+            && let Some(imu) = live.imu(Header::new(self.time(), "imu"))
+        {
+            out.imu = Some(imu);
+        }
         if let Robot::Mobile(m) = &self.robot
             && m.cfg.bumper
         {
@@ -307,6 +331,12 @@ impl Simulation {
             for (i, lidar) in lidars.iter().enumerate() {
                 let mut scan = self.scan(lidar, i);
                 self.sensors.disturb_scan(&mut scan);
+                // A real scanner's scan, stamped as the simulated one.
+                if let Some(live) = &self.live
+                    && let Some(real) = live.scan(&lidar.name, scan.header.clone())
+                {
+                    scan = real;
+                }
                 if i == 0 {
                     out.scan = Some(scan);
                 } else {

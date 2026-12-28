@@ -223,6 +223,16 @@ If you add a laser scanner, send its measurements from the adapter as `scan`, as
 
 Write a small program that talks to your robot on one side and JSON on the other. [examples/adapter.py](../examples/adapter.py) is a complete example without any dependencies and explains every message. Your program must stop the robot when no command arrived for half a second.
 
+## Map a room with a lidar in your hand
+
+No robot is needed to map a room: carry a laser scanner through it. Plug an RPLIDAR, such as an A1, A2, A3, C1, S1 or S2, into the computer by USB, and choose **Robot → Map with a lidar in your hand…**, or **Map with a lidar in your hand** on the Connect step of **Map a real place**. The window installs pyserial into [Robo-Sim's Python](python.md#robo-sims-own-python) when it is missing, and lists the serial ports. On Linux, your user may need to be in the `dialout` group; on Windows, install the CP210x driver of the lidar's USB adapter. Choose the port and the model, or **Find out by itself**, and **Start**.
+
+The app opens the empty scene, and the map starts where the lidar is. Hold it still for a moment, then carry it level at waist height with your body behind it, walk and turn slowly, and come back to the start now and then so that the map closes. The window says when it lost track. **Save the map** keeps it, and **Make a practice scene from this map** opens it as a scene, **Mapped room**, to try a robot in.
+
+## Replay a recording
+
+**Robot → Replay a recording…**, or **Replay a recording…** on the Connect page, plays a ROS 2 bag: a folder with `metadata.yaml` and `.mcap` or `.db3` files, as `ros2 bag record` makes. It needs no ROS, only the rosbags package, which the window installs into [Robo-Sim's Python](python.md#robo-sims-own-python). Choose the robot that was recorded first, since its file says where the laser sits. The recording then plays as if that robot were connected: the map, **Robot → Sensors…**, the graphs and finding itself on a map all work, and nothing is sent anywhere. It plays the laser scan, odometry, or the position from tf when there is no odometry, the IMU, and up to four cameras. It can pause, play at 0.5× to 4×, start again and loop. 3D points are not played.
+
 ## Before the first run
 
 The software stop is not an emergency stop. Work with a hardware one within reach.

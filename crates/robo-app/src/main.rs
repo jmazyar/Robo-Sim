@@ -9,15 +9,18 @@ mod code;
 mod displays;
 mod dock;
 mod editor;
+mod feeds;
 mod files;
 mod fit;
 mod graphs;
+mod helper;
 mod icon;
 mod importer;
 mod library;
 mod lighter;
 mod mapping;
 mod missions;
+mod mount;
 mod navigation;
 mod pad;
 mod panel;
@@ -30,6 +33,7 @@ mod sensors;
 mod session;
 mod settings;
 mod shop;
+mod sources;
 mod terminal;
 mod text_menu;
 mod theme;
@@ -270,6 +274,10 @@ pub struct Show {
     /// A plain click on the floor sends the robot, as Ctrl+click does: from
     /// the toolbar.
     click_to_send: bool,
+    /// What each sensor covers, drawn in the 3D view, from View > Sensor
+    /// coverage. It also shows while Choose sensors or Robot properties is
+    /// open.
+    coverage: bool,
 }
 
 /// The user guide, for Help > User guide and F1.
@@ -459,9 +467,11 @@ fn main() -> anyhow::Result<()> {
             typing: false,
             toolbar: true,
             click_to_send: false,
+            coverage: false,
         })
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()
+        .init_resource::<mount::Mount>()
         .init_resource::<importer::Importer>()
         .init_resource::<sensors::Seen>()
         .init_resource::<displays::Displays>()
@@ -470,11 +480,13 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<ai::Ai>()
         .init_resource::<programs::Chats>()
         .init_resource::<missions::Missions>()
+        .init_resource::<feeds::Feeds>()
         .init_resource::<terminal::Terminal>()
         .init_resource::<pyenv::PythonSetup>()
         .init_resource::<navigation::Navigation>()
         .init_resource::<settings::SettingsPage>()
         .init_resource::<projects::Projects>()
+        .init_resource::<sources::Sources>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
             // The panel gets its own camera in `view::setup`.
             egui.auto_create_primary_context = false;
@@ -491,6 +503,7 @@ fn main() -> anyhow::Result<()> {
                 navigation::patrol,
                 close_requested,
                 remember_last,
+                sources::update,
             ),
         )
         .add_systems(
@@ -509,11 +522,12 @@ fn main() -> anyhow::Result<()> {
                 view::move_shapes,
                 view::look_at_robot,
                 view::follow,
-                view::move_camera,
+                // A sensor's handle takes the mouse before the view does.
+                (mount::drag, view::move_camera).chain(),
                 sensors::update,
                 displays::measure,
                 view::draw_kept,
-                (view::draw_overlays, missions::draw),
+                (view::draw_overlays, missions::draw, mount::draw),
                 editor::outline,
             )
                 .chain(),
@@ -529,7 +543,7 @@ fn main() -> anyhow::Result<()> {
                 // taken by them.
                 shortcuts,
                 panel::panel,
-                view::name_marks,
+                (view::name_marks, mount::names),
                 shop::finish,
                 importer::window,
                 real::window,
@@ -542,7 +556,8 @@ fn main() -> anyhow::Result<()> {
                 arm::window,
                 settings::window,
                 ai::window,
-                mapping::window,
+                // The lidar and recording windows, which it opens.
+                (mapping::window, feeds::window).chain(),
                 editor::window,
                 projects::window,
                 // Last, to see a quit asked anywhere in this frame.

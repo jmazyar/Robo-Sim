@@ -9,7 +9,7 @@ mod rehearse;
 mod senses;
 mod widgets;
 
-pub(crate) use connect::{ZENOH_HINTS, prepare};
+pub(crate) use connect::{ZENOH_HINTS, prepare, take_over};
 pub(crate) use inspect::topic_of;
 pub(crate) use widgets::{PictureView, check, step};
 

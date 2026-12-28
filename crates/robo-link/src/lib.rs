@@ -4,6 +4,7 @@
 mod audio;
 mod camera;
 mod driver;
+mod feed;
 mod frames;
 mod json;
 mod mav;
@@ -11,16 +12,19 @@ pub mod net;
 mod practice;
 mod ros;
 mod slam;
+mod topics;
 mod unitree;
 mod ur;
 
 pub use audio::Audio;
 pub use camera::{Cloud, Picture};
 pub use driver::{Costmap, Driver, Frame, Report, Terms};
+pub use feed::{Feed, FeedControl, Kind as FeedKind, Playing, Source, offer, withdraw};
 pub use frames::Frames;
 pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
 pub use slam::SlamOrder;
+pub use topics::{Listened, Measured, SensorTopic, sensor_topics};
 
 use anyhow::Context;
 use robo_msgs::{
@@ -207,6 +211,10 @@ pub trait RobotLink: Send + Sync {
 
 /// Connects in the way that the robot file asks for.
 pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn RobotLink>> {
+    // A lidar carried by hand or a recording, whatever the robot file says.
+    if let Some(feed) = feed::claim(address) {
+        return Ok(Box::new(feed));
+    }
     let unitree = |model| anyhow::Ok(Box::new(unitree::Unitree::connect(cfg, address, model)?));
     Ok(match cfg.connection {
         Connection::Ros2 => Box::new(ToRobot::connect(cfg, address)?),

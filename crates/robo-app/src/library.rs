@@ -64,6 +64,14 @@ pub struct Settings {
     pub last_robot: String,
     /// The scene used last, by its name, to start with next time.
     pub last_scene: String,
+    /// The toolbar over the 3D view is folded away to one button.
+    pub toolbar_folded: bool,
+    /// The toolbar over the 3D view is hidden, from View > Toolbar.
+    pub toolbar_hidden: bool,
+    /// Where simulated sensors take their measurements from, when not from
+    /// the simulation: a webcam, say. By robot, sensor kind and name, as
+    /// `sources::key` makes them.
+    pub live_sources: BTreeMap<String, crate::sources::Source>,
 }
 
 /// Which Python the app uses.
@@ -181,6 +189,9 @@ impl Default for Settings {
             panel_hidden: false,
             last_robot: String::new(),
             last_scene: String::new(),
+            toolbar_folded: false,
+            toolbar_hidden: false,
+            live_sources: BTreeMap::new(),
         }
     }
 }
@@ -513,6 +524,8 @@ amr = "tcp/192.168.1.20:7447"
         assert!(!settings.check_for_updates);
         assert_eq!(settings.addresses["amr"], "tcp/192.168.1.20:7447");
         assert!(settings.recent_addresses.is_empty());
+        // The toolbar shows, unfolded, until it is folded or hidden.
+        assert!(!settings.toolbar_folded && !settings.toolbar_hidden);
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! Buttons over the 3D view for what is otherwise done with keys or clicks
 //! that are hard to find: stop, pause, one step, start again, the speed, the
-//! view, and sending the robot. Each tells its key when the pointer rests on
-//! it, and does what the key does.
+//! view, sensor coverage, and sending the robot. Each tells its key when the
+//! pointer rests on it, and does what the key does. Whether it is folded or
+//! hidden is kept for the next start.
 
 use crate::editor::Editor;
+use crate::panel::Files;
 use crate::session::Session;
 use crate::view::{Orbit, SEND};
-use crate::{Options, Show};
+use crate::{Options, Picture, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
@@ -47,6 +49,8 @@ const PLACE: &str = "Put the robot somewhere: click where it is to stand, and dr
 const PAD: &str = "Arrows on the screen that drive it. Keys: arrows or W A S D, Q and E \
                    sideways.";
 const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
+const COVERAGE: &str = "Show what each sensor covers: where its cameras look, how far its \
+                        lasers reach. Also in View > Sensor coverage.";
 
 /// Why a button cannot be used now.
 const NOT_REAL: &str = "Not for a real robot";
@@ -71,6 +75,7 @@ enum Ask {
     Place,
     Pad,
     Arm,
+    Coverage,
 }
 
 /// What the buttons show now, and why some cannot be used.
@@ -83,6 +88,7 @@ struct Now {
     arm: bool,
     /// The drive pad, or the arm's window, is open.
     pad: bool,
+    coverage: bool,
     /// Why the time cannot be changed: a real robot, or the scene editor.
     time: Option<&'static str>,
     step: Option<&'static str>,
@@ -106,6 +112,7 @@ impl Now {
             placing: options.place_robot,
             arm,
             pad: if arm { show.arm } else { show.pad },
+            coverage: show.coverage,
             time,
             step: time.or((!session.paused).then_some(NOT_PAUSED)),
             send_not: editor.or(watching),
@@ -116,7 +123,7 @@ impl Now {
 
 /// The toolbar, at the top of the 3D view in its middle, wherever the view
 /// is docked. Hidden with the view, and from View > Toolbar. It folds away
-/// to one button, with STOP beside it.
+/// to one button, with STOP beside it. Not in pictures for the README.
 pub fn toolbar(
     mut contexts: EguiContexts,
     mut session: ResMut<Session>,
@@ -124,8 +131,12 @@ pub fn toolbar(
     mut options: ResMut<Options>,
     editor: Res<Editor>,
     mut orbit: Single<&mut Orbit, With<Camera3d>>,
-    mut folded: Local<bool>,
+    (mut files, picture, mut started): (ResMut<Files>, Option<Res<Picture>>, Local<bool>),
 ) -> Result {
+    if picture.is_some() {
+        return Ok(());
+    }
+    remember_hidden(&mut show, &mut files, &mut started);
     if !show.toolbar {
         return Ok(());
     }
@@ -134,7 +145,7 @@ pub fn toolbar(
         return Ok(());
     };
     let now = Now::of(&session, &show, &options, editor.open);
-    let folded = &mut *folded;
+    let mut folded = files.1.toolbar_folded;
     let mut asked = None;
     egui::Area::new("toolbar".into())
         .pivot(egui::Align2::CENTER_TOP)
@@ -148,14 +159,30 @@ pub fn toolbar(
                 .inner_margin(egui::Margin::same(4));
             frame.show(ui, |ui| {
                 ui.set_max_width((view.width() - 24.0).max(60.0));
-                asked = buttons(ui, &now, folded);
+                asked = buttons(ui, &now, &mut folded);
             });
         });
+    if folded != files.1.toolbar_folded {
+        files.1.toolbar_folded = folded;
+        files.0.save_settings(&files.1);
+    }
     if let Some(ask) = asked {
         apply(ask, &mut session, &mut show, &mut options, &mut orbit);
         ctx.request_repaint();
     }
     Ok(())
+}
+
+/// Shows or hides the toolbar as it was last time, at the start, and then
+/// keeps whether View > Toolbar shows it, when that changes.
+fn remember_hidden(show: &mut Show, files: &mut Files, started: &mut bool) {
+    if !*started {
+        *started = true;
+        show.toolbar = !files.1.toolbar_hidden;
+    } else if show.toolbar == files.1.toolbar_hidden {
+        files.1.toolbar_hidden = !show.toolbar;
+        files.0.save_settings(&files.1);
+    }
 }
 
 /// Does what a button asked for, as its key or menu entry does.
@@ -182,6 +209,7 @@ fn apply(
         Ask::Place => options.place_robot = !options.place_robot,
         Ask::Pad => show.pad = !show.pad,
         Ask::Arm => show.arm = !show.arm,
+        Ask::Coverage => show.coverage = !show.coverage,
     }
 }
 
@@ -281,6 +309,10 @@ fn buttons(ui: &mut egui::Ui, now: &Now, folded: &mut bool) -> Option<Ask> {
         }
         if add(ui, icon("⬇"), TOP, None) {
             asked = Some(Ask::Top);
+        }
+        let coverage = toggle(now.coverage, "📡 Sensor coverage");
+        if add(ui, coverage, COVERAGE, None) {
+            asked = Some(Ask::Coverage);
         }
         ui.separator();
         let send = toggle(now.send, "⌖ Click to send");

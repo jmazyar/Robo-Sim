@@ -761,6 +761,9 @@ const EDIT_SCENE: &str = "Add walls, things and places, and save the scene";
 const MAPS: &str = "Drive around so the robot maps the place, then keep the map as a scene";
 const PROGRAM: &str = "Tell it what to do: in plain words, or write or record a Python program";
 const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
+const BY_HAND: &str = "Map a room with a 2D lidar, such as an RPLIDAR, carried by hand and \
+                       plugged into this computer: no robot needed";
+const REPLAY: &str = "Play a ROS 2 recording of a robot, a bag, as if the robot were connected now";
 const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
 const RESET_LAYOUT: &str = "Programs, navigation, graphs and the terminal go below the 3D view \
                             again, and the other windows float";
@@ -927,6 +930,12 @@ impl Menus<'_> {
             if tip(ui, not_editing, "Map a real place…", MAP_PLACE) {
                 self.show.mapping = true;
                 front(ui, "Map a real place");
+            }
+            if tip(ui, not_editing, "Map with a lidar in your hand…", BY_HAND) {
+                crate::feeds::open(ui.ctx(), crate::feeds::Which::Lidar);
+            }
+            if tip(ui, not_editing, "Replay a recording…", REPLAY) {
+                crate::feeds::open(ui.ctx(), crate::feeds::Which::Replay);
             }
             if real && tip(ui, None, "Disconnect", "Back to the simulation") {
                 restart(self.session, self.options);
@@ -1149,6 +1158,8 @@ impl Menus<'_> {
             }
             ui.checkbox(&mut self.show.toolbar, "Toolbar")
                 .on_hover_text(TOOLBAR);
+            ui.checkbox(&mut self.show.coverage, "Sensor coverage")
+                .on_hover_text("Shows what each sensor sees, around the robot in the 3D view.");
             ui.menu_button("Windows", |ui| self.windows(ui));
             ui.separator();
             if tip(ui, None, "Settings…", SETTINGS) {

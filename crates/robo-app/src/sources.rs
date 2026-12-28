@@ -1,0 +1,926 @@
+//! Live measurements in the place of a simulated sensor's: this computer's
+//! camera, a phone or network camera, or a ROS 2 topic. The simulated robot
+//! still drives in the 3D scene; only what the sensor measures comes from
+//! outside. Robot > Choose sensors offers it for each camera, laser scanner
+//! and IMU, and the settings keep the choice, by robot and sensor.
+
+use crate::Options;
+use crate::files::locked;
+use crate::helper::{self, Helper};
+use crate::panel::Files;
+use crate::session::Session;
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use robo_link::{Address, Listened, Measured, Offer, Picture, SensorTopic};
+use robo_msgs::{CompressedImage, Connection, RobotConfig};
+use robo_sim::Live;
+use robo_sim::live::{Feeds, Frame};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The package that the webcam helper needs.
+const OPENCV: [&str; 1] = ["opencv-python"];
+/// Pictures a second that a webcam or network camera sends, at most.
+const RATE: &str = "15";
+/// How often the workers look for something new.
+const POLL: Duration = Duration::from_millis(20);
+/// How often the sources are compared with the settings.
+const CHECK: Duration = Duration::from_millis(300);
+/// Nothing new for this long: the source is waiting.
+const QUIET: Duration = Duration::from_secs(2);
+/// How long topics are listened for, to list them.
+const LISTEN: Duration = Duration::from_secs(3);
+
+const ABOUT: &str = "Where its measurements come from. The robot still drives in the 3D \
+                     scene; only what this sensor measures is real.";
+const NEEDS_OPENCV: &str = "Robo-Sim's Python needs OpenCV for this.";
+const NETWORK_HINT: &str = "The address of its MJPEG stream or snapshot picture. Phone apps \
+                            show it: IP Webcam (Android): http://PHONE:8080/video, DroidCam: \
+                            http://PHONE:4747/video.";
+const TOPIC_HINT: &str = "Lists the topics sent through the Zenoh bridge for ROS 2: at the \
+                          robot's address in Robot > Run on the real robot when this robot \
+                          speaks ROS 2, or else on this network.";
+const CAMERA_DEPTH: &str = "Its depth stays simulated; the colours are real. The scene's named \
+                            things are not found in a real picture.";
+const CAMERA_FLAT: &str = "It measures no depth, as before. The scene's named things are not \
+                           found in a real picture.";
+const SCANNER_NOTE: &str = "The robot's brain maps and avoids obstacles with it too, so what it \
+                            meets is the real room, not the scene. Without scans for a second, \
+                            the simulated ones come back.";
+const IMU_NOTE: &str = "Without readings for a second, the simulated ones come back.";
+const NO_CAMERA: &str = "No camera was found. Is one plugged in, and not used by another program?";
+
+/// Where a sensor takes its measurements from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum Source {
+    /// The simulation, as usual.
+    #[default]
+    Simulated,
+    /// This computer's camera, by its number.
+    Webcam { number: u32 },
+    /// A phone or network camera, by the address of its pictures.
+    Network { url: String },
+    /// A ROS 2 topic.
+    Topic { topic: String },
+}
+
+impl Source {
+    /// What it is, in a few words, such as "webcam 0".
+    pub fn short(&self) -> String {
+        match self {
+            Source::Simulated => "simulated".into(),
+            Source::Webcam { number } => format!("webcam {number}"),
+            Source::Network { url } => format!("network camera {}", shorter(url)),
+            Source::Topic { topic } => format!("topic {topic}"),
+        }
+    }
+
+    fn choice(&self) -> &'static str {
+        match self {
+            Source::Simulated => "Simulated",
+            Source::Webcam { .. } => "This computer's camera",
+            Source::Network { .. } => "A phone or network camera",
+            Source::Topic { .. } => "A ROS 2 topic",
+        }
+    }
+}
+
+/// An address without its scheme, and not too long to show.
+fn shorter(url: &str) -> String {
+    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+    match url.char_indices().nth(32) {
+        Some((at, _)) => format!("{}…", &url[..at]),
+        None => url.to_owned(),
+    }
+}
+
+/// The kinds of sensors that can take measurements from outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Camera,
+    Scanner,
+    Imu,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Camera => "camera",
+            Kind::Scanner => "lidar",
+            Kind::Imu => "imu",
+        }
+    }
+
+    fn topic(self) -> SensorTopic {
+        match self {
+            Kind::Camera => SensorTopic::Camera,
+            Kind::Scanner => SensorTopic::Scanner,
+            Kind::Imu => SensorTopic::Imu,
+        }
+    }
+
+    /// Forgets what came for the sensor called `name`.
+    fn forget(self, feeds: &mut Feeds, name: &str) {
+        match self {
+            Kind::Camera => feeds.set_picture(name, None),
+            Kind::Scanner => feeds.set_scan(name, None),
+            Kind::Imu => feeds.set_imu(None),
+        }
+    }
+}
+
+/// The settings' key of a sensor: its robot, kind and name.
+pub fn key(robot: &str, kind: Kind, name: &str) -> String {
+    format!("{robot}/{}/{name}", kind.word())
+}
+
+/// A sensor whose measurements come from outside, as the settings say.
+#[derive(Clone, Debug, PartialEq)]
+struct Wanted {
+    kind: Kind,
+    name: String,
+    source: Source,
+    /// A camera's picture size.
+    size: [usize; 2],
+}
+
+/// How a source does, as its worker tells.
+#[derive(Clone, Debug, Default)]
+struct Status {
+    /// When the last measurement came.
+    last: Option<Instant>,
+    /// Measurements a second, lately.
+    rate: f64,
+    problem: Option<String>,
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+/// A source that runs, in a thread of its own.
+struct Running {
+    wanted: Wanted,
+    stop: Arc<AtomicBool>,
+    status: Shared<Status>,
+}
+
+/// What a worker needs.
+struct Work {
+    wanted: Wanted,
+    stop: Arc<AtomicBool>,
+    status: Shared<Status>,
+    live: Live,
+    data: PathBuf,
+    address: Address,
+    waker: Shared<Option<egui::Context>>,
+}
+
+/// Found topics, or why none were.
+type Found = Shared<Option<Result<Vec<Offer>, String>>>;
+
+/// The live sources, and what the Source choices need.
+#[derive(Resource, Default)]
+pub struct Sources {
+    /// What the simulation uses in the place of its sensors' measurements.
+    live: Live,
+    running: Vec<Running>,
+    checked: Option<Instant>,
+    /// This computer's cameras, once listed: their numbers, and words.
+    cameras: Option<Vec<(u32, String)>>,
+    listing: Option<Helper>,
+    list_problem: Option<String>,
+    /// Topics found for a kind of sensor.
+    topics: Option<(Kind, Found)>,
+    /// Addresses and topics being typed, by the sensor's key.
+    typing: HashMap<String, String>,
+    /// Wakes the app when something new comes, so that it shows.
+    waker: Shared<Option<egui::Context>>,
+}
+
+impl Drop for Sources {
+    fn drop(&mut self) {
+        for running in &self.running {
+            running.stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Starts and stops the live sources as the settings say, and lets the
+/// simulation use what they measure.
+pub fn update(
+    mut session: ResMut<Session>,
+    files: Res<Files>,
+    options: Res<Options>,
+    mut sources: ResMut<Sources>,
+    mut contexts: EguiContexts,
+) {
+    let sources = &mut *sources;
+    take_cameras(sources);
+    let due = sources.checked.is_none_or(|at| at.elapsed() >= CHECK);
+    if !due {
+        return;
+    }
+    sources.checked = Some(Instant::now());
+    let robot = crate::library::id(&options.robot);
+    let wanted = match session.is_real() {
+        true => Vec::new(),
+        false => wanted(&session.cfg, &robot, &files.1.live_sources),
+    };
+    let live = sources.live.clone();
+    sources.running.retain(|running| {
+        let keep = wanted.contains(&running.wanted);
+        if !keep {
+            running.stop.store(true, Ordering::Relaxed);
+            let w = &running.wanted;
+            live.edit(|feeds| w.kind.forget(feeds, &w.name));
+        }
+        keep
+    });
+    let new: Vec<Wanted> = (wanted.into_iter())
+        .filter(|w| !sources.running.iter().any(|r| r.wanted == *w))
+        .collect();
+    let asleep = locked(&sources.waker).is_none();
+    if !new.is_empty()
+        && asleep
+        && let Ok(ctx) = contexts.ctx_mut()
+    {
+        *locked(&sources.waker) = Some(ctx.clone());
+    }
+    for wanted in new {
+        let running = start(Work {
+            wanted,
+            stop: Arc::default(),
+            status: Shared::default(),
+            live: live.clone(),
+            data: files.0.folder().to_owned(),
+            address: address(&session.cfg, &robot, &files),
+            waker: Arc::clone(&sources.waker),
+        });
+        sources.running.push(running);
+    }
+    if sources.running.is_empty() {
+        return;
+    }
+    let attached = session.sim().live().is_some_and(|l| l.same(&live));
+    if !attached && let Some((run, _)) = session.for_program() {
+        run.sim.set_live(Some(live));
+    }
+}
+
+/// The sensors of `cfg` whose measurements come from outside.
+fn wanted(cfg: &RobotConfig, robot: &str, chosen: &BTreeMap<String, Source>) -> Vec<Wanted> {
+    let mut all = Vec::new();
+    let mut add = |kind: Kind, name: &str, size: [usize; 2]| {
+        if let Some(source) = chosen.get(&key(robot, kind, name))
+            && *source != Source::Simulated
+        {
+            all.push(Wanted {
+                kind,
+                name: name.to_owned(),
+                source: source.clone(),
+                size,
+            });
+        }
+    };
+    for camera in cfg.cameras().iter().filter(|c| c.connected) {
+        add(Kind::Camera, &camera.name, camera.size);
+    }
+    for lidar in cfg.lidars().iter().filter(|l| l.connected) {
+        add(Kind::Scanner, &lidar.name, [0, 0]);
+    }
+    if cfg.imu().is_some() {
+        add(Kind::Imu, "imu", [0, 0]);
+    }
+    all
+}
+
+/// Where ROS 2 topics are found: at the robot's address when it speaks
+/// ROS 2 and one is saved, or else on this network.
+fn address(cfg: &RobotConfig, robot: &str, files: &Files) -> Address {
+    let saved = files.1.addresses.get(robot).map(|a| a.trim().to_owned());
+    let ros = cfg.connection == Connection::Ros2;
+    Address {
+        connect: saved.filter(|a| ros && !a.is_empty()),
+        listen: None,
+        namespace: files.1.namespace.trim().to_owned(),
+    }
+}
+
+/// Starts a worker for `work`.
+fn start(work: Work) -> Running {
+    let running = Running {
+        wanted: work.wanted.clone(),
+        stop: Arc::clone(&work.stop),
+        status: Arc::clone(&work.status),
+    };
+    std::thread::spawn(move || {
+        let result = match &work.wanted.source {
+            Source::Simulated => Ok(()),
+            Source::Webcam { number } => camera(&work, &number.to_string()),
+            Source::Network { url } => camera(&work, url),
+            Source::Topic { topic } => listen(&work, topic),
+        };
+        if let Err(e) = result {
+            locked(&work.status).problem = Some(format!("{e:#}"));
+        }
+        let w = &work.wanted;
+        put(&work, |feeds| w.kind.forget(feeds, &w.name));
+    });
+    running
+}
+
+/// Changes what the simulation uses, unless the worker was stopped:
+/// after that, nothing it brings may stay.
+fn put(work: &Work, change: impl FnOnce(&mut Feeds)) {
+    work.live.edit(|feeds| {
+        if !work.stop.load(Ordering::Relaxed) {
+            change(feeds);
+        }
+    });
+}
+
+/// Counts what came, and wakes the app to show it.
+fn arrived(work: &Work) {
+    let mut status = locked(&work.status);
+    let now = Instant::now();
+    if let Some(last) = status.last {
+        let gap = now.duration_since(last).as_secs_f64().max(1e-3);
+        status.rate = 0.8 * status.rate + 0.2 / gap;
+    }
+    status.last = Some(now);
+    status.problem = None;
+    drop(status);
+    if let Some(ctx) = locked(&work.waker).as_ref() {
+        ctx.request_repaint();
+    }
+}
+
+/// Shows the pictures of this computer's camera `source`, or of a network
+/// camera at that address, through the webcam helper.
+fn camera(work: &Work, source: &str) -> anyhow::Result<()> {
+    let [width, height] = work.wanted.size.map(|v| v.clamp(1, 1024));
+    let args = [
+        "capture".to_owned(),
+        source.to_owned(),
+        width.to_string(),
+        height.to_string(),
+        RATE.to_owned(),
+    ];
+    let mut helper = Helper::start("webcam", &args, &work.data)?;
+    let name = &work.wanted.name;
+    while !work.stop.load(Ordering::Relaxed) {
+        if let Some(jpeg) = newest_frame(helper.take()) {
+            match frame_of(jpeg) {
+                Ok(frame) => {
+                    put(work, |feeds| feeds.set_picture(name, Some(frame)));
+                    arrived(work);
+                }
+                Err(e) => locked(&work.status).problem = Some(format!("{e:#}")),
+            }
+        }
+        if helper.ended() {
+            let problem = helper.problem();
+            let problem = problem.unwrap_or_else(|| "The camera stopped.".into());
+            anyhow::bail!("{problem}");
+        }
+        if let Some(problem) = helper.problem() {
+            locked(&work.status).problem = Some(problem);
+        }
+        std::thread::sleep(POLL);
+    }
+    helper.stop();
+    Ok(())
+}
+
+/// The bytes of the newest picture among `messages`: older ones are not
+/// worth unpacking.
+fn newest_frame(messages: Vec<helper::Message>) -> Option<Vec<u8>> {
+    let mut frames = messages.into_iter().filter(|m| m.head["kind"] == "frame");
+    frames.next_back().map(|m| m.data)
+}
+
+/// Unpacks a JPEG picture.
+fn frame_of(jpeg: Vec<u8>) -> anyhow::Result<Frame> {
+    let image = CompressedImage {
+        format: "jpeg".into(),
+        data: jpeg,
+        ..Default::default()
+    };
+    Ok(frame(Picture::from_compressed(&image)?))
+}
+
+fn frame(picture: Picture) -> Frame {
+    Frame {
+        width: picture.width,
+        height: picture.height,
+        rgba: picture.rgba,
+    }
+}
+
+/// Uses what comes on a ROS 2 topic.
+fn listen(work: &Work, topic: &str) -> anyhow::Result<()> {
+    let listened = Listened::open(&work.address, topic, work.wanted.kind.topic())?;
+    let name = &work.wanted.name;
+    while !work.stop.load(Ordering::Relaxed) {
+        match listened.take() {
+            Some(Measured::Picture(Ok(picture))) => {
+                let frame = frame(picture);
+                put(work, |feeds| feeds.set_picture(name, Some(frame)));
+                arrived(work);
+            }
+            Some(Measured::Picture(Err(e))) => {
+                locked(&work.status).problem = Some(format!("{e:#}"));
+            }
+            Some(Measured::Scan(scan)) => {
+                put(work, |feeds| feeds.set_scan(name, Some(scan)));
+                arrived(work);
+            }
+            Some(Measured::Imu(imu)) => {
+                put(work, |feeds| feeds.set_imu(Some(*imu)));
+                arrived(work);
+            }
+            None => {}
+        }
+        std::thread::sleep(POLL);
+    }
+    Ok(())
+}
+
+/// Takes the list of this computer's cameras, once the helper sent it.
+fn take_cameras(sources: &mut Sources) {
+    let Some(helper) = &mut sources.listing else {
+        return;
+    };
+    let messages = helper.take();
+    let listed = messages.iter().find(|m| m.head["kind"] == "cameras");
+    if let Some(listed) = listed {
+        sources.cameras = Some(cameras_of(&listed.head));
+        sources.listing = None;
+    } else if helper.ended() {
+        sources.list_problem = helper.problem();
+        sources.listing = None;
+    }
+}
+
+/// The cameras in the helper's list: their numbers, and words about them.
+fn cameras_of(head: &Value) -> Vec<(u32, String)> {
+    let list = head["list"].as_array().into_iter().flatten();
+    let camera = |c: &Value| {
+        let number = u32::try_from(c["index"].as_u64()?).ok()?;
+        let [w, h] = ["width", "height"].map(|k| c[k].as_u64().unwrap_or(0));
+        Some((number, format!("Camera {number}, {w} x {h}")))
+    };
+    list.filter_map(camera).collect()
+}
+
+// In Choose sensors --------------------------------------------------------------
+
+/// What the Source choice of Choose sensors needs.
+pub struct Choosing<'a> {
+    pub sources: &'a mut Sources,
+    pub files: &'a mut Files,
+    /// The robot, by its name.
+    pub robot: String,
+    /// The robot speaks ROS 2, so its topics are at its saved address.
+    pub ros: bool,
+}
+
+impl Choosing<'_> {
+    fn chosen(&self, kind: Kind, name: &str) -> Source {
+        let all = &self.files.1.live_sources;
+        let chosen = all.get(&key(&self.robot, kind, name));
+        chosen.cloned().unwrap_or_default()
+    }
+
+    /// Keeps `source` in the settings, which starts or stops it soon.
+    fn choose(&mut self, kind: Kind, name: &str, source: Source) {
+        let key = key(&self.robot, kind, name);
+        let all = &mut self.files.1.live_sources;
+        match source {
+            Source::Simulated => all.remove(&key),
+            source => all.insert(key, source),
+        };
+        self.files.0.save_settings(&self.files.1);
+        self.sources.checked = None;
+    }
+
+    fn status(&self, kind: Kind, name: &str) -> Option<Status> {
+        let running = (self.sources.running.iter())
+            .find(|r| r.wanted.kind == kind && r.wanted.name == name)?;
+        Some(locked(&running.status).clone())
+    }
+}
+
+/// A badge beside the sensor's name while its measurements come from
+/// outside, such as "Live: webcam 0".
+pub fn badge(ui: &mut egui::Ui, choosing: &Choosing<'_>, kind: Kind, name: &str) {
+    let source = choosing.chosen(kind, name);
+    if source == Source::Simulated {
+        return;
+    }
+    let status = choosing.status(kind, name).unwrap_or_default();
+    let fresh = fresh(&status);
+    let (colour, tip) = match status.problem {
+        _ if fresh => (ui.visuals().selection.bg_fill, ABOUT.to_owned()),
+        Some(problem) => (ui.visuals().error_fg_color, problem),
+        None => (ui.visuals().warn_fg_color, waiting(kind).to_owned()),
+    };
+    let text = egui::RichText::new(format!("Live: {}", source.short())).color(colour);
+    ui.label(text).on_hover_text(tip);
+}
+
+/// Whether something came lately.
+fn fresh(status: &Status) -> bool {
+    status.last.is_some_and(|at| at.elapsed() < QUIET)
+}
+
+fn waiting(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Camera => "Waiting for pictures…",
+        Kind::Scanner => "Waiting for scans…",
+        Kind::Imu => "Waiting for readings…",
+    }
+}
+
+/// Where the sensor's measurements come from, to choose, with what that
+/// source needs. `depth`: a camera that measures depth.
+pub fn choose(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: &str, depth: bool) {
+    let now = choosing.chosen(kind, name);
+    let key = key(&choosing.robot, kind, name);
+    let id = egui::Id::new(("live_pending", &key));
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label("Source").on_hover_text(ABOUT);
+        let mut offered = vec![Source::Simulated];
+        if kind == Kind::Camera {
+            offered.push(Source::Webcam { number: 0 });
+            offered.push(Source::Network { url: String::new() });
+        }
+        offered.push(Source::Topic {
+            topic: String::new(),
+        });
+        let pending = ui.ctx().data(|d| d.get_temp::<Source>(id));
+        let shown = pending.as_ref().unwrap_or(&now);
+        egui::ComboBox::from_id_salt(("live_source", &key))
+            .width(200.0)
+            .selected_text(shown.choice())
+            .show_ui(ui, |ui| {
+                for source in offered {
+                    let same = std::mem::discriminant(&source) == std::mem::discriminant(shown);
+                    if ui.selectable_label(same, source.choice()).clicked() && !same {
+                        picked = Some(source);
+                    }
+                }
+            });
+        badge(ui, choosing, kind, name);
+    });
+    match picked {
+        // An address or topic is typed first, and used once it is given.
+        Some(source @ (Source::Network { .. } | Source::Topic { .. })) => {
+            choosing.choose(kind, name, Source::Simulated);
+            choosing.sources.typing.remove(&key);
+            choosing.sources.topics = None;
+            ui.ctx().data_mut(|d| d.insert_temp(id, source));
+        }
+        Some(source) => {
+            ui.ctx().data_mut(|d| d.remove::<Source>(id));
+            choosing.choose(kind, name, source);
+        }
+        None => {}
+    }
+    // The choice made, until an address or topic is given for it.
+    let pending = ui.ctx().data(|d| d.get_temp::<Source>(id));
+    let shown = match (&now, pending) {
+        (Source::Simulated, Some(pending)) => pending,
+        _ => now.clone(),
+    };
+    let given = match &shown {
+        Source::Simulated => return,
+        Source::Webcam { number } => webcam(ui, choosing, (kind, name), *number),
+        Source::Network { url } => network(ui, choosing, (kind, name), url),
+        Source::Topic { topic } => topic_field(ui, choosing, (kind, name), topic),
+    };
+    if given {
+        ui.ctx().data_mut(|d| d.remove::<Source>(id));
+    }
+    if now != Source::Simulated {
+        status_line(ui, choosing, kind, name);
+    }
+    let note = match kind {
+        Kind::Camera if depth => CAMERA_DEPTH,
+        Kind::Camera => CAMERA_FLAT,
+        Kind::Scanner => SCANNER_NOTE,
+        Kind::Imu => IMU_NOTE,
+    };
+    ui.weak(note);
+}
+
+/// How the source does: how much comes, or what went wrong.
+fn status_line(ui: &mut egui::Ui, choosing: &Choosing<'_>, kind: Kind, name: &str) {
+    let status = choosing.status(kind, name).unwrap_or_default();
+    if fresh(&status) {
+        let what = match kind {
+            Kind::Camera => "pictures",
+            Kind::Scanner => "scans",
+            Kind::Imu => "readings",
+        };
+        ui.label(format!("Live: {:.0} {what} a second.", status.rate));
+    } else if let Some(problem) = &status.problem {
+        ui.colored_label(ui.visuals().error_fg_color, problem);
+    } else {
+        ui.weak(waiting(kind));
+    }
+}
+
+/// Whether the webcam helper can run: OpenCV is in Robo-Sim's Python. If
+/// not, offers to install it.
+fn has_opencv(ui: &mut egui::Ui, data: &Path) -> bool {
+    if helper::busy() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(helper::installing().unwrap_or_default());
+        });
+        return false;
+    }
+    if helper::missing(&OPENCV, data).is_empty() {
+        return true;
+    }
+    ui.label(NEEDS_OPENCV);
+    if helper::own_ready(data) {
+        let button = ui.button("Install OpenCV");
+        let tip = "Installs opencv-python, about 60 MB.";
+        if button.on_hover_text(tip).clicked() {
+            helper::install(&OPENCV, data);
+        }
+    } else {
+        ui.weak(helper::SET_UP_FIRST);
+    }
+    if let Some(said) = helper::installing() {
+        ui.weak(said);
+    }
+    false
+}
+
+/// Which of this computer's cameras. Returns whether one was chosen.
+fn webcam(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, sensor: (Kind, &str), now: u32) -> bool {
+    let data = choosing.files.0.folder().to_owned();
+    if !has_opencv(ui, &data) {
+        return false;
+    }
+    let sources = &mut *choosing.sources;
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.label("Camera");
+        let listed = sources.cameras.clone().unwrap_or_default();
+        let words = |n: u32| match listed.iter().find(|(m, _)| *m == n) {
+            Some((_, words)) => words.clone(),
+            None => format!("Camera {n}"),
+        };
+        egui::ComboBox::from_id_salt(("live_webcam", sensor.1))
+            .width(180.0)
+            .selected_text(words(now))
+            .show_ui(ui, |ui| {
+                let numbers: Vec<u32> = match listed.is_empty() {
+                    true => (0..4).collect(),
+                    false => listed.iter().map(|(n, _)| *n).collect(),
+                };
+                for n in numbers {
+                    if ui.selectable_label(n == now, words(n)).clicked() {
+                        picked = Some(n);
+                    }
+                }
+            });
+        if sources.listing.is_some() {
+            ui.spinner();
+        } else if ui
+            .button("Look for cameras")
+            .on_hover_text("Lists this computer's cameras. It takes a few seconds.")
+            .clicked()
+        {
+            sources.list_problem = None;
+            match Helper::start("webcam", &["list".to_owned()], &data) {
+                Ok(helper) => sources.listing = Some(helper),
+                Err(e) => sources.list_problem = Some(format!("{e:#}")),
+            }
+        }
+    });
+    if sources.cameras.as_ref().is_some_and(Vec::is_empty) {
+        ui.weak(NO_CAMERA);
+    }
+    if let Some(problem) = &sources.list_problem {
+        ui.colored_label(ui.visuals().error_fg_color, problem);
+    }
+    if let Some(number) = picked.filter(|n| *n != now) {
+        choosing.choose(sensor.0, sensor.1, Source::Webcam { number });
+    }
+    true
+}
+
+/// The address of a phone or network camera. Returns whether it was given.
+fn network(
+    ui: &mut egui::Ui,
+    choosing: &mut Choosing<'_>,
+    sensor: (Kind, &str),
+    now: &str,
+) -> bool {
+    let data = choosing.files.0.folder().to_owned();
+    if !has_opencv(ui, &data) {
+        return false;
+    }
+    let hint = "http://192.168.1.20:8080/video";
+    let given = typed(ui, choosing, sensor, now, hint);
+    ui.weak(NETWORK_HINT);
+    let Some(url) = given else {
+        return false;
+    };
+    choosing.choose(sensor.0, sensor.1, Source::Network { url });
+    true
+}
+
+/// The ROS 2 topic, with the topics found to choose from. Returns whether
+/// one was given.
+fn topic_field(
+    ui: &mut egui::Ui,
+    choosing: &mut Choosing<'_>,
+    sensor: (Kind, &str),
+    now: &str,
+) -> bool {
+    let (kind, name) = sensor;
+    let hint = match kind {
+        Kind::Camera => "camera/image_raw",
+        Kind::Scanner => "scan",
+        Kind::Imu => "imu",
+    };
+    let mut given = typed(ui, choosing, sensor, now, hint);
+    let address = Address {
+        connect: (choosing.files.1.addresses.get(&choosing.robot))
+            .map(|a| a.trim().to_owned())
+            .filter(|a| choosing.ros && !a.is_empty()),
+        listen: None,
+        namespace: choosing.files.1.namespace.trim().to_owned(),
+    };
+    let sources = &mut *choosing.sources;
+    let found = match &sources.topics {
+        Some((of, found)) if *of == kind => Some(locked(found).clone()),
+        _ => None,
+    };
+    ui.horizontal(|ui| {
+        if matches!(found, Some(None)) {
+            ui.spinner();
+            ui.label("Listening for topics…");
+        } else if ui.button("Find topics").on_hover_text(TOPIC_HINT).clicked() {
+            let out = Found::default();
+            let write = Arc::clone(&out);
+            std::thread::spawn(move || {
+                let topics = robo_link::sensor_topics(&address, kind.topic(), LISTEN);
+                *locked(&write) = Some(topics.map_err(|e| format!("{e:#}")));
+            });
+            sources.topics = Some((kind, out));
+        }
+    });
+    match found.flatten() {
+        Some(Ok(topics)) if topics.is_empty() => {
+            ui.weak("No topic of this kind was found. Is the Zenoh bridge running?");
+        }
+        Some(Ok(topics)) => {
+            for offer in topics {
+                let text = format!("{}  ({})", offer.topic, offer.kind);
+                if ui.selectable_label(offer.topic == now, text).clicked() {
+                    given = Some(offer.topic);
+                }
+            }
+        }
+        Some(Err(problem)) => {
+            ui.colored_label(ui.visuals().error_fg_color, problem);
+        }
+        None => {}
+    }
+    let Some(topic) = given else {
+        return false;
+    };
+    choosing.sources.typing.remove(&key(&choosing.robot, kind, name));
+    choosing.choose(kind, name, Source::Topic { topic });
+    true
+}
+
+/// A field for an address or topic. Returns it once it is given: on Enter,
+/// or with Use.
+fn typed(
+    ui: &mut egui::Ui,
+    choosing: &mut Choosing<'_>,
+    (kind, name): (Kind, &str),
+    now: &str,
+    hint: &str,
+) -> Option<String> {
+    let key = key(&choosing.robot, kind, name);
+    let text = (choosing.sources.typing.entry(key)).or_insert_with(|| now.to_owned());
+    let mut given = None;
+    ui.horizontal(|ui| {
+        let field = egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .desired_width(260.0);
+        let field = ui.add(field);
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let ready = !text.trim().is_empty() && text.trim() != now;
+        let used = ui.add_enabled(ready, egui::Button::new("Use")).clicked();
+        if ready && (entered || used) {
+            given = Some(text.trim().to_owned());
+        }
+    });
+    given
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_keep_the_sources() {
+        let mut settings = crate::library::Settings::default();
+        let sources = [
+            Source::Webcam { number: 1 },
+            Source::Network {
+                url: "http://phone:8080/video".into(),
+            },
+            Source::Topic {
+                topic: "scan".into(),
+            },
+        ];
+        for (i, source) in sources.iter().enumerate() {
+            let key = key("amr", Kind::Camera, &format!("s{i}"));
+            settings.live_sources.insert(key, source.clone());
+        }
+        let text = toml::to_string(&settings).unwrap();
+        let back: crate::library::Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.live_sources, settings.live_sources);
+        assert_eq!(back.live_sources["amr/camera/s0"], sources[0]);
+        // Settings from before have none.
+        let old: crate::library::Settings = toml::from_str("welcomed = true").unwrap();
+        assert!(old.live_sources.is_empty());
+    }
+
+    #[test]
+    fn only_sensors_with_a_source_of_their_own_are_wanted() -> anyhow::Result<()> {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml"))?;
+        let camera = cfg.cameras().first().map(|c| c.name.clone());
+        let lidar = cfg.lidars().first().map(|l| l.name.clone());
+        let mut chosen = BTreeMap::new();
+        if let Some(camera) = &camera {
+            let source = Source::Webcam { number: 0 };
+            chosen.insert(key("amr", Kind::Camera, camera), source);
+        }
+        if let Some(lidar) = &lidar {
+            chosen.insert(key("amr", Kind::Scanner, lidar), Source::Simulated);
+            let topic = Source::Topic {
+                topic: "scan".into(),
+            };
+            chosen.insert(key("other", Kind::Scanner, lidar), topic);
+        }
+        let wanted = wanted(&cfg, "amr", &chosen);
+        let names: Vec<&str> = wanted.iter().map(|w| w.name.as_str()).collect();
+        let expected: Vec<&str> = camera.iter().map(String::as_str).collect();
+        assert_eq!(names, expected);
+        if let Some(w) = wanted.first() {
+            assert_eq!((w.kind, w.size), (Kind::Camera, cfg.cameras()[0].size));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_newest_frame_is_kept() {
+        let message = |kind: &str, data: &[u8]| helper::Message {
+            head: serde_json::json!({ "kind": kind }),
+            data: data.to_vec(),
+        };
+        let messages = vec![
+            message("frame", b"old"),
+            message("frame", b"new"),
+            message("open", b""),
+        ];
+        assert_eq!(newest_frame(messages), Some(b"new".to_vec()));
+        assert_eq!(newest_frame(Vec::new()), None);
+    }
+
+    #[test]
+    fn reads_the_list_of_cameras() {
+        let head = serde_json::json!({
+            "kind": "cameras",
+            "list": [{"index": 0, "width": 640, "height": 480}, {"name": "no number"}],
+        });
+        assert_eq!(cameras_of(&head), [(0, "Camera 0, 640 x 480".to_owned())]);
+    }
+
+    #[test]
+    fn long_addresses_are_shortened() {
+        assert_eq!(Source::Webcam { number: 2 }.short(), "webcam 2");
+        let url = "http://192.168.100.200:8080/video/with/a/long/path";
+        assert_eq!(shorter(url), "192.168.100.200:8080/video/with/…");
+        assert_eq!(shorter("http://phone/video"), "phone/video");
+    }
+}

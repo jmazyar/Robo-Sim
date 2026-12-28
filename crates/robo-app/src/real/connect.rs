@@ -162,6 +162,9 @@ pub(super) fn troubleshoot(ui: &mut egui::Ui, connection: Connection, real: &Rea
         });
 }
 
+const REPLAY: &str = "Plays a ROS 2 recording of a robot, a bag, as if the robot were \
+                      connected now. Nothing is sent to any robot.";
+
 const NAMESPACE_HELP: &str = "Leave empty unless the robot's topics start with a name, like \
                               /robot1/odom: then robot1.";
 
@@ -254,10 +257,15 @@ pub(super) fn connect(
             this.result = None;
         }
     });
+    let replay = ui.button("Replay a recording…").on_hover_text(REPLAY);
+    if replay.clicked() {
+        crate::feeds::open(ui.ctx(), crate::feeds::Which::Replay);
+    }
     ui.weak("The app only listens at first. Nothing moves yet.");
 }
 
-fn take_over(session: &mut Session, new: Session, options: &mut Options) {
+/// Puts `new` in the place of the session, for the robot just connected.
+pub(crate) fn take_over(session: &mut Session, new: Session, options: &mut Options) {
     options.replay = None;
     options.real_ok = false;
     session.replace(new);

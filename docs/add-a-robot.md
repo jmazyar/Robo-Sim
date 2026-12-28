@@ -105,7 +105,7 @@ A robot with an IMU gets `imu = {}` under its `[type…]` table. The brain then 
 imu = { noise = 0.002, drift = 0.0002, accel_noise = 0.02 }   # rad/s, rad/s per √s, m/s²
 ```
 
-Cameras, 3D lidars, range sensors, and thermal cameras go under the robot's `[type…]` table too. They are for watching, in **Robot → Sensors…**, and for programs in Python; the brain uses only a camera or a 3D lidar that serves as a scanner, and range sensors, below. A robot without them gets a camera at its front and a 3D lidar on top, to try out. **Robot → Choose sensors…** adds and removes them for you, with the usual ROS 2 topic of each, and writes the robot's file.
+Cameras, 3D lidars, range sensors, and thermal cameras go under the robot's `[type…]` table too. They are for watching, in **Robot → Sensors…**, and for programs in Python; the brain uses only a camera or a 3D lidar that serves as a scanner, and range sensors, below. A robot without them gets a camera at its front and a 3D lidar on top, to try out. **Robot → Choose sensors…** adds and removes them for you, with the usual ROS 2 topic of each, and writes the robot's file. With **Choose sensors** open, drag a sensor's round handle in the 3D view to move it on the robot.
 
 ```toml
 camera = { position = [0.35, 0.0, 0.3], tilt = 10.0, fov = 70.0, size = [160, 120], range = 8.0 }

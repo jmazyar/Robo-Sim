@@ -136,13 +136,6 @@ impl Scene {
             world.insert(RigidBodyBuilder::fixed(), floor).1,
             [0.32, 0.34, 0.37],
         ));
-        // Without a colour, the fences are not drawn.
-        for (at, half) in fences(self.floor) {
-            let fence = ColliderBuilder::cuboid(half[0], half[1], half[2])
-                .translation(Vector::from(at))
-                .user_data(FENCE);
-            world.insert_collider(fence, None);
-        }
 
         let boxes = self.boxes.iter().map(|b| {
             let s = b.size.map(|s| s / 2.0);
@@ -294,6 +287,18 @@ impl Scene {
             }
         }
         Ok((walkers, colors, surfaces, names, warmth))
+    }
+}
+
+/// Puts the fences around a floor of `floor` metres, and the lid above it.
+/// They have no colour, so they are not drawn. Last, after the robot, so that
+/// everything else keeps its place in the physics, which then moves the same.
+pub(crate) fn fence(world: &mut PhysicsWorld, floor: [f32; 2]) {
+    for (at, half) in fences(floor) {
+        let fence = ColliderBuilder::cuboid(half[0], half[1], half[2])
+            .translation(Vector::from(at))
+            .user_data(FENCE);
+        world.insert_collider(fence, None);
     }
 }
 

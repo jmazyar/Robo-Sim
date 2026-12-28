@@ -835,6 +835,10 @@ impl Guest {
             .map(|t| json!({"name": t.name, "area": t.area, "pixels": t.pixels}))
             .collect();
         out["things"] = json!(things);
+        // From a webcam or a ROS 2 topic, in the place of the simulated one.
+        if runner.sim.is_live(&camera) {
+            out["live"] = json!(true);
+        }
         Ok(out)
     }
 
@@ -1619,5 +1623,34 @@ name = "crate"
             panic!("connect waited");
         };
         assert!(reply.contains(r#""ok":false"#), "{reply}");
+    }
+
+    #[test]
+    fn a_live_picture_takes_the_place_of_the_simulated_one() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&cfg, &scene).unwrap();
+        let live = robo_sim::Live::default();
+        let frame = robo_sim::live::Frame {
+            width: 2,
+            height: 2,
+            rgba: [9, 8, 7, 255].repeat(4),
+        };
+        live.edit(|f| f.set_picture(&cfg.camera().0.name, Some(frame)));
+        runner.sim.set_live(Some(live));
+        let mut guest = Guest::new(cfg, scene).unwrap();
+        let mut seen = Sensors::default();
+        let look = r#"{"do":"look"}"#;
+        let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, look) else {
+            panic!("look waited");
+        };
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let picture = &reply["state"]["picture"];
+        assert_eq!(picture["live"], true, "{reply}");
+        assert_eq!(picture["things"], json!([]));
+        // Every pixel has the live picture's colour: 9, 8, 7 is CQgH.
+        let rgb = picture["rgb"].as_str().unwrap_or_default();
+        assert!(rgb.starts_with("CQgHCQgH"), "{rgb}");
     }
 }
