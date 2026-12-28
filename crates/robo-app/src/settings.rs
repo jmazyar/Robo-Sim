@@ -212,6 +212,7 @@ fn updates(ui: &mut egui::Ui, settings: &mut Settings, updater: &mut Updater) ->
             changed |= check.on_hover_text(UPDATES).changed();
             if ui
                 .add_enabled(!updater.busy(), egui::Button::new("Check now"))
+                .on_disabled_hover_text("Busy with an update")
                 .clicked()
             {
                 updater.check(false);

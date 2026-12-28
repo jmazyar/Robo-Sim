@@ -23,7 +23,7 @@ with robosim.Simulation("turtlebot3_burger", "warehouse", program=app) as sim:
 
 Robots of the library are downloaded when they are first used.
 
-The app runs programs too, with the robot that it shows: open **Program → Tell it what to do…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
+The app runs programs too, with the robot that it shows: open **Program → Program…**, open or write the program, and choose **Run**. Or choose **Record**, show the robot what to do, and **Make a program of it**: see [the guide](guide.md#4-give-it-a-mission). The program then drives that robot, whichever robot and scene it names, and its time counts from its start. The app keeps `robosim.py` in `Robo-Sim Data/programs/modules` for it.
 
 ## Robo-Sim's own Python
 

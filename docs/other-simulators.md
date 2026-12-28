@@ -47,7 +47,7 @@ Wheeled, walking and flying robots follow `cmd_vel` and send `odom`, and `scan` 
 
 ## Import
 
-Choose **File → Get robots → Import a robot or a scene**, or drop the file on the window.
+Choose **Robot → Get robots → Import a robot or a scene**, or drop the file on the window.
 
 | | Formats |
 | --- | --- |

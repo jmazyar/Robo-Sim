@@ -112,12 +112,12 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 The **[user guide](docs/guide.md)** goes from the first start to a real robot, step by step. In short:
 
 - The menus hold everything; the panel on the left holds what you need while the robot runs; the line at the bottom shows where it is and how it is doing.
-- **File → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
+- **Robot → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
 - To import a robot, a scene, or a map, choose **File → Import…**, or drop its file on the window. For a robot, then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. **Ctrl**+click on the floor (**Cmd**+click on a Mac) to send a wheeled robot or a drone there, and **Ctrl+Shift**+click to add more stops. For an arm, set the tool position and choose **Go**.
-- A plain click never moves the robot: a drag turns the view, and **Shift**+drag moves it. A robot with a laser scanner draws a map as it drives; **Map**, in the Navigation window, saves it and makes a scene of it. **Scene → Edit scene** opens the scene editor: drag things to move them, and change sizes and weights in its window.
+- A plain click never moves the robot: a drag turns the view, and **Shift**+drag moves it. A robot with a laser scanner draws a map as it drives; **Map**, in the Navigation window, saves it and makes a scene of it. **Scene → Scene editor…** opens the scene editor: drag things to move them, and change sizes and weights in its window.
 - **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
-- **View → Graphs** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
+- **Robot → Graphs…** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
 - **Robot → Faults** makes the simulated robot as imperfect as a real one: noisy sensors, sloppy motors, a slippery floor, a connection that breaks. See what the robot makes of it.
 - **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
 - **Check for updates** in **Help → About Robo-Sim**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.

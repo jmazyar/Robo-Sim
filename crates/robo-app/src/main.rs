@@ -44,9 +44,10 @@ use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::settings::{MemoryHints, WgpuSettings};
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use bevy::window::WindowCloseRequested;
 use bevy::winit::{UpdateMode, WinitSettings};
 use bevy_egui::input::EguiWantsInput;
-use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{EguiContexts, EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, egui};
 use clap::Parser;
 use editor::Editor;
 use graphs::Graphs;
@@ -69,12 +70,12 @@ struct Args {
     /// Folder with robots/ and scenes/. Default: "Robo-Sim Data" beside the app
     #[arg(long)]
     data: Option<PathBuf>,
-    /// Robot to start with, such as amr
-    #[arg(long, default_value = "amr")]
-    robot: String,
-    /// Scene to start with, such as warehouse. Default: an empty floor
-    #[arg(long, default_value = "empty")]
-    scene: String,
+    /// Robot to start with, such as amr. Default: the one used last
+    #[arg(long)]
+    robot: Option<String>,
+    /// Scene to start with, such as warehouse. Default: the one used last
+    #[arg(long)]
+    scene: Option<String>,
     /// Where to go first: x,y,z in metres
     #[arg(
         long,
@@ -256,7 +257,30 @@ pub struct Show {
     /// What the window should do, from its buttons in the menu bar.
     window: Option<chrome::Ask>,
     maximized: bool,
+    /// Asks whether to start the run again, from R or F5.
+    restart: bool,
+    /// Asks to quit: from the menu, the window's close button or the system.
+    /// It quits at once unless something is not saved.
+    quit: bool,
+    /// A text box has the keyboard, so keys type rather than do shortcuts.
+    typing: bool,
 }
+
+/// The user guide, for Help > User guide and F1.
+const GUIDE: &str = "https://github.com/jmazyar/Robo-Sim/blob/main/docs/guide.md";
+
+/// What is lost when starting the run again.
+const RESTART: &str = "The robot goes back to its start, and the map drawn so far is lost.";
+
+/// The keys that make a letter a shortcut for something else, such as Ctrl+S.
+const MODIFIERS: [KeyCode; 6] = [
+    KeyCode::ControlLeft,
+    KeyCode::ControlRight,
+    KeyCode::AltLeft,
+    KeyCode::AltRight,
+    KeyCode::SuperLeft,
+    KeyCode::SuperRight,
+];
 
 #[derive(Resource)]
 struct Picture(PathBuf);
@@ -280,14 +304,22 @@ fn main() -> anyhow::Result<()> {
     // Not in pictures for the README.
     let welcome = args.welcome || (!settings.welcomed && args.screenshot.is_none());
     update::clean_up(&library.update_dir());
+    // Pictures for the README always show the same, whatever was used last.
+    let (last_robot, last_scene) = if args.screenshot.is_some() {
+        ("", "")
+    } else {
+        (settings.last_robot.as_str(), settings.last_scene.as_str())
+    };
+    let robot = start_with(args.robot, last_robot, &library.robots, "amr");
+    let scene = start_with(args.scene, last_scene, &library.scenes, "empty");
     let find = |files: &[PathBuf], name: &str| {
         let chosen = files.iter().find(|f| library::id(f) == name);
         let found = chosen.or(files.first()).cloned();
         found.ok_or_else(|| anyhow::anyhow!("No robot or scene files found"))
     };
     let mut options = Options {
-        robot: find(&library.robots, &args.robot)?,
-        scene: find(&library.scenes, &args.scene)?,
+        robot: find(&library.robots, &robot)?,
+        scene: find(&library.scenes, &scene)?,
         edited: None,
         replay: None,
         faults: Faults::default(),
@@ -347,6 +379,8 @@ fn main() -> anyhow::Result<()> {
             fullsize_content_view: true,
             ..default()
         }),
+        // Closing asks first when something is not saved, in `ask`.
+        close_when_requested: false,
         ..default()
     };
     // The scenes are small, so it need not reserve memory for large ones.
@@ -414,6 +448,9 @@ fn main() -> anyhow::Result<()> {
             click_hint: None,
             window: None,
             maximized: false,
+            restart: false,
+            quit: false,
+            typing: false,
         })
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()
@@ -444,6 +481,8 @@ fn main() -> anyhow::Result<()> {
                 chrome::apply,
                 terminal::poll,
                 navigation::patrol,
+                close_requested,
+                remember_last,
             ),
         )
         .add_systems(
@@ -478,6 +517,9 @@ fn main() -> anyhow::Result<()> {
                 // What was chosen in a text box's right-click menu, before
                 // the boxes are drawn.
                 text_menu::apply,
+                // Before the windows, so that Ctrl+S and Esc are not also
+                // taken by them.
+                shortcuts,
                 panel::panel,
                 view::name_marks,
                 shop::finish,
@@ -494,6 +536,8 @@ fn main() -> anyhow::Result<()> {
                 mapping::window,
                 editor::window,
                 projects::window,
+                // Last, to see a quit asked anywhere in this frame.
+                ask,
             )
                 .chain(),
         )
@@ -531,16 +575,17 @@ fn advance(
 fn keys(
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
-    options: Res<Options>,
     editor: Res<Editor>,
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
 ) {
-    // Stopping works even while typing.
-    if keys.just_pressed(KeyCode::Space) {
+    // Stopping works even while a button has the keyboard, but in a text box
+    // Space is a space.
+    if keys.just_pressed(KeyCode::Space) && !show.typing {
         session.stop();
     }
-    if egui.wants_any_keyboard_input() || editor.open {
+    let held = keys.any_pressed(MODIFIERS);
+    if egui.wants_any_keyboard_input() || editor.open || held {
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {
@@ -555,13 +600,15 @@ fn keys(
     if keys.just_pressed(KeyCode::Period) {
         session.step();
     }
+    // It asks first, in `ask`, as the map drawn so far is lost.
     if keys.just_pressed(KeyCode::KeyR) {
-        restart(&mut session, &options);
+        show.restart = true;
     }
 }
 
 /// The arrow keys, or W A S D, move a robot on the ground as long as they are
-/// held. Q and E move it sideways, if it can go that way.
+/// held. Q and E move it sideways, if it can go that way. Not with Ctrl, Alt
+/// or Cmd held, as Ctrl+S saves.
 fn drive_by_hand(
     mut session: ResMut<Session>,
     editor: Res<Editor>,
@@ -586,7 +633,8 @@ fn drive_by_hand(
     let wanted = (ahead != 0.0 || left != 0.0 || aside != 0.0)
         && session.can_move()
         && !editor.open
-        && !egui.wants_any_keyboard_input();
+        && !egui.wants_any_keyboard_input()
+        && !keys.any_pressed(MODIFIERS);
     if wanted {
         session.manual(Some(Twist {
             linear: [0.6 * limits.ahead * ahead, 0.6 * limits.aside * aside, 0.0],
@@ -596,6 +644,179 @@ fn drive_by_hand(
         session.manual(None);
     }
     *driving = wanted;
+}
+
+/// The name of the robot or scene to start with: the one asked for, else the
+/// one used last if it is still there, else `default`.
+fn start_with(asked: Option<String>, last: &str, files: &[PathBuf], default: &str) -> String {
+    asked.unwrap_or_else(|| {
+        let there = !last.is_empty() && files.iter().any(|f| library::id(f) == last);
+        let name = if there { last } else { default };
+        name.to_owned()
+    })
+}
+
+/// Remembers the robot and the scene whenever they change, to start with them
+/// next time. Not a suite's run, nor in pictures for the README.
+fn remember_last(
+    options: Res<Options>,
+    mut files: ResMut<Files>,
+    picture: Option<Res<Picture>>,
+    mut seen: Local<Option<(PathBuf, PathBuf)>>,
+) {
+    if !options.is_changed() || options.replay.is_some() || picture.is_some() {
+        return;
+    }
+    let now = (&options.robot, &options.scene);
+    if seen.as_ref().is_some_and(|(r, s)| (r, s) == now) {
+        return;
+    }
+    *seen = Some((options.robot.clone(), options.scene.clone()));
+    let (robot, scene) = (library::id(&options.robot), library::id(&options.scene));
+    if files.1.last_robot != robot || files.1.last_scene != scene {
+        files.1.last_robot = robot;
+        files.1.last_scene = scene;
+        files.0.save_settings(&files.1);
+    }
+}
+
+/// The window's close button of the system, or the system's own way to close
+/// it, asks to quit as the menu does.
+fn close_requested(mut asked: MessageReader<WindowCloseRequested>, mut show: ResMut<Show>) {
+    if asked.read().count() > 0 {
+        show.quit = true;
+    }
+}
+
+/// The shortcuts with Ctrl (Cmd on a Mac), the function keys and Esc. Ctrl+S
+/// and Ctrl+O work even while typing. The others wait until no text box has
+/// the keyboard, as Esc is for the text box then.
+fn shortcuts(
+    mut contexts: EguiContexts,
+    mut show: ResMut<Show>,
+    mut options: ResMut<Options>,
+    session: Res<Session>,
+    editor: Res<Editor>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    let focused = ctx.memory(|m| m.focused());
+    let typing = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+    if show.typing != typing {
+        show.typing = typing;
+    }
+    // A question waits for its answer first.
+    if show.restart || show.quit {
+        return Ok(());
+    }
+    let command = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key));
+    if command(egui::Key::S) {
+        show.project = Some(projects::Ask::Save);
+    }
+    if command(egui::Key::O) {
+        show.project = Some(projects::Ask::Open);
+    }
+    if typing {
+        return Ok(());
+    }
+    let pressed = |key| ctx.input(|i| i.key_pressed(key));
+    if pressed(egui::Key::F1) {
+        update::open_page(GUIDE);
+    }
+    // As Run > Start again…, for the simulation only.
+    if pressed(egui::Key::F5) && !session.is_real() && !editor.open {
+        show.restart = true;
+    }
+    if pressed(egui::Key::Escape) {
+        if options.place_robot {
+            options.place_robot = false;
+        } else if show.about {
+            show.about = false;
+        } else if show.keys {
+            show.keys = false;
+        }
+    }
+    Ok(())
+}
+
+/// Asks before what cannot be undone: starting the run again, and quitting
+/// while something is not saved.
+#[allow(clippy::too_many_arguments)] // A system takes what it uses.
+fn ask(
+    mut contexts: EguiContexts,
+    mut show: ResMut<Show>,
+    mut session: ResMut<Session>,
+    options: Res<Options>,
+    mut programs: ResMut<programs::Programs>,
+    editor: Res<Editor>,
+    files: Res<panel::Files>,
+    mut exit: MessageWriter<AppExit>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    if show.restart {
+        let answer = question(ctx, "Start again?", RESTART, "Start again", "Keep going");
+        if let Some(yes) = answer {
+            show.restart = false;
+            if yes {
+                restart(&mut session, &options);
+            }
+        }
+    }
+    if !show.quit {
+        return Ok(());
+    }
+    let Some(lost) = unsaved(programs.unsaved(), editor.unsaved()) else {
+        show.quit = false;
+        exit.write(AppExit::Success);
+        return Ok(());
+    };
+    if let Some(yes) = question(ctx, "Quit Robo-Sim?", lost, "Quit", "Cancel") {
+        show.quit = false;
+        if yes {
+            // The program's changes are kept in a file of their own.
+            programs.keep_before_quit(files.0.folder());
+            exit.write(AppExit::Success);
+        }
+    }
+    Ok(())
+}
+
+/// What is not saved and is lost on quitting, if anything.
+fn unsaved(program: bool, scene: bool) -> Option<&'static str> {
+    match (program, scene) {
+        (true, true) => Some("The program and the scene have changes that are not saved."),
+        (true, false) => Some("The program has changes that are not saved."),
+        (false, true) => Some("The scene has changes that are not saved."),
+        (false, false) => None,
+    }
+}
+
+/// A small question in the middle of the window, with a button to say yes and
+/// one to say no. Enter says yes, and Esc no. Returns the answer, once given.
+fn question(ctx: &egui::Context, title: &str, text: &str, yes: &str, no: &str) -> Option<bool> {
+    let mut answer = None;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_max_width(320.0);
+            ui.label(text);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(yes).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(no).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        answer = Some(true);
+    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        answer = Some(false);
+    }
+    answer
 }
 
 /// Draws often only while something moves, and never more often than the eye
@@ -654,5 +875,31 @@ fn take_picture(
     }
     if *taken && *frames > 3 && picture.0.exists() {
         exit.write(AppExit::Success);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_starts_with_what_was_used_last_if_it_is_there() {
+        let robots = [
+            PathBuf::from("robots/amr/robot.toml"),
+            PathBuf::from("robots/arm6/robot.toml"),
+        ];
+        assert_eq!(start_with(None, "arm6", &robots, "amr"), "arm6");
+        // Asked for on the command line, or gone since.
+        assert_eq!(start_with(Some("x".into()), "arm6", &robots, "amr"), "x");
+        assert_eq!(start_with(None, "gone", &robots, "amr"), "amr");
+        assert_eq!(start_with(None, "", &robots, "amr"), "amr");
+    }
+
+    #[test]
+    fn quitting_tells_what_is_not_saved() {
+        assert_eq!(unsaved(false, false), None);
+        assert!(unsaved(true, false).is_some_and(|t| t.contains("program")));
+        assert!(unsaved(false, true).is_some_and(|t| t.contains("scene")));
+        assert!(unsaved(true, true).is_some_and(|t| t.contains("program and the scene")));
     }
 }

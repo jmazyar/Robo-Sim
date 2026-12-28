@@ -192,6 +192,8 @@ const OPEN: &str = "Choose a Python program to open. Changes to the one shown th
                     saved are kept in programs, in a file named unsaved and the time.";
 const SAVE: &str = "Saves the program in the file named on the left";
 const SAVE_AS: &str = "Choose a folder and a name to save the program under";
+const UNDO: &str = "Brings back the program as it was before the AI wrote or fixed it. \
+                    It is offered until you change the program.";
 const CLEAR: &str = "Clears what the program printed. The program and its error mark stay.";
 const RECORD: &str = "Choose Record, then send the robot as usual: clicks in the view, \
                       places, the drive pad, the arm picture and the gripper. Each goal \
@@ -223,12 +225,25 @@ pub struct Programs {
     /// The file browser of Open… or Save as…, while it shows, and whether it
     /// saves.
     browser: Option<(Browser, bool)>,
+    /// The program before the AI wrote or fixed it, while the AI's program
+    /// shows unchanged.
+    undo: Option<Undo>,
+}
+
+/// The program before the AI wrote or fixed it, to go back to.
+struct Undo {
+    code: String,
+    saved: String,
+    file: String,
+    /// What the AI wrote, which the program shown must still be.
+    after: String,
 }
 
 struct Job {
     child: Child,
-    /// The file that the AI writes. None for a program that runs.
-    writes: Option<PathBuf>,
+    /// The file that the AI writes, and the program before it. None for a
+    /// program that runs.
+    writes: Option<(PathBuf, Undo)>,
     link: Option<Link>,
     /// The AI drives, live.
     pilot: bool,
@@ -268,6 +283,8 @@ enum Todo {
     Forget,
     Check,
     Fix,
+    /// Brings back the program from before the AI's.
+    Undo,
     Pilot,
     AiSettings,
     /// Runs this command in the Terminal.
@@ -314,12 +331,31 @@ impl Programs {
         Ok((self.file.trim().to_owned(), self.task.clone()))
     }
 
-    /// Shows the program and the task that a project keeps.
+    /// Shows the program and the task that a project keeps. A project
+    /// without a program shows none; changes to the one shown that are not
+    /// saved are kept.
     pub fn open_project(&mut self, file: &str, task: &str, folder: &Path) {
         self.task = task.to_owned();
-        if !file.trim().is_empty() {
+        if file.trim().is_empty() {
+            self.keep_unsaved(folder);
+            self.shows(String::new());
+            self.file.clear();
+            (self.failed, self.error_line, self.undo) = (false, None, None);
+        } else {
             self.open_file(&folder.join(file), folder);
         }
+    }
+
+    /// Whether the program shown has changes that are not saved.
+    pub fn unsaved(&self) -> bool {
+        self.code != self.saved && !self.code.trim().is_empty()
+    }
+
+    /// Keeps the program shown, if it has changes that are not saved, in
+    /// programs, in a file named unsaved and the time, as when another
+    /// program takes its place: for quitting without saving.
+    pub fn keep_before_quit(&mut self, folder: &Path) {
+        self.keep_unsaved(folder);
     }
 
     /// The program shown and what Python printed, for the AI to read.
@@ -466,6 +502,9 @@ impl Programs {
             state.store(ui.ctx(), id);
             ui.memory_mut(|m| m.request_focus(id));
         }
+        if !writing && ui.memory(|m| m.has_focus(id)) {
+            editor_keys(ui, id, &mut self.code);
+        }
         egui::ScrollArea::vertical()
             .id_salt("program")
             .max_height(320.0)
@@ -518,6 +557,11 @@ impl Programs {
             self.code.insert_str(at, text);
             self.cursor = self.cursor.map(|n| n + text.chars().count());
         }
+        // Undo is offered until the AI's program is changed.
+        if self.undo.as_ref().is_some_and(|u| u.after != self.code) {
+            self.undo = None;
+        }
+        let undo = self.undo.is_some();
         ui.horizontal(|ui| {
             if busy {
                 if ui.button("Stop").clicked() {
@@ -537,6 +581,12 @@ impl Programs {
                     let fix = ui.button("Ask the AI to fix it");
                     if fix.on_hover_text(fix_text(&now.ai)).clicked() {
                         todo = Some(Todo::Fix);
+                    }
+                }
+                if undo {
+                    let back = ui.button("Undo the AI's change");
+                    if back.on_hover_text(UNDO).clicked() {
+                        todo = Some(Todo::Undo);
                     }
                 }
                 if real {
@@ -606,7 +656,8 @@ impl Programs {
                 let example = &EXAMPLES[i];
                 self.keep_unsaved(folder);
                 self.shows(example.text.to_owned());
-                self.file = format!("programs/{}", example.file);
+                let file = format!("programs/{}", example.file);
+                self.file = free_name(folder, &file, Some(example.text));
                 Ok(())
             }
             Todo::Record => {
@@ -616,8 +667,9 @@ impl Programs {
             Todo::Recorded => {
                 let goals = session.recording.take().unwrap_or_default();
                 self.keep_unsaved(folder);
-                self.shows(recorded(&goals, session, options));
-                self.file = "programs/recorded.py".to_owned();
+                let code = recorded(&goals, session, options);
+                self.file = free_name(folder, "programs/recorded.py", Some(&code));
+                self.shows(code);
                 self.say("The program is made, in place of the one shown. Read it, then Run.");
                 Ok(())
             }
@@ -627,6 +679,7 @@ impl Programs {
             }
             Todo::Check => self.check(folder),
             Todo::Fix => self.fix(folder, options, ai),
+            Todo::Undo => self.undo(folder),
         };
         if let Err(e) = done {
             self.say(format!("{e:#}"));
@@ -654,7 +707,8 @@ impl Programs {
              if __name__ == \"__main__\":\n    \
              raise SystemExit(0 if robosim.main(task) else 1)\n"
         );
-        self.file = "programs/find.py".to_owned();
+        let file = format!("programs/{}", file_name(&format!("find {thing}")));
+        self.file = free_name(folder, &file, Some(&self.code));
         self.run(folder, session, options)
     }
 
@@ -686,6 +740,7 @@ impl Programs {
     fn fix(&mut self, folder: &Path, options: &Options, ai: &Choice) -> anyhow::Result<()> {
         ensure!(!self.busy(), "Stop the program first.");
         let file = self.save(folder)?;
+        let before = self.before();
         install(folder)?;
         let error = folder.join("programs").join("error.txt");
         {
@@ -719,9 +774,10 @@ impl Programs {
         let choice = ai.args();
         args.extend(choice.iter().map(String::as_str));
         let child = self.start(folder, &args, None, false)?;
+        self.undo = None;
         self.job = Some(Job {
             child,
-            writes: Some(file),
+            writes: Some((file, before)),
             link: None,
             pilot: false,
             mission: false,
@@ -740,6 +796,9 @@ impl Programs {
         self.keep_unsaved(folder);
         std::fs::create_dir_all(folder.join("programs"))?;
         let name = format!("programs/{}", file_name(&self.task));
+        // A new name, as the AI writes the file over.
+        let name = free_name(folder, &name, None);
+        let before = self.before();
         let file = folder.join(&name);
         let robot = options.robot.display().to_string();
         let scene = options.scene.display().to_string();
@@ -759,9 +818,10 @@ impl Programs {
         args.extend(choice.iter().map(String::as_str));
         let child = self.start(folder, &args, None, false)?;
         self.file = name;
+        self.undo = None;
         self.job = Some(Job {
             child,
-            writes: Some(file),
+            writes: Some((file, before)),
             link: None,
             pilot: false,
             mission: false,
@@ -793,6 +853,7 @@ impl Programs {
         let choice = ai.args();
         args.extend(choice.iter().map(String::as_str));
         self.launch(folder, session, options, &args, true, false)?;
+        self.undo = None;
         let name = ai.label();
         self.say(format!("{name} drives the robot. Stop ends it at once."));
         Ok(())
@@ -853,6 +914,10 @@ impl Programs {
         };
         let _ = job.child.kill();
         let _ = job.child.wait();
+        // The AI wrote nothing: the program shown keeps its file.
+        if let Some((_, before)) = job.writes.take() {
+            self.file = before.file;
+        }
         if let (Some(session), Some(_)) = (session, &job.link) {
             // The simulation goes on, as it did before a mission was held.
             if job.mission {
@@ -919,10 +984,41 @@ impl Programs {
         self.code = code;
     }
 
+    /// The program shown, to go back to once the AI changed it.
+    fn before(&self) -> Undo {
+        Undo {
+            code: self.code.clone(),
+            saved: self.saved.clone(),
+            file: self.file.clone(),
+            after: String::new(),
+        }
+    }
+
+    /// Brings back the program from before the AI wrote or fixed it, in its
+    /// file too when the AI wrote over that.
+    fn undo(&mut self, folder: &Path) -> anyhow::Result<()> {
+        let Some(before) = self.undo.take() else {
+            return Ok(());
+        };
+        let file = folder.join(before.file.trim());
+        let written = std::fs::read_to_string(&file).is_ok_and(|t| t == before.after);
+        let over = written && !before.file.trim().is_empty();
+        (self.code, self.saved, self.file) = (before.code, before.saved, before.file);
+        (self.failed, self.error_line) = (false, None);
+        if over {
+            if let Err(e) = write_atomic(&file, &self.code) {
+                bail!("cannot save {}: {e}", file.display());
+            }
+            self.saved.clone_from(&self.code);
+        }
+        self.say("The program is back as it was before the AI changed it.");
+        Ok(())
+    }
+
     /// Keeps changes to the program shown that are not saved, before another
     /// program takes its place.
     fn keep_unsaved(&mut self, folder: &Path) {
-        if self.code == self.saved || self.code.trim().is_empty() {
+        if !self.unsaved() {
             return;
         }
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -1000,6 +1096,7 @@ impl Programs {
         let mut all = vec!["-m", "robosim_missions"];
         all.extend_from_slice(args);
         locked(&self.events).clear();
+        self.undo = None;
         if live {
             self.launch(folder, session, options, &all, false, true)?;
         } else {
@@ -1070,14 +1167,23 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     }
     programs.job = None;
     let said = match writes {
-        Some(file) if status.success() => match std::fs::read_to_string(&file) {
+        Some((file, mut before)) if status.success() => match std::fs::read_to_string(&file) {
             Ok(code) => {
+                before.after.clone_from(&code);
                 programs.shows(code);
+                programs.undo = Some(before);
                 "The program is written. Read it, then choose Run."
             }
-            Err(_) => "The AI wrote no program.",
+            Err(_) => {
+                programs.file = before.file;
+                "The AI wrote no program."
+            }
         },
-        Some(_) => "No program was written: see why above.",
+        // The program shown stays, with its file.
+        Some((_, before)) => {
+            programs.file = before.file;
+            "No program was written: see why above."
+        }
         None if pilot && status.success() => "The AI has stopped driving.",
         None if pilot => "The AI stopped driving with an error: see above.",
         None if mission && status.success() => "The mission has ended.",
@@ -1270,9 +1376,93 @@ fn file_name(task: &str) -> String {
     }
 }
 
+/// A file name in `folder` for a program with `text`, so that no other
+/// program is saved over: `file` itself when there is none there yet, or
+/// the same program, or else `file` with -2, -3… before its ending. With no
+/// `text`, the file must not be there at all.
+fn free_name(folder: &Path, file: &str, text: Option<&str>) -> String {
+    let taken = |name: &str| {
+        let path = folder.join(name);
+        let other = |t: &str| std::fs::read_to_string(&path).ok().as_deref() != Some(t);
+        path.exists() && text.is_none_or(other)
+    };
+    if !taken(file) {
+        return file.to_owned();
+    }
+    let (stem, ending) = match file.rsplit_once('.') {
+        Some((stem, ending)) if !stem.is_empty() && !ending.contains(['/', '\\']) => {
+            (stem, format!(".{ending}"))
+        }
+        _ => (file, String::new()),
+    };
+    (2..)
+        .map(|n| format!("{stem}-{n}{ending}"))
+        .find(|name| !taken(name))
+        .unwrap_or_else(|| file.to_owned())
+}
+
+/// A change to the program by a key.
+type Change = fn(&str, usize, usize) -> code::Edit;
+
+/// Tab, Shift+Tab and Enter in the program, as Python wants them: four
+/// spaces, not a tab, and a new line as far in as the one before. The keys
+/// are taken before the editor `id` sees them.
+fn editor_keys(ui: &egui::Ui, id: egui::Id, text: &mut String) {
+    use egui::text::{CCursor, CCursorRange};
+    let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) else {
+        return;
+    };
+    let Some(range) = state.cursor.char_range() else {
+        return;
+    };
+    let change: Option<Change> = ui.input_mut(|i| {
+        use egui::{Key, Modifiers};
+        if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+            Some(code::outdent as Change)
+        } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+            Some(code::indent as Change)
+        } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+            Some(code::new_line as Change)
+        } else {
+            None
+        }
+    });
+    let Some(change) = change else {
+        return;
+    };
+    let (a, b) = (range.primary.index.0, range.secondary.index.0);
+    let edit = change(text.as_str(), a.min(b), a.max(b));
+    *text = edit.text;
+    let (start, end) = (CCursor::new(edit.start), CCursor::new(edit.end));
+    state.cursor.set_char_range(Some(CCursorRange::two(start, end)));
+    state.store(ui.ctx(), id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_not_saved_over() {
+        let folder = std::env::temp_dir().join(format!("robo-sim-names-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("programs")).unwrap();
+        let name = "programs/wander.py";
+        assert_eq!(free_name(&folder, name, Some("a")), name);
+        std::fs::write(folder.join(name), "a").unwrap();
+        // The same program takes its own file again.
+        assert_eq!(free_name(&folder, name, Some("a")), name);
+        assert_eq!(free_name(&folder, name, Some("b")), "programs/wander-2.py");
+        assert_eq!(free_name(&folder, name, None), "programs/wander-2.py");
+        std::fs::write(folder.join("programs/wander-2.py"), "c").unwrap();
+        assert_eq!(free_name(&folder, name, Some("b")), "programs/wander-3.py");
+        assert_eq!(free_name(&folder, name, Some("c")), "programs/wander-2.py");
+        std::fs::write(folder.join("programs/notes"), "a").unwrap();
+        assert_eq!(
+            free_name(&folder, "programs/notes", None),
+            "programs/notes-2"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn numbers_are_short() {

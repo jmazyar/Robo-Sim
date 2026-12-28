@@ -3,8 +3,9 @@
 use crate::editor::Editor;
 use crate::graphs::Graphs;
 use crate::importer::Importer;
-use crate::library::{Angles, Graphics, Library, Settings, Theme, id, label};
-use crate::projects::Ask;
+use crate::library::{Angles, Graphics, Library, Moved, Settings, Theme, id, label};
+use crate::programs::Programs;
+use crate::projects::{Ask, Projects};
 use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::shop::Shop;
@@ -23,7 +24,7 @@ use robo_msgs::RobotKind;
 use robo_sim::Scene;
 use robo_sim::suite::{Goal, Hand};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The side panel's first width.
 pub const PANEL_WIDTH: f32 = 310.0;
@@ -94,12 +95,19 @@ pub fn panel(
     mut importer: ResMut<Importer>,
     mut voice: ResMut<Voice>,
     mut exit: MessageWriter<AppExit>,
-    pace: Res<Pace>,
-    shapes: Res<Shapes>,
+    (pace, shapes): (Res<Pace>, Res<Shapes>),
+    (projects, programs, mut messages): (Res<Projects>, Res<Programs>, Local<Messages>),
 ) -> Result {
     // The graphs name their angles in the chosen unit.
     if session.angles != files.1.angles {
         session.angles = files.1.angles;
+    }
+    let messages = &mut *messages;
+    messages.note(session.notice.as_deref());
+    let unsaved = programs.unsaved() || editor.unsaved();
+    if projects.is_changed() || unsaved != messages.unsaved || messages.title.is_empty() {
+        messages.title = project_title(projects.name().as_deref(), unsaved);
+        messages.unsaved = unsaved;
     }
     let ctx = contexts.ctx_mut()?;
     close_menus_on_view(ctx);
@@ -134,12 +142,17 @@ pub fn panel(
                     voice: &mut voice,
                 };
                 quit = menus.ui(ui);
+                ui.separator();
+                let title = RichText::new(messages.title.as_str()).weak();
+                ui.label(title).on_hover_text(PROJECT);
                 quit |= crate::chrome::bar(ui, &mut show);
             });
         });
+    // The app asks about work that is not saved before it quits.
     if quit {
-        exit.write(AppExit::Success);
+        show.quit = true;
     }
+    let mut undo = false;
     egui::Panel::bottom("status bar")
         .exact_size(STATUS_HEIGHT)
         .show(&mut root, |ui| status_bar(ui, &session, files.1.angles));
@@ -169,11 +182,15 @@ pub fn panel(
                     update_banner(ui, &mut updater, &files.0, &mut exit);
                     ui.add_enabled_ui(!editor.open, |ui| {
                         where_it_runs(ui, &mut session, &options, &mut real);
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text(NOT_EDITING);
                     ui.add_space(4.0);
-                    what(ui, &mut session, &mut options, &mut files);
+                    what(ui, &mut session, &mut options, &mut files, messages);
                     ui.separator();
-                    controls(ui, &mut session, &options, editor.open);
+                    let can_undo = messages.can_undo();
+                    let editing = editor.open;
+                    undo = controls(ui, &mut session, &mut show, editing, can_undo);
                     if !editor.open {
                         goal(ui, &mut session, &mut options, &mut show);
                         if session.can_move() {
@@ -185,7 +202,9 @@ pub fn panel(
                     ui.separator();
                     ui.add_enabled_ui(!editor.open, |ui| {
                         real_robot(ui, &mut session, &mut options, &mut real);
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text(NOT_EDITING);
                 });
             });
         if !fold && ctx.input(|i| !i.pointer.any_down()) {
@@ -198,6 +217,10 @@ pub fn panel(
         shown.response.rect.right()
     };
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(PANEL_EDGE), edge));
+    // With the panel hidden, its messages show over the 3D view.
+    if files.1.panel_hidden {
+        undo |= toasts(ctx, &mut session, messages);
+    }
     if fold {
         files.1.panel_hidden = !files.1.panel_hidden;
         files.0.save_settings(&files.1);
@@ -236,9 +259,12 @@ pub fn panel(
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(middle)
             .show(ctx, |ui| {
-                delete_scenes(ui, &mut session, &options, &mut files)
+                delete_scenes(ui, &mut session, &options, &mut files, messages)
             });
         show.delete_scenes = open;
+    }
+    if undo {
+        bring_back(&mut session, &mut files, messages);
     }
     if show.welcome {
         let mut open = true;
@@ -257,7 +283,11 @@ pub fn panel(
                     |all: &[PathBuf], name: &str| all.iter().find(|f| id(f) == name).cloned();
                 let found = (find(&files.0.robots, robot), find(&files.0.scenes, scene));
                 match found {
-                    (Some(r), Some(s)) => use_pair(r, s, &mut session, &mut options, &mut files),
+                    (Some(r), Some(s)) => {
+                        if let Err(e) = use_pair(r, s, &mut session, &mut options, &mut files) {
+                            session.error = Some(format!("{e:#}"));
+                        }
+                    }
                     _ => {
                         let text = format!("{robot} or {scene} is not in the data folder.");
                         session.error = Some(text);
@@ -265,7 +295,9 @@ pub fn panel(
                 }
             }
             Some(Start::Recent(robot, scene)) => {
-                use_pair(robot, scene, &mut session, &mut options, &mut files)
+                if let Err(e) = use_pair(robot, scene, &mut session, &mut options, &mut files) {
+                    session.error = Some(format!("{e:#}"));
+                }
             }
             Some(Start::Edit) => editor.start(&mut session, &mut options),
             Some(Start::Program) => show.program = true,
@@ -316,8 +348,8 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
         ),
         (
             "Fly a drone",
-            "A quadcopter on a course with gates. Click its Places, under Places, steps and \
-             map on the left, to fly it from gate to gate.",
+            "A quadcopter on a course with gates. Open Navigation, on the left, and click its \
+             places to fly it from gate to gate.",
             Start::Try("quadcopter", "drone_course"),
         ),
         (
@@ -376,27 +408,35 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
 const TIPS: &str = "Drag to turn the view, with Shift to move it, and scroll to zoom. Help > \
                     User guide explains everything, and Help > Welcome shows this again.";
 
-/// Simulates this robot in this scene, and remembers them as recent.
+/// Simulates this robot in this scene, and remembers them as recent. When
+/// the scene has changes, or the simulation does not start, it says why and
+/// nothing changes.
 pub(crate) fn use_pair(
     robot: PathBuf,
     scene: PathBuf,
     session: &mut Session,
     options: &mut Options,
     files: &mut Files,
-) {
-    if options.edited.is_some() {
-        session.error = Some(EDITED.into());
-        return;
-    }
-    options.robot = robot;
-    options.scene = scene;
-    options.replay = None;
+) -> anyhow::Result<()> {
+    anyhow::ensure!(options.edited.is_none(), EDITED);
+    let robot = std::mem::replace(&mut options.robot, robot);
+    let scene = std::mem::replace(&mut options.scene, scene);
+    let replay = options.replay.take();
+    let new = match options.simulate() {
+        Ok(new) => new,
+        Err(e) => {
+            (options.robot, options.scene, options.replay) = (robot, scene, replay);
+            return Err(e);
+        }
+    };
     session.mission.clear();
-    restart(session, options);
+    session.put_aside = None;
+    session.replace(new);
     if let Some(arm) = session.arm {
         options.tool = arm.tool;
     }
     remember(files, options);
+    Ok(())
 }
 
 const EDITED: &str = "The scene has changes. Save or discard them in the scene editor first.";
@@ -555,25 +595,51 @@ struct Menus<'a> {
     voice: &'a mut Voice,
 }
 
-/// A menu entry with its key.
-fn entry(ui: &mut egui::Ui, enabled: bool, text: &str, key: &str) -> bool {
+/// A menu entry with its key, and what it does when the pointer rests on
+/// it. While `why_not` says why it cannot be chosen, it is greyed out, and
+/// the pointer on it shows why.
+fn item(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str, hover: &str) -> bool {
     let button = egui::Button::new(text).shortcut_text(key);
-    let clicked = ui.add_enabled(enabled, button).clicked();
+    let mut item = ui.add_enabled(why_not.is_none(), button);
+    if !hover.is_empty() {
+        item = item.on_hover_text(hover);
+    }
+    if let Some(why) = why_not {
+        item = item.on_disabled_hover_text(why);
+    }
+    let clicked = item.clicked();
     if clicked {
         ui.close();
     }
     clicked
 }
 
-/// A menu entry that says what it does when the pointer rests on it.
-fn tip(ui: &mut egui::Ui, enabled: bool, text: &str, hover: &str) -> bool {
-    let item = ui.add_enabled(enabled, egui::Button::new(text));
-    let clicked = item.on_hover_text(hover).clicked();
-    if clicked {
-        ui.close();
-    }
-    clicked
+/// A menu entry with its key.
+fn entry(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str) -> bool {
+    item(ui, why_not, text, key, "")
 }
+
+/// A menu entry that says what it does when the pointer rests on it.
+fn tip(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, hover: &str) -> bool {
+    item(ui, why_not, text, "", hover)
+}
+
+/// Why menu entries cannot be chosen now.
+const NOT_REAL: &str = "Disconnect the real robot first: Robot > Disconnect";
+const NOT_EDITING: &str = "Close the scene editor first";
+const SCENE_CHANGED: &str = "Save or discard the scene's changes in the scene editor first";
+const NOT_PAUSED: &str = "Pause first";
+const ARM_STAYS: &str = "An arm stays where the scene puts it";
+const NO_LASER: &str = "It needs a laser scanner to map. Add one in Robot > Choose sensors…";
+const SHOP_BUSY: &str = "Wait until Get robots has finished";
+/// The open project in the menu bar.
+const PROJECT: &str = "The project open now: File > Open project… and Save project. A • means \
+                       changes that are not saved yet, in the program or the scene.";
+const CONTINUE: &str = "Let the time run again";
+const PAUSE: &str = "Stop the time, to look closely";
+const START_AGAIN: &str = "Back to the start: the robot where the scene puts it, and the time \
+                           at 0";
+const STOP: &str = "Stops the robot at once: driving, the mission and the arm";
 
 const DELETE_SCENES: &str = "Delete scenes of your own, such as those made while trying out \
                              mapping. They go to the Deleted folder in Robo-Sim Data.";
@@ -587,7 +653,7 @@ const AI_SETTINGS: &str = "Which AI writes programs, answers about runs and driv
                            the internet, or a model on this computer";
 const GET_ROBOTS: &str = "Robots from many makers, ready to use";
 const IMPORT: &str = "Step by step: a robot or scene file, a ROS map, or a robot on the network. \
-                      A 3D model for the scene: Add a 3D model…";
+                      A 3D model for the scene: Scene > Add a 3D model…";
 const ADD_MODEL: &str = "Put a part or a machine into the scene: an STL, OBJ or DAE file, or a \
                          part from a CAD program saved as STL. You can also drop the file on \
                          the window.";
@@ -603,7 +669,7 @@ const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
 const FAULTS_TIP: &str = "Make the simulated robot as imperfect as a real one";
 const EDIT_SCENE: &str = "Add walls, things and places, and save the scene";
 const MAPS: &str = "Drive around so the robot maps the place, then keep the map as a scene";
-const PROGRAM: &str = "Give it a mission in plain words, or write or record a Python program";
+const PROGRAM: &str = "Tell it what to do: in plain words, or write or record a Python program";
 const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
 const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
 const RESET_LAYOUT: &str = "Programs, navigation, graphs and the terminal go below the 3D view \
@@ -623,14 +689,9 @@ fn export_tip(format: Format) -> &'static str {
 impl Menus<'_> {
     /// The entry that opens the wizard that adds a 3D model to the scene.
     fn add_model(&mut self, ui: &mut egui::Ui) {
-        let real = self.session.is_real();
-        let item = ui.add_enabled(!real, egui::Button::new("Add a 3D model…"));
-        let item = item
-            .on_hover_text(ADD_MODEL)
-            .on_disabled_hover_text("Disconnect the real robot first.");
-        if item.clicked() {
+        let why_not = self.session.is_real().then_some(NOT_REAL);
+        if tip(ui, why_not, "Add a 3D model…", ADD_MODEL) {
             self.editor.add_model(self.session, self.options);
-            ui.close();
         }
     }
 
@@ -652,6 +713,7 @@ impl Menus<'_> {
         }
         let real = self.session.is_real();
         let show = &mut *self.show;
+        // As the windows are titled.
         let windows = [
             (&mut show.program, "Program"),
             (&mut show.navigation, "Navigation"),
@@ -659,7 +721,7 @@ impl Menus<'_> {
             (&mut self.graphs.open, "Graphs"),
             (&mut show.terminal, "Terminal"),
             (&mut show.python, "Python setup"),
-            (&mut self.shop.open, "Robots"),
+            (&mut self.shop.open, "Get robots"),
             (&mut show.displays, "Displays"),
             (&mut show.sensors, "Sensors"),
             (&mut show.fit, "Choose sensors"),
@@ -669,9 +731,11 @@ impl Menus<'_> {
         for (open, name) in windows {
             ui.checkbox(open, name);
         }
-        ui.add_enabled_ui(!real, |ui| ui.checkbox(&mut show.faults, "Faults"));
+        let faults = egui::Checkbox::new(&mut show.faults, "Faults");
+        ui.add_enabled(!real, faults)
+            .on_disabled_hover_text(NOT_REAL);
         ui.separator();
-        if tip(ui, true, "Reset layout", RESET_LAYOUT) {
+        if tip(ui, None, "Reset layout", RESET_LAYOUT) {
             crate::dock::reset_layout();
         }
     }
@@ -681,6 +745,10 @@ impl Menus<'_> {
         let mut quit = false;
         let real = self.session.is_real();
         let editing = self.editor.open;
+        let not_real = real.then_some(NOT_REAL);
+        let not_editing = editing.then_some(NOT_EDITING);
+        // For what changes the robot, the scene, the project or the time.
+        let free = not_real.or(not_editing);
         if !crate::chrome::OWN_BUTTONS {
             ui.add_space(crate::chrome::MAC_BUTTONS);
         }
@@ -691,19 +759,45 @@ impl Menus<'_> {
             )));
         }
         ui.menu_button("File", |ui| {
-            let free = !real && !editing;
-            if tip(ui, !real, "Open project…", OPEN_PROJECT) {
+            if item(ui, free, "Open project…", "Ctrl+O", OPEN_PROJECT) {
                 self.show.project = Some(Ask::Open);
             }
-            if tip(ui, free, "Save project", SAVE_PROJECT) {
+            if item(ui, free, "Save project", "Ctrl+S", SAVE_PROJECT) {
                 self.show.project = Some(Ask::Save);
             }
             if tip(ui, free, "Save project as…", SAVE_PROJECT_AS) {
                 self.show.project = Some(Ask::SaveAs);
             }
             ui.separator();
-            ui.add_enabled_ui(free, |ui| {
-                ui.menu_button("Robot", |ui| {
+            if tip(ui, None, "Import…", IMPORT) {
+                self.importer.open = true;
+            }
+            ui.add_enabled_ui(!self.shop.busy(), |ui| {
+                ui.menu_button("Export", |ui| {
+                    for format in Format::ALL {
+                        let hover = format!("{}. {EXPORTS}", export_tip(format));
+                        if ui.button(format.name()).on_hover_text(hover).clicked() {
+                            self.shop.export(self.options, self.files, format);
+                            ui.close();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text(SHOP_BUSY);
+            ui.separator();
+            if tip(ui, None, "Open data folder", DATA) {
+                update::open_page(&self.files.0.folder().to_string_lossy());
+            }
+            if tip(ui, None, "Reload files", RELOAD) {
+                self.files.0.refresh();
+            }
+            ui.separator();
+            quit = entry(ui, None, "Quit", "");
+        });
+        ui.menu_button("Robot", |ui| {
+            ui.add_enabled_ui(free.is_none(), |ui| {
+                ui.menu_button("Choose a robot", |ui| {
                     let robots = self.files.0.robots.clone();
                     for file in robots {
                         if ui
@@ -716,171 +810,167 @@ impl Menus<'_> {
                         }
                     }
                 });
-                ui.add_enabled_ui(self.options.edited.is_none(), |ui| {
-                    ui.menu_button("Scene", |ui| {
-                        let scenes = self.files.0.scenes.clone();
-                        for file in scenes {
-                            if ui
-                                .selectable_label(file == self.options.scene, label(&file))
-                                .clicked()
-                            {
-                                let robot = self.options.robot.clone();
-                                use_pair(robot, file, self.session, self.options, self.files);
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-            });
-            ui.separator();
-            if tip(ui, true, "Get robots…", GET_ROBOTS) {
+            })
+            .response
+            .on_disabled_hover_text(free.unwrap_or_default());
+            if tip(ui, None, "Get robots…", GET_ROBOTS) {
                 self.shop.open = true;
             }
-            if tip(ui, true, "Import…", IMPORT) {
-                self.importer.open = true;
-            }
-            self.add_model(ui);
-            ui.add_enabled_ui(!self.shop.busy(), |ui| {
-                ui.menu_button("Export", |ui| {
-                    for format in Format::ALL {
-                        let hover = format!("{}. {EXPORTS}", export_tip(format));
-                        if ui.button(format.name()).on_hover_text(hover).clicked() {
-                            self.shop.export(self.options, self.files, format);
-                            ui.close();
-                        }
-                    }
-                });
-            });
             ui.separator();
-            if tip(ui, true, "Open data folder", DATA) {
-                update::open_page(&self.files.0.folder().to_string_lossy());
-            }
-            if tip(ui, true, "Reload files", RELOAD) {
-                self.files.0.refresh();
-            }
-            ui.separator();
-            quit = entry(ui, true, "Quit", "");
-        });
-        ui.menu_button("Robot", |ui| {
-            if tip(ui, !editing, "Connect to a real robot…", WATCH) {
+            if tip(ui, not_editing, "Connect to a real robot…", WATCH) {
                 self.real.show(Purpose::Watch);
             }
-            if tip(ui, !editing, "Run on the real robot…", DRIVE) {
+            if tip(ui, not_editing, "Run on the real robot…", DRIVE) {
                 self.real.show(Purpose::Drive);
             }
-            if tip(ui, !real, "Read from a real robot…", READ) {
+            if tip(ui, not_real, "Read from a real robot…", READ) {
                 self.importer.read_robot();
             }
-            if tip(ui, !editing, "Map a real place…", MAP_PLACE) {
+            if tip(ui, not_editing, "Map a real place…", MAP_PLACE) {
                 self.show.mapping = true;
             }
-            if real && tip(ui, true, "Disconnect", "Back to the simulation") {
+            if real && tip(ui, None, "Disconnect", "Back to the simulation") {
                 restart(self.session, self.options);
             }
             ui.separator();
-            if entry(ui, true, "Stop", "Space") {
-                self.session.stop();
-            }
-            if tip(ui, !real, "Faults…", FAULTS_TIP) {
-                self.show.faults = true;
-            }
-            let put = !real && !editing && !self.session.is_arm();
+            let put = free.or(self.session.is_arm().then_some(ARM_STAYS));
             let text = if self.options.place_robot {
                 "Click where, drag the way it faces"
             } else {
                 "Put it somewhere…"
             };
-            let item = ui.add_enabled(put, egui::Button::new(text));
-            if item.on_hover_text(PUT).clicked() {
+            if tip(ui, put, text, PUT) {
                 self.options.place_robot = !self.options.place_robot;
-                ui.close();
             }
-            if tip(ui, true, "Navigation…", NAVIGATION) {
+            if tip(ui, None, "Navigation…", NAVIGATION) {
                 self.show.navigation = true;
             }
-            if tip(ui, true, "Sensors…", "See what its sensors sense now") {
+            if tip(ui, None, "Sensors…", "See what its sensors sense now") {
                 self.show.sensors = true;
             }
-            if tip(ui, !real, "Choose sensors…", "Add or remove sensors") {
+            if tip(ui, not_real, "Choose sensors…", "Add or remove sensors") {
                 self.show.fit = true;
             }
             let hover = "Size, speeds and where its sensors are, without editing its file";
-            if tip(ui, !real, "Robot properties…", hover) {
+            if tip(ui, not_real, "Robot properties…", hover) {
                 self.show.properties = true;
             }
-            if tip(ui, true, "Graphs…", "Live graphs of what the robot does") {
-                self.graphs.open = true;
+            if tip(ui, not_real, "Faults…", FAULTS_TIP) {
+                self.show.faults = true;
             }
-            ui.separator();
-            if tip(ui, true, "Get robots…", GET_ROBOTS) {
-                self.shop.open = true;
+            if tip(ui, None, "Graphs…", "Live graphs of what the robot does") {
+                self.graphs.open = true;
             }
         });
         ui.menu_button("Scene", |ui| {
-            let sim = !real && !editing;
-            if tip(ui, !real, "Edit scene", EDIT_SCENE) && !editing {
+            let changed = self.options.edited.is_some().then_some(SCENE_CHANGED);
+            let choose = free.or(changed);
+            ui.add_enabled_ui(choose.is_none(), |ui| {
+                ui.menu_button("Choose a scene", |ui| {
+                    let scenes = self.files.0.scenes.clone();
+                    for file in scenes {
+                        if ui
+                            .selectable_label(file == self.options.scene, label(&file))
+                            .clicked()
+                        {
+                            let robot = self.options.robot.clone();
+                            let files = &mut *self.files;
+                            let pair = use_pair(robot, file, self.session, self.options, files);
+                            if let Err(e) = pair {
+                                self.session.error = Some(format!("{e:#}"));
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+            })
+            .response
+            .on_disabled_hover_text(choose.unwrap_or_default());
+            let open = editing.then_some("The scene editor is open already");
+            if tip(ui, not_real.or(open), "Scene editor…", EDIT_SCENE) {
                 self.editor.start(self.session, self.options);
             }
             self.add_model(ui);
-            let maps = !self.session.is_arm() && self.session.cfg.lidar().is_some();
-            if tip(ui, maps && !editing, "Map and make a scene from it", MAPS) {
+            let laser = self.session.cfg.lidar().is_some();
+            let maps = match (self.session.is_arm(), laser) {
+                (true, _) => Some("An arm does not drive around to map"),
+                (false, false) => Some(NO_LASER),
+                (false, true) => not_editing,
+            };
+            if tip(ui, maps, "Map and make a scene from it", MAPS) {
                 self.show.map = true;
                 self.show.laser = true;
                 self.show.open_map = true;
                 self.show.navigation = true;
             }
-            if tip(ui, !real, "Delete scenes…", DELETE_SCENES) {
+            if tip(ui, not_real, "Delete scenes…", DELETE_SCENES) {
                 self.show.delete_scenes = true;
             }
-            ui.separator();
+        });
+        ui.menu_button("Run", |ui| {
             let paused = self.session.paused;
-            if entry(ui, sim, if paused { "Continue" } else { "Pause" }, "P") {
+            let (text, hover) = if paused {
+                ("Continue", CONTINUE)
+            } else {
+                ("Pause", PAUSE)
+            };
+            if item(ui, free, text, "P", hover) {
                 self.session.paused = !paused;
             }
-            if entry(ui, sim && paused, "Step 0.05 s", ".") {
+            let step = free.or((!paused).then_some(NOT_PAUSED));
+            if entry(ui, step, "Step 0.05 s", ".") {
                 self.session.step();
             }
-            if entry(ui, sim, "Restart", "R") {
-                restart(self.session, self.options);
+            // It asks first, as the keys do.
+            if item(ui, free, "Start again…", "R, F5", START_AGAIN) {
+                self.show.restart = true;
             }
-            ui.menu_button("Speed", |ui| {
-                for pace in [0.5, 1.0, 2.0, 5.0] {
-                    if ui
-                        .selectable_label(self.session.pace == pace, format!("{pace}x"))
-                        .clicked()
-                    {
-                        self.session.pace = pace;
-                        ui.close();
+            ui.add_enabled_ui(free.is_none(), |ui| {
+                ui.menu_button("Speed", |ui| {
+                    for pace in [0.5, 1.0, 2.0, 5.0] {
+                        if ui
+                            .selectable_label(self.session.pace == pace, format!("{pace}x"))
+                            .clicked()
+                        {
+                            self.session.pace = pace;
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
+            })
+            .response
+            .on_disabled_hover_text(free.unwrap_or_default());
+            ui.separator();
+            if item(ui, None, "Stop the robot", "Space", STOP) {
+                self.session.stop();
+            }
         });
         ui.menu_button("Program", |ui| {
-            if tip(ui, true, "Tell it what to do…", PROGRAM) {
+            if tip(ui, None, "Program…", PROGRAM) {
                 self.show.program = true;
             }
-            if tip(ui, true, "Voice…", VOICE) {
+            if tip(ui, None, "Voice…", VOICE) {
                 self.voice.open = true;
             }
-            if tip(ui, true, "AI settings…", AI_SETTINGS) {
+            if tip(ui, None, "AI settings…", AI_SETTINGS) {
                 self.show.ai = true;
             }
             let missions = "The robot plans a task in steps and does it, with photos and tests";
-            if tip(ui, true, "AI missions…", missions) {
+            if tip(ui, None, "AI missions…", missions) {
                 self.show.missions = true;
             }
             ui.separator();
             let python = "Robo-Sim's own Python, its extras, or this computer's Python";
-            if tip(ui, true, "Python setup…", python) {
+            if tip(ui, None, "Python setup…", python) {
                 self.show.python = true;
             }
             let terminal = "Run commands, such as pip install, with the chosen Python";
-            if tip(ui, true, "Terminal…", terminal) {
+            if tip(ui, None, "Terminal…", terminal) {
                 self.show.terminal = true;
             }
         });
         ui.menu_button("View", |ui| {
-            if entry(ui, true, "Displays…", "") {
+            if entry(ui, None, "Displays…", "") {
                 self.show.displays = true;
             }
             ui.checkbox(&mut self.show.laser, "Laser")
@@ -898,9 +988,11 @@ impl Menus<'_> {
             ui.separator();
             let arm = self.session.is_arm();
             let pad = egui::Checkbox::new(&mut self.show.pad, "Drive pad");
-            ui.add_enabled(!arm, pad).on_hover_text(PAD);
+            let pad = ui.add_enabled(!arm, pad).on_hover_text(PAD);
+            pad.on_disabled_hover_text("For robots that drive. An arm has Move the arm.");
             let moves = egui::Checkbox::new(&mut self.show.arm, "Move the arm");
-            ui.add_enabled(arm, moves).on_hover_text(ARM);
+            let moves = ui.add_enabled(arm, moves).on_hover_text(ARM);
+            moves.on_disabled_hover_text("For robot arms. Others have the Drive pad.");
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;
@@ -925,7 +1017,7 @@ impl Menus<'_> {
                 set_theme(ui.ctx(), theme);
             }
             ui.separator();
-            if entry(ui, true, "Zoom to robot", "") {
+            if entry(ui, None, "Zoom to robot", "") {
                 self.options.look = true;
             }
             let follow =
@@ -933,9 +1025,6 @@ impl Menus<'_> {
             if ui.add(follow).clicked() {
                 self.show.follow = !self.show.follow;
                 ui.close();
-            }
-            if entry(ui, true, "Graphs…", "") {
-                self.graphs.open = true;
             }
             let mut side = !self.files.1.panel_hidden;
             let item = ui.checkbox(&mut side, "Side panel");
@@ -945,22 +1034,22 @@ impl Menus<'_> {
             }
             ui.menu_button("Windows", |ui| self.windows(ui));
             ui.separator();
-            if tip(ui, true, "Settings…", SETTINGS) {
+            if tip(ui, None, "Settings…", SETTINGS) {
                 self.show.settings = true;
             }
         });
         ui.menu_button("Help", |ui| {
-            if entry(ui, true, "User guide", "") {
+            if entry(ui, None, "User guide", "F1") {
                 update::open_page("https://github.com/jmazyar/Robo-Sim/blob/main/docs/guide.md");
             }
-            if entry(ui, true, "Welcome", "") {
+            if entry(ui, None, "Welcome", "") {
                 self.show.welcome = true;
             }
-            if entry(ui, true, "Keyboard shortcuts", "") {
+            if entry(ui, None, "Keyboard shortcuts", "") {
                 self.show.keys = true;
             }
             ui.separator();
-            if entry(ui, true, "About Robo-Sim", "") {
+            if entry(ui, None, "About Robo-Sim", "") {
                 self.show.about = true;
             }
         });
@@ -979,13 +1068,16 @@ fn shortcuts(ui: &mut egui::Ui) {
         (ADD_STOP, "Add another stop"),
         ("P", "Pause or continue"),
         (".", "One small step while paused"),
-        ("R", "Restart"),
+        ("R, F5", "Start again"),
         ("F", "Follow the robot with the camera"),
         ("Right drag", "Turn the view"),
         ("Middle drag", "Move the view"),
         ("Wheel", "Zoom"),
         ("Left drag", "Turn the view"),
         ("Shift+left drag", "Move the view"),
+        ("Ctrl+O", "Open a project"),
+        ("Ctrl+S", "Save the project"),
+        ("F1", "The user guide"),
         ("", "In the scene editor"),
         ("R", "Turn the chosen thing"),
         ("Ctrl+D", "Copy it"),
@@ -1055,7 +1147,13 @@ fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
 
 /// The scenes of one's own, to tick and delete: into the Deleted folder,
 /// with their maps. The samples and the scene in use stay.
-fn delete_scenes(ui: &mut egui::Ui, session: &mut Session, options: &Options, files: &mut Files) {
+fn delete_scenes(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &Options,
+    files: &mut Files,
+    messages: &mut Messages,
+) {
     let key = egui::Id::new("scenes to delete");
     let mut ticked: Vec<PathBuf> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
     let own: Vec<PathBuf> = (files.0.scenes.iter())
@@ -1080,6 +1178,7 @@ fn delete_scenes(ui: &mut egui::Ui, session: &mut Session, options: &Options, fi
                     label(file)
                 };
                 let item = ui.add_enabled(!used, egui::Checkbox::new(&mut on, name));
+                let item = item.on_disabled_hover_text("In use now. Choose another scene first.");
                 if item.changed() {
                     ticked.retain(|f| f != file);
                     if on {
@@ -1102,19 +1201,21 @@ fn delete_scenes(ui: &mut egui::Ui, session: &mut Session, options: &Options, fi
         n => format!("Delete {n} scenes"),
     };
     let button = ui.add_enabled(!ticked.is_empty(), egui::Button::new(text));
+    let button = button.on_disabled_hover_text("Tick a scene first");
     if button.clicked() {
-        for file in ticked.drain(..) {
-            match files.0.put_away(&file) {
-                Ok(()) => files.1.recent.retain(|(_, s)| *s != file),
-                Err(e) => session.error = Some(format!("A scene was not deleted: {e:#}")),
-            }
-        }
-        files.0.save_settings(&files.1);
+        delete(&ticked, session, files, messages);
+        ticked.clear();
     }
     ui.data_mut(|d| d.insert_temp(key, ticked));
 }
 
-fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: &mut Files) {
+fn what(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+    messages: &mut Messages,
+) {
     let (mut robot, mut scene, mut gone) = (None, None, None);
     // `bin`: one's own files, but the chosen one, can be put away.
     let choose = |ui: &mut egui::Ui, all: &[PathBuf], chosen: &Path, bin: bool| {
@@ -1165,13 +1266,11 @@ fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: 
             .on_disabled_hover_text(hint);
             ui.end_row();
         });
-    });
+    })
+    .response
+    .on_disabled_hover_text(NOT_REAL);
     if let Some(file) = gone {
-        match files.0.put_away(&file) {
-            Ok(()) => files.1.recent.retain(|(_, s)| *s != file),
-            Err(e) => session.error = Some(format!("The scene was not deleted: {e:#}")),
-        }
-        files.0.save_settings(&files.1);
+        delete(&[file], session, files, messages);
     }
     if let Some((suite, seed)) = &options.replay {
         ui.weak(format!("Run {seed} of '{}'", suite.name));
@@ -1182,7 +1281,9 @@ fn what(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, files: 
     }
     if let Some(scene) = scene {
         let robot = options.robot.clone();
-        use_pair(robot, scene, session, options, files);
+        if let Err(e) = use_pair(robot, scene, session, options, files) {
+            session.error = Some(format!("{e:#}"));
+        }
     }
 }
 
@@ -1221,7 +1322,15 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
     restart(session, options);
 }
 
-fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing: bool) {
+/// The buttons that stop, pause and start the robot again, and the panel's
+/// error and notice. Returns whether Undo was clicked.
+fn controls(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    show: &mut Show,
+    editing: bool,
+    can_undo: bool,
+) -> bool {
     let stop = egui::Button::new(
         RichText::new("STOP")
             .strong()
@@ -1251,12 +1360,14 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
             if ui
                 .add_enabled(session.paused, step)
                 .on_hover_text(hint)
+                .on_disabled_hover_text(NOT_PAUSED)
                 .clicked()
             {
                 session.step();
             }
-            if ui.button("Restart").on_hover_text("R").clicked() {
-                restart(session, options);
+            let again = ui.button("Start again…").on_hover_text(START_AGAIN);
+            if again.clicked() {
+                show.restart = true;
             }
         });
         ui.horizontal(|ui| {
@@ -1272,12 +1383,17 @@ fn controls(ui: &mut egui::Ui, session: &mut Session, options: &Options, editing
             session.error = None;
         }
     }
+    let mut undo = false;
     if let Some(notice) = session.notice.clone() {
         ui.colored_label(green(), notice);
-        if ui.small_button("OK").clicked() {
-            session.notice = None;
-        }
+        ui.horizontal(|ui| {
+            if ui.small_button("OK").clicked() {
+                session.notice = None;
+            }
+            undo = can_undo && ui.small_button("Undo").on_hover_text(UNDO).clicked();
+        });
     }
+    undo
 }
 
 /// Where to send the robot, and the keys and clicks that do.
@@ -1344,7 +1460,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &
             }
         });
     let full = egui::vec2(ui.available_width(), 0.0);
-    let button = egui::Button::new("Places, steps and map…").min_size(full);
+    let button = egui::Button::new("Navigation…").min_size(full);
     if ui.add(button).on_hover_text(NAVIGATION).clicked() {
         show.navigation = true;
     }
@@ -1425,6 +1541,180 @@ fn close_menus_on_view(ctx: &egui::Context) {
     let bare = layer.is_none_or(|layer| layer.order == egui::Order::Background);
     if in_view && bare {
         egui::Popup::close_all(ctx);
+    }
+}
+
+/// How long a notice shows over the 3D view, a notice with Undo, and how
+/// long it takes to fade away.
+const NOTICE_TIME: Duration = Duration::from_secs(5);
+const UNDO_TIME: Duration = Duration::from_secs(10);
+const FADE: Duration = Duration::from_secs(1);
+const UNDO: &str = "Bring the deleted scenes back, with their maps";
+
+/// What the panel keeps from frame to frame: when the notice came, what
+/// Undo brings back, and the project's name in the menu bar.
+#[derive(Default)]
+pub struct Messages {
+    /// The notice last seen, and since when it shows.
+    notice: String,
+    since: Option<Instant>,
+    /// The notice that offers Undo, and the files that Undo moves back.
+    undo: Option<(String, Moved)>,
+    title: String,
+    /// The title shows changes that are not saved.
+    unsaved: bool,
+}
+
+impl Messages {
+    /// Notes when a new notice came, copying it only when it changed, and
+    /// forgets Undo once its notice is gone.
+    fn note(&mut self, notice: Option<&str>) {
+        match notice {
+            Some(notice) if self.notice != notice => {
+                self.notice.clear();
+                self.notice.push_str(notice);
+                self.since = Some(Instant::now());
+            }
+            Some(_) => {}
+            None => {
+                self.notice.clear();
+                self.since = None;
+            }
+        }
+        if let Some((text, _)) = &self.undo
+            && notice != Some(text.as_str())
+        {
+            self.undo = None;
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    /// How long the notice still shows over the 3D view.
+    fn left(&self) -> Option<Duration> {
+        let time = if self.undo.is_some() {
+            UNDO_TIME
+        } else {
+            NOTICE_TIME
+        };
+        let since = self.since?;
+        Some(time.saturating_sub(since.elapsed()))
+    }
+}
+
+/// The side panel's error and notice, over the 3D view in its corner above
+/// the status bar, while the panel is hidden. An error stays until it is
+/// closed, and a notice fades away. Returns whether Undo was clicked.
+fn toasts(ctx: &egui::Context, session: &mut Session, messages: &mut Messages) -> bool {
+    if messages.left() == Some(Duration::ZERO) {
+        session.notice = None;
+        messages.note(None);
+    }
+    if session.error.is_none() && session.notice.is_none() {
+        return false;
+    }
+    let left = messages.left();
+    let corner = match crate::dock::view_rect(ctx) {
+        Some(view) => view.right_bottom(),
+        None => ctx.content_rect().right_bottom() - egui::vec2(0.0, STATUS_HEIGHT),
+    };
+    let fade = left.map_or(1.0, |left| left.div_duration_f32(FADE).min(1.0));
+    let can_undo = messages.can_undo();
+    let (mut close, mut ok, mut undo) = (false, false, false);
+    egui::Area::new("messages".into())
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::RIGHT_BOTTOM)
+        .fixed_pos(corner - egui::vec2(12.0, 12.0))
+        .show(ctx, |ui| {
+            if let Some(error) = &session.error {
+                close = toast(ui, error, red(), false).0;
+            }
+            if let Some(notice) = &session.notice {
+                ui.set_opacity(fade);
+                (ok, undo) = toast(ui, notice, green(), can_undo);
+            }
+        });
+    if close {
+        session.error = None;
+    }
+    if ok {
+        session.notice = None;
+    }
+    match left {
+        Some(left) if left < FADE => ctx.request_repaint(),
+        Some(left) => ctx.request_repaint_after(left - FADE),
+        None => {}
+    }
+    undo
+}
+
+/// One message over the 3D view, with Undo if `undo`, and × to close it.
+/// Returns whether × and Undo were clicked.
+fn toast(ui: &mut egui::Ui, text: &str, colour: Color32, undo: bool) -> (bool, bool) {
+    let (mut close, mut back) = (false, false);
+    egui::Frame::popup(ui.style()).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.scope(|ui| {
+                ui.set_max_width(320.0);
+                ui.add(egui::Label::new(RichText::new(text).color(colour)).wrap());
+            });
+            back = undo && ui.small_button("Undo").on_hover_text(UNDO).clicked();
+            close = ui.small_button("×").on_hover_text("Close").clicked();
+        });
+    });
+    (close, back)
+}
+
+/// Puts `scenes` away in the Deleted folder, with their maps, and offers to
+/// bring them back.
+fn delete(scenes: &[PathBuf], session: &mut Session, files: &mut Files, messages: &mut Messages) {
+    let (mut moved, mut names) = (Vec::new(), Vec::new());
+    for file in scenes {
+        match files.0.put_away(file) {
+            Ok(back) => {
+                moved.extend(back);
+                names.push(label(file));
+                files.1.recent.retain(|(_, s)| s != file);
+            }
+            Err(e) => {
+                let name = label(file);
+                session.error = Some(format!("{name} was not deleted: {e:#}"));
+            }
+        }
+    }
+    files.0.save_settings(&files.1);
+    let n = names.len();
+    let notice = match names.as_slice() {
+        [] => return,
+        [name] => format!("'{name}' was deleted, into the Deleted folder."),
+        _ => format!("{n} scenes were deleted, into the Deleted folder."),
+    };
+    session.notice = Some(notice.clone());
+    messages.undo = Some((notice, moved));
+}
+
+/// Brings back the scenes that were deleted last, with their maps.
+fn bring_back(session: &mut Session, files: &mut Files, messages: &mut Messages) {
+    let Some((_, moved)) = messages.undo.take() else {
+        return;
+    };
+    session.notice = None;
+    match files.0.bring_back(&moved) {
+        Ok(()) => session.notice = Some("Undone: the deleted scenes are back.".into()),
+        Err(e) => session.error = Some(format!("Not everything came back: {e:#}")),
+    }
+}
+
+/// The open project's name, for the menu bar, and a • while there are
+/// changes that are not saved.
+fn project_title(name: Option<&str>, unsaved: bool) -> String {
+    let name = name.unwrap_or("No project");
+    if unsaved {
+        format!("{name} •")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -1752,6 +2042,7 @@ fn updates(ui: &mut egui::Ui, updater: &mut Updater, files: &mut Files) {
         if ui
             .add_enabled(!updater.busy(), egui::Button::new("Check now"))
             .on_hover_text("Ask GitHub now whether a newer version is out")
+            .on_disabled_hover_text("Busy with an update")
             .clicked()
         {
             updater.check(false);
@@ -1783,6 +2074,36 @@ mod tests {
 
     fn has(keys: &[(&str, &str)], key: &str) -> bool {
         keys.iter().any(|(k, _)| *k == key)
+    }
+
+    #[test]
+    fn the_title_shows_unsaved_changes() {
+        assert_eq!(project_title(Some("tour"), false), "tour");
+        assert_eq!(project_title(Some("tour"), true), "tour •");
+        assert_eq!(project_title(None, false), "No project");
+    }
+
+    #[test]
+    fn notices_fade_and_undo_ends_with_its_notice() {
+        let mut messages = Messages::default();
+        messages.note(Some("Saved."));
+        let left = messages.left().unwrap();
+        assert!(left <= NOTICE_TIME && left > NOTICE_TIME / 2);
+        messages.note(Some("Saved."));
+        assert!(
+            messages.left().unwrap() <= left,
+            "the same notice keeps its time"
+        );
+        let deleted = "'mine' was deleted, into the Deleted folder.";
+        let moved = vec![(PathBuf::from("a.toml"), PathBuf::from("Deleted/a.toml"))];
+        messages.undo = Some((deleted.to_owned(), moved));
+        messages.note(Some(deleted));
+        assert!(messages.can_undo());
+        assert!(messages.left().unwrap() > NOTICE_TIME, "Undo stays longer");
+        messages.note(Some("Saved."));
+        assert!(!messages.can_undo(), "another notice ends Undo");
+        messages.note(None);
+        assert_eq!(messages.left(), None);
     }
 
     #[test]

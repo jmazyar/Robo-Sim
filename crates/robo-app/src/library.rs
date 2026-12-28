@@ -60,6 +60,10 @@ pub struct Settings {
     pub panel_width: f32,
     /// The side panel is folded away to the left.
     pub panel_hidden: bool,
+    /// The robot used last, by its name, to start with next time.
+    pub last_robot: String,
+    /// The scene used last, by its name, to start with next time.
+    pub last_scene: String,
 }
 
 /// Which Python the app uses.
@@ -175,6 +179,8 @@ impl Default for Settings {
             python: WhichPython::Own,
             panel_width: crate::panel::PANEL_WIDTH,
             panel_hidden: false,
+            last_robot: String::new(),
+            last_scene: String::new(),
         }
     }
 }
@@ -195,6 +201,9 @@ impl Settings {
         list.truncate(RECENT_ADDRESSES);
     }
 }
+
+/// Files that were put away: where each was, and where it went.
+pub type Moved = Vec<(PathBuf, PathBuf)>;
 
 pub struct Library {
     folder: PathBuf,
@@ -245,17 +254,35 @@ impl Library {
 
     /// Moves a scene to the Deleted folder, and the map drawn in it to
     /// Deleted/maps, and lists the files again.
-    pub fn put_away(&mut self, file: &Path) -> anyhow::Result<()> {
+    /// Returns what moved where, to bring it back.
+    pub fn put_away(&mut self, file: &Path) -> anyhow::Result<Moved> {
         let deleted = self.folder.join("Deleted");
-        move_into(file, &deleted)?;
+        let mut moved = vec![(file.to_owned(), move_into(file, &deleted)?)];
         for ext in ["yaml", "pgm"] {
             let map = self.maps_folder().join(format!("{}.{ext}", id(file)));
             if map.is_file() {
-                move_into(&map, &deleted.join("maps"))?;
+                let to = move_into(&map, &deleted.join("maps"))?;
+                moved.push((map, to));
             }
         }
         self.refresh();
-        Ok(())
+        Ok(moved)
+    }
+
+    /// Moves files that were put away back where they were, and lists the
+    /// files again. A file that is there again is not written over: it says
+    /// so, and brings back the others.
+    pub fn bring_back(&mut self, moved: &[(PathBuf, PathBuf)]) -> anyhow::Result<()> {
+        let mut result = Ok(());
+        for (from, to) in moved {
+            if let Err(e) = move_back(from, to)
+                && result.is_ok()
+            {
+                result = Err(e);
+            }
+        }
+        self.refresh();
+        result
     }
 
     pub fn folder(&self) -> &Path {
@@ -324,7 +351,8 @@ fn beside_the_app() -> anyhow::Result<PathBuf> {
 }
 
 /// Moves `file` into `folder`, under a name that no file there has yet.
-fn move_into(file: &Path, folder: &Path) -> anyhow::Result<()> {
+/// Returns where it went.
+fn move_into(file: &Path, folder: &Path) -> anyhow::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let name = file.file_name().context("not a file")?;
     let ext = file.extension().unwrap_or_default().to_string_lossy();
@@ -336,6 +364,17 @@ fn move_into(file: &Path, folder: &Path) -> anyhow::Result<()> {
         to = folder.join(format!("{} ({n}).{ext}", id(file)));
     }
     fs::rename(file, &to)?;
+    Ok(to)
+}
+
+/// Moves `to` back to `from`, unless a file is at `from` again.
+fn move_back(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let name = from.file_name().unwrap_or_default().to_string_lossy();
+    anyhow::ensure!(!from.exists(), "{name} is there again");
+    if let Some(folder) = from.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    fs::rename(to, from).with_context(|| format!("{name} was not brought back"))?;
     Ok(())
 }
 
@@ -382,6 +421,38 @@ amr = "tcp/192.168.1.20:7447"
         assert!(!settings.check_for_updates);
         assert_eq!(settings.addresses["amr"], "tcp/192.168.1.20:7447");
         assert!(settings.recent_addresses.is_empty());
+    }
+
+    #[test]
+    fn deleted_scenes_come_back() {
+        let name = format!("robo-sim-undo-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        let mut library = Library::open(Some(folder.clone())).unwrap();
+        let scene = folder.join("scenes").join("mine.toml");
+        fs::write(&scene, "name = \"Mine\"\n").unwrap();
+        fs::create_dir_all(library.maps_folder()).unwrap();
+        let map = library.maps_folder().join("mine.yaml");
+        fs::write(&map, "image: mine.pgm\n").unwrap();
+        library.refresh();
+        assert!(library.scenes.contains(&scene));
+        let moved = library.put_away(&scene).unwrap();
+        assert_eq!(moved.len(), 2, "the scene and its map");
+        assert!(!scene.exists() && !map.exists());
+        assert!(!library.scenes.contains(&scene));
+        let deleted = folder.join("Deleted");
+        assert!(moved.iter().all(|(_, to)| to.starts_with(&deleted)));
+        library.bring_back(&moved).unwrap();
+        assert!(scene.exists() && map.exists());
+        assert!(library.scenes.contains(&scene));
+        assert!(moved.iter().all(|(_, to)| !to.exists()));
+        // A new scene of the same name is not written over.
+        let moved = library.put_away(&scene).unwrap();
+        fs::write(&scene, "new").unwrap();
+        assert!(library.bring_back(&moved).is_err());
+        assert_eq!(fs::read_to_string(&scene).unwrap(), "new");
+        assert!(map.exists(), "the map still came back");
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]

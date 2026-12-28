@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Why steps were put aside, to bring them back: "3 steps were …".
+pub const CLEARED: &str = "cleared";
+pub const REPLACED: &str = "put aside for the new goal";
+
 #[allow(clippy::large_enum_variant)] // there is only ever one
 enum Mode {
     Simulated {
@@ -110,8 +114,11 @@ pub struct Session {
     pub joints: Vec<(String, f64)>,
     /// Where it is going now, and the way it is to face there if it has one.
     pub goal: Option<Pose>,
-    /// What it was told last, one after the other.
+    /// What it was told last, one after the other: the steps.
     pub mission: Vec<Goal>,
+    /// Steps that were cleared, or that a new goal took the place of, to
+    /// bring them back, and why they were put aside.
+    pub put_aside: Option<(Vec<Goal>, &'static str)>,
     pub view: View,
     pub error: Option<String>,
     /// Good news, such as where a map was saved.
@@ -288,6 +295,7 @@ impl Session {
             joints: Vec::new(),
             goal: None,
             mission: Vec::new(),
+            put_aside: None,
             view: View::default(),
             error: None,
             notice: None,
@@ -310,6 +318,7 @@ impl Session {
         new.recording = self.recording.take();
         if new.mission.is_empty() && new.is_arm() == self.is_arm() {
             new.mission = std::mem::take(&mut self.mission);
+            new.put_aside = self.put_aside.take();
         }
         *self = new;
     }
@@ -462,13 +471,67 @@ impl Session {
         self.go_to(Goal::At(position));
     }
 
-    /// Does this one goal, instead of what it does now.
+    /// Does this one goal, instead of what it does now. It becomes the only
+    /// step, and steps that were built are put aside, to bring them back.
     pub fn go_to(&mut self, goal: Goal) {
         if self.can_move() {
             self.record(goal);
-            self.mission = vec![goal];
+            self.start_over(vec![goal]);
             self.run_mission();
         }
+    }
+
+    /// Makes `steps` the steps. The old ones are put aside, unless they are
+    /// a single step, such as a click made, while others are kept already.
+    fn start_over(&mut self, steps: Vec<Goal>) {
+        let old = std::mem::replace(&mut self.mission, steps);
+        if old.len() > 1 || (!old.is_empty() && self.put_aside.is_none()) {
+            self.put_aside = Some((old, REPLACED));
+        }
+    }
+
+    /// Stops, and puts the steps aside, to bring them back.
+    pub fn clear_steps(&mut self) {
+        self.stop();
+        let old = std::mem::take(&mut self.mission);
+        if !old.is_empty() {
+            self.put_aside = Some((old, CLEARED));
+        }
+    }
+
+    /// Brings back the steps that were put aside, instead of the ones there
+    /// now. Those are put aside in turn if they were built, not one click.
+    pub fn bring_back(&mut self) {
+        let Some((old, _)) = self.put_aside.take() else {
+            return;
+        };
+        let now = std::mem::replace(&mut self.mission, old);
+        if now.len() > 1 {
+            self.put_aside = Some((now, REPLACED));
+        }
+    }
+
+    /// Stops, and removes the step at `index`. The steps that were put aside
+    /// are forgotten, as the steps were changed by hand.
+    pub fn remove_step(&mut self, index: usize) {
+        if index < self.mission.len() {
+            self.stop();
+            self.mission.remove(index);
+            self.put_aside = None;
+        }
+    }
+
+    /// Does these goals, one after the other, instead of what it does now,
+    /// and leaves the steps as they are, as a patrol does.
+    pub fn run_goals(&mut self, goals: &[Goal]) {
+        if !self.can_move() {
+            return;
+        }
+        for goal in goals {
+            self.record(*goal);
+        }
+        let steps = goals.iter().map(|g| self.step_for(g)).collect();
+        self.send_steps(steps);
     }
 
     /// Moves an arm's tool to `pose`, turned as the pose says, as when its
@@ -478,7 +541,7 @@ impl Session {
             return;
         }
         self.record(Goal::At(pose.position));
-        self.mission.clear();
+        self.start_over(Vec::new());
         self.goal = Some(pose);
         self.send(vec![Step::Go(pose)]);
     }
@@ -505,7 +568,13 @@ impl Session {
 
     /// Does all the steps of the mission, one after the other.
     pub fn run_mission(&mut self) {
-        let goals: Vec<Step> = self.mission.iter().map(|g| self.step_for(g)).collect();
+        let goals = self.mission.iter().map(|g| self.step_for(g)).collect();
+        self.send_steps(goals);
+    }
+
+    /// Gives the robot these steps, instead of what it does now, and shows
+    /// where it goes.
+    fn send_steps(&mut self, goals: Vec<Step>) {
         if goals.is_empty() || !self.can_move() {
             return;
         }
@@ -519,20 +588,24 @@ impl Session {
         self.then(Goal::At(position));
     }
 
-    /// Does this after what it does now, if anything.
+    /// Does this after what it does now, if anything. It is added after the
+    /// steps: a robot that does nothing does only this one.
     pub fn then(&mut self, next: Goal) {
         if !self.can_move() {
             return;
         }
         self.record(next);
-        // Waiting or looking around, it has no goal to show, but is busy.
-        let busy = matches!(&self.mode, Mode::Simulated { run, .. } if run.busy());
-        if self.goal.is_none() && !busy {
-            self.mission = vec![next];
-            return self.run_mission();
+        // Steps added after a clear are new ones: the old stay away.
+        if self.mission.is_empty() {
+            self.put_aside = None;
         }
         self.mission.push(next);
         let goal = self.step_for(&next);
+        // Waiting or looking around, it has no goal to show, but is busy.
+        let busy = matches!(&self.mode, Mode::Simulated { run, .. } if run.busy());
+        if self.goal.is_none() && !busy {
+            return self.send_steps(vec![goal]);
+        }
         let now = self.goal.map(Step::Go);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
@@ -899,4 +972,79 @@ fn at_rest(run: &Runner, view: &View) -> bool {
     let done = matches!(view.state, State::Idle | State::Reached);
     let told = !run.goals.is_empty() || run.manual.is_some() || run.busy();
     done && !told && run.sim.time() > 1.0 && run.sim.at_rest()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The simulated AMR in the empty scene.
+    fn session() -> Session {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene = Scene::load(root.join("scenes/empty.toml")).unwrap();
+        Session::simulate(&root.join("robots/amr.toml"), &scene).unwrap()
+    }
+
+    /// Where each step goes, to compare them.
+    fn points(steps: &[Goal]) -> Vec<Option<[f64; 3]>> {
+        steps.iter().map(Goal::point).collect()
+    }
+
+    const A: Goal = Goal::At([1.0, 0.0, 0.0]);
+    const B: Goal = Goal::At([2.0, 0.0, 0.0]);
+    const C: Goal = Goal::At([3.0, 0.0, 0.0]);
+
+    #[test]
+    fn a_step_is_added_after_the_others() {
+        let mut session = session();
+        session.mission = vec![A, B];
+        // The robot does nothing: it does the new step only, and the others
+        // stay.
+        session.then(C);
+        assert_eq!(points(&session.mission), points(&[A, B, C]));
+        assert_eq!(session.goal.map(|g| g.position), C.point());
+        // Busy, the next one waits for its turn.
+        session.then(A);
+        assert_eq!(session.mission.len(), 4);
+        assert!(session.has_later());
+    }
+
+    #[test]
+    fn steps_that_were_built_can_be_brought_back() {
+        let mut session = session();
+        session.mission = vec![A, B];
+        session.go_to(C);
+        assert_eq!(points(&session.mission), points(&[C]));
+        let (kept, why) = session.put_aside.clone().unwrap();
+        assert_eq!((points(&kept), why), (points(&[A, B]), REPLACED));
+        // Another click keeps the steps that were built.
+        session.go_to(A);
+        assert_eq!(session.put_aside.as_ref().unwrap().0.len(), 2);
+        session.bring_back();
+        assert_eq!(points(&session.mission), points(&[A, B]));
+        assert!(session.put_aside.is_none(), "one click is not kept");
+        // Cleared, they come back the same way, until new steps are added.
+        session.clear_steps();
+        assert!(session.mission.is_empty());
+        assert_eq!(session.put_aside.as_ref().unwrap().1, CLEARED);
+        session.bring_back();
+        assert_eq!(session.mission.len(), 2);
+        session.clear_steps();
+        session.then(C);
+        assert!(session.put_aside.is_none());
+        assert_eq!(session.mission.len(), 1);
+    }
+
+    #[test]
+    fn a_patrol_leaves_the_steps_alone() {
+        let mut session = session();
+        session.mission = vec![A, B];
+        session.run_goals(&[C, A]);
+        assert_eq!(points(&session.mission), points(&[A, B]));
+        assert!(session.put_aside.is_none());
+        assert_eq!(session.goal.map(|g| g.position), C.point());
+        assert!(session.has_later());
+        session.remove_step(0);
+        assert_eq!(points(&session.mission), points(&[B]));
+    }
 }

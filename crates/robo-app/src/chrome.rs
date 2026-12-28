@@ -38,12 +38,14 @@ enum Glyph {
 
 /// The window's buttons at the right end of the menu bar. The empty part
 /// before them moves the window, and a double click on it maximizes it.
-/// Returns whether to close.
+/// Closing asks first if something is not saved, through `show.quit`, so this
+/// returns false: nothing closes at once.
 pub fn bar(ui: &mut egui::Ui, show: &mut Show) -> bool {
-    let mut close = false;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         if OWN_BUTTONS {
-            close = button(ui, Glyph::Close, "Close");
+            if button(ui, Glyph::Close, "Close") {
+                show.quit = true;
+            }
             let (glyph, tip) = if show.maximized {
                 (Glyph::Restore, "Restore")
             } else {
@@ -65,7 +67,7 @@ pub fn bar(ui: &mut egui::Ui, show: &mut Show) -> bool {
             show.window = Some(Ask::Move);
         }
     });
-    close
+    false
 }
 
 /// One of the window's buttons. Returns whether it was clicked.

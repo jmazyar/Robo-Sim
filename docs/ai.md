@@ -9,7 +9,7 @@ python fetch.py --real tcp/192.168.1.20:7447   # on the real robot
 
 [examples/fetch.py](../examples/fetch.py) looks around for a crate, drives to it, and stops in front of it. In the app, **Find** in the panel does the same for any thing, and the robot can [listen and speak](#talking-to-the-robot). The [Python page](python.md) explains the rest of `robosim`.
 
-In the app, **Program → Tell it what to do…** does all of this in one window: write the task, have the program written, read it, and run it with the robot in the view.
+In the app, **Program → Program…** does all of this in one window: write the task, have the program written, read it, and run it with the robot in the view.
 
 ## Seeing things
 
@@ -166,7 +166,7 @@ With `pip install pyttsx3`, that is used first on every computer.
 | "go to the kitchen" | goes to the scene's place of that name |
 | "find the crate" | looks for a crate, as **Find** does |
 | "stop" | stops |
-| anything else | gets it as a task in **Tell it what to do…**, which writes a program for it |
+| anything else | gets it as a task in **Program → Program…**, which writes a program for it |
 
 **In a program**, `robot.say("I found the crate.")` speaks, and `robot.listen(seconds=5)` returns the words it heard:
 

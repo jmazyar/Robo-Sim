@@ -246,9 +246,160 @@ pub fn line_at(text: &str, n: usize) -> usize {
     1 + text[..byte_at(text, n)].matches('\n').count()
 }
 
+/// How far Tab indents, in spaces, as Python's own style has it.
+const INDENT: usize = 4;
+
+/// The text after a key in the editor, and the selection in it, in
+/// characters: from `start` to `end`.
+#[derive(Debug, PartialEq)]
+pub struct Edit {
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The first and the last line (from 1) that the characters from `start`
+/// to `end` touch. A selection that ends at a line's start leaves that line
+/// out.
+fn touched(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let first = line_at(text, start);
+    let last = line_at(text, end);
+    if end > start && last > first && line_start(text, last) == end {
+        (first, last - 1)
+    } else {
+        (first, last)
+    }
+}
+
+/// Tab: spaces up to the next step of four at the cursor, or with a
+/// selection, four spaces before each line of it.
+pub fn indent(text: &str, start: usize, end: usize) -> Edit {
+    let (start, end) = (start.min(end), start.max(end));
+    if start == end {
+        let column = start - line_start(text, line_at(text, start));
+        let spaces = " ".repeat(INDENT - column % INDENT);
+        let mut out = text.to_owned();
+        out.insert_str(byte_at(text, start), &spaces);
+        let at = start + spaces.len();
+        return Edit {
+            text: out,
+            start: at,
+            end: at,
+        };
+    }
+    let (first, last) = touched(text, start, end);
+    let mut out = String::with_capacity(text.len() + INDENT * (last - first + 1));
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if (first..=last).contains(&(i + 1)) {
+            out.push_str(&" ".repeat(INDENT));
+        }
+        out.push_str(line);
+    }
+    Edit {
+        text: out,
+        start: start + INDENT,
+        end: end + INDENT * (last - first + 1),
+    }
+}
+
+/// Shift+Tab: up to four spaces less at the start of the cursor's line, or
+/// of each line of the selection.
+pub fn outdent(text: &str, start: usize, end: usize) -> Edit {
+    let (start, end) = (start.min(end), start.max(end));
+    let (first, last) = touched(text, start, end);
+    let mut out = String::with_capacity(text.len());
+    // Where the line begins, in characters, and how many went before the
+    // selection's ends.
+    let (mut begins, mut before_start, mut before_end) = (0, 0, 0);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let cut = if (first..=last).contains(&(i + 1)) {
+            line.chars().take(INDENT).take_while(|c| *c == ' ').count()
+        } else {
+            0
+        };
+        let gone = |at: usize| at.saturating_sub(begins).min(cut);
+        before_start += gone(start);
+        before_end += gone(end);
+        // The spaces are a byte each.
+        out.push_str(&line[cut..]);
+        begins += line.chars().count() + 1;
+    }
+    Edit {
+        text: out,
+        start: start - before_start,
+        end: end - before_end,
+    }
+}
+
+/// Enter: a new line as far in as the cursor's line, and four spaces more
+/// after a line that ends in a colon, as `if`, `for` and `def` do. It takes
+/// the place of a selection.
+pub fn new_line(text: &str, start: usize, end: usize) -> Edit {
+    let (start, end) = (start.min(end), start.max(end));
+    let (from, to) = (byte_at(text, start), byte_at(text, end));
+    let begins = text[..from].rfind('\n').map_or(0, |i| i + 1);
+    let before = &text[begins..from];
+    let mut insert = String::from("\n");
+    insert.extend(before.chars().take_while(|c| *c == ' ' || *c == '\t'));
+    if before.trim_end().ends_with(':') {
+        insert.push_str(&" ".repeat(INDENT));
+    }
+    let mut out = String::with_capacity(text.len() + insert.len());
+    out.push_str(&text[..from]);
+    out.push_str(&insert);
+    out.push_str(&text[to..]);
+    let at = start + insert.chars().count();
+    Edit {
+        text: out,
+        start: at,
+        end: at,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn edit(text: &str, start: usize, end: usize) -> Edit {
+        Edit {
+            text: text.to_owned(),
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn tab_indents_with_spaces() {
+        assert_eq!(indent("x", 0, 0), edit("    x", 4, 4));
+        assert_eq!(indent("ab", 2, 2), edit("ab  ", 4, 4));
+        assert_eq!(indent("ä\nb\nc", 0, 3), edit("    ä\n    b\nc", 4, 11));
+        // A selection that ends where a line starts leaves that line be.
+        assert_eq!(indent("a\nb\nc", 0, 2), edit("    a\nb\nc", 4, 6));
+        assert_eq!(indent("a\nb", 3, 1), edit("    a\n    b", 5, 11));
+    }
+
+    #[test]
+    fn shift_tab_outdents() {
+        assert_eq!(outdent("      x", 7, 7), edit("  x", 3, 3));
+        assert_eq!(outdent("  x", 1, 1), edit("x", 0, 0));
+        assert_eq!(outdent("x\n    y", 0, 0), edit("x\n    y", 0, 0));
+        let text = "    a\n  b\nc";
+        assert_eq!(outdent(text, 2, 11), edit("a\nb\nc", 0, 5));
+    }
+
+    #[test]
+    fn enter_keeps_the_indentation() {
+        assert_eq!(new_line("  x", 3, 3), edit("  x\n  ", 6, 6));
+        assert_eq!(new_line("if a:", 5, 5), edit("if a:\n    ", 10, 10));
+        assert_eq!(new_line("  ab", 3, 4), edit("  a\n  ", 6, 6));
+        assert_eq!(new_line("x\ny", 1, 1), edit("x\n\ny", 2, 2));
+    }
 
     #[test]
     fn the_whole_text_is_laid_out() {

@@ -64,7 +64,7 @@ impl Tab {
             Tab::Program => "Program",
             Tab::Missions => "AI missions",
             Tab::Graphs => "Graphs",
-            Tab::Robots => "Robots",
+            Tab::Robots => "Get robots",
             Tab::Displays => "Displays",
             Tab::Sensors => "Sensors",
             Tab::Fit => "Choose sensors",

@@ -20,7 +20,7 @@ use crate::theme::green;
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
-use egui::RichText;
+use egui::{Color32, RichText};
 use robo_sim::Faults;
 use robo_sim::suite::{Expect, Pass, Report, Suite, Vary};
 use std::sync::atomic::AtomicU64;
@@ -34,6 +34,9 @@ use rehearse::rehearse;
 use senses::readings;
 
 const RUNS: u64 = 20;
+
+const STOP_HELP: &str = "Stops the robot at once: driving, the mission and the arm. Space does \
+                         the same.";
 
 struct Testing {
     suite: Suite,
@@ -85,6 +88,9 @@ pub struct RealWindow {
     carry: bool,
     /// The Connect page's network adapter, and what its check found.
     net: network::Network,
+    /// Run anyway was pressed, for a mission that did not pass its test, and
+    /// waits for Run or Cancel.
+    ask_run: bool,
 }
 
 impl RealWindow {
@@ -104,6 +110,7 @@ impl RealWindow {
             shift: false,
             carry: false,
             net: network::Network::default(),
+            ask_run: false,
         }
     }
 
@@ -115,6 +122,12 @@ impl RealWindow {
     pub fn connect_to(&mut self) {
         self.show(Purpose::Watch);
         self.page = 1;
+    }
+
+    /// Opens the window at its Drive page, where the robot is let move.
+    pub fn drive_page(&mut self) {
+        self.show(Purpose::Drive);
+        self.page = 3;
     }
 
     /// Opens the window, at the first page if it led somewhere else before.
@@ -232,7 +245,7 @@ pub fn window(
             ["The robot", "Connect", "Check", "What it senses"],
         ),
         Purpose::Drive => (
-            "From the simulation to the real robot",
+            "Run on the real robot",
             ["Test", "Connect", "Check", "Drive"],
         ),
     };
@@ -254,6 +267,9 @@ pub fn window(
         .default_width(430.0)
         .show(ctx, |ui| {
             ui.set_width(430.0);
+            if session.is_real() {
+                stop(ui, &mut session);
+            }
             // Every page, with a tick when it is done. A click goes there.
             ui.horizontal_wrapped(|ui| {
                 for (i, name) in pages.iter().enumerate() {
@@ -304,4 +320,20 @@ pub fn window(
         });
     this.open = open;
     Ok(())
+}
+
+/// A big red button that stops the real robot, as Space does: its driving,
+/// its mission and its arm.
+fn stop(ui: &mut egui::Ui, session: &mut Session) {
+    let text = RichText::new("STOP")
+        .strong()
+        .size(18.0)
+        .color(Color32::WHITE);
+    let button = egui::Button::new(text)
+        .fill(Color32::from_rgb(190, 40, 40))
+        .min_size(egui::vec2(ui.available_width(), 34.0));
+    if ui.add(button).on_hover_text(STOP_HELP).clicked() {
+        session.stop();
+    }
+    ui.add_space(4.0);
 }

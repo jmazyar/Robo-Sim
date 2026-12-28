@@ -59,6 +59,20 @@ pub struct Editor {
     sizes: HashMap<(PathBuf, bool), ([f32; 3], [f32; 3])>,
     /// What the scenes folder has for the name, looked at once for each name.
     looked: Option<Looked>,
+    /// The scene as it was opened or last saved.
+    saved: Option<Scene>,
+    /// Whether the scene differs from `saved`, found when it changes.
+    changed: bool,
+    /// Asked to close: it asks whether to save the changes first.
+    closing: bool,
+}
+
+/// What to do with the changes when the editor closes.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Save,
+    Drop,
+    Cancel,
 }
 
 /// What the scenes folder has for a scene's name: whether a scene of that
@@ -102,6 +116,9 @@ impl Default for Editor {
             show_new: false,
             sizes: HashMap::new(),
             looked: None,
+            saved: None,
+            changed: false,
+            closing: false,
         }
     }
 }
@@ -122,6 +139,10 @@ impl Editor {
                 self.message.clear();
                 self.replace = None;
                 self.looked = None;
+                self.undo.clear();
+                self.saved = Some(scene.clone());
+                self.changed = false;
+                self.closing = false;
                 self.shown = Some(scene);
                 session.paused = true;
             }
@@ -150,8 +171,26 @@ impl Editor {
         wizard.dropped(file);
     }
 
-    fn close(&mut self, session: &mut Session) {
+    /// Whether the editor is open with changes that are not saved.
+    pub fn unsaved(&self) -> bool {
+        self.open && self.changed
+    }
+
+    /// Closes the editor. With changes that are not saved, its window asks
+    /// first whether to save them.
+    pub fn ask_to_close(&mut self) {
+        if self.open {
+            self.closing = true;
+        }
+    }
+
+    /// Closes it. Without changes, the scene is shown from its file again.
+    fn close(&mut self, session: &mut Session, options: &mut Options) {
+        if !self.changed {
+            options.edited = None;
+        }
         self.open = false;
+        self.closing = false;
         wizard::close(self);
         self.selected = None;
         self.drag = None;
@@ -167,6 +206,7 @@ impl Editor {
         if self.undo.len() > 100 {
             self.undo.remove(0);
         }
+        self.changed = self.shown != self.saved;
         self.show(scene, session, options);
     }
 
@@ -180,6 +220,7 @@ impl Editor {
     fn undo(&mut self, session: &mut Session, options: &mut Options) {
         if let Some(before) = self.undo.pop() {
             self.shown = Some(before.clone());
+            self.changed = self.shown != self.saved;
             self.selected = None;
             self.show(before, session, options);
         }
@@ -378,6 +419,7 @@ pub fn window(
     // While a value is dragged, only the frame follows. The rest comes at the end.
     let mut busy = editor.drag.is_some();
     let mut done = false;
+    let mut answer = None;
     let middle = view::to_bevy().inverse() * orbit.target;
     let at = rounded(middle.truncate(), editor.snap.max(0.1));
     let angles = files.1.angles;
@@ -387,6 +429,9 @@ pub fn window(
         .default_pos([PANEL_WIDTH + 20.0, MENU_HEIGHT + 60.0])
         .default_width(260.0)
         .show(ctx, |ui| {
+            if editor.closing {
+                answer = ask(ui, &editor.name);
+            }
             ui.label(RichText::new("Add").strong());
             egui::Grid::new("add").show(ui, |ui| {
                 for (i, what) in READY_MADE.into_iter().enumerate() {
@@ -488,7 +533,26 @@ pub fn window(
                     }
                 }
                 let discard = egui::Button::new("Discard changes");
-                if ui.add_enabled(options.edited.is_some(), discard).clicked() {
+                let discard = ui.add_enabled(options.edited.is_some(), discard);
+                if discard.on_hover_text("Undo brings them back").clicked() {
+                    answer = Some(Answer::Drop);
+                }
+            });
+            match answer {
+                Some(Answer::Save) => {
+                    if id.is_empty() {
+                        editor.message = "Give the scene a name to save it.".into();
+                        editor.closing = false;
+                    } else if let Some((free, free_file)) = &free {
+                        editor.name = free.clone();
+                        save_to = Some(free_file.clone());
+                    } else if other {
+                        editor.replace = Some(file.clone());
+                    } else {
+                        save_to = Some(file.clone());
+                    }
+                }
+                Some(Answer::Drop) => {
                     options.edited = None;
                     match options.scene() {
                         Ok(old) => {
@@ -499,7 +563,9 @@ pub fn window(
                         Err(e) => editor.message = format!("{e:#}"),
                     }
                 }
-            });
+                Some(Answer::Cancel) => editor.closing = false,
+                None => {}
+            }
             if let Some((free, free_file)) = free {
                 ui.colored_label(orange(), SAMPLE);
                 let button = egui::Button::new(format!("Save as '{free}'"));
@@ -519,6 +585,7 @@ pub fn window(
                     }
                     if ui.button("No").clicked() {
                         editor.replace = None;
+                        editor.closing = false;
                     }
                 });
             }
@@ -532,7 +599,10 @@ pub fn window(
                         editor.looked = None;
                         "Saved".into()
                     }
-                    Err(e) => format!("{e:#}"),
+                    Err(e) => {
+                        editor.closing = false;
+                        format!("{e:#}")
+                    }
                 };
             }
             if !editor.message.is_empty() {
@@ -550,10 +620,38 @@ pub fn window(
         if done {
             // It is what the file says now.
             options.edited = None;
+            editor.saved = editor.shown.clone();
+            editor.changed = false;
         }
     }
     if !open {
-        editor.close(&mut session);
+        editor.ask_to_close();
+    }
+    if editor.closing && !busy && !editor.unsaved() {
+        editor.close(&mut session, &mut options);
     }
     Ok(())
+}
+
+/// Asks whether to save the changes before the editor closes.
+fn ask(ui: &mut egui::Ui, name: &str) -> Option<Answer> {
+    let name = match name.trim() {
+        "" => "the scene".to_owned(),
+        name => format!("'{name}'"),
+    };
+    ui.colored_label(orange(), format!("Save the changes to {name}?"));
+    let mut answer = None;
+    ui.horizontal(|ui| {
+        for (text, what) in [
+            ("Save", Answer::Save),
+            ("Don't save", Answer::Drop),
+            ("Cancel", Answer::Cancel),
+        ] {
+            if ui.button(text).clicked() {
+                answer = Some(what);
+            }
+        }
+    });
+    ui.separator();
+    answer
 }

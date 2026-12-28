@@ -33,7 +33,7 @@ const MOVEIT_LINE: &str =
 const ARM_REACH: &str =
     "Choose a point closer to the arm's base, or let the tool point another way.";
 const ARM_SCENE: &str =
-    "Move the goal, or remove what is in the way with Edit scene, if it is not really there.";
+    "Move the goal, or remove what is in the way in the scene editor, if it is not really there.";
 const ARM_FREE: &str = "Move the arm away from it first, such as with a step upwards.";
 const ARM_LINE: &str = "Use a normal move, or a line that stays on one side of the arm.";
 const ARM_HELD: &str = "The arm did not get where it should, such as when it touched something or its controller stopped. Look at the robot, then give the goal again.";

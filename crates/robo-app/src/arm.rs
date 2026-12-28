@@ -1,10 +1,12 @@
 //! A picture of the arm, from above and from the side. Drag the tool's tip to
 //! where it should go, or a joint to turn it: the arm moves when the mouse is
-//! let go, a real arm too, around obstacles.
+//! let go, around obstacles. A real arm waits for Move, so that one click
+//! never moves it.
 
 use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::session::Session;
+use crate::theme::orange;
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -22,6 +24,15 @@ const SLIDE_PER_POINT: f64 = 0.002;
 
 const ABOUT: &str = "Drag the tool's tip, the ring, to where it should go, or a joint, a \
                      dot, to turn it. The arm moves when you let go, around obstacles.";
+
+/// For a real arm: nothing moves before Move is pressed.
+const REAL_ABOUT: &str = "Drag the tool's tip, the ring, or a joint, a dot, or use the sliders: \
+                          this sets where the arm is to go. The real arm moves only when you \
+                          press Move.";
+const WAITS: &str = "Not sent yet. Check the shadow arm, then press Move.";
+const MOVE_HELP: &str = "At the Max. speed set on the Drive page of the real robot window. \
+                         Space stops it.";
+const ASK_HOME: &str = "Move the arm home? It moves at once.";
 
 /// For a real arm that somebody changes the tool of.
 const BY_HAND: &str = "The arm cannot change its tool itself: fit the tool by hand first, \
@@ -64,6 +75,12 @@ pub struct ArmWindow {
     tools: Vec<Tool>,
     /// The tool that `chain` reaches to, once it is known.
     chain_tool: Option<ToolName>,
+    /// A real arm: what is set waits for Move, and Home asks first.
+    hold: bool,
+    /// What was set waits for Move, in `angles` or `target`.
+    held: bool,
+    /// Home was pressed, and waits for Move or Cancel.
+    ask_home: bool,
 }
 
 /// What the row of the tool shows.
@@ -101,6 +118,8 @@ pub fn window(
         state.chain_tool = None;
         state.angles = None;
         state.target = None;
+        state.held = false;
+        state.ask_home = false;
     }
     let home = arm.home.clone();
     let ctx = contexts.ctx_mut()?;
@@ -122,6 +141,7 @@ pub fn window(
         None => tools.get(arm.start_index()),
     };
     let real = session.is_real();
+    state.hold = real;
     let (switches, advice) = match (real, arm.changer) {
         (false, _) => (true, None),
         (true, Some(_)) => (true, Some(BY_HAND)),
@@ -190,7 +210,12 @@ impl ArmWindow {
         unit: Angles,
     ) -> Option<Order> {
         let mut order = None;
-        ui.weak(ABOUT);
+        if !self.hold && (self.held || self.ask_home) {
+            // Back in the simulation, where the arm moves at once.
+            self.forget();
+            self.ask_home = false;
+        }
+        ui.weak(if self.hold { REAL_ABOUT } else { ABOUT });
         if !moves {
             ui.weak("It moves once the app drives the robot.");
         }
@@ -209,6 +234,11 @@ impl ArmWindow {
         });
         if let Some([x, y, z]) = self.target {
             ui.label(format!("To x {x:.2}  y {y:.2}  z {z:.2} m"));
+        }
+        if self.held
+            && let Some(o) = self.waiting(ui, chain, moves)
+        {
+            order = Some(o);
         }
         ui.separator();
         ui.label(RichText::new("Joints").strong());
@@ -233,6 +263,7 @@ impl ArmWindow {
                 .suffix(suffix);
             let response = ui.add(slider);
             if response.changed() {
+                self.target = None;
                 let angles = self.angles.get_or_insert_with(|| now.to_vec());
                 angles[k] = if slides {
                     shown
@@ -241,19 +272,69 @@ impl ArmWindow {
                 };
             }
             let done = response.drag_stopped() || (response.changed() && !response.dragged());
-            if done && let Some(q) = self.angles.take() {
+            if done && self.hold {
+                self.held = self.angles.is_some();
+            } else if done && let Some(q) = self.angles.take() {
                 order = Some(Order::Pose(pose(chain, &q)));
             }
         }
         let fits = home.len() == chain.limits.len();
-        if ui
+        if self.ask_home {
+            ui.colored_label(orange(), ASK_HOME);
+            ui.horizontal(|ui| {
+                let go = ui.add_enabled(moves && fits, egui::Button::new("Move"));
+                if go.on_hover_text(MOVE_HELP).clicked() {
+                    self.forget();
+                    self.ask_home = false;
+                    order = Some(Order::Pose(pose(chain, home)));
+                }
+                if ui.button("Cancel").clicked() {
+                    self.ask_home = false;
+                }
+            });
+        } else if ui
             .add_enabled(fits, egui::Button::new("Home"))
             .on_hover_text("Back to the pose the arm starts in")
             .clicked()
         {
-            order = Some(Order::Pose(pose(chain, home)));
+            if self.hold {
+                self.ask_home = true;
+            } else {
+                order = Some(Order::Pose(pose(chain, home)));
+            }
         }
         order
+    }
+
+    /// What was set for a real arm, which waits for Move or Cancel.
+    fn waiting(&mut self, ui: &mut egui::Ui, chain: &Chain, moves: bool) -> Option<Order> {
+        let mut order = None;
+        ui.colored_label(orange(), WAITS);
+        ui.horizontal(|ui| {
+            let text = RichText::new("Move").strong();
+            let go = ui.add_enabled(moves, egui::Button::new(text));
+            let go = go.on_hover_text(MOVE_HELP);
+            let go = go.on_disabled_hover_text("It moves once the app drives the robot.");
+            if go.clicked() {
+                order = match (self.target.take(), self.angles.take()) {
+                    (Some(at), _) => Some(Order::Tool(at)),
+                    (None, Some(q)) => Some(Order::Pose(pose(chain, &q))),
+                    (None, None) => None,
+                };
+                self.held = false;
+            }
+            if ui.button("Cancel").clicked() {
+                self.forget();
+            }
+        });
+        order
+    }
+
+    /// Forgets what was set and not sent.
+    fn forget(&mut self) {
+        self.held = false;
+        self.angles = None;
+        self.target = None;
     }
 
     /// One view of the arm, which the mouse can drag in.
@@ -306,10 +387,16 @@ impl ArmWindow {
             match joint {
                 Some(k) if !near(tool) => {
                     self.grab = Some(Grab::Joint(k));
-                    self.angles = Some(now.to_vec());
+                    self.target = None;
+                    // A real arm goes on from what was set and not sent.
+                    let keep = self.hold && self.held && self.angles.is_some();
+                    if !keep {
+                        self.angles = Some(now.to_vec());
+                    }
                 }
                 _ => {
                     self.grab = Some(Grab::Tool);
+                    self.angles = None;
                     self.target = Some(view.aim(at, tool));
                 }
             }
@@ -337,6 +424,12 @@ impl ArmWindow {
                 None => {}
             }
         }
+        if response.drag_stopped() && self.hold {
+            // A real arm waits for Move.
+            self.grab = None;
+            self.held = self.target.is_some() || self.angles.is_some();
+            return None;
+        }
         if response.drag_stopped() {
             return match self.grab.take() {
                 Some(Grab::Tool) => self.target.take().map(Order::Tool),
@@ -347,6 +440,12 @@ impl ArmWindow {
         if response.clicked()
             && let Some(at) = pointer
         {
+            if self.hold {
+                self.angles = None;
+                self.target = Some(view.aim(at, tool));
+                self.held = true;
+                return None;
+            }
             return Some(Order::Tool(view.aim(at, tool)));
         }
         None
@@ -508,5 +607,22 @@ fn pose(chain: &Chain, q: &[f64]) -> Pose {
     Pose {
         position: [at[0], at[1], at[2]],
         orientation: [turn[0], turn[1], turn[2], turn[3]],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_forgets_what_waits_for_move() {
+        let mut state = ArmWindow {
+            held: true,
+            angles: Some(vec![0.1, 0.2]),
+            target: Some([0.3, 0.0, 0.2]),
+            ..ArmWindow::default()
+        };
+        state.forget();
+        assert!(!state.held && state.angles.is_none() && state.target.is_none());
     }
 }

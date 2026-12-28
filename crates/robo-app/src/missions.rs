@@ -68,6 +68,10 @@ const TESTS: &str = "Each run is a new simulation. Found: it found the right thi
 const MEMORY: &str = "Where the robot saw things in this scene, during missions";
 const ON_MAP: &str = "Shows these places in the 3D view, as yellow balls";
 const FORGET: &str = "Forgets everything it saw in this scene";
+const ENDED_EARLY: &str = "The mission ended before it was done: the mission program stopped, \
+                           maybe with an error. Choose Show the log to see why.";
+const TEST_ENDED_EARLY: &str = "The test ended before it was done: the mission program stopped, \
+                                maybe with an error. Choose Show the log to see why.";
 
 /// One event of the mission program.
 #[derive(Debug, PartialEq, Deserialize)]
@@ -325,6 +329,8 @@ pub struct Missions {
     read_for: Option<String>,
     /// A mission or a test was started here and has not ended yet.
     started: bool,
+    /// Whether what was started last is a mission in the view, not a test.
+    live: bool,
     /// What went wrong.
     said: String,
 }
@@ -342,6 +348,7 @@ impl Default for Missions {
             memory: Vec::new(),
             read_for: None,
             started: false,
+            live: false,
             said: String::new(),
         }
     }
@@ -724,6 +731,38 @@ impl Missions {
         todo
     }
 
+    /// What was started here has ended, `stopped` by the user or by itself.
+    /// A step that still ran did not finish, the ones after it were left
+    /// out, and a mission or test that ended without its last word says why.
+    fn ended(&mut self, stopped: bool) {
+        self.started = false;
+        let mission = &mut self.mission;
+        for doing in &mut mission.steps {
+            doing.state = match doing.state {
+                State::Running if !stopped => State::Failed,
+                State::Running | State::Waiting => State::Skipped,
+                other => other,
+            };
+        }
+        if self.live {
+            if mission.done.is_none() && mission.refused.is_none() {
+                let why = if stopped {
+                    "The mission was stopped."
+                } else {
+                    ENDED_EARLY
+                };
+                mission.done = Some((false, why.to_owned()));
+            }
+        } else if self.test.tested.is_none() {
+            let why = if stopped {
+                "The test was stopped."
+            } else {
+                TEST_ENDED_EARLY
+            };
+            self.said = why.to_owned();
+        }
+    }
+
     /// Starts the mission with the robot in the view.
     fn start(
         &mut self,
@@ -748,6 +787,7 @@ impl Missions {
         programs.mission(folder, session, options, &args, true)?;
         self.mission = Mission::default();
         self.started = true;
+        self.live = true;
         Ok(())
     }
 
@@ -772,6 +812,7 @@ impl Missions {
         programs.mission(folder, session, options, &args, false)?;
         self.test = Test::default();
         self.started = true;
+        self.live = false;
         Ok(())
     }
 }
@@ -801,7 +842,7 @@ pub fn serve(
         }
     }
     if missions.started && !programs.on_mission() {
-        missions.started = false;
+        missions.ended(false);
         // What it saw is in the file now.
         missions.read_for = None;
     }
@@ -867,6 +908,9 @@ pub fn tab(
         }
         Todo::Stop => {
             programs.stop(&mut session);
+            if missions.started {
+                missions.ended(true);
+            }
             Ok(())
         }
         Todo::Open(path) => {
@@ -977,6 +1021,45 @@ mod tests {
         assert_eq!(missions.memory[0].count, 2);
         assert_eq!(missions.memory[0].x, 1.2);
         assert_eq!(missions.mission.refused.as_deref(), Some("It cannot fly."));
+    }
+
+    #[test]
+    fn a_mission_that_ends_early_says_why() {
+        let mut missions = Missions {
+            started: true,
+            live: true,
+            ..Missions::default()
+        };
+        let lines = [
+            concat!(
+                r#"@mission {"kind":"plan","task":"t","by":"ai","steps":"#,
+                r#"[{"skill":"a","text":"A"},{"skill":"b","text":"B"}]}"#
+            ),
+            r#"@mission {"kind":"step","index":0,"state":"running","note":""}"#,
+        ];
+        for line in lines {
+            missions.apply(parse(line).unwrap());
+        }
+        missions.ended(false);
+        assert!(!missions.started);
+        let states: Vec<State> = missions.mission.steps.iter().map(|d| d.state).collect();
+        assert_eq!(
+            states,
+            [State::Failed, State::Skipped],
+            "no spinner is left"
+        );
+        assert_eq!(missions.mission.done, Some((false, ENDED_EARLY.to_owned())));
+        // Its own last word is kept.
+        missions.mission.done = Some((true, "Found it.".to_owned()));
+        missions.ended(true);
+        assert_eq!(missions.mission.done.unwrap().1, "Found it.");
+        // A test that stopped says so.
+        let mut missions = Missions {
+            started: true,
+            ..Missions::default()
+        };
+        missions.ended(true);
+        assert_eq!(missions.said, "The test was stopped.");
     }
 
     #[test]

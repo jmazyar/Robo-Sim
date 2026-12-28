@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_msgs::{Camera, Drive, Gripper, Lidar, Lidar3d, RobotConfig, RobotKind, Sensor};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -21,6 +21,8 @@ const ABOUT: &str = "Change a value, then press Save. The app writes it into the
 const BAD: &str = "Values in red cannot be so. Change them, or press Undo changes.";
 const SAVE: &str = "Writes the changes into the robot's file and starts the robot again.";
 const UNDO: &str = "Puts back the values that the robot's file has.";
+const REDO: &str = "Brings back the changes that Undo changes took away.";
+const STALE: &str = "The changes made here earlier were left out: the robot's file changed since.";
 const SENSORS: &str = "To add or take away sensors, use Robot > Choose sensors… instead.";
 const SEVERAL: &str = "It has several of these. Edit the robot's file to change them.";
 const IN_FILE: &str =
@@ -362,15 +364,25 @@ pub struct Working {
     looked: Option<Instant>,
     values: Option<Values>,
     problem: Option<String>,
+    /// Changes not saved yet, by robot file: those to other robots, and to
+    /// this one while the window was closed. They come back with the robot.
+    kept: HashMap<PathBuf, Values>,
+    /// Says that kept changes were left out.
+    note: Option<&'static str>,
 }
 
 /// The values as the robot's file has them, and as they are being changed.
 struct Values {
+    /// The robot's file, and when it was changed, as read.
+    path: PathBuf,
+    modified: Option<SystemTime>,
     before: RobotConfig,
     now: RobotConfig,
     wrong: Wrong,
     /// Whether `now` differs from `before`, as last checked.
     edited: bool,
+    /// The changes that Undo changes took away, to bring them back.
+    undone: Option<RobotConfig>,
 }
 
 impl Working {
@@ -392,9 +404,22 @@ impl Working {
             return;
         }
         self.seen = seen;
-        self.values = None;
         self.problem = None;
-        match read(path) {
+        self.note = None;
+        // Changes not saved yet are kept for when this robot comes back.
+        if let Some(old) = self.values.take()
+            && old.edited
+        {
+            self.kept.insert(old.path.clone(), old);
+        }
+        if let Some(kept) = self.kept.remove(path) {
+            if kept.modified == modified {
+                self.values = Some(kept);
+                return;
+            }
+            self.note = Some(STALE);
+        }
+        match read(path, modified) {
             Ok(values) => self.values = Some(values),
             Err(e) => self.problem = Some(format!("The robot's file cannot be read: {e:#}")),
         }
@@ -413,15 +438,18 @@ impl Values {
     }
 }
 
-fn read(path: &Path) -> anyhow::Result<Values> {
+fn read(path: &Path, modified: Option<SystemTime>) -> anyhow::Result<Values> {
     let text = std::fs::read_to_string(path)?;
     let mut cfg = RobotConfig::parse(&text)?;
     forget_made_lidar(&mut cfg);
     Ok(Values {
+        path: path.to_path_buf(),
+        modified,
         before: cfg.clone(),
         now: cfg,
         wrong: Wrong::new(),
         edited: false,
+        undone: None,
     })
 }
 
@@ -486,6 +514,10 @@ fn contents(
     // Which of an arm's joints slide, for their start positions.
     let slides = session.sliding();
     let red = ui.visuals().error_fg_color;
+    if let Some(note) = state.note {
+        ui.colored_label(ui.visuals().warn_fg_color, note);
+    }
+    others(ui, &state.kept);
     let Some(v) = &mut state.values else {
         let problem = state.problem.as_deref().unwrap_or(IN_FILE);
         ui.colored_label(red, problem);
@@ -505,24 +537,35 @@ fn contents(
     if edited && !v.wrong.is_empty() {
         ui.colored_label(red, BAD);
     }
-    let (mut save, mut undo) = (false, false);
+    let (mut save, mut undo, mut redo) = (false, false, false);
     ui.horizontal(|ui| {
         let good = edited && v.wrong.is_empty();
         let button = ui.add_enabled(good, egui::Button::new("Save"));
         save = button.on_hover_text(SAVE).clicked();
-        let button = ui.add_enabled(edited, egui::Button::new("Undo changes"));
-        undo = button.on_hover_text(UNDO).clicked();
+        if !edited && v.undone.is_some() {
+            let button = ui.button("Bring the changes back");
+            redo = button.on_hover_text(REDO).clicked();
+        } else {
+            let button = ui.add_enabled(edited, egui::Button::new("Undo changes"));
+            undo = button.on_hover_text(UNDO).clicked();
+        }
     });
     if undo {
-        v.now = v.before.clone();
+        v.undone = Some(std::mem::replace(&mut v.now, v.before.clone()));
         v.wrong.clear();
         v.edited = false;
+    }
+    if redo && let Some(undone) = v.undone.take() {
+        v.now = undone;
+        v.check(&options.robot);
     }
     if save {
         match write_file(&options.robot, v) {
             Ok(()) => {
                 restart(session, options);
                 state.seen = None;
+                // Saved: nothing to keep for later.
+                state.values = None;
             }
             Err(e) => {
                 let e = format!("The robot's file was not changed: {e:#}");
@@ -530,6 +573,22 @@ fn contents(
             }
         }
     }
+}
+
+/// Names the other robots whose changes are not saved yet.
+fn others(ui: &mut egui::Ui, kept: &HashMap<PathBuf, Values>) {
+    if kept.is_empty() {
+        return;
+    }
+    let mut names: Vec<_> = kept
+        .keys()
+        .map(|p| crate::library::id(p.as_path()))
+        .collect();
+    names.sort();
+    ui.weak(format!(
+        "Changes to {} are not saved yet. Choose that robot again to save them.",
+        names.join(", ")
+    ));
 }
 
 /// Writes the changed values into the robot's file.
@@ -1356,5 +1415,29 @@ mod tests {
         assert_eq!(split_note("urdf = 'a#b.urdf'"), ("urdf = 'a#b.urdf'", None));
         assert_eq!(depth("home = [  # '"), 1);
         assert_eq!(depth("size = [1, 2] # ]"), 0);
+    }
+
+    #[test]
+    fn changes_not_saved_come_back_with_the_robot() {
+        let name = format!("robo-sim-props-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let amr = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../robots/amr.toml");
+        let (a, b) = (folder.join("a.toml"), folder.join("b.toml"));
+        std::fs::copy(&amr, &a).unwrap();
+        std::fs::copy(&amr, &b).unwrap();
+        let mut state = Working::default();
+        state.load(&a);
+        state.values.as_mut().unwrap().edited = true;
+        // Another robot, then the window closed and opened again.
+        state.load(&b);
+        assert!(!state.values.as_ref().unwrap().edited);
+        assert!(state.kept.contains_key(&a));
+        state.seen = None;
+        state.load(&a);
+        let back = state.values.as_ref().unwrap().edited;
+        assert!(back, "the changes are back");
+        assert!(state.kept.is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

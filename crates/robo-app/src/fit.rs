@@ -10,6 +10,7 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_msgs::{Camera, Lidar, Lidar3d, RangeKind, RangeSensor, RobotConfig, RobotKind, Sensor};
+use std::path::{Path, PathBuf};
 
 /// A sensor that a robot can have, by its key in the robot's file.
 struct Kind {
@@ -145,12 +146,57 @@ const THERMALS: [(&str, f64, [usize; 2]); 4] = [
     ("Seek Mosaic Core", 56.0, [320, 240]),
 ];
 
-/// The inside of the Choose sensors window, which docks.
-pub fn tab(InMut(ui): InMut<egui::Ui>, mut session: ResMut<Session>, options: Res<Options>) {
-    contents(ui, &mut session, &options);
+const UNDO: &str = "Puts it back as it was, with its settings";
+
+/// The last change, while it can be undone.
+struct Undo {
+    robot: PathBuf,
+    key: &'static str,
+    /// Its value before, or none when it was not in the file.
+    before: Option<String>,
 }
 
-fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
+/// What the window remembers while the app runs: the settings of sensors
+/// that were taken off, to put them back, and the last change, to undo it.
+#[derive(Default)]
+pub struct Kept {
+    /// By the robot's file and the key in it.
+    gone: Vec<(PathBuf, &'static str, String)>,
+    undo: Option<Undo>,
+}
+
+impl Kept {
+    /// The key whose last change can be undone, for this robot's file.
+    fn undo_key(&self, robot: &Path) -> Option<&'static str> {
+        (self.undo.as_ref())
+            .filter(|u| u.robot == robot)
+            .map(|u| u.key)
+    }
+
+    /// The settings that a sensor had when it was taken off.
+    fn settings(&self, robot: &Path, key: &str) -> Option<String> {
+        (self.gone.iter())
+            .find(|g| g.0 == robot && g.1 == key)
+            .map(|g| g.2.clone())
+    }
+
+    fn keep(&mut self, robot: &Path, key: &'static str, value: String) {
+        self.gone.retain(|g| g.0 != robot || g.1 != key);
+        self.gone.push((robot.to_owned(), key, value));
+    }
+}
+
+/// The inside of the Choose sensors window, which docks.
+pub fn tab(
+    InMut(ui): InMut<egui::Ui>,
+    mut session: ResMut<Session>,
+    options: Res<Options>,
+    mut kept: Local<Kept>,
+) {
+    contents(ui, &mut session, &options, &mut kept);
+}
+
+fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options, kept: &mut Kept) {
     let cfg = session.cfg.clone();
     let (Some(body), Some(table)) = (body(&cfg), table(&cfg)) else {
         ui.label("An arm has only a camera. Its place is in the robot's file.");
@@ -162,7 +208,9 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
     }
     ui.label(TICK);
     ui.add_space(4.0);
-    let mut change: Option<(&str, Option<String>)> = None;
+    let mut change: Option<(&'static str, Option<String>)> = None;
+    let undo_key = kept.undo_key(&options.robot);
+    let mut undo = false;
     for kind in &KINDS {
         if kind.key == "bumper" && !matches!(cfg.kind, RobotKind::Mobile(_)) {
             continue;
@@ -182,9 +230,15 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
                 let plus = ui.small_button("+").on_hover_text(another_tip(kind.key));
                 more = plus.clicked();
             }
+            if undo_key == Some(kind.key) {
+                undo |= ui.small_button("Undo").on_hover_text(UNDO).clicked();
+            }
         });
         if ticked != had {
-            change = Some((kind.key, ticked.then(|| added(kind.key, body))));
+            // Ticked again, it gets the settings it had.
+            let settings = kept.settings(&options.robot, kind.key);
+            let value = ticked.then(|| settings.unwrap_or_else(|| added(kind.key, body)));
+            change = Some((kind.key, value));
         }
         if more {
             change = Some((kind.key, several_rows(ui, &cfg, kind.key, body, true)));
@@ -265,6 +319,9 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
                 edited = true;
             }
         }
+        if undo_key == Some("ranges") {
+            undo |= ui.small_button("Undo").on_hover_text(UNDO).clicked();
+        }
     });
     if edited {
         let value = (!ranges.is_empty()).then(|| ranges_text(&ranges));
@@ -272,12 +329,52 @@ fn contents(ui: &mut egui::Ui, session: &mut Session, options: &Options) {
     }
     ui.add_space(6.0);
     ui.weak(REAL);
+    if undo && let Some(u) = kept.undo.take() {
+        change = Some((u.key, u.before));
+    }
     if let Some((key, value)) = change {
+        let before = now_text(&cfg, key);
         match write(options, table, key, value.as_deref()) {
-            Ok(()) => restart(session, options),
+            Ok(()) => {
+                let robot = &options.robot;
+                if value.is_none()
+                    && let Some(before) = &before
+                {
+                    kept.keep(robot, key, before.clone());
+                }
+                if !undo {
+                    let robot = robot.clone();
+                    kept.undo = Some(Undo { robot, key, before });
+                }
+                restart(session, options);
+            }
             Err(e) => session.error = Some(format!("The robot's file was not changed: {e:#}")),
         }
     }
+}
+
+/// The value of `key` in the robot's file, as this window writes it, or none
+/// when the robot has none.
+fn now_text(cfg: &RobotConfig, key: &str) -> Option<String> {
+    if key == "ranges" {
+        return (!cfg.ranges().is_empty()).then(|| ranges_text(cfg.ranges()));
+    }
+    if !has(cfg, key) {
+        return None;
+    }
+    let text = match key {
+        "lidar" => list_text(&mut cfg.lidars().to_vec(), key),
+        "camera" => list_text(&mut cfg.cameras().to_vec(), key),
+        "lidar_3d" => list_text(&mut cfg.lidars_3d().to_vec(), key),
+        "thermal" => list_text(&mut cfg.thermals().to_vec(), key),
+        "imu" => {
+            let i = cfg.imu()?;
+            let (noise, drift, accel) = (i.noise, i.drift, i.accel_noise);
+            format!("{{ noise = {noise:?}, drift = {drift:?}, accel_noise = {accel:?} }}")
+        }
+        _ => "true".to_owned(),
+    };
+    Some(text)
 }
 
 /// The robot's table in its file.
@@ -864,6 +961,23 @@ mod tests {
         let cfg = RobotConfig::parse(&text)?;
         let names: Vec<&str> = cfg.lidars().iter().map(|l| l.name.as_str()).collect();
         assert_eq!(names, ["middle", "rear"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_scanner_taken_off_comes_back_with_its_settings() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(amr)?;
+        let kept = now_text(&cfg, "lidar").expect("a scanner");
+        let off = RobotConfig::remove(amr, "type.mobile", "lidar")?;
+        assert!(now_text(&RobotConfig::parse(&off)?, "lidar").is_none());
+        let back = RobotConfig::change(&off, "type.mobile", "lidar", &kept)?;
+        let back = RobotConfig::parse(&back)?;
+        let (was, now) = (&cfg.lidars()[0], &back.lidars()[0]);
+        assert_eq!(
+            (was.rays, was.range, was.position),
+            (now.rays, now.range, now.position)
+        );
         Ok(())
     }
 }

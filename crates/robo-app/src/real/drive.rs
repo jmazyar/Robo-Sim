@@ -109,6 +109,7 @@ pub(super) fn drive(
         this.result = None;
     }
     if !driving {
+        this.ask_run = false;
         return;
     }
     let tries = matches!(
@@ -118,22 +119,62 @@ pub(super) fn drive(
     if tries {
         try_out(ui, this, session);
     }
+    run_mission(ui, this, session);
+}
+
+const NO_STOPS: &str = "Give the robot a goal first.";
+const TEST_FIRST: &str = "Test the mission first, on page 1, before connecting. It was not \
+                          tested yet, or the test failed.";
+const WRONG_WAY: &str = "The last try by hand measured the wrong way. Fix that on the robot \
+                         first.";
+const RUN_ANYWAY: &str = "Runs it without a passed test, after asking.";
+
+/// Runs the mission on the real robot: at once once its test passed, or
+/// after asking.
+fn run_mission(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) {
+    let stops = session.mission.len();
+    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    let wrong = this.result.is_some_and(|(what, way)| wrong_way(what, way));
+    let why = match (stops, wrong) {
+        (0, _) => NO_STOPS,
+        (_, true) => WRONG_WAY,
+        _ => TEST_FIRST,
+    };
+    let safe = passed && !wrong;
+    if safe {
+        this.ask_run = false;
+    }
     ui.horizontal(|ui| {
-        let stops = session.mission.len();
-        if ui
-            .add_enabled(
-                stops > 0,
-                egui::Button::new(RichText::new("Run the mission").strong()),
-            )
-            .clicked()
-        {
+        let text = RichText::new("Run the mission").strong();
+        let run = ui.add_enabled(stops > 0 && safe, egui::Button::new(text));
+        if run.on_disabled_hover_text(why).clicked() {
             session.run_mission();
+        }
+        if stops > 0 && !safe && !this.ask_run {
+            let anyway = ui.button("Run anyway…");
+            if anyway.on_hover_text(RUN_ANYWAY).clicked() {
+                this.ask_run = true;
+            }
         }
         ui.label(if session.is_arm() {
             "or move the tool with the panel."
         } else {
             "or Ctrl+click on the floor."
         });
+    });
+    if !this.ask_run || stops == 0 {
+        return;
+    }
+    ui.colored_label(orange(), why);
+    ui.label("Run it on the real robot anyway? It moves at once.");
+    ui.horizontal(|ui| {
+        if ui.button("Run").clicked() {
+            this.ask_run = false;
+            session.run_mission();
+        }
+        if ui.button("Cancel").clicked() {
+            this.ask_run = false;
+        }
     });
 }
 
@@ -493,35 +534,19 @@ fn try_out(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) {
         ui.weak("It must really do what the button says.");
         return;
     };
-    let (name, opposite, amount, enough) = match what {
-        Try::Forward => (
-            "forward",
-            "backward",
-            format!("{:.0} cm", 100.0 * way.abs()),
-            0.02,
-        ),
-        Try::Back => (
-            "backward",
-            "forward",
-            format!("{:.0} cm", 100.0 * way.abs()),
-            0.02,
-        ),
-        Try::Left => (
-            "left",
-            "right",
-            session.angles.text(way.abs().to_degrees()),
-            0.03,
-        ),
-        Try::Right => (
-            "right",
-            "left",
-            session.angles.text(way.abs().to_degrees()),
-            0.03,
-        ),
+    let (name, opposite) = match what {
+        Try::Forward => ("forward", "backward"),
+        Try::Back => ("backward", "forward"),
+        Try::Left => ("left", "right"),
+        Try::Right => ("right", "left"),
     };
-    if way > enough {
+    let amount = match what {
+        Try::Forward | Try::Back => format!("{:.0} cm", 100.0 * way.abs()),
+        Try::Left | Try::Right => session.angles.text(way.abs().to_degrees()),
+    };
+    if way > enough(what) {
         check(ui, Some(true), format!("It measured {amount} {name}."));
-    } else if way < -enough {
+    } else if wrong_way(what, way) {
         check(
             ui,
             Some(false),
@@ -532,6 +557,19 @@ fn try_out(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) {
     } else {
         check(ui, None, "It has not measured any movement yet.");
     }
+}
+
+/// How far a try must go to count: metres, or rad for turns.
+fn enough(what: Try) -> f64 {
+    match what {
+        Try::Forward | Try::Back => 0.02,
+        Try::Left | Try::Right => 0.03,
+    }
+}
+
+/// Whether a try went clearly the other way than asked.
+fn wrong_way(what: Try, way: f64) -> bool {
+    way < -enough(what)
 }
 
 /// How far it moved in the direction that was asked for.
@@ -559,5 +597,13 @@ mod tests {
         // Across the jump from 180 to -180 degrees.
         let turned = progress(Try::Left, [0.0, 0.0, 3.1], [0.0, 0.0, -3.1]);
         assert!(turned > 0.0 && turned < 0.1);
+    }
+
+    #[test]
+    fn only_a_clear_move_the_other_way_is_wrong() {
+        assert!(wrong_way(Try::Forward, -0.05));
+        assert!(!wrong_way(Try::Forward, -0.01));
+        assert!(!wrong_way(Try::Left, 0.5));
+        assert!(wrong_way(Try::Right, -0.04));
     }
 }

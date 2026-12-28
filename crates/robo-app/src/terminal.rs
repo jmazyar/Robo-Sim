@@ -250,7 +250,8 @@ fn environment(shell: &mut Command, data: &Path, computer: Option<&Path>) {
     }
     shell
         .env("PYTHONUNBUFFERED", "1")
-        .env("PYTHONIOENCODING", "utf-8");
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
     crate::ai::give_keys(shell, data);
 }
 

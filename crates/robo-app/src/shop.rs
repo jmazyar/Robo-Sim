@@ -63,6 +63,9 @@ pub struct Shop {
     changed: Option<Vec<&'static str>>,
     /// The file browser beside the import field, while it shows.
     browser: Option<Browser>,
+    /// The robot that Update asks about: its id, its robot file, and where
+    /// a copy of that is kept.
+    updating: Option<(&'static str, PathBuf, PathBuf)>,
 }
 
 impl Shop {
@@ -82,6 +85,7 @@ impl Shop {
             told: None,
             changed: None,
             browser: None,
+            updating: None,
         })
     }
 
@@ -146,7 +150,7 @@ impl Shop {
 
 const UPDATE: &str = "The library knows more about this robot now, such as its speeds or its \
                       sensors, or its robot.toml was changed here. Update writes the library's \
-                      robot.toml over it: changes made to it here are lost. Its 3D model stays.";
+                      robot.toml over it, after keeping a copy of it. Its 3D model stays.";
 
 fn kind_of(kind: &RobotKind) -> &'static str {
     match kind {
@@ -418,6 +422,7 @@ fn list(
         shop.changed = Some(changed);
     }
     let (mut get, mut choose, mut update) = (None, None, None);
+    let (mut sure, mut cancel) = (false, false);
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -464,6 +469,20 @@ fn list(
                         }
                     });
                 });
+                let asked = shop.updating.as_ref().filter(|u| u.0 == entry.id);
+                if let Some((_, _, backup)) = asked {
+                    let kept = shown(backup, files.0.folder());
+                    let text = format!(
+                        "Update writes the library's settings over this robot's file. Its file \
+                         as it is now, with any changes made to it here, is kept as {kept}."
+                    );
+                    ui.colored_label(orange(), text);
+                    ui.horizontal(|ui| {
+                        let free = shop.work.is_none() && !session.is_real();
+                        sure = ui.add_enabled(free, egui::Button::new("Update")).clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                }
                 ui.separator();
             }
         });
@@ -472,10 +491,19 @@ fn list(
         options.look = session.arm.is_none();
     }
     if let Some((id, file)) = update {
+        let backup = backup_file(&file, &files.0.folder().join("Deleted"));
+        shop.updating = Some((id, file, backup));
+    }
+    if cancel {
+        shop.updating = None;
+    }
+    if sure && let Some((id, file, backup)) = shop.updating.take() {
         let entry = shop.catalog.iter().find(|e| e.id == id);
-        match entry.map(|e| e.update(&file)) {
+        match entry.map(|e| keep_and_update(e, &file, &backup)) {
             Some(Ok(())) => {
-                shop.message = format!("{id} has the library's settings now.");
+                let kept = shown(&backup, files.0.folder());
+                let text = format!("{id} has the library's settings now.");
+                shop.message = format!("{text} Its old file is kept as {kept}.");
                 shop.failed = false;
                 if options.robot == file {
                     restart(session, options);
@@ -498,6 +526,37 @@ fn list(
             Ok((Made::Robot(robot), warnings))
         });
     }
+}
+
+/// Where a robot's file is kept before Update writes over it: beside it
+/// for a robot with a folder of its own, otherwise in `deleted`, so that
+/// the list of robots does not show it. A number keeps older copies.
+fn backup_file(file: &Path, deleted: &Path) -> PathBuf {
+    let (folder, stem) = match file.parent() {
+        Some(folder) if file.ends_with("robot.toml") => (folder, "robot".to_owned()),
+        _ => (deleted, id(file)),
+    };
+    (1..)
+        .map(|i| match i {
+            1 => folder.join(format!("{stem}-before-update.toml")),
+            i => folder.join(format!("{stem}-before-update-{i}.toml")),
+        })
+        .find(|f| !f.exists())
+        .expect("numbers do not run out")
+}
+
+/// Copies the robot's file to `backup`, then writes the library's over it.
+fn keep_and_update(entry: &Entry, file: &Path, backup: &Path) -> anyhow::Result<()> {
+    if let Some(folder) = backup.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::copy(file, backup)?;
+    entry.update(file)
+}
+
+/// A file's path from the Robo-Sim Data folder, or all of it outside that.
+fn shown(file: &Path, data: &Path) -> String {
+    file.strip_prefix(data).unwrap_or(file).display().to_string()
 }
 
 const BROWSE: &str = "Find the file in the folders of this computer";
@@ -642,6 +701,24 @@ mod tests {
         assert!(yaml.starts_with("This .yaml file is not a ROS map"));
         let plain = cannot_use(Path::new("README"));
         assert!(plain.starts_with("Robo-Sim cannot use this file."));
+    }
+
+    #[test]
+    fn a_copy_before_an_update_gets_a_free_name() {
+        let dir = std::env::temp_dir().join(format!("robo-sim-backup-{}", std::process::id()));
+        let (package, deleted) = (dir.join("robots/arm"), dir.join("Deleted"));
+        std::fs::create_dir_all(&package).unwrap();
+        let file = package.join("robot.toml");
+        assert_eq!(
+            backup_file(&file, &deleted),
+            package.join("robot-before-update.toml")
+        );
+        std::fs::write(package.join("robot-before-update.toml"), "").unwrap();
+        let second = backup_file(&file, &deleted);
+        let alone = backup_file(&dir.join("robots/rover.toml"), &deleted);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(second, package.join("robot-before-update-2.toml"));
+        assert_eq!(alone, deleted.join("rover-before-update.toml"));
     }
 
     #[test]

@@ -20,9 +20,15 @@ const CONNECT_WHY: &str = "The app draws the map from what the robot's laser sca
 const NO_LASER: &str = "This robot has no laser scanner in its file, so the app cannot draw a \
                         map. A map from the robot's own SLAM still works: see the next step.";
 const NO_ARM: &str = "An arm cannot map a place. Choose a robot on wheels or legs first.";
-const DRIVE: &str = "Drive the robot slowly through every room and corridor. Hold the arrows \
-                     of the Drive pad, or the arrow keys, or Ctrl+click on the floor (Cmd+click \
-                     on a Mac) to send it there. Its own remote control works too.";
+const LET_IT_DRIVE: &str = "First let the robot move: on the Drive page of the real robot window, \
+                            set a low Max. speed, tick that the area is clear, and press Let it \
+                            drive. Until then the app only listens.";
+const DRIVE: &str = "Then drive the robot slowly through every room and corridor. Hold the \
+                     arrows of the Drive pad, or the arrow keys, or Ctrl+click on the floor \
+                     (Cmd+click on a Mac) to send it there. Its own remote control works too. \
+                     The red STOP button, or Space, stops it.";
+const NOT_YET: &str = "Nothing moves yet: press Let it drive first.";
+const PAD_LATER: &str = "After Let it drive, on the Drive page of the real robot window.";
 const DRIVE_WHY: &str = "The map grows from what the laser sees. Slowly gives a sharp map. Come \
                          back to where you started now and then, so that the map closes up. \
                          Open the doors that it may go through.";
@@ -116,7 +122,7 @@ pub fn window(
             ui.separator();
             match guide.page {
                 0 => connect(ui, &session, &mut real),
-                1 => drive(ui, &session, &mut show, drawn),
+                1 => drive(ui, &session, &mut show, &mut real, drawn),
                 2 => save(ui, &mut session, &options, drawn),
                 3 => {
                     if make(ui, &mut session, &mut options, &mut files, made) {
@@ -165,8 +171,24 @@ fn connect(ui: &mut egui::Ui, session: &Session, real: &mut RealWindow) {
     }
 }
 
-fn drive(ui: &mut egui::Ui, session: &Session, show: &mut Show, drawn: bool) {
+fn drive(
+    ui: &mut egui::Ui,
+    session: &Session,
+    show: &mut Show,
+    real: &mut RealWindow,
+    drawn: bool,
+) {
     step(ui, 2, "Drive it around slowly", drawn);
+    ui.label(LET_IT_DRIVE);
+    // The simulation always moves; a real robot once it may drive.
+    let moves = session.can_move();
+    if !moves {
+        ui.colored_label(orange(), NOT_YET);
+        if ui.button("Open the Drive page").clicked() {
+            real.drive_page();
+        }
+    }
+    ui.add_space(4.0);
     ui.label(DRIVE);
     ui.weak(DRIVE_WHY);
     ui.add_space(4.0);
@@ -175,7 +197,9 @@ fn drive(ui: &mut egui::Ui, session: &Session, show: &mut Show, drawn: bool) {
         ui.colored_label(green(), "The map is the robot's own, from its SLAM.");
     }
     ui.horizontal(|ui| {
-        if ui.button("Drive pad").on_hover_text(PAD).clicked() {
+        let pad = ui.add_enabled(moves, egui::Button::new("Drive pad"));
+        let pad = pad.on_hover_text(PAD).on_disabled_hover_text(PAD_LATER);
+        if pad.clicked() {
             show.pad = true;
         }
         if ui.button("Show the map").on_hover_text(SHOW_MAP).clicked() {
@@ -244,7 +268,7 @@ fn use_it(
     step(ui, 5, "Use it", !session.places.is_empty());
     ui.label(PLACES);
     let can_edit = !session.is_real() && !editor.open;
-    let button = ui.add_enabled(can_edit, egui::Button::new("Edit scene"));
+    let button = ui.add_enabled(can_edit, egui::Button::new("Scene editor"));
     if button.on_disabled_hover_text(EDIT_LATER).clicked() {
         editor.start(session, options);
     }

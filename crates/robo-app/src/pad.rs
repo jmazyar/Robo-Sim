@@ -74,7 +74,7 @@ pub fn pad(
     let mut held = Held::default();
     let corner = ctx.content_rect().right_bottom() - Vec2::new(12.0, STATUS_HEIGHT + 12.0);
     let mut open = true;
-    egui::Window::new("Drive")
+    egui::Window::new("Drive pad")
         .open(&mut open)
         .resizable(false)
         .pivot(Align2::RIGHT_BOTTOM)

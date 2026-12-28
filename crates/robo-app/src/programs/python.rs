@@ -100,6 +100,10 @@ pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io:
             .current_dir(folder)
             .env("PYTHONPATH", folder.join("programs").join("modules"))
             .env("PYTHONUNBUFFERED", "1")
+            // What it prints comes as UTF-8, also on Windows, where ° or →
+            // could stop a program.
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -136,7 +140,8 @@ pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io:
 }
 
 /// Keeps what comes out of `stream` in `output`, line by line. The lines of
-/// a `mission` that are events go to `events` instead.
+/// a `mission` that are events go to `events` instead. Bytes that are not
+/// UTF-8 show as a mark, and the lines after them still come.
 pub(super) fn keep(
     stream: impl Read + Send + 'static,
     output: Arc<Mutex<VecDeque<String>>>,
@@ -144,7 +149,14 @@ pub(super) fn keep(
     mission: bool,
 ) {
     std::thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            if matches!(reader.read_until(b'\n', &mut bytes), Ok(0) | Err(_)) {
+                break;
+            }
+            let line = text_line(&bytes);
             if mission && missions::is_event(&line) {
                 say(&events, line);
             } else {
@@ -154,6 +166,13 @@ pub(super) fn keep(
     });
 }
 
+/// A line of what Python printed, without its line end, as text.
+fn text_line(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 /// Adds `line` to `output`, and forgets the oldest lines beyond the most
 /// that are kept.
 pub(super) fn say(output: &Mutex<VecDeque<String>>, line: String) {
@@ -161,5 +180,17 @@ pub(super) fn say(output: &Mutex<VecDeque<String>>, line: String) {
     output.push_back(line);
     while output.len() > MOST_LINES {
         output.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_with_bad_bytes_still_come() {
+        assert_eq!(text_line(b"20 \xc2\xb0C\r\n"), "20 \u{b0}C");
+        assert_eq!(text_line(b"ok \xb0\n"), "ok \u{fffd}");
+        assert_eq!(text_line(b"last"), "last");
     }
 }

@@ -18,6 +18,7 @@ use robo_brain::{CELL, State, Workings};
 use robo_msgs::{ArmPlanner, DriveMethod, Localization, MapMethod, Planner, RobotConfig, Words};
 use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand, MAX_WAIT};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,13 +26,15 @@ use std::time::{Duration, Instant};
 const LISTENS: &str = "The app only listens to the robot now. Let it drive, in the real robot \
                        window, to send it anywhere.";
 const EDITING: &str = "Close the scene editor to send the robot.";
-const NO_PLACES: &str = "This scene has no places yet. Scene > Edit scene adds them, with \
+const NO_PLACES: &str = "This scene has no places yet. Scene > Scene editor… adds them, with \
                          Marks > Place.";
 const LATER: &str = "Go there after what it does now";
 const NO_STEPS: &str = "No steps yet. Each goal that the robot is given becomes a step, and \
                         \"then\" adds one after the others.";
 const RUN_AGAIN: &str = "Do all the steps again, from the first";
-const FORGET: &str = "Stop, and forget the steps";
+const FORGET: &str = "Stop, and clear the steps. Undo brings them back.";
+const UNDO: &str = "Brings these steps back";
+const DISMISS: &str = "Forget them for good";
 const PATROL: &str = "Goes from place to place, round after round. Tick the stops, and put \
                       them in order.";
 const TWO: &str = "Tick two places or more.";
@@ -90,6 +93,45 @@ pub struct Navigation {
     workings: bool,
     /// The simulation that was last told about `workings`.
     told: Option<(u32, bool)>,
+}
+
+/// A patrol as a project keeps it: the stops by name, in order, those that
+/// are not ticked, the wait at each, the rounds, and whether it keeps going.
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PatrolPlan {
+    pub stops: Vec<String>,
+    pub off: Vec<String>,
+    pub wait: f64,
+    pub rounds: u32,
+    pub forever: bool,
+}
+
+impl Navigation {
+    /// The patrol as it is chosen in the window, if it has stops.
+    pub fn patrol_plan(&self) -> Option<PatrolPlan> {
+        let patrol = &self.patrol;
+        if patrol.stops.is_empty() {
+            return None;
+        }
+        let off = (patrol.stops.iter())
+            .filter(|(_, on)| !*on)
+            .map(|(name, _)| name.clone())
+            .collect();
+        Some(PatrolPlan {
+            stops: patrol.stops.iter().map(|(name, _)| name.clone()).collect(),
+            off,
+            wait: patrol.wait,
+            rounds: patrol.rounds,
+            forever: patrol.forever,
+        })
+    }
+
+    /// Chooses the patrol of a project, or the first one without. A patrol
+    /// that runs stops.
+    pub fn set_patrol(&mut self, plan: Option<&PatrolPlan>) {
+        self.patrol = plan.map(Patrol::of).unwrap_or_default();
+    }
 }
 
 /// The inside of the Navigation window.
@@ -285,6 +327,7 @@ fn steps(
     things: &[String],
     angles: Angles,
 ) {
+    put_aside(ui, session);
     if session.mission.is_empty() {
         ui.weak(NO_STEPS);
     } else {
@@ -302,20 +345,41 @@ fn steps(
             }
         });
         if let Some(i) = remove {
-            session.stop();
-            session.mission.remove(i);
+            session.remove_step(i);
         }
         ui.horizontal(|ui| {
             if ui.button("Run again").on_hover_text(RUN_AGAIN).clicked() {
                 session.run_mission();
             }
             if ui.button("Clear").on_hover_text(FORGET).clicked() {
-                session.stop();
-                session.mission.clear();
+                session.clear_steps();
             }
         });
     }
     add_step(ui, session, new, things);
+}
+
+/// Steps that were cleared, or that a new goal took the place of: why, with
+/// Undo to bring them back.
+fn put_aside(ui: &mut egui::Ui, session: &mut Session) {
+    let Some((old, why)) = &session.put_aside else {
+        return;
+    };
+    let count = match old.len() {
+        1 => "1 step was".to_owned(),
+        n => format!("{n} steps were"),
+    };
+    let (mut undo, mut forget) = (false, false);
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(format!("{count} {why}."));
+        undo = ui.small_button("Undo").on_hover_text(UNDO).clicked();
+        forget = ui.small_button("✖").on_hover_text(DISMISS).clicked();
+    });
+    if undo {
+        session.bring_back();
+    } else if forget {
+        session.put_aside = None;
+    }
 }
 
 /// What the Steps section adds.
@@ -530,6 +594,21 @@ impl Default for Patrol {
 }
 
 impl Patrol {
+    /// The patrol that `plan` keeps, with its places listed again when it
+    /// shows.
+    fn of(plan: &PatrolPlan) -> Self {
+        let stops = (plan.stops.iter())
+            .map(|name| (name.clone(), !plan.off.contains(name)))
+            .collect();
+        Self {
+            stops,
+            wait: plan.wait.clamp(0.0, 600.0),
+            rounds: plan.rounds.clamp(1, 1000),
+            forever: plan.forever,
+            ..Self::default()
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, session: &mut Session) {
         if self.listed != Some(session.generation) {
             self.listed = Some(session.generation);
@@ -677,15 +756,11 @@ enum Next {
 
 impl Run {
     /// Gives the robot the stops of this leg, instead of what it does now.
+    /// The steps stay as they are.
     fn send(&self, session: &mut Session) {
         let leg = &self.stops[self.leg.from..self.leg.to];
-        let mut goals = leg.iter().map(|(_, goal)| *goal);
-        if let Some(first) = goals.next() {
-            session.go_to(first);
-        }
-        for goal in goals {
-            session.then(goal);
-        }
+        let goals: Vec<Goal> = leg.iter().map(|(_, goal)| *goal).collect();
+        session.run_goals(&goals);
     }
 
     /// Follows the robot for `dt` seconds. Returns why the patrol ended, if
@@ -1115,6 +1190,27 @@ mod tests {
         let mut stops = vec![("b".to_owned(), false), ("gone".to_owned(), true)];
         list(&mut stops, &[place("a"), place("b")]);
         assert_eq!(stops, [("b".to_owned(), false), ("a".to_owned(), true)]);
+    }
+
+    #[test]
+    fn a_patrol_is_kept_as_it_was_chosen() {
+        let mut nav = Navigation::default();
+        assert_eq!(nav.patrol_plan(), None, "no stops yet");
+        let plan = PatrolPlan {
+            stops: vec!["b".into(), "a".into(), "c".into()],
+            off: vec!["a".into()],
+            wait: 5.0,
+            rounds: 0,
+            forever: true,
+        };
+        nav.set_patrol(Some(&plan));
+        let ticked: Vec<bool> = nav.patrol.stops.iter().map(|(_, on)| *on).collect();
+        assert_eq!(ticked, [true, false, true]);
+        let kept = nav.patrol_plan().unwrap();
+        assert_eq!(kept.rounds, 1, "one round at least");
+        assert_eq!((kept.stops, kept.off), (plan.stops, plan.off));
+        nav.set_patrol(None);
+        assert_eq!(nav.patrol_plan(), None);
     }
 
     #[test]
