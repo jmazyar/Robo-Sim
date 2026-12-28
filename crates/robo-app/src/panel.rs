@@ -2145,7 +2145,7 @@ pub fn scene_from_map(
         return Ok(());
     }
     options.scene = file;
-    options.edited = None;
+    options.set_edited(None);
     options.replay = None;
     restart(session, options);
     session.notice = Some(format!(
@@ -2199,7 +2199,7 @@ fn status(ui: &mut egui::Ui, session: &Session, angles: Angles) {
     let tips = crate::why::tips(session);
     if !tips.is_empty() {
         ui.label(RichText::new("What to try").strong());
-        for tip in tips {
+        for tip in tips.iter() {
             ui.label(format!("• {tip}"));
         }
     }

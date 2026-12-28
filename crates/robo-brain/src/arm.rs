@@ -94,7 +94,7 @@ impl ArmBrain {
             .filter_map(|name| Some((name.to_owned(), cfg.pose(name)?.to_vec())))
             .collect();
         let fitted = cfg.start_index();
-        let body = ArmBody::load(&cfg.urdf, &chain, &cfg.home, &cfg.tool_link)?;
+        let body = ArmBody::of(cfg, &chain)?;
         Ok(Self {
             planner: robo_msgs::ArmPlanner::default(),
             chain,
@@ -326,6 +326,122 @@ impl ArmBrain {
             ..Default::default()
         })
     }
+
+    /// `think` with the joints at `q`, which are fresh.
+    fn act(&mut self, now: f64, q: &[f64]) -> Option<Command> {
+        if self.state == State::NoSensors {
+            self.state = if self.motion.is_some() {
+                State::Moving
+            } else {
+                State::Idle
+            };
+        }
+        if std::mem::take(&mut self.stop) {
+            return Some(self.trajectory(vec![JointTrajectoryPoint {
+                velocities: vec![0.0; q.len()],
+                positions: q.to_vec(),
+                time_from_start: Time::from_secs(0.2),
+                ..Default::default()
+            }]));
+        }
+        if let Some(until) = self.gripping {
+            if now < until {
+                return None;
+            }
+            self.gripping = None;
+            self.state = State::Reached;
+        }
+        if self.motion.is_none()
+            && self.goal.is_none()
+            && self.joint_goal.is_none()
+            && let Some(i) = self.switch.take()
+        {
+            // What the old tool held stays where it is.
+            self.body.release(q);
+            (self.fitted, self.on) = (i, false);
+            self.chain.set_tool(&self.tools[i]);
+            self.gripping = Some(now + SWITCH_TIME);
+            self.state = State::Moving;
+            return Some(Command::UseTool(ToolName::new(&self.tools[i].name).ok()?));
+        }
+        if self.motion.is_none()
+            && self.goal.is_none()
+            && self.joint_goal.is_none()
+            && let Some(close) = self.grip.take()
+        {
+            let kind = self.tools[self.fitted].kind;
+            if kind == ToolKind::None {
+                self.state = State::Blocked;
+                self.reason = Some(match self.tools.len() {
+                    1 => "This arm has no gripper in its robot file.".into(),
+                    _ => "No tool is fitted, so there is no gripper: fit one first.".into(),
+                });
+                return None;
+            }
+            // What it carries keeps clear of obstacles too.
+            if close && kind.takes() {
+                self.body
+                    .hold(q, self.chain.tool(q).translation.vector.into());
+            } else if !close {
+                self.body.release(q);
+            }
+            self.on = close;
+            self.gripping = Some(now + kind.switch_time());
+            self.state = State::Moving;
+            return Some(Command::Gripper(close));
+        }
+        let planned = if let Some(goal) = self.goal.take() {
+            Some(if std::mem::take(&mut self.straight) {
+                self.straight(q, &goal, now)
+            } else {
+                self.plan(q, &goal).map(|stops| self.start(stops, now))
+            })
+        } else if let Some(to) = self.joint_goal.take() {
+            let stops = self.plan_joints(q, &to);
+            Some(stops.map(|stops| self.start(stops, now)))
+        } else {
+            None
+        };
+        if let Some(planned) = planned {
+            return match planned {
+                Ok(command) => {
+                    self.reason = None;
+                    Some(command)
+                }
+                Err(reason) => {
+                    self.reason = Some(reason);
+                    self.stop = self.motion.take().is_some();
+                    self.state = State::Blocked;
+                    None
+                }
+            };
+        }
+        if let Some(m) = &self.motion
+            && self.state == State::Moving
+            && now - m.started > m.duration
+        {
+            let error = q
+                .iter()
+                .zip(&m.target)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            if error < ARRIVED {
+                self.state = State::Reached;
+                self.motion = None;
+            } else if now - m.started > m.duration + 2.0 {
+                self.motion = None;
+                if error < SAGGED {
+                    self.state = State::Reached;
+                } else {
+                    // Something holds the arm. Do not keep pushing.
+                    self.state = State::Blocked;
+                    self.reason = Some("Something holds the arm.".into());
+                    self.stop = true;
+                }
+            }
+        }
+        None
+    }
 }
 
 impl Brain for ArmBrain {
@@ -459,127 +575,16 @@ impl Brain for ArmBrain {
     }
 
     fn think(&mut self, now: f64) -> Option<Command> {
-        let Some(q) = self
-            .joints
-            .clone()
-            .filter(|_| now - self.joints_at < SENSOR_TIMEOUT)
-        else {
+        let fresh = now - self.joints_at < SENSOR_TIMEOUT;
+        let Some(q) = self.joints.take_if(|_| fresh) else {
             // An arm that loses its connection finishes or stops by itself.
             self.state = State::NoSensors;
             return None;
         };
-        if self.state == State::NoSensors {
-            self.state = if self.motion.is_some() {
-                State::Moving
-            } else {
-                State::Idle
-            };
-        }
-        if std::mem::take(&mut self.stop) {
-            return Some(self.trajectory(vec![JointTrajectoryPoint {
-                velocities: vec![0.0; q.len()],
-                positions: q,
-                time_from_start: Time::from_secs(0.2),
-                ..Default::default()
-            }]));
-        }
-        if let Some(until) = self.gripping {
-            if now < until {
-                return None;
-            }
-            self.gripping = None;
-            self.state = State::Reached;
-        }
-        if self.motion.is_none()
-            && self.goal.is_none()
-            && self.joint_goal.is_none()
-            && let Some(i) = self.switch.take()
-        {
-            // What the old tool held stays where it is.
-            self.body.release(&q);
-            (self.fitted, self.on) = (i, false);
-            self.chain.set_tool(&self.tools[i]);
-            self.gripping = Some(now + SWITCH_TIME);
-            self.state = State::Moving;
-            return Some(Command::UseTool(ToolName::new(&self.tools[i].name).ok()?));
-        }
-        if self.motion.is_none()
-            && self.goal.is_none()
-            && self.joint_goal.is_none()
-            && let Some(close) = self.grip.take()
-        {
-            let kind = self.tools[self.fitted].kind;
-            if kind == ToolKind::None {
-                self.state = State::Blocked;
-                self.reason = Some(match self.tools.len() {
-                    1 => "This arm has no gripper in its robot file.".into(),
-                    _ => "No tool is fitted, so there is no gripper: fit one first.".into(),
-                });
-                return None;
-            }
-            // What it carries keeps clear of obstacles too.
-            if close && kind.takes() {
-                self.body
-                    .hold(&q, self.chain.tool(&q).translation.vector.into());
-            } else if !close {
-                self.body.release(&q);
-            }
-            self.on = close;
-            self.gripping = Some(now + kind.switch_time());
-            self.state = State::Moving;
-            return Some(Command::Gripper(close));
-        }
-        let planned = if let Some(goal) = self.goal.take() {
-            Some(if std::mem::take(&mut self.straight) {
-                self.straight(&q, &goal, now)
-            } else {
-                self.plan(&q, &goal).map(|stops| self.start(stops, now))
-            })
-        } else if let Some(to) = self.joint_goal.take() {
-            let stops = self.plan_joints(&q, &to);
-            Some(stops.map(|stops| self.start(stops, now)))
-        } else {
-            None
-        };
-        if let Some(planned) = planned {
-            return match planned {
-                Ok(command) => {
-                    self.reason = None;
-                    Some(command)
-                }
-                Err(reason) => {
-                    self.reason = Some(reason);
-                    self.stop = self.motion.take().is_some();
-                    self.state = State::Blocked;
-                    None
-                }
-            };
-        }
-        if let Some(m) = &self.motion
-            && self.state == State::Moving
-            && now - m.started > m.duration
-        {
-            let error = q
-                .iter()
-                .zip(&m.target)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0, f64::max);
-            if error < ARRIVED {
-                self.state = State::Reached;
-                self.motion = None;
-            } else if now - m.started > m.duration + 2.0 {
-                self.motion = None;
-                if error < SAGGED {
-                    self.state = State::Reached;
-                } else {
-                    // Something holds the arm. Do not keep pushing.
-                    self.state = State::Blocked;
-                    self.reason = Some("Something holds the arm.".into());
-                    self.stop = true;
-                }
-            }
-        }
-        None
+        // Lent to `act` rather than copied, and put back.
+        let command = self.act(now, &q);
+        self.joints = Some(q);
+        command
     }
 
     fn state(&self) -> State {

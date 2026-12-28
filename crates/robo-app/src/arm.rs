@@ -231,7 +231,8 @@ pub fn window(
         Some(Order::SavePose(pose, q)) => {
             if save_pose(&mut session, &options, &pose, &q) {
                 // A program or chat app that runs now keeps a copy of its own.
-                crate::programs::add_pose(&mut programs, &mut chats, &pose, &q);
+                let robot = session.chosen();
+                crate::programs::add_pose(&mut programs, &mut chats, robot, &pose, &q);
             }
         }
         None => {}

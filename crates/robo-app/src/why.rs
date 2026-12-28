@@ -50,8 +50,32 @@ const FAR: &str = "Choose a closer goal, or start the robot nearer to it: its ma
                    from where it began.";
 const LOST: &str = "Turn it a little where it stands, or put it at the start of the scene, and choose it on the Drive page.";
 
-/// What to try now, if anything.
-pub fn tips(session: &Session) -> Vec<String> {
+/// No tips.
+const NONE: &[&str] = &[];
+
+/// What to try: tips of fixed text, or one made for the robot.
+pub enum Tips {
+    Fixed(&'static [&'static str]),
+    Made(String),
+}
+
+impl Tips {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Tips::Fixed([]))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        let (fixed, made) = match self {
+            Tips::Fixed(fixed) => (*fixed, None),
+            Tips::Made(made) => (NONE, Some(made.as_str())),
+        };
+        fixed.iter().copied().chain(made)
+    }
+}
+
+/// What to try now, if anything. Most tips are fixed text, so that nothing
+/// is made in every frame.
+pub fn tips(session: &Session) -> Tips {
     let state = session.view.state;
     if state == State::NoSensors && session.is_real() {
         return no_data(session);
@@ -60,9 +84,9 @@ pub fn tips(session: &Session) -> Vec<String> {
         (Some(reason), _) => reason.as_str(),
         (None, Some(error)) => error.as_str(),
         (None, None) if state == State::Blocked => "No way to the goal",
-        (None, None) => return Vec::new(),
+        (None, None) => return Tips::Fixed(NONE),
     };
-    for_message(text).iter().map(|t| t.to_string()).collect()
+    Tips::Fixed(for_message(text))
 }
 
 /// What to try after this message.
@@ -114,12 +138,12 @@ fn for_message(text: &str) -> &'static [&'static str] {
 }
 
 /// What does not arrive from the real robot, while its brain waits for it.
-fn no_data(session: &Session) -> Vec<String> {
+fn no_data(session: &Session) -> Tips {
     let Some(real) = session.real_robot() else {
-        return Vec::new();
+        return Tips::Fixed(NONE);
     };
     if real.silence.is_none_or(|s| s > 2.0) {
-        return SILENT.map(String::from).to_vec();
+        return Tips::Fixed(&SILENT);
     }
     let topics = &session.cfg.topics;
     // Messages per second: position, laser, and joints. A robot that
@@ -129,13 +153,13 @@ fn no_data(session: &Session) -> Vec<String> {
         _ => (real.rates[0], "position", &topics.odom),
     };
     if rate > 0.5 {
-        return Vec::new();
+        return Tips::Fixed(NONE);
     }
     let tip = match session.cfg.connection {
         Connection::Ros2 => format!("No {what} arrives on '{topic}'. {CHOOSE_TOPIC}"),
         _ => format!("No {what} arrives. Is the robot's own software running?"),
     };
-    vec![tip]
+    Tips::Made(tip)
 }
 
 #[cfg(test)]

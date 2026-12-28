@@ -30,6 +30,20 @@ struct Choice {
     turn: f64,
 }
 
+/// What every choice is judged by, worked out once per moment.
+struct View<'a> {
+    /// What the sensors see, as `seen` gives it.
+    seen: &'a [Vector2<f64>],
+    /// Of those, what any choice could come near. The rest are farther than
+    /// `CLEAR` beyond `inner` from every point of every way, so the
+    /// clearance, which counts up to `CLEAR`, is the same without them.
+    near: Vec<Vector2<f64>>,
+    /// The narrowest part of the robot.
+    inner: f64,
+    /// Whether it can turn left, and right, as `can_turn` says.
+    turns: [bool; 2],
+}
+
 impl Navigator {
     /// The command for the next moment, by DWA. `aim` is the point on the
     /// path to head for, in the robot's frame, and `speed` the most that the
@@ -56,16 +70,15 @@ impl Navigator {
         let far = aim.norm().max((HORIZON * speed).min(remaining));
         let aim = aim.try_normalize(1e-9).map_or(aim, |dir| dir * far);
         let choices = self.choices(speed, dt, aim);
+        let ways: Vec<_> = choices.iter().map(|c| imagine(c, curve)).collect();
+        let view = seen.map(|seen| self.view(seen, &ways));
         let mut best: Option<(usize, f64)> = None;
-        let mut ways = Vec::with_capacity(choices.len());
-        for (i, c) in choices.iter().enumerate() {
-            let way = imagine(c, curve);
-            if let Some(score) = self.score(c, &way, seen, aim)
+        for (i, (c, way)) in choices.iter().zip(&ways).enumerate() {
+            if let Some(score) = self.score(c, way, view.as_ref(), aim)
                 && best.is_none_or(|(_, b)| score > b)
             {
                 best = Some((i, score));
             }
-            ways.push(way);
         }
         if let Some(workings) = &mut self.workings {
             let on_map = |way: &Vec<Vector2<f64>>| -> Vec<[f64; 2]> {
@@ -145,39 +158,62 @@ impl Navigator {
         out
     }
 
+    /// What the choices, which take the robot along `ways`, are judged by,
+    /// with `seen` from `seen`.
+    fn view<'a>(&self, seen: &'a [Vector2<f64>], ways: &[Vec<Vector2<f64>>]) -> View<'a> {
+        // The narrowest part of the robot: braking takes care of what is
+        // ahead, this of what it would pass.
+        let inner = self.half.map_or(self.radius, |[l, w]| l.min(w));
+        // No way goes farther from the robot than `reach`. Past `far`, all
+        // is farther than `CLEAR` beyond `inner` from every way, with room
+        // for rounding.
+        let reach = ways.iter().flatten().map(|p| p.norm()).fold(0.0, f64::max);
+        let far = reach + CLEAR + inner + 0.01;
+        // Only the sign of the turn counts.
+        let turns = if self.motion == Motion::Differential {
+            [self.can_turn(1.0), self.can_turn(-1.0)]
+        } else {
+            [true; 2]
+        };
+        View {
+            seen,
+            near: seen.iter().filter(|s| s.norm() <= far).copied().collect(),
+            inner,
+            turns,
+        }
+    }
+
     /// How good a choice is, or None if it is not safe. `way` is where it
     /// would take the robot, in its frame.
     fn score(
         &self,
         c: &Choice,
         way: &[Vector2<f64>],
-        seen: Option<&[Vector2<f64>]>,
+        view: Option<&View<'_>>,
         aim: Vector2<f64>,
     ) -> Option<f64> {
-        let seen = seen?;
+        let view = view?;
         let speed = c.velocity.norm();
         if let Some(dir) = c.velocity.try_normalize(1e-6)
-            && speed > self.speed_limit(Some(seen), dir) + 1e-9
+            && speed > self.speed_limit(Some(view.seen), dir) + 1e-9
         {
             return None;
         }
         let curve = self.motion == Motion::Differential;
-        if curve && c.turn.abs() > 1e-6 && !self.can_turn(c.turn) {
+        if curve && c.turn.abs() > 1e-6 && !view.turns[usize::from(c.turn < 0.0)] {
             return None;
         }
-        // The narrowest part of the robot: braking takes care of what is
-        // ahead, this of what it would pass.
-        let inner = self.half.map_or(self.radius, |[l, w]| l.min(w));
         let clearance = if speed < 1e-6 {
             CLEAR
         } else {
+            // The root of the least square is the least distance.
             let nearest = |p: &Vector2<f64>| {
-                (seen.iter())
-                    .map(|s| (p - s).norm())
+                (view.near.iter())
+                    .map(|s| (p - s).norm_squared())
                     .fold(f64::INFINITY, f64::min)
             };
             let least = way[1..].iter().map(nearest).fold(f64::INFINITY, f64::min);
-            least - inner
+            least.sqrt() - view.inner
         };
         if clearance <= 0.0 {
             return None;

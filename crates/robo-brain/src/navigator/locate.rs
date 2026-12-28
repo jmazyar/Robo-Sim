@@ -7,6 +7,7 @@ use crate::particles::Particles;
 use crate::{Found, GridMap, SENSOR_TIMEOUT};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{LaserScan, Localization, MapMethod, Odometry, Pose};
+use std::cell::Cell;
 
 /// What it says while it cannot tell where it stands.
 const UNSURE: &str = "It cannot tell where it stands on the map yet. Turn it a little, or put \
@@ -14,16 +15,26 @@ const UNSURE: &str = "It cannot tell where it stands on the map yet. Turn it a l
 
 impl Navigator {
     pub(super) fn add_scan_to_map(&mut self, scan: &LaserScan, now: f64) {
-        let Some(lidar) = self.lidar.clone() else {
+        let Some(mount) = self.lidar.as_ref().map(|l| Vector3::from(l.position)) else {
             return;
         };
         // A scanner that turns measures each ray at another time, from where
-        // the robot was then.
+        // the robot was then. Rays measured at the same time, as those of
+        // simulated scanners are, need only one search.
         let t = scan.header.stamp.secs();
         let odoms = &self.odoms;
+        let last: Cell<Option<(u64, Option<usize>)>> = Cell::new(None);
         let at = |when: f64| {
-            let off = |o: &Odometry| (o.header.stamp.secs() - when).abs();
-            odoms.iter().min_by(|a, b| off(a).total_cmp(&off(b)))
+            let found = match last.get() {
+                Some((was, found)) if was == when.to_bits() => found,
+                _ => {
+                    let off = |i: usize| (odoms[i].header.stamp.secs() - when).abs();
+                    let found = (0..odoms.len()).min_by(|&a, &b| off(a).total_cmp(&off(b)));
+                    last.set(Some((when.to_bits(), found)));
+                    found
+                }
+            };
+            found.and_then(|i| odoms.get(i))
         };
         let Some(odom) = at(t) else {
             return;
@@ -40,7 +51,7 @@ impl Navigator {
                 .filter(|ray| ray.3)
                 .map(|(after, a, r, _)| {
                     let p = Vector3::new(r * a.cos(), r * a.sin(), 0.0);
-                    let p = (level.inverse() * (tilt * (p + Vector3::from(lidar.position)))).xy();
+                    let p = (level.inverse() * (tilt * (p + mount))).xy();
                     let moved = at(t + after).map_or(start, |o| flat(&o.pose));
                     (start.inverse() * moved * Point2::from(p)).coords
                 })
@@ -129,7 +140,7 @@ impl Navigator {
             .map(|(after, angle, range, hit)| {
                 let then = at(t + after).map_or(pose, |o| self.corrected(&o.pose));
                 let rot = rotation(&then);
-                let sensor = Vector3::from(then.position) + rot * Vector3::from(lidar.position);
+                let sensor = Vector3::from(then.position) + rot * mount;
                 let end = sensor + rot * Vector3::new(angle.cos(), angle.sin(), 0.0) * range;
                 (sensor, end, hit)
             })

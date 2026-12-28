@@ -953,10 +953,12 @@ impl Guest {
         }
     }
 
-    /// Adds a pose to the first robot's arm, such as one that the app just
-    /// saved, so that the program can move the arm to it by its name.
-    pub fn add_pose(&mut self, name: &str, angles: &[f64]) {
-        if let Some(arm) = self.seats[0].robot.arm_mut() {
+    /// Adds a pose to the arm of the `robot`th robot, such as one that the
+    /// app just saved, so that the program can move the arm to it by its
+    /// name.
+    pub fn add_pose(&mut self, robot: usize, name: &str, angles: &[f64]) {
+        let seat = self.seats.get_mut(robot);
+        if let Some(arm) = seat.and_then(|s| s.robot.arm_mut()) {
             arm.poses.insert(name.to_owned(), angles.to_vec());
         }
     }
@@ -2464,7 +2466,7 @@ name = "crate"
             panic!("pose waited");
         };
         assert!(reply.contains("has no pose 'wave'"), "{reply}");
-        guest.add_pose("wave", &home);
+        guest.add_pose(0, "wave", &home);
         let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, wave) else {
             panic!("pose waited");
         };

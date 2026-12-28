@@ -145,8 +145,9 @@ pub struct Session {
     pub from_program: History,
     /// Everything that the sensors measured last, for a program.
     pub seen: Sensors,
-    /// The goals it was given since recording started, to make a program of.
-    pub recording: Option<Vec<Goal>>,
+    /// The goals that the robots were given since recording started, each
+    /// with the number of its robot, to make a program of.
+    pub recording: Option<Vec<(usize, Goal)>>,
     /// Whether it is driven by hand.
     by_hand: bool,
     /// How the app shows angles, as the settings say: the panel keeps it so.
@@ -166,8 +167,9 @@ pub struct Session {
     pub orders: u32,
     /// Counts up each time a step of the chosen robot fails.
     pub failures: u32,
-    /// The same for each robot, by its number, whichever is chosen.
-    failed: Vec<u32>,
+    /// The same for each robot, by its number, whichever is chosen, and why
+    /// its last step that failed did.
+    failed: Vec<(u32, String)>,
     /// The names of the robots, the first one first: "main", then those that
     /// the scene adds. Only one for a real robot.
     pub names: Vec<String>,
@@ -273,6 +275,11 @@ impl Session {
             due: 0.0,
         };
         let mut session = Self::new(cfg, &scene, mode)?;
+        // The suite's other robots, which the run already has.
+        for other in &suite.others {
+            let (cfg, _) = suite.other_robot(other, &scene)?;
+            session.enlist(other.name.trim(), Member::new(cfg)?)?;
+        }
         session.scene_name = format!("{}, seed {seed}", suite.name);
         Ok(session)
     }
@@ -410,7 +417,7 @@ impl Session {
             photos: Vec::new(),
             orders: 0,
             failures: 0,
-            failed: vec![0],
+            failed: vec![(0, String::new())],
             names: vec![MAIN.to_owned()],
             chosen: 0,
             crew: Vec::new(),
@@ -428,21 +435,26 @@ impl Session {
         start: [f32; 3],
     ) -> anyhow::Result<()> {
         let member = Member::new(cfg)?;
-        // The chosen robot's entry, left over while it is chosen.
-        let spare = match self.crew.is_empty() {
-            true => Some(Member::new(self.cfg.clone())?),
-            false => None,
-        };
         let Mode::Simulated { run, .. } = &mut self.mode else {
             anyhow::bail!(ONLY_SIMULATED);
         };
         run.add_robot(&member.cfg, scene, start)?;
-        self.crew.extend(spare);
-        self.crew.push(member);
-        self.names.push(name.to_owned());
-        self.failed.push(0);
+        self.enlist(name, member)?;
         // Its shapes are drawn too.
         self.generation += 1;
+        Ok(())
+    }
+
+    /// Keeps the fields of a robot that the runner has already been given,
+    /// called `name`, as the next one.
+    fn enlist(&mut self, name: &str, member: Member) -> anyhow::Result<()> {
+        // The chosen robot's entry, left over while it is chosen.
+        if self.crew.is_empty() {
+            self.crew.push(Member::new(self.cfg.clone())?);
+        }
+        self.crew.push(member);
+        self.names.push(name.to_owned());
+        self.failed.push((0, String::new()));
         Ok(())
     }
 
@@ -495,6 +507,8 @@ impl Session {
         if i == self.chosen || i >= self.crew.len() {
             return;
         }
+        // The one driven by hand stops: the drive pad leaves it.
+        self.manual(None);
         let mut crew = std::mem::take(&mut self.crew);
         self.trade(&mut crew[self.chosen]);
         self.trade(&mut crew[i]);
@@ -581,7 +595,13 @@ impl Session {
 
     /// How many steps of the `i`th robot failed.
     pub fn failures_of(&self, i: usize) -> u32 {
-        self.failed.get(i).copied().unwrap_or_default()
+        self.failed.get(i).map_or(0, |(count, _)| *count)
+    }
+
+    /// Why the last step of the `i`th robot that failed did: empty if none
+    /// did.
+    pub fn failure_of(&self, i: usize) -> &str {
+        self.failed.get(i).map_or("", |(_, why)| why.as_str())
     }
 
     /// Trades the chosen robot's fields with `member`'s.
@@ -653,13 +673,27 @@ impl Session {
 
     /// Takes over from `old` in the window.
     pub fn replace(&mut self, mut new: Session) {
+        let same = new.names == self.names;
+        // Other robots: the first one's steps go to the new first one.
+        if !same {
+            self.choose(0);
+        }
         new.generation = self.generation + 1;
         new.pace = self.pace;
         new.angles = self.angles;
         new.recording = self.recording.take();
-        // The same robots: the one that was chosen stays so.
-        if new.names == self.names {
+        // The same robots: the one that was chosen stays so, and the others
+        // keep their steps.
+        if same {
             new.choose(self.chosen);
+            let chosen = self.chosen;
+            for (i, (old, now)) in self.crew.iter_mut().zip(&mut new.crew).enumerate() {
+                let alike = now.arm.is_some() == old.arm.is_some();
+                if i != chosen && alike && now.mission.is_empty() {
+                    now.mission = std::mem::take(&mut old.mission);
+                    now.put_aside = old.put_aside.take();
+                }
+            }
         }
         if new.mission.is_empty() && new.is_arm() == self.is_arm() {
             new.mission = std::mem::take(&mut self.mission);
@@ -1027,7 +1061,7 @@ impl Session {
     /// Remembers a goal, while recording.
     pub fn record(&mut self, goal: Goal) {
         if let Some(goals) = &mut self.recording {
-            goals.push(goal);
+            goals.push((self.chosen, goal));
         }
     }
 
@@ -1213,6 +1247,10 @@ impl Session {
     /// Stops every robot, as `stop` does the chosen one.
     pub fn stop_all(&mut self) {
         self.stop();
+        // A route of another robot sees that it was stopped too.
+        for member in &mut self.crew {
+            member.orders = member.orders.wrapping_add(1);
+        }
         if let Mode::Simulated { run, .. } = &mut self.mode {
             for i in (0..run.sim.robots()).filter(|&i| i != self.chosen) {
                 let pilot = run.pilot_mut(i);
@@ -1422,8 +1460,8 @@ impl Session {
                 // once: a route and a running program hear of it.
                 if let Some(why) = report.failed {
                     self.failures = self.failures.wrapping_add(1);
-                    self.failed[0] = self.failures;
                     self.error = Some(crate::programs::stopped(&why));
+                    count(&mut self.failed, 0, why);
                 }
                 if report.notice.is_some() {
                     self.notice = report.notice;
@@ -1464,20 +1502,18 @@ impl Session {
             // The others' failed steps: a route of theirs hears of them.
             for i in (0..run.sim.robots()).filter(|&i| i != self.chosen) {
                 if let Some(why) = run.pilot_mut(i).failed.take() {
-                    let count = &mut self.failed[i];
-                    *count = count.wrapping_add(1);
-                    let name = &self.names[i];
                     let text = crate::programs::stopped(&why);
+                    let name = self.names.get(i).map_or(MAIN, String::as_str);
                     self.notice = Some(format!("{name}: {text}"));
+                    count(&mut self.failed, i, why);
                 }
             }
             let lead = run.pilot_mut(self.chosen);
             // A running program hears why through the count and the error.
             if let Some(why) = lead.failed.take() {
                 self.failures = self.failures.wrapping_add(1);
-                let count = &mut self.failed[self.chosen];
-                *count = count.wrapping_add(1);
                 self.error = Some(crate::programs::stopped(&why));
+                count(&mut self.failed, self.chosen, why);
             }
             // What a Find step looks for, also once it is the last step and
             // no longer the runner's goal, until it has looked.
@@ -1581,6 +1617,14 @@ fn at_rest(run: &Runner, view: &View, chosen: usize) -> bool {
         !pilot.goals.is_empty() || pilot.manual.is_some() || pilot.busy()
     });
     done && others && !told && run.sim.time() > 1.0 && run.sim.at_rest()
+}
+
+/// Counts a failed step of the `i`th robot in `failed`, and keeps `why`.
+fn count(failed: &mut [(u32, String)], i: usize, why: String) {
+    if let Some((count, last)) = failed.get_mut(i) {
+        *count = count.wrapping_add(1);
+        *last = why;
+    }
 }
 
 /// Gives what each robot measured, the first one first, to the session's
@@ -1748,8 +1792,59 @@ mod tests {
         // Back to the first, with its own steps.
         session.choose(0);
         assert_eq!(points(&session.mission), points(&[A]));
+        let orders = session.orders_of(1);
         session.stop_all();
         assert_eq!(steps_of(&session, 0), 0);
+        assert_ne!(session.orders_of(1), orders, "its route ends too");
+    }
+
+    #[test]
+    fn a_robot_driven_by_hand_stops_when_another_is_chosen() {
+        let mut session = two();
+        session.manual(Some(Twist::default()));
+        session.choose(1);
+        let Mode::Simulated { run, .. } = &session.mode else {
+            panic!("simulated");
+        };
+        assert!(run.pilot(0).manual.is_none());
+    }
+
+    #[test]
+    fn the_goals_of_each_robot_are_recorded_as_its_own() {
+        let mut session = two();
+        session.recording = Some(Vec::new());
+        session.go_to(A);
+        session.choose(1);
+        session.go_to(B);
+        let goals = session.recording.take().unwrap_or_default();
+        let robots: Vec<_> = goals.iter().map(|(i, _)| *i).collect();
+        assert_eq!(robots, [0, 1]);
+    }
+
+    #[test]
+    fn a_suite_run_with_other_robots_is_replayed() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let amr = root.join("robots/amr.toml");
+        let empty = root.join("scenes/empty.toml");
+        let text = format!(
+            "name = \"two\"\nrobot = {amr:?}\nscene = {empty:?}\ngoals = [[1.0, 0.0, 0.0]]\n\n\
+             [[other]]\nname = \"helper\"\nfile = {amr:?}\nstart = [0.0, 2.0, 0.0]\n\
+             goals = [[1.0, 2.0, 0.0]]\n"
+        );
+        let suite: Suite = toml::from_str(&text)?;
+        let mut session = Session::replay(&suite, 1)?;
+        assert_eq!(session.names, ["main", "helper"]);
+        // A step of the other robot fails: it is counted as its own.
+        let Mode::Simulated { run, .. } = &mut session.mode else {
+            panic!("simulated");
+        };
+        run.pilot_mut(1).failed = Some("found no 'piano'".into());
+        session.advance_anyway(0.001);
+        assert_eq!((session.failures_of(0), session.failures_of(1)), (0, 1));
+        assert_eq!(session.failure_of(1), "found no 'piano'");
+        let told = session.notice.unwrap_or_default();
+        assert!(told.starts_with("helper: "), "{told}");
+        Ok(())
     }
 
     #[test]

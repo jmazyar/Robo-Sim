@@ -4,7 +4,7 @@ mod people;
 mod physics;
 
 pub(crate) use people::Walker;
-pub(crate) use physics::{CEILING, FLOOR_GRIP, Names, Surfaces, Warmth, fence, upright_cylinder};
+pub(crate) use physics::{CEILING, FLOOR_GRIP, Names, fence, upright_cylinder};
 
 use crate::Noise;
 use crate::suite::Goal;

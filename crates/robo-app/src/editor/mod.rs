@@ -49,6 +49,14 @@ pub struct Editor {
     replace: Option<PathBuf>,
     /// The scene that the 3D view shows.
     shown: Option<Scene>,
+    /// The scene that the window changes, kept between frames so that it is
+    /// not copied in every frame. Taken from `edited`, or else `shown`, again
+    /// when those change.
+    work: Option<Scene>,
+    /// The count of [`Options::set_edited`] that `work` was taken at.
+    work_at: u64,
+    /// A value was still changing in the last frame.
+    busy: bool,
     /// The wizard that adds a 3D model, while it is open.
     wizard: Option<Wizard>,
     /// The folder that the wizard showed last, to start there again.
@@ -111,6 +119,9 @@ impl Default for Editor {
             message: String::new(),
             replace: None,
             shown: None,
+            work: None,
+            work_at: 0,
+            busy: false,
             wizard: None,
             last_folder: None,
             show_new: false,
@@ -144,6 +155,7 @@ impl Editor {
                 self.changed = false;
                 self.closing = false;
                 self.shown = Some(scene);
+                self.work = None;
                 session.paused = true;
             }
             Err(e) => session.error = Some(format!("{e:#}")),
@@ -171,6 +183,12 @@ impl Editor {
         wizard.dropped(file);
     }
 
+    /// The scene that the editor shows, while it is open.
+    pub fn scene<'a>(&'a self, options: &'a Options) -> Option<&'a Scene> {
+        let scene = options.edited.as_ref().or(self.shown.as_ref());
+        scene.filter(|_| self.open)
+    }
+
     /// Whether the editor is open with changes that are not saved.
     pub fn unsaved(&self) -> bool {
         self.open && self.changed
@@ -187,7 +205,7 @@ impl Editor {
     /// Closes it. Without changes, the scene is shown from its file again.
     fn close(&mut self, session: &mut Session, options: &mut Options) {
         if !self.changed {
-            options.edited = None;
+            options.set_edited(None);
         }
         self.open = false;
         self.closing = false;
@@ -198,8 +216,8 @@ impl Editor {
     }
 
     /// Shows the changes since the last call, and remembers how it was.
-    fn apply(&mut self, scene: Scene, session: &mut Session, options: &mut Options) {
-        if self.shown.as_ref() == Some(&scene) {
+    fn apply(&mut self, scene: &Scene, session: &mut Session, options: &mut Options) {
+        if self.shown.as_ref() == Some(scene) {
             return;
         }
         self.undo.extend(self.shown.replace(scene.clone()));
@@ -207,11 +225,11 @@ impl Editor {
             self.undo.remove(0);
         }
         self.changed = self.shown != self.saved;
-        self.show(scene, session, options);
+        self.show(scene.clone(), session, options);
     }
 
     fn show(&mut self, scene: Scene, session: &mut Session, options: &mut Options) {
-        options.edited = Some(scene);
+        options.set_edited(Some(scene));
         options.replay = None;
         restart(session, options);
         session.paused = true;
@@ -311,14 +329,14 @@ pub fn mouse(
             if drag.moved || far {
                 drag.moved = true;
                 place(&mut scene, item, to);
-                options.edited = Some(scene.clone());
+                options.set_edited(Some(scene.clone()));
             }
             editor.drag = Some(drag);
         }
     }
     if editor.drag.is_some() && !buttons.pressed(MouseButton::Left) {
         editor.drag = None;
-        editor.apply(scene, &mut session, &mut options);
+        editor.apply(&scene, &mut session, &mut options);
     }
 }
 
@@ -364,17 +382,15 @@ pub fn keys(
     } else {
         turn(&mut scene, item, 15.0);
     }
-    editor.apply(scene, &mut session, &mut options);
+    editor.apply(&scene, &mut session, &mut options);
 }
 
 /// Draws a frame around the selected item, and where people walk.
+/// The places and zones are in the view's kept marks.
 pub fn outline(editor: Res<Editor>, options: Res<Options>, mut gizmos: Gizmos) {
-    let Some(scene) = options.edited.as_ref().or(editor.shown.as_ref()) else {
+    let Some(scene) = editor.scene(&options) else {
         return;
     };
-    if !editor.open {
-        return;
-    }
     let root = view::to_bevy();
     let yellow = Color::srgb(1.0, 0.9, 0.2);
     if let Some((pos, size, yaw)) = editor.selected.and_then(|i| bounds(scene, i)) {
@@ -393,7 +409,6 @@ pub fn outline(editor: Res<Editor>, options: Res<Options>, mut gizmos: Gizmos) {
             gizmos.line(a, root * Vec3::new(x, y, 0.03), Color::srgb(1.0, 0.6, 0.3));
         }
     }
-    view::draw_marks(&mut gizmos, &scene.places, &scene.zones);
     let others = scene.robots.iter().map(|r| r.start);
     for [x, y, heading] in others.chain([scene.start]) {
         let yaw = heading.to_radians();
@@ -455,7 +470,13 @@ pub fn window(
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
-    let Some(mut scene) = options.edited.clone().or_else(|| editor.shown.clone()) else {
+    // Copied only when it changed elsewhere, such as by the mouse in the view.
+    let fresh = editor.work.is_none() || editor.work_at != options.edits;
+    if fresh {
+        editor.work = options.edited.clone().or_else(|| editor.shown.clone());
+        editor.work_at = options.edits;
+    }
+    let Some(mut scene) = editor.work.take() else {
         return Ok(());
     };
     name_robots(ctx, &scene, *camera, &primary);
@@ -597,7 +618,7 @@ pub fn window(
                     }
                 }
                 Some(Answer::Drop) => {
-                    options.edited = None;
+                    options.set_edited(None);
                     match options.scene() {
                         Ok(old) => {
                             scene = old;
@@ -655,19 +676,26 @@ pub fn window(
         });
     // Its Finish adds the model to the scene.
     wizard::show(ctx, &mut editor, &mut scene, &mut files, &session, at);
+    // Without a click, a key or a held button, nothing in the window changed
+    // the scene, so it is not compared, unless a change has just ended.
+    let look = fresh || done || busy != editor.busy || touched(ctx);
+    editor.busy = busy;
     if busy {
-        if editor.shown.as_ref() != Some(&scene) {
-            options.edited = Some(scene);
+        if look && editor.shown.as_ref() != Some(&scene) {
+            options.set_edited(Some(scene.clone()));
         }
-    } else {
-        editor.apply(scene, &mut session, &mut options);
+    } else if look {
+        editor.apply(&scene, &mut session, &mut options);
         if done {
             // It is what the file says now.
-            options.edited = None;
+            options.set_edited(None);
             editor.saved = editor.shown.clone();
             editor.changed = false;
         }
     }
+    // What the window changes from now on.
+    editor.work = Some(scene);
+    editor.work_at = options.edits;
     if !open {
         editor.ask_to_close();
     }
@@ -675,6 +703,14 @@ pub fn window(
         editor.close(&mut session, &mut options);
     }
     Ok(())
+}
+
+/// Whether egui got anything in this frame that a widget acts on: a click,
+/// a key, typed text, or a button held down. Mouse moves alone change nothing.
+fn touched(ctx: &egui::Context) -> bool {
+    use egui::Event::{MouseMoved, PointerMoved};
+    let acts = |e: &egui::Event| !matches!(e, PointerMoved(_) | MouseMoved(_));
+    ctx.input(|i| i.pointer.any_down() || i.events.iter().any(acts))
 }
 
 /// Asks whether to save the changes before the editor closes.

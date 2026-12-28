@@ -173,8 +173,14 @@ fn add_here(
     scene.robots.push(other);
     scene.check()?;
     let cfg = RobotConfig::load(file)?;
-    session.add_robot(&name, cfg, &scene, start)?;
+    // Saved first, so that a robot in the simulation is in the file too.
     scene.save(&options.scene)?;
+    if let Err(e) = session.add_robot(&name, cfg, &scene, start) {
+        // The file is as it was.
+        scene.robots.pop();
+        let _ = scene.save(&options.scene);
+        return Err(e);
+    }
     Ok(name)
 }
 
@@ -311,14 +317,17 @@ fn draw_crew(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos) {
     }
 }
 
-/// The name of each robot above it, while there is more than one.
+/// The name of each robot above it, while there is more than one, unless
+/// the scene editor is open.
 fn name_crew(
     mut contexts: EguiContexts,
     session: Res<Session>,
+    editor: Res<Editor>,
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
 ) -> Result {
-    if session.names.len() < 2 {
+    // The scene editor shows the robots' names itself.
+    if session.names.len() < 2 || editor.open {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;

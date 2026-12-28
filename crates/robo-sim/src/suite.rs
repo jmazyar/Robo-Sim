@@ -2,8 +2,8 @@
 //! little different. Every run follows from its seed, so a failed one can be
 //! repeated exactly.
 
-use crate::scene::{BoxItem, Scene, Surface, Zone};
 use crate::robots::Robot;
+use crate::scene::{BoxItem, Scene, Surface, Zone};
 use crate::{Carry, Faults, MOST_ROBOTS, Noise, Runner, STEPS_PER_SECOND, Simulation};
 use anyhow::{Context, ensure};
 use robo_brain::{Brain, State, kinematics::Chain};
@@ -503,7 +503,11 @@ impl Suite {
     }
 
     /// The robot of `other`, and where it starts: see `Other`.
-    fn other_robot(&self, other: &Other, scene: &Scene) -> anyhow::Result<(RobotConfig, [f32; 3])> {
+    pub fn other_robot(
+        &self,
+        other: &Other,
+        scene: &Scene,
+    ) -> anyhow::Result<(RobotConfig, [f32; 3])> {
         let name = other.name.trim();
         let file = (other.file.clone()).or_else(|| {
             let robots = self.robot.parent().unwrap_or(Path::new("."));

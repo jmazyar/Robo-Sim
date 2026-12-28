@@ -251,6 +251,11 @@ pub fn window(
     mut route: ResMut<Route>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+    // Nothing to do in most frames. Read first, so that the projects count as
+    // changed only when they change: the title bar is written again then.
+    if show.project.is_none() && projects.browser.is_none() {
+        return Ok(());
+    }
     let data = files.0.folder().to_owned();
     if let Some(ask) = show.project.take() {
         match (ask, projects.file.clone()) {
@@ -261,7 +266,8 @@ pub fn window(
             _ => projects.browser = Some(browser(ask, &projects, &data, &files)),
         }
     }
-    let Some((browser, saving)) = &mut projects.browser else {
+    // What the browser does is not a change to the project.
+    let Some((browser, saving)) = &mut projects.bypass_change_detection().browser else {
         return Ok(());
     };
     let saving = *saving;

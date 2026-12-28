@@ -2,6 +2,7 @@
 //! map. Wheels slip and feet slide, so without this the error keeps growing.
 
 use crate::GridMap;
+use crate::grid::Surfaces;
 use nalgebra::{Isometry2, Matrix3, Point2, Vector2, Vector3};
 
 /// How exact one laser point is against the map, in metres. Larger than the
@@ -31,6 +32,9 @@ pub fn align(
     let turn_error = STEP_ERROR[1] + SLIP * turned + 0.5 * SLIP * way;
     let trust = Vector3::new(error, error, turn_error).map(|e| 1.0 / (e * e));
     let mut at = guess;
+    // The map stays as it is meanwhile: what its walls say is worked out
+    // once for each wall cell.
+    let mut kept = Surfaces::new();
     for _ in 0..6 {
         let off = guess.translation.vector - at.translation.vector;
         let turn = (at.rotation.inverse() * guess.rotation).angle();
@@ -40,7 +44,7 @@ pub fn align(
         for p in points {
             let arm = at.rotation * p;
             let on_map = at.translation.vector + arm;
-            let Some((wall, normal)) = map.surface(on_map) else {
+            let Some((wall, normal)) = map.surface_kept(on_map, &mut kept) else {
                 continue;
             };
             let mut add = |n: Vector2<f64>, share: f64| {

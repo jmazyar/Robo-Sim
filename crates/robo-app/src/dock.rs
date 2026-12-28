@@ -162,23 +162,32 @@ fn set_wanted(world: &mut World, tab: Tab, open: bool) {
     }
 }
 
-/// What to open (true) and close (false), so that the open windows are the
-/// wanted ones.
-fn changes(open: &[Tab], wanted: &[(Tab, bool)]) -> Vec<(Tab, bool)> {
-    wanted
-        .iter()
-        .filter(|(tab, want)| open.contains(tab) != *want)
-        .copied()
-        .collect()
+/// A window's bit in a set of windows, such as the open ones.
+fn bit(tab: Tab) -> u32 {
+    1 << tab as u32
 }
 
-/// The windows that were closed: open before, and gone after.
-fn closed(before: &[Tab], after: &[Tab]) -> Vec<Tab> {
-    before
-        .iter()
-        .filter(|tab| !after.contains(*tab))
-        .copied()
-        .collect()
+/// The open windows, as a set of [`bit`]s, which costs nothing to keep.
+fn open_set(dock: &DockState<Tab>) -> u32 {
+    let tabs = dock.iter_all_tabs();
+    tabs.fold(0, |set, (_, tab)| set | bit(*tab))
+}
+
+/// What to open (true) and close (false), so that the `open` windows, a set
+/// of [`bit`]s, are the wanted ones.
+fn changes<const N: usize>(
+    open: u32,
+    wanted: [(Tab, bool); N],
+) -> impl Iterator<Item = (Tab, bool)> {
+    let differs = move |(tab, want): &(Tab, bool)| ((open & bit(*tab)) != 0) != *want;
+    wanted.into_iter().filter(differs)
+}
+
+/// The windows that were closed: open before, and gone after, as sets of
+/// [`bit`]s.
+fn closed(before: u32, after: u32) -> impl Iterator<Item = Tab> {
+    let gone = move |tab: &Tab| (before & !after & bit(*tab)) != 0;
+    Tab::TOOLS.into_iter().filter(gone)
 }
 
 /// Where a window was, to open it there again.
@@ -398,6 +407,12 @@ pub struct Dock {
     /// Where the 3D view shows, in points. None while another tab is in
     /// front of it.
     view: Option<egui::Rect>,
+    /// The open windows after the last frame, as a set of [`bit`]s.
+    tabs: u32,
+    /// The open windows that the menu was told of, as a set of [`bit`]s.
+    listed: Option<u32>,
+    /// The layout changed since it was last compared with the file.
+    changed: bool,
 }
 
 impl Dock {
@@ -414,6 +429,9 @@ impl Dock {
             checked: Instant::now(),
             started: false,
             view: None,
+            tabs: 0,
+            listed: None,
+            changed: false,
         }
     }
 
@@ -458,6 +476,7 @@ impl Dock {
         };
         let _ = dock.set_active_tab(path);
         dock.set_focused_node_and_surface(path.node_path());
+        self.changed = true;
         let floating = !path.surface.is_main();
         if let Some(ctx) = ctx.filter(|_| floating) {
             // As egui_dock names its windows.
@@ -469,10 +488,8 @@ impl Dock {
     /// Opens the windows that the rest of the app wants, and closes the
     /// others.
     fn sync(&mut self, world: &mut World, area: egui::Rect) {
-        let wanted: Vec<(Tab, bool)> = (Tab::TOOLS.iter())
-            .map(|tab| (*tab, is_wanted(world, *tab)))
-            .collect();
-        for (tab, open) in changes(&open_tabs(&self.layout.dock), &wanted) {
+        let wanted = Tab::TOOLS.map(|tab| (tab, is_wanted(world, tab)));
+        for (tab, open) in changes(open_set(&self.layout.dock), wanted) {
             if open {
                 self.open(tab, area);
             } else if let Some(path) = self.layout.dock.find_tab(&tab) {
@@ -489,8 +506,7 @@ impl Dock {
         ctx: &egui::Context,
         area: egui::Rect,
     ) -> Option<egui::Rect> {
-        self.remember();
-        let before = open_tabs(&self.layout.dock);
+        let before = open_set(&self.layout.dock);
         let builder = egui::UiBuilder::new()
             .layer_id(egui::LayerId::background())
             .max_rect(area);
@@ -498,12 +514,27 @@ impl Dock {
         // As the panel on the left looks.
         let mut style = Style::from_egui(ui.style());
         style.tab.tab_body.bg_fill = ui.visuals().panel_fill;
+        let mut viewer = Viewer {
+            world: &mut *world,
+            moved: false,
+        };
         DockArea::new(&mut self.layout.dock)
             .style(style)
-            .show_inside(&mut ui, &mut Viewer { world: &mut *world });
-        for tab in closed(&before, &open_tabs(&self.layout.dock)) {
+            .show_inside(&mut ui, &mut viewer);
+        let moved = viewer.moved;
+        let after = open_set(&self.layout.dock);
+        for tab in closed(before, after) {
             set_wanted(world, tab, false);
         }
+        // Where the windows are is noted only when the layout may have
+        // changed: a window moved or grew, one opened or closed, or a click
+        // or a drop on a tab.
+        let released = ctx.input(|i| i.pointer.any_released());
+        if moved || released || after != self.tabs {
+            self.remember();
+            self.changed = true;
+        }
+        self.tabs = after;
         front_view(&self.layout.dock)
     }
 
@@ -554,6 +585,7 @@ pub fn dock(world: &mut World) {
     } else {
         if RESET.swap(false, Ordering::Relaxed) {
             dock.layout = Layout::default();
+            dock.changed = true;
         }
         if !dock.started {
             dock.started = true;
@@ -576,12 +608,18 @@ pub fn dock(world: &mut World) {
         } else {
             None
         };
-        let open = open_tabs(&dock.layout.dock);
-        let titles: Vec<&'static str> = all.filter(|t| open.contains(t)).map(Tab::title).collect();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new(OPEN), titles));
+        // The menu's list of open windows, made again when they change.
+        let open = open_set(&dock.layout.dock);
+        if dock.listed != Some(open) {
+            dock.listed = Some(open);
+            let shown = |tab: &Tab| (open & bit(*tab)) != 0;
+            let titles: Vec<&'static str> = all.filter(shown).map(Tab::title).collect();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new(OPEN), titles));
+        }
         let quiet = !ctx.input(|i| i.pointer.any_down());
-        if quiet && dock.checked.elapsed() > Duration::from_secs(1) {
+        if quiet && dock.changed && dock.checked.elapsed() > Duration::from_secs(1) {
             dock.checked = Instant::now();
+            dock.changed = false;
             dock.write();
         }
     }
@@ -668,6 +706,8 @@ fn place_camera(world: &mut World, rect: Option<egui::Rect>, scale: f32) {
 /// through, and each window's body is a system.
 struct Viewer<'w> {
     world: &'w mut World,
+    /// A window moved or changed its size.
+    moved: bool,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -683,6 +723,10 @@ impl TabViewer for Viewer<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         body(self.world, *tab, ui);
+    }
+
+    fn on_rect_changed(&mut self, _tab: &mut Tab) {
+        self.moved = true;
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
@@ -817,9 +861,11 @@ mod tests {
             (Tab::Voice, false),
         ];
         let expected = [(Tab::Graphs, false), (Tab::Sensors, true)];
-        assert_eq!(changes(&open, &wanted), expected);
-        assert_eq!(closed(&open, &[Tab::View, Tab::Graphs]), [Tab::Program]);
-        assert!(changes(&open, &[(Tab::Program, true)]).is_empty());
+        let open = open.into_iter().fold(0, |set, tab| set | bit(tab));
+        assert_eq!(changes(open, wanted).collect::<Vec<_>>(), expected);
+        let after = bit(Tab::View) | bit(Tab::Graphs);
+        assert_eq!(closed(open, after).collect::<Vec<_>>(), [Tab::Program]);
+        assert!(changes(open, [(Tab::Program, true)]).next().is_none());
     }
 
     #[test]

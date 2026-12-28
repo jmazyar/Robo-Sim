@@ -127,12 +127,12 @@ impl Simulation {
                     let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);
                     match hit {
                         Some((id, hit)) => {
-                            let color = self.palette.get(&id).copied().unwrap_or([0.6; 3]);
+                            let color = self.palette.get(id).unwrap_or([0.6; 3]);
                             let lit = 0.4 + 0.6 * hit.normal.dot(light).max(0.0);
                             let distance = hit.time_of_impact;
                             part.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
                             part.rgba.push(255);
-                            if self.names.contains_key(&id) {
+                            if self.named.get(id).is_some() {
                                 add(&mut named, id, ([u, v], [u, v], 1));
                             }
                             if !measures {
@@ -162,7 +162,7 @@ impl Simulation {
             ..Default::default()
         };
         let mut seen = Seen::new();
-        for (part, named) in in_parallel(height, rows) {
+        for (part, named) in in_parallel(height, width, rows) {
             look.rgba.extend(part.rgba);
             look.depth.extend(part.depth);
             look.points.extend(part.points);
@@ -193,7 +193,7 @@ impl Simulation {
             return id;
         };
         let parts = self.world.bodies[body].colliders();
-        let named = parts.iter().find(|c| self.names.contains_key(c));
+        let named = parts.iter().find(|c| self.named.get(**c).is_some());
         named.copied().unwrap_or(id)
     }
 
@@ -286,7 +286,7 @@ impl Simulation {
             }
             out
         };
-        in_parallel(channels, some_channels).concat()
+        in_parallel(channels, rays, some_channels).concat()
     }
 
     /// What a thermal camera sees now. Glass stops warmth, as it does for
@@ -314,7 +314,7 @@ impl Simulation {
                     let (left, up) = (half_w - u as f32 - 0.5, half_h - v as f32 - 0.5);
                     let dir = turn * Vector::new(focal, left, up).normalize();
                     let hit = query.cast_ray(&Ray::new(origin, dir), range, true);
-                    let warm = hit.and_then(|(id, _)| self.warmth.get(&id).copied());
+                    let warm = hit.and_then(|(id, _)| self.warmth.get(id));
                     part.push(warm.unwrap_or(ROOM));
                 }
             }
@@ -323,7 +323,7 @@ impl Simulation {
         Heat {
             width,
             height,
-            celsius: in_parallel(height, rows).concat(),
+            celsius: in_parallel(height, width, rows).concat(),
         }
     }
 
@@ -383,17 +383,34 @@ fn add(seen: &mut Seen, id: ColliderHandle, area: ([usize; 2], [usize; 2], usize
     *n += count;
 }
 
+/// Below this many rays, starting threads takes longer than casting them.
+const FEW_RAYS: usize = 256;
+
 /// Splits `0..count` into a few runs, one for each thread, and returns what
-/// `work` makes of them, in order.
-fn in_parallel<T: Send>(count: usize, work: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+/// `work` makes of them, in order. `each`: how many rays `work` casts for
+/// each of `count`. Few rays are all cast on this thread.
+fn in_parallel<T: Send>(
+    count: usize,
+    each: usize,
+    work: impl Fn(Range<usize>) -> T + Sync,
+) -> Vec<T> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if count.saturating_mul(each) < FEW_RAYS {
+        return vec![work(0..count)];
+    }
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let size = count.div_ceil(threads.min(4)).max(1);
     let work = &work;
     std::thread::scope(|s| {
-        let runs: Vec<_> = (0..count)
+        // The first run is this thread's own.
+        let others: Vec<_> = (size..count)
             .step_by(size)
             .map(|start| s.spawn(move || work(start..(start + size).min(count))))
             .collect();
-        runs.into_iter().map(|run| run.join().unwrap()).collect()
+        let mut runs = vec![work(0..size.min(count))];
+        runs.extend(others.into_iter().map(|run| run.join().unwrap()));
+        runs
     })
 }

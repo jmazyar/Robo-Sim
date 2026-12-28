@@ -264,7 +264,7 @@ impl Room {
     /// `floor`: whether the plane that its base stands on counts, as for an
     /// arm on a table. Loose things, which it may pick up, do not count.
     pub fn new(arm: &Arm, chain: &Chain, near: &[Obstacle], floor: bool) -> anyhow::Result<Self> {
-        let mut body = ArmBody::load(&arm.urdf, chain, &arm.home, &arm.tool_link)?;
+        let mut body = ArmBody::of(arm, chain)?;
         body.set_obstacles(near);
         Ok(Self { body, floor })
     }

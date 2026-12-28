@@ -364,7 +364,15 @@ impl Skeleton {
     /// The same, with the value of each joint by its place in `names`, which
     /// is quicker.
     pub fn poses_by(&self, value: impl Fn(usize) -> f64) -> Vec<Isometry3<f64>> {
-        let mut out = vec![Isometry3::identity(); self.links];
+        let mut out = Vec::new();
+        self.poses_into(value, &mut out);
+        out
+    }
+
+    /// The same, into `out`, whose room is kept from call to call.
+    pub(crate) fn poses_into(&self, value: impl Fn(usize) -> f64, out: &mut Vec<Isometry3<f64>>) {
+        out.clear();
+        out.resize(self.links, Isometry3::identity());
         for (i, s) in self.steps.iter().enumerate() {
             let motion = match &s.drive {
                 None => Isometry3::identity(),
@@ -379,7 +387,6 @@ impl Skeleton {
             };
             out[s.child] = out[s.parent] * s.origin * motion;
         }
-        out
     }
 
     /// The names of the joints, in the order that `poses_by` counts them.
@@ -392,6 +399,11 @@ impl Skeleton {
         self.steps
             .iter()
             .map(|s| (s.parent, s.child, s.drive.is_some()))
+    }
+
+    /// Whether each joint slides, in the order of `joints`.
+    pub fn slides(&self) -> impl Iterator<Item = bool> + '_ {
+        (self.steps.iter()).map(|s| s.drive.as_ref().is_some_and(|d| d.slides))
     }
 
     /// How far each joint is from its parent link's frame, in metres, in the

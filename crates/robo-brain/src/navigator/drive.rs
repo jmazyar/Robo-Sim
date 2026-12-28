@@ -12,12 +12,13 @@ use robo_msgs::{DriveMethod, Twist};
 
 impl Navigator {
     /// Whether the corners stay clear of everything when it turns a little.
+    /// Only the sign of `turn` counts.
     pub(super) fn can_turn(&self, turn: f64) -> bool {
-        let (Some([l, w]), Some(scan), Some(lidar)) = (self.half, &self.scan, &self.lidar) else {
+        let (Some([l, w]), Some(hits), Some(lidar)) = (self.half, &self.hits, &self.lidar) else {
             return true;
         };
         let inside = |x: f64, y: f64, margin: f64| x.abs() < l + margin && y.abs() < w + margin;
-        !scan.hits().any(|[x, y]| {
+        !hits.iter().any(|&[x, y]| {
             let (x, y) = (x + lidar.position[0], y + lidar.position[1]);
             // Nothing outside the circle of its corners can be in the way.
             x.hypot(y) < self.radius + 0.02
@@ -39,8 +40,8 @@ impl Navigator {
     pub(super) fn seen(&self, tilt: &UnitQuaternion<f64>) -> Option<Vec<Vector2<f64>>> {
         let mut seen = self.near.clone();
         if let Some(lidar) = &self.lidar {
-            let scan = self.scan.as_ref()?;
-            for [x, y] in scan.hits() {
+            let hits = self.hits.as_ref()?;
+            for &[x, y] in hits {
                 let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
                 if self.motion == Motion::Flying && (p.z - lidar.position[2]).abs() > 0.4 {
                     continue;

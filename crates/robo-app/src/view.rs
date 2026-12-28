@@ -73,6 +73,8 @@ pub enum Kept {
     Clouds,
     /// The route's spots, and lines from stop to stop.
     Route,
+    /// The places and zones.
+    Marks,
 }
 
 /// What the kept overlays show now.
@@ -88,6 +90,9 @@ pub struct Drawn {
     clouds: u64,
     /// The route's version, and the session whose places it goes to.
     route: Option<(u64, u32)>,
+    /// The places and zones, of the scene in the editor while it is open.
+    places: Vec<Place>,
+    zones: Vec<Zone>,
 }
 
 #[derive(Component)]
@@ -147,6 +152,7 @@ pub fn setup(mut commands: Commands, mut drawings: ResMut<Assets<GizmoAsset>>) {
         Kept::Points,
         Kept::Clouds,
         Kept::Route,
+        Kept::Marks,
     ];
     for layer in layers {
         let gizmo = Gizmo {
@@ -346,13 +352,17 @@ pub fn move_shapes(
     session: Res<Session>,
     shapes: Res<Shapes>,
     mut query: Query<(&Shape, &mut Transform)>,
+    mut squashed: Local<Vec<(usize, f32)>>,
 ) {
     if shapes.generation != Some(session.generation) {
         return;
     }
-    let poses = session.sim().poses();
-    // A sitting robot's box is lower.
-    let squash = session.sim().squash();
+    let sim = session.sim();
+    let poses = sim.poses();
+    // A sitting robot's box is lower: for each robot that sits, its box and
+    // the share of its height.
+    squashed.clear();
+    squashed.extend((0..sim.robots()).filter_map(|i| sim.squash_of(i)));
     for (shape, mut at) in &mut query {
         let Some((p, q)) = poses
             .get(shape.0)
@@ -363,8 +373,8 @@ pub fn move_shapes(
         };
         // Things that stand still cost nothing to draw again.
         let mut new = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
-        if let Some((_, share)) = squash.filter(|s| s.0 == shape.0) {
-            new.scale.z = share;
+        if let Some((_, share)) = squashed.iter().find(|s| s.0 == shape.0) {
+            new.scale.z = *share;
         }
         at.set_if_neq(new);
     }
@@ -376,9 +386,11 @@ pub fn look_at_robot(
     mut options: ResMut<Options>,
     mut orbit: Single<&mut Orbit>,
 ) {
-    if !std::mem::take(&mut options.look) {
+    // Read first, so that the options count as changed only when asked.
+    if !options.look {
         return;
     }
+    options.look = false;
     let (size, up) = match &session.cfg.kind {
         RobotKind::Mobile(m) => (m.radius(), m.size[2] / 2.0),
         RobotKind::Legged(l) => (l.radius().max(l.size[2] / 2.0), l.size[2] / 2.0),
@@ -685,6 +697,12 @@ pub const COMMAND: [KeyCode; 4] = [
     KeyCode::SuperRight,
 ];
 
+/// Whether the 3D view shows. While another tab hides it, nothing needs to
+/// be drawn in it.
+pub fn shown(cameras: Query<&Camera, With<Camera3d>>) -> bool {
+    cameras.iter().any(|camera| camera.is_active)
+}
+
 /// Draws the map, the costmaps and the 3D points again, but only when they
 /// have changed. They can have many thousands of lines.
 #[allow(clippy::too_many_arguments)]
@@ -694,6 +712,7 @@ pub fn draw_kept(
     seen: Res<Seen>,
     displays: Res<Displays>,
     route: Res<Route>,
+    (editor, options): (Res<Editor>, Res<Options>),
     mut drawn: Local<Drawn>,
     mut kept: Query<(&Kept, &mut Gizmo)>,
     mut drawings: ResMut<Assets<GizmoAsset>>,
@@ -731,6 +750,16 @@ pub fn draw_kept(
         drawn.route = stops;
         changed.push(Kept::Route);
     }
+    // The editor shows the scene's own, as they are changed.
+    let (places, zones) = match editor.scene(&options) {
+        Some(scene) => (&scene.places, &scene.zones),
+        None => (&session.places, &session.zones),
+    };
+    if drawn.places != *places || drawn.zones != *zones {
+        drawn.places.clone_from(places);
+        drawn.zones.clone_from(zones);
+        changed.push(Kept::Marks);
+    }
     for (layer, mut gizmo) in &mut kept {
         if !changed.contains(layer) {
             continue;
@@ -766,6 +795,7 @@ pub fn draw_kept(
                 }
             }
             Kept::Route => draw_route(&mut drawing, &route.plan, &session.places),
+            Kept::Marks => draw_marks(&mut drawing, &drawn.places, &drawn.zones),
         }
         gizmo.handle = drawings.add(drawing);
     }
@@ -860,16 +890,7 @@ fn draw_cloud(
 
 /// Laser points, path, goals and the robot's axes. They are few, so they are
 /// drawn every frame.
-pub fn draw_overlays(
-    session: Res<Session>,
-    show: Res<Show>,
-    editor: Res<Editor>,
-    mut gizmos: Gizmos,
-) {
-    // The editor draws the scene's own, as they are changed.
-    if !editor.open {
-        draw_marks(&mut gizmos, &session.places, &session.zones);
-    }
+pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos) {
     let lidar = session.cfg.lidar().map(|l| l.position);
     if show.laser
         && let (Some(scan), Some(pose), Some(lidar)) = (&session.scan, session.pose(), lidar)
@@ -957,21 +978,22 @@ const FLAG: f64 = 0.6;
 
 /// Places as a flag with a ring, and an arrow the way to face there. Zones as
 /// a frame on the floor, crossed out and red for those to keep out of.
-pub fn draw_marks(gizmos: &mut Gizmos, places: &[Place], zones: &[Zone]) {
+fn draw_marks(drawing: &mut GizmoAsset, places: &[Place], zones: &[Zone]) {
     let blue = Color::srgb(0.35, 0.65, 1.0);
     let floor = |x: f64, y: f64| point([x, y, 0.0]) + Vec3::Y * 0.02;
     let flat = Quat::from_rotation_x(FRAC_PI_2);
     for place in places {
         let [x, y, z] = place.at.map(f64::from);
-        gizmos.circle(Isometry3d::new(floor(x, y), flat), 0.25, blue);
+        drawing.circle(Isometry3d::new(floor(x, y), flat), 0.25, blue);
         let top = point([x, y, z.max(FLAG)]);
-        gizmos.line(floor(x, y), top, blue);
+        drawing.line(floor(x, y), top, blue);
         let flag = top + Vec3::new(0.2, -0.08, 0.0);
-        gizmos.linestrip([top, flag, top - Vec3::Y * 0.16], blue);
+        drawing.linestrip([top, flag, top - Vec3::Y * 0.16], blue);
         if let Some(heading) = place.heading {
             let (sin, cos) = f64::from(heading).to_radians().sin_cos();
             let to = [x + cos * 0.5, y + sin * 0.5, 0.0];
-            draw_arrow(gizmos, [x, y, 0.0], to, blue);
+            let (from, to, tip) = arrow_ends([x, y, 0.0], to);
+            drawing.arrow(from, to, blue).with_tip_length(tip);
         }
     }
     for zone in zones {
@@ -982,12 +1004,12 @@ pub fn draw_marks(gizmos: &mut Gizmos, places: &[Place], zones: &[Zone]) {
         };
         let [x, y] = zone.at.map(f64::from);
         let frame = Isometry3d::new(floor(x, y), flat);
-        gizmos.rect(frame, Vec2::from(zone.size), color);
+        drawing.rect(frame, Vec2::from(zone.size), color);
         if zone.keep_out {
             let [l, w] = zone.size.map(|s| f64::from(s) / 2.0);
             let corner = |a: f64, b: f64| floor(x + a * l, y + b * w);
-            gizmos.line(corner(-1.0, -1.0), corner(1.0, 1.0), color);
-            gizmos.line(corner(-1.0, 1.0), corner(1.0, -1.0), color);
+            drawing.line(corner(-1.0, -1.0), corner(1.0, 1.0), color);
+            drawing.line(corner(-1.0, 1.0), corner(1.0, -1.0), color);
         }
     }
 }
@@ -1060,10 +1082,15 @@ fn draw_drag(gizmos: &mut Gizmos, from: Vec3, to: Vec3) {
 
 /// An arrow just above the floor, from `from` to `to`.
 fn draw_arrow(gizmos: &mut Gizmos, from: [f64; 3], to: [f64; 3], color: Color) {
+    let (from, to, tip) = arrow_ends(from, to);
+    gizmos.arrow(from, to, color).with_tip_length(tip);
+}
+
+/// Where an arrow just above the floor starts and ends, and how long its tip is.
+fn arrow_ends(from: [f64; 3], to: [f64; 3]) -> (Vec3, Vec3, f32) {
     let lift = Vec3::Y * 0.03;
     let (from, to) = (point(from) + lift, point(to) + lift);
-    let tip = (to.distance(from) * 0.3).min(0.2);
-    gizmos.arrow(from, to, color).with_tip_length(tip);
+    (from, to, (to.distance(from) * 0.3).min(0.2))
 }
 
 /// The cells of a costmap that cost something, as flat strokes at `high`.

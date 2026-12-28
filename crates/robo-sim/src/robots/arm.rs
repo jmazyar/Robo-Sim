@@ -17,6 +17,8 @@ struct ArmJoint {
     axis: JointAxis,
     max_force: f32,
     target: f64,
+    /// How fast it is to move now, in each physics step.
+    speed: f64,
 }
 
 /// Seconds from the start, and one position per joint.
@@ -58,6 +60,8 @@ struct Hand {
     drawn: Vec<Stroke>,
     /// Why it took nothing when it was last turned on.
     note: Option<String>,
+    /// The colliders near the tool, found anew in each step that it draws.
+    near: Vec<ColliderHandle>,
 }
 
 /// A piece of the line that a pen or a welding torch left on a surface.
@@ -238,6 +242,7 @@ impl ArmSim {
                 axis,
                 max_force,
                 target,
+                speed: 0.0,
             });
         }
 
@@ -279,6 +284,7 @@ impl ArmSim {
                 last: None,
                 drawn: Vec::new(),
                 note: None,
+                near: Vec::new(),
             },
         };
         arm.place(world);
@@ -554,10 +560,13 @@ impl ArmSim {
             return;
         }
         let tip = tool.translation;
-        let near = (world.colliders.iter())
-            .filter(|(_, c)| !is_robot(c.user_data))
-            .filter(|(_, c)| kind != ToolKind::Magnet || c.user_data == METAL)
-            .filter_map(|(_, c)| {
+        let mut close = Vec::new();
+        reachable(world, tip, reach, &mut close);
+        let near = (close.iter())
+            .filter_map(|h| world.colliders.get(*h))
+            .filter(|c| !is_robot(c.user_data))
+            .filter(|c| kind != ToolKind::Magnet || c.user_data == METAL)
+            .filter_map(|c| {
                 let body = c.parent()?;
                 let shape = c.shape();
                 let gap = match kind {
@@ -613,15 +622,19 @@ impl ArmSim {
     fn draw(&mut self, world: &PhysicsWorld, tool: Pose) {
         let cfg = &self.hand.tools[self.hand.fitted];
         let (reach, tip) = (cfg.reach as f32, tool.translation);
-        let touched = (world.colliders.iter())
-            .filter(|(_, c)| !is_robot(c.user_data))
-            .filter(|(_, c)| ![HELD, FENCE].contains(&c.user_data))
-            .map(|(_, c)| {
+        let mut near = std::mem::take(&mut self.hand.near);
+        reachable(world, tip, reach, &mut near);
+        let touched = (near.iter())
+            .filter_map(|h| world.colliders.get(*h))
+            .filter(|c| !is_robot(c.user_data))
+            .filter(|c| ![HELD, FENCE].contains(&c.user_data))
+            .map(|c| {
                 let on = c.shape().project_point(c.position(), tip, false);
                 (on.point, (on.point - tip).length())
             })
             .filter(|(_, d)| *d <= reach)
             .min_by(|a, b| a.1.total_cmp(&b.1));
+        self.hand.near = near;
         let Some((at, _)) = touched else {
             self.hand.last = None;
             return;
@@ -650,7 +663,9 @@ impl ArmSim {
 
     pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
         self.use_hand(world);
-        let mut speeds = vec![0.0; self.joints.len()];
+        for j in &mut self.joints {
+            j.speed = 0.0;
+        }
         if let Some((start, points)) = &self.run {
             let t = now - start;
             if let Some(w) = points.windows(2).find(|w| t < w[1].0) {
@@ -659,7 +674,7 @@ impl ArmSim {
                 for (i, j) in self.joints.iter_mut().enumerate() {
                     let (a, b) = (w[0].1[i], w[1].1[i]);
                     j.target = a + (b - a) * f;
-                    speeds[i] = (b - a) / span;
+                    j.speed = (b - a) / span;
                 }
             } else {
                 if let Some((_, q)) = points.last() {
@@ -671,7 +686,7 @@ impl ArmSim {
                 self.run = None;
             }
         }
-        for (j, speed) in self.joints.iter().zip(speeds) {
+        for j in &self.joints {
             if let Some((body, id)) = world.multibody_joints.get_mut(j.handle)
                 && let Some(link) = body.link_mut(id)
             {
@@ -679,7 +694,7 @@ impl ArmSim {
                 link.joint.data.set_motor(
                     j.axis,
                     j.target as f32,
-                    speed as f32,
+                    j.speed as f32,
                     STIFFNESS,
                     damping,
                 );
@@ -689,8 +704,12 @@ impl ArmSim {
     }
 
     pub fn state(&self, world: &PhysicsWorld, header: Header) -> JointState {
+        let n = self.joints.len();
         let mut out = JointState {
             header,
+            name: Vec::with_capacity(n),
+            position: Vec::with_capacity(n),
+            velocity: Vec::with_capacity(n),
             ..Default::default()
         };
         for j in &self.joints {
@@ -748,6 +767,18 @@ fn origin(o: &urdf_rs::Pose) -> Pose {
         * Rotation::from_rotation_y(pitch)
         * Rotation::from_rotation_x(roll);
     Pose::from_parts(Vector::from(o.xyz.0.map(|v| v as f32)), turn)
+}
+
+/// Puts into `out` the colliders that may be within `reach` of `tip`: those
+/// whose boxes in the broad phase come that near, in the order of the
+/// collider set, so that ties between them go as over all colliders.
+fn reachable(world: &PhysicsWorld, tip: Vector, reach: f32, out: &mut Vec<ColliderHandle>) {
+    // A little more, so that rounding leaves nothing out.
+    let around = Aabb::from_half_extents(tip, Vector::splat(reach + 0.01));
+    let query = world.query_pipeline();
+    out.clear();
+    out.extend(query.intersect_aabb_conservative(around).map(|(h, _)| h));
+    out.sort_unstable_by_key(|h| h.into_raw_parts().0);
 }
 
 /// How far the tool point is above the top of a box, if it is over that top

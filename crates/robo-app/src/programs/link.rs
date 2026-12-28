@@ -40,9 +40,9 @@ pub(super) struct Link {
     /// The simulation that it drives, as [`Session::generation`] counts: a
     /// higher one is another simulation.
     pub(super) generation: u32,
-    /// The failed steps that the program was told of, as
-    /// [`Session::failures`] counts.
-    failures: u32,
+    /// The failed steps of each robot that the program was told of, by its
+    /// number, as [`Session::failures_of`] counts.
+    failures: Vec<u32>,
 }
 
 impl Link {
@@ -56,7 +56,7 @@ impl Link {
     fn at(guest: Guest, port: u16, session: &Session) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
-        Ok(Self {
+        let mut link = Self {
             listener,
             stream: None,
             lines: Arc::default(),
@@ -64,20 +64,32 @@ impl Link {
             until: None,
             closed: Arc::default(),
             generation: session.generation,
-            failures: session.failures,
-        })
+            failures: Vec::new(),
+        };
+        link.skip_failures(session);
+        Ok(link)
     }
 
-    /// Tells the program when a step failed since it last looked, and why:
-    /// the app takes that from the runner to show it.
+    /// Tells the program when a step of any robot failed since it last
+    /// looked, and why: the app takes that from the runner to show it.
     fn hear_failures(&mut self, session: &Session) {
-        if session.failures == self.failures {
-            return;
+        // A robot that the program was not told of yet has none.
+        self.failures.resize(session.names.len(), 0);
+        for (i, told) in self.failures.iter_mut().enumerate() {
+            let count = session.failures_of(i);
+            if *told != count {
+                *told = count;
+                self.guest.step_failed(i, session.failure_of(i).to_owned());
+            }
         }
-        self.failures = session.failures;
-        let why = why_stopped(session.error.as_deref().unwrap_or_default());
-        // The app takes failed steps from the chosen robot only.
-        self.guest.step_failed(session.chosen(), why.to_owned());
+    }
+
+    /// Takes the failed steps so far as told: the program does not hear of
+    /// them.
+    fn skip_failures(&mut self, session: &Session) {
+        let counts = (0..session.names.len()).map(|i| session.failures_of(i));
+        self.failures.clear();
+        self.failures.extend(counts);
     }
 
     pub(super) fn port(&self) -> std::io::Result<u16> {
@@ -186,19 +198,20 @@ pub(crate) fn stopped(why: &str) -> String {
     format!("{STOPPED}{why}.")
 }
 
-/// Why a step failed, from what [`stopped`] said.
-fn why_stopped(error: &str) -> &str {
-    let why = error.strip_prefix(STOPPED).unwrap_or("a step failed");
-    why.strip_suffix('.').unwrap_or(why)
-}
-
 /// Adds a pose that the app saved to the robot of the running program and
 /// of the AI chat app, which keep a copy of their own, so that they can use
 /// it at once.
-pub(crate) fn add_pose(programs: &mut Programs, chats: &mut Chats, name: &str, q: &[f64]) {
+/// The pose is of the `robot`th robot's arm.
+pub(crate) fn add_pose(
+    programs: &mut Programs,
+    chats: &mut Chats,
+    robot: usize,
+    name: &str,
+    q: &[f64],
+) {
     let job = programs.job.as_mut().and_then(|job| job.link.as_mut());
     for link in job.into_iter().chain(chats.link.as_mut()) {
-        link.guest.add_pose(name, q);
+        link.guest.add_pose(robot, name, q);
     }
 }
 
@@ -288,7 +301,7 @@ pub fn serve_chats(
     // place: the chat app goes on with the new one.
     if link.generation != session.generation {
         link.generation = session.generation;
-        link.failures = session.failures;
+        link.skip_failures(&session);
         if let Some(stream) = &link.stream {
             match new_guest(&session, &options, &chats.folder) {
                 Ok(guest) => link.guest = guest,
@@ -312,7 +325,7 @@ pub fn serve_chats(
             return;
         }
         // Each chat starts afresh, with the robot and scene shown now.
-        link.failures = session.failures;
+        link.skip_failures(&session);
         match new_guest(&session, &options, &chats.folder) {
             Ok(guest) => link.guest = guest,
             Err(e) => chats.said = format!("{e:#}"),
@@ -325,7 +338,7 @@ pub fn serve_chats(
     }
     if programs.runs() {
         // What fails is the program's.
-        link.failures = session.failures;
+        link.skip_failures(&session);
     } else {
         link.serve(&mut session, false);
         link.plot(&mut session);
@@ -337,11 +350,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn programs_hear_why_a_step_failed() {
+    fn the_app_says_why_a_step_failed() {
         let said = stopped("found no 'piano'");
         assert_eq!(said, "The mission stopped: found no 'piano'.");
-        assert_eq!(why_stopped(&said), "found no 'piano'");
-        // When something else took its place.
-        assert_eq!(why_stopped("No map yet."), "a step failed");
     }
 }

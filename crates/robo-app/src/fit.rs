@@ -439,7 +439,8 @@ pub fn tab(
         sources: &mut sources,
         files: &mut files,
         robot: crate::library::id(&options.robot),
-        ros: session.cfg.connection == Connection::Ros2,
+        ros: session.cfg_of(0).connection == Connection::Ros2,
+        chosen_robot: session.chosen(),
     };
     contents(ui, &mut session, &options, &mut kept, live);
 }

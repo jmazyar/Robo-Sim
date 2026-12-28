@@ -6,7 +6,8 @@ use nalgebra::Isometry3;
 use parry3d::math::{Pose, Rotation, Vector};
 use parry3d::query;
 use parry3d::shape::{Ball, SharedShape};
-use robo_msgs::{Obstacle, ObstacleShape};
+use robo_msgs::{Arm, Obstacle, ObstacleShape};
+use std::cell::RefCell;
 use std::path::Path;
 
 /// Distance to keep from obstacles, in metres.
@@ -44,10 +45,37 @@ struct Held {
     supports: Vec<usize>,
 }
 
+/// The poses that every check works out, kept from check to check, so that
+/// the planners, which check thousands of times, make no new lists.
+#[derive(Default)]
+struct Scratch {
+    /// Of the links, as the skeleton gives them.
+    frames: Vec<Isometry3<f64>>,
+    /// The same, as parry wants them.
+    links: Vec<Pose>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
+}
+
+/// What the arm would touch, as `find` finds it first.
+enum Hit {
+    /// A part, and whether it touches the floor or an obstacle.
+    Wall(usize, bool),
+    /// What it holds, and whether that touches the floor or an obstacle.
+    Held(bool),
+    /// Two parts.
+    Pair(usize, usize),
+}
+
 pub struct ArmBody {
     skeleton: Skeleton,
     /// For each joint of the skeleton, its place among the chain's joints.
     slots: Vec<Option<usize>>,
+    /// For each joint of the skeleton that is not in the chain, where it
+    /// stands: the gripper's fingers as wide as they open or close.
+    rest: Vec<f64>,
     /// Of the links.
     names: Vec<String>,
     parts: Vec<Part>,
@@ -69,7 +97,30 @@ pub struct ArmBody {
 }
 
 impl ArmBody {
-    pub fn load(urdf: &Path, chain: &Chain, home: &[f64], tool_link: &str) -> anyhow::Result<Self> {
+    /// For `arm`, whose chain is `chain`. The gripper's fingers count where
+    /// they stand widest, open or closed: they move between the two.
+    pub fn of(arm: &Arm, chain: &Chain) -> anyhow::Result<Self> {
+        let fingers: Vec<(String, f64)> = match &arm.gripper {
+            Some(g) => (g.joints.iter().zip(g.open.iter().zip(&g.closed)))
+                .map(|(name, (&open, &closed))| {
+                    let wide = if open.abs() >= closed.abs() { open } else { closed };
+                    (name.clone(), wide)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        Self::load(&arm.urdf, chain, &arm.home, &arm.tool_link, &fingers)
+    }
+
+    /// `fixed`: where joints that are not in the chain stand, by name.
+    /// Others stand at 0.
+    pub fn load(
+        urdf: &Path,
+        chain: &Chain,
+        home: &[f64],
+        tool_link: &str,
+        fixed: &[(String, f64)],
+    ) -> anyhow::Result<Self> {
         let robot = urdf_rs::read_file(urdf)?;
         let skeleton = Skeleton::new(&robot)?;
         let folder = urdf.parent().unwrap_or(Path::new("."));
@@ -127,12 +178,19 @@ impl ArmBody {
         let slots = (skeleton.names())
             .map(|name| chain.limits.iter().position(|l| l.name == name))
             .collect();
+        let rest = (skeleton.names())
+            .map(|name| {
+                let found = fixed.iter().find(|(n, _)| n == name);
+                found.map_or(0.0, |(_, v)| *v)
+            })
+            .collect();
         let slides = (chain.moving().iter().zip(&chain.limits))
             .map(|(&(_, slides), l)| slides.then_some(l.min.abs().max(l.max.abs())))
             .collect();
         let mut body = Self {
             skeleton,
             slots,
+            rest,
             names: robot.links.iter().map(|l| l.name.clone()).collect(),
             mounted: vec![false; parts.len()],
             parts,
@@ -148,20 +206,21 @@ impl ArmBody {
         };
         // Neighbours overlap at their joint by design. Parts that touch in the
         // home position are modelled too thick to be judged.
-        let at = body.place(&body.links(home));
+        let links = body.links(home);
         for a in 0..body.parts.len() {
             for b in a + 1..body.parts.len() {
                 let (ga, gb) = (group[body.parts[a].link], group[body.parts[b].link]);
-                if ga != gb && !neighbours(ga, gb) && !body.touch(&at, a, b) {
+                if ga != gb && !neighbours(ga, gb) && !body.touch(&links, a, b) {
                     body.pairs.push((a, b));
                 }
             }
         }
         body.set_obstacles(&[]);
         let floor = body.walls.last().expect("the floor was just added");
-        body.mounted = (body.parts.iter().zip(&at))
-            .map(|(p, at)| {
-                query::distance(&(*at * p.at), &*p.shape, &floor.at, &*floor.shape)
+        body.mounted = (body.parts.iter())
+            .map(|p| {
+                let at = links[p.link] * p.at;
+                query::distance(&at, &*p.shape, &floor.at, &*floor.shape)
                     .is_ok_and(|d| d.distance < floor.margin)
             })
             .collect();
@@ -184,13 +243,8 @@ impl ArmBody {
 
     /// Where every link is, for the joints of the arm's chain.
     fn links(&self, q: &[f64]) -> Vec<Pose> {
-        let value = |i: usize| self.slots[i].map_or(0.0, |j| q[j]);
+        let value = |i: usize| self.slots[i].map_or(self.rest[i], |j| q[j]);
         self.skeleton.poses_by(value).iter().map(pose).collect()
-    }
-
-    /// Where every part is.
-    fn place(&self, links: &[Pose]) -> Vec<Pose> {
-        self.parts.iter().map(|p| links[p.link]).collect()
     }
 
     /// The gripper closed with the joints at `q` and the tool point at `tip`:
@@ -236,11 +290,13 @@ impl ArmBody {
         }
     }
 
-    fn touch(&self, at: &[Pose], a: usize, b: usize) -> bool {
+    /// Whether parts `a` and `b` touch, with the links at `links`.
+    fn touch(&self, links: &[Pose], a: usize, b: usize) -> bool {
         let (pa, pb) = (&self.parts[a], &self.parts[b]);
-        let apart = (at[a] * pa.center - at[b] * pb.center).length();
+        let (at_a, at_b) = (links[pa.link], links[pb.link]);
+        let apart = (at_a * pa.center - at_b * pb.center).length();
         apart < pa.radius + pb.radius
-            && query::intersection_test(&(at[a] * pa.at), &*pa.shape, &(at[b] * pb.at), &*pb.shape)
+            && query::intersection_test(&(at_a * pa.at), &*pa.shape, &(at_b * pb.at), &*pb.shape)
                 .is_ok_and(|hit| hit.intersecting)
     }
 
@@ -251,6 +307,11 @@ impl ArmBody {
     pub fn levers(&self) -> Vec<f64> {
         let joints = self.skeleton.joints();
         let steps: Vec<_> = joints.zip(self.skeleton.offsets()).collect();
+        // Joints outside the chain that slide, such as the fingers, stand
+        // that much farther out.
+        let shifts: Vec<f64> = (self.skeleton.slides().zip(&self.rest))
+            .map(|(slides, rest)| if slides { rest.abs() } else { 0.0 })
+            .collect();
         let mut levers = vec![0.0; self.slides.len()];
         let parts = self.parts.iter().map(|p| (p.link, p.center, p.radius));
         let held = self.held.as_ref();
@@ -271,7 +332,8 @@ impl ArmBody {
                     let lever = if slides.is_some() { 1.0 } else { far };
                     levers[j] = f64::max(levers[j], lever);
                 }
-                far += offset + slides.unwrap_or(0.0);
+                let shift = if slot.is_none() { shifts[s] } else { 0.0 };
+                far += offset + slides.unwrap_or(0.0) + shift;
                 at = parent;
             }
         }
@@ -287,33 +349,57 @@ impl ArmBody {
     /// Whether the arm touches nothing with its joints at `q`, keeping the
     /// usual distance. The plane that it stands on counts only if `floor`.
     pub(crate) fn is_clear(&self, q: &[f64], floor: bool) -> bool {
-        self.contact_with(q, 1.0, floor).is_none()
+        !self.hits(q, 1.0, floor)
     }
 
     /// The same as `contact`, with the floor only if `floor`.
     fn contact_with(&self, q: &[f64], margin: f32, floor: bool) -> Option<String> {
-        let links = self.links(q);
-        let at = self.place(&links);
         let name = |part: usize| &self.names[self.parts[part].link];
+        let what = |is_floor: bool| ["an obstacle", "the floor"][usize::from(is_floor)];
+        Some(match self.find(q, margin, floor)? {
+            Hit::Wall(i, is_floor) => format!("{} and {}", name(i), what(is_floor)),
+            Hit::Held(is_floor) => format!("what it holds and {}", what(is_floor)),
+            Hit::Pair(a, b) => format!("{} and {}", name(a), name(b)),
+        })
+    }
+
+    /// Whether `contact_with` would find something, without saying what.
+    fn hits(&self, q: &[f64], margin: f32, floor: bool) -> bool {
+        self.find(q, margin, floor).is_some()
+    }
+
+    /// What `contact_with` names: the first thing found that the arm touches.
+    fn find(&self, q: &[f64], margin: f32, floor: bool) -> Option<Hit> {
+        SCRATCH.with_borrow_mut(|scratch| {
+            let value = |i: usize| self.slots[i].map_or(self.rest[i], |j| q[j]);
+            self.skeleton.poses_into(value, &mut scratch.frames);
+            scratch.links.clear();
+            scratch.links.extend(scratch.frames.iter().map(pose));
+            self.find_at(&scratch.links, margin, floor)
+        })
+    }
+
+    /// `find` with the links at `links`.
+    fn find_at(&self, links: &[Pose], margin: f32, floor: bool) -> Option<Hit> {
         for (i, p) in self
             .parts
             .iter()
             .enumerate()
             .filter(|(i, _)| self.moving[*i])
         {
+            let at = links[p.link];
             for (n, w) in self.walls.iter().enumerate() {
                 let is_floor = n + 1 == self.walls.len();
                 if is_floor && (self.mounted[i] || !floor) {
                     continue;
                 }
                 let margin = w.margin * margin;
-                let apart = (at[i] * p.center - w.center).length();
+                let apart = (at * p.center - w.center).length();
                 if apart < p.radius + w.radius + margin
-                    && query::distance(&(at[i] * p.at), &*p.shape, &w.at, &*w.shape)
+                    && query::distance(&(at * p.at), &*p.shape, &w.at, &*w.shape)
                         .is_ok_and(|d| d.distance < margin)
                 {
-                    let what = if is_floor { "the floor" } else { "an obstacle" };
-                    return Some(format!("{} and {what}", name(i)));
+                    return Some(Hit::Wall(i, is_floor));
                 }
             }
         }
@@ -333,17 +419,16 @@ impl ArmBody {
                 if query::intersection_test(&at, &*held.shape, &w.at, &*w.shape)
                     .is_ok_and(|hit| hit.intersecting)
                 {
-                    let what = if is_floor { "the floor" } else { "an obstacle" };
-                    return Some(format!("what it holds and {what}"));
+                    return Some(Hit::Held(is_floor));
                 }
             }
         }
-        let (a, b) = *self.pairs.iter().find(|(a, b)| self.touch(&at, *a, *b))?;
-        Some(format!("{} and {}", name(a), name(b)))
+        let (a, b) = *self.pairs.iter().find(|(a, b)| self.touch(links, *a, *b))?;
+        Some(Hit::Pair(a, b))
     }
 
     pub fn is_free(&self, q: &[f64]) -> bool {
-        self.contact(q, 1.0).is_none()
+        !self.hits(q, 1.0, true)
     }
 }
 
@@ -431,4 +516,79 @@ fn pose(p: &Isometry3<f64>) -> Pose {
         Vector::new(t.x, t.y, t.z),
         Rotation::from_xyzw(q.x, q.y, q.z, q.w),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The repository's 6-axis arm, with its gripper.
+    fn arm6() -> (Arm, Chain) {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = robo_msgs::RobotConfig::load(format!("{root}/robots/arm6.toml")).unwrap();
+        let arm = cfg.arm().unwrap().clone();
+        let chain = Chain::load(&arm.urdf, &arm.tool_link).unwrap();
+        (arm, chain)
+    }
+
+    #[test]
+    fn open_fingers_keep_clear_of_a_thin_wall_beside_them() {
+        let (arm, chain) = arm6();
+        // Straight up, the open left finger stands 5 cm beside the flange's
+        // axis, along y, from 1.23 m to 1.275 m high.
+        let wall = Obstacle {
+            position: [0.0, 0.075, 1.25],
+            yaw: 0.0,
+            shape: ObstacleShape::Box([0.1, 0.01, 0.05]),
+            loose: false,
+        };
+        let up = vec![0.0; chain.limits.len()];
+        let mut body = ArmBody::of(&arm, &chain).unwrap();
+        assert!(body.is_free(&up));
+        body.set_obstacles(std::slice::from_ref(&wall));
+        assert!(!body.is_free(&up));
+        let contact = body.contact(&up, 1.0).unwrap();
+        assert!(contact.contains("finger_left"), "{contact}");
+        // With the fingers closed it would pass.
+        let mut closed = ArmBody::load(&arm.urdf, &chain, &arm.home, &arm.tool_link, &[]).unwrap();
+        closed.set_obstacles(&[wall]);
+        assert!(closed.is_free(&up));
+    }
+
+    #[test]
+    fn hits_says_the_same_as_contact() {
+        let (arm, chain) = arm6();
+        let mut body = ArmBody::of(&arm, &chain).unwrap();
+        body.set_obstacles(&[Obstacle {
+            position: [0.4, 0.0, 0.3],
+            yaw: 0.0,
+            shape: ObstacleShape::Box([0.2, 0.2, 0.2]),
+            loose: false,
+        }]);
+        let mut seed = 11u64;
+        let mut random = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let (mut hit, mut missed) = (0, 0);
+        for _ in 0..300 {
+            let q: Vec<f64> = (chain.limits.iter())
+                .map(|l| l.min + (l.max - l.min) * random())
+                .collect();
+            for (margin, floor) in [(1.0, true), (0.3, true), (1.0, false)] {
+                let found = body.contact_with(&q, margin, floor);
+                assert_eq!(
+                    body.hits(&q, margin, floor),
+                    found.is_some(),
+                    "{found:?}"
+                );
+                hit += usize::from(found.is_some());
+                missed += usize::from(found.is_none());
+            }
+            assert_eq!(body.is_free(&q), body.contact(&q, 1.0).is_none());
+        }
+        assert!(hit > 0 && missed > 0, "{hit} {missed}");
+    }
 }

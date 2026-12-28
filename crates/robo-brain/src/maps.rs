@@ -238,6 +238,8 @@ impl GridMap {
         for (_, hits) in map.walls.values_mut() {
             *hits = WALL_HITS;
         }
+        // It moved, and walls were put on it directly.
+        map.changed();
         Ok(map)
     }
 

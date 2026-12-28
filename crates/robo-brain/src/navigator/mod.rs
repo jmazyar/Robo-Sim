@@ -9,8 +9,8 @@ use crate::particles::Particles;
 use crate::{Brain, GridMap, NoWay, State, Workings};
 use nalgebra::{Isometry2, Quaternion, UnitQuaternion, Vector2};
 use robo_msgs::{
-    Command, Drive, Drone, LaserScan, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry,
-    Pose, RangeSensor, Sensors, first_connected,
+    Command, Drive, Drone, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry, Pose,
+    RangeSensor, Sensors, first_connected,
 };
 use robo_msgs::{Localization, MapMethod, Navigation};
 use std::collections::VecDeque;
@@ -92,7 +92,9 @@ pub struct Navigator {
     gyro: Option<Gyro>,
     /// The last odometry as it came, and with the turns from the gyro.
     fused: Option<(Isometry2<f64>, Isometry2<f64>)>,
-    scan: Option<LaserScan>,
+    /// Where the last laser scan hit something, in the scanner's frame.
+    /// Worked out once per scan, as `LaserScan::hits` gives them.
+    hits: Option<Vec<[f64; 2]>>,
     odom_at: f64,
     scan_at: f64,
     map: Option<GridMap>,
@@ -230,7 +232,7 @@ impl Navigator {
             odoms: VecDeque::new(),
             gyro: None,
             fused: None,
-            scan: None,
+            hits: None,
             odom_at: f64::NEG_INFINITY,
             scan_at: f64::NEG_INFINITY,
             map: None,
@@ -341,7 +343,9 @@ impl Brain for Navigator {
         if let Some(scan) = &sensors.scan {
             self.scan_at = now;
             self.add_scan_to_map(scan, now);
-            self.scan = Some(scan.clone());
+            let hits = self.hits.get_or_insert_with(Vec::new);
+            hits.clear();
+            hits.extend(scan.hits());
         }
         if !sensors.ranges.is_empty() {
             // Only what is within reach counts. A sensor not heard from yet
@@ -533,7 +537,7 @@ fn connected(all: &[RangeSensor]) -> Vec<RangeSensor> {
 mod tests {
     use super::drive::free_way;
     use super::*;
-    use robo_msgs::Header;
+    use robo_msgs::{Header, LaserScan};
 
     fn brain() -> Navigator {
         Navigator::for_mobile(&Mobile {

@@ -26,6 +26,7 @@ use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
+use robo_msgs::RobotKind;
 use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand, Posture};
 use std::collections::VecDeque;
@@ -1243,9 +1244,15 @@ pub fn tab(
     }
 }
 
-/// A program that gives the robot these goals, one after the other. Goals at
-/// a place of the scene go there by its name.
-fn recorded(goals: &[Goal], session: &Session, options: &Options) -> String {
+/// How a recorded program waits for a robot other than the first to reach
+/// its goal.
+const WAIT_FOR_OTHER: &str = "    while sim.step(0.1) and not robot.reached:\n        pass\n    \
+                              if not robot.reached:\n        return False\n";
+
+/// A program that gives the robots these goals, one after the other, each
+/// for the robot of that number. Goals at a place of the scene go there by
+/// its name.
+fn recorded(goals: &[(usize, Goal)], session: &Session, options: &Options) -> String {
     let robot = crate::library::id(&options.robot);
     let scene = crate::library::id(&options.scene);
     let mut code = format!(
@@ -1254,13 +1261,27 @@ fn recorded(goals: &[Goal], session: &Session, options: &Options) -> String {
          python recorded.py\n    python recorded.py --real ADDRESS --scene {scene}\n\
          \"\"\"\n\nimport robosim\n\n\ndef task(sim):\n    robot = sim.robot\n"
     );
-    for goal in goals {
-        code += &format!("    {}\n", line(goal, session));
+    let mut talks_to = 0;
+    for &(i, goal) in goals {
+        // A robot that is no longer in the scene is left out.
+        let Some(name) = session.names.get(i) else {
+            continue;
+        };
+        if i != talks_to {
+            talks_to = i;
+            code += &match i {
+                0 => "    robot = sim.robot\n".to_owned(),
+                _ => format!("    robot = sim.robots[{name:?}]\n"),
+            };
+        }
+        let arm = matches!(session.cfg_of(i).kind, RobotKind::Arm(_));
+        code += &format!("    {}\n", line(&goal, arm, &session.places));
         match goal {
             // Done when the line is: sitting and poses wait by themselves.
             Goal::Wait { .. } | Goal::Say { .. } | Goal::Posture(_) | Goal::Pose { .. } => {}
             Goal::Find { .. } => code += "        return False\n",
-            _ => code += "    if not sim.run_until_done():\n        return False\n",
+            _ if i == 0 => code += "    if not sim.run_until_done():\n        return False\n",
+            _ => code += WAIT_FOR_OTHER,
         }
     }
     code += &format!(
@@ -1271,9 +1292,9 @@ fn recorded(goals: &[Goal], session: &Session, options: &Options) -> String {
     code
 }
 
-/// One goal as a line of Python.
-fn line(goal: &Goal, session: &Session) -> String {
-    let arm = session.is_arm();
+/// One goal as a line of Python, for an arm robot if `arm`, in a scene with
+/// these `places`.
+fn line(goal: &Goal, arm: bool, places: &[Place]) -> String {
     let near = |a: f64, b: f32| (a - f64::from(b)).abs() < 0.01;
     let at_place = |at: [f64; 3], heading: Option<f64>| {
         let same = |p: &&Place| {
@@ -1286,7 +1307,7 @@ fn line(goal: &Goal, session: &Session) -> String {
             };
             here && way
         };
-        session.places.iter().find(same)
+        places.iter().find(same)
     };
     let place = match *goal {
         Goal::At(at) => at_place(at, None),

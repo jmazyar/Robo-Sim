@@ -196,8 +196,18 @@ pub fn is_clear(a: &[f64], b: &[f64], levers: &[f64], free: &impl Fn(&[f64]) -> 
     // Each of those steps in `k` smaller ones.
     let k = (sweep / SWEEP / n as f64).ceil().max(1.0) as usize;
     let all = n * k;
-    let at = |i: usize| free(&blend(a, b, i as f64 / all as f64));
-    (1..=n).all(|i| at(i * k)) && (1..=all).filter(|i| !i.is_multiple_of(k)).all(at)
+    // As `blend`, into the same list every time.
+    let mut q = Vec::with_capacity(a.len());
+    let mut at = |i: usize| {
+        let f = i as f64 / all as f64;
+        q.clear();
+        q.extend(a.iter().zip(b).map(|(a, b)| a + (b - a) * f));
+        free(&q)
+    };
+    if !(1..=n).all(|i| at(i * k)) {
+        return false;
+    }
+    (1..=all).filter(|i| !i.is_multiple_of(k)).all(at)
 }
 
 /// RRT*: one tree from the start, which keeps improving its ways. A new

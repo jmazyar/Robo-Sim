@@ -145,8 +145,11 @@ pub struct Options {
     scene: PathBuf,
     /// The data folder's robots, for the scene's other robots.
     robots: PathBuf,
-    /// The scene with changes that are not saved yet.
+    /// The scene with changes that are not saved yet. Set it with
+    /// [`Options::set_edited`], so that the scene editor sees the change.
     edited: Option<Scene>,
+    /// Counts the changes to `edited`.
+    edits: u64,
     /// Show this run of a test suite instead of the robot and scene.
     replay: Option<(Suite, u64)>,
     /// What the simulated sensors do wrong.
@@ -182,6 +185,12 @@ impl Options {
     /// Where the map for the chosen scene is saved.
     fn map_file(&self) -> PathBuf {
         self.maps.join(format!("{}.yaml", library::id(&self.scene)))
+    }
+
+    /// Sets the scene with changes that are not saved, and counts the change.
+    fn set_edited(&mut self, scene: Option<Scene>) {
+        self.edited = scene;
+        self.edits += 1;
     }
 
     fn scene(&self) -> anyhow::Result<Scene> {
@@ -355,6 +364,7 @@ fn main() -> anyhow::Result<()> {
         scene: find(&library.scenes, &scene)?,
         robots: library.robots_folder(),
         edited: None,
+        edits: 0,
         replay: None,
         faults: Faults::default(),
         height: 1.2,
@@ -554,9 +564,10 @@ fn main() -> anyhow::Result<()> {
                 (mount::drag, view::move_camera).chain(),
                 sensors::update,
                 displays::measure,
-                view::draw_kept,
-                (view::draw_overlays, missions::draw, mount::draw),
-                editor::outline,
+                // Not while another tab hides the 3D view.
+                view::draw_kept.run_if(view::shown),
+                (view::draw_overlays, missions::draw, mount::draw).run_if(view::shown),
+                editor::outline.run_if(view::shown),
             )
                 .chain(),
         )

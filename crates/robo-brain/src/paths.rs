@@ -20,6 +20,9 @@ const BUDGET: usize = 1500;
 const GOAL_BIAS: f64 = 0.1;
 /// How far beyond the robot and the goal the tree looks for a way, in metres.
 const ROOM: f64 = 4.0;
+/// The side of the squares that `Buckets` sorts points into: a little more
+/// than `NEAR`, so that rounding never hides a near point.
+const BUCKET: f64 = 1.01 * NEAR;
 
 /// Plans with the chosen method. `workings`, if given, gets what it tried.
 pub(crate) fn plan(
@@ -48,6 +51,95 @@ struct Node {
 
 fn apart(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// The points of the tree, sorted into squares of `BUCKET`, so that finding
+/// the nearest ones looks at few. Each square lists its points in the order
+/// that they were added.
+struct Buckets {
+    /// The corner of the first square.
+    low: [f64; 2],
+    /// Squares along x and y.
+    size: [usize; 2],
+    squares: Vec<Vec<usize>>,
+}
+
+impl Buckets {
+    /// For points from `low` to `high`. Points outside go to the squares at
+    /// the edge.
+    fn new(low: [f64; 2], high: [f64; 2]) -> Self {
+        let squares = |i: usize| ((high[i] - low[i]) / BUCKET).max(0.0) as usize + 1;
+        let size = [squares(0), squares(1)];
+        Self {
+            low,
+            size,
+            squares: vec![Vec::new(); size[0] * size[1]],
+        }
+    }
+
+    /// The square of `p`, along x and y.
+    fn of(&self, p: [f64; 2]) -> [usize; 2] {
+        let along = |i: usize| {
+            let square = ((p[i] - self.low[i]) / BUCKET).max(0.0) as usize;
+            square.min(self.size[i] - 1)
+        };
+        [along(0), along(1)]
+    }
+
+    /// Adds point `k`, which is at `p`.
+    fn add(&mut self, k: usize, p: [f64; 2]) {
+        let [x, y] = self.of(p);
+        self.squares[y * self.size[0] + x].push(k);
+    }
+
+    /// The points of `nodes` within `NEAR` of `p`, in the order that they
+    /// were added, into `out`.
+    fn near(&self, nodes: &[Node], p: [f64; 2], out: &mut Vec<usize>) {
+        out.clear();
+        let [x, y] = self.of(p);
+        for sy in y.saturating_sub(1)..(y + 2).min(self.size[1]) {
+            for sx in x.saturating_sub(1)..(x + 2).min(self.size[0]) {
+                let square = &self.squares[sy * self.size[0] + sx];
+                let close = square.iter().filter(|&&k| apart(nodes[k].at, p) <= NEAR);
+                out.extend(close);
+            }
+        }
+        out.sort_unstable();
+    }
+
+    /// The point of `nodes` nearest to `p`, the first added of several as
+    /// near, as a search through all of them finds it.
+    fn nearest(&self, nodes: &[Node], p: [f64; 2]) -> usize {
+        let [x, y] = self.of(p).map(|v| v as i64);
+        let [w, h] = self.size.map(|v| v as i64);
+        let mut best: Option<(f64, usize)> = None;
+        // Ring after ring of squares around that of `p`. Points in ring `r`
+        // are at least `r - 1` squares away.
+        for r in 0..w.max(h) {
+            if let Some((d, _)) = best
+                && d < (r - 1) as f64 * BUCKET - 1e-6
+            {
+                break;
+            }
+            for sy in (y - r).max(0)..=(y + r).min(h - 1) {
+                // Only the edge of the ring.
+                let edge = sy == y - r || sy == y + r;
+                let step = if edge { 1 } else { 2 * r as usize };
+                for sx in (x - r..=x + r).step_by(step) {
+                    if !(0..w).contains(&sx) {
+                        continue;
+                    }
+                    for &k in &self.squares[(sy * w + sx) as usize] {
+                        let d = apart(nodes[k].at, p);
+                        if best.is_none_or(|(b, i)| d < b || (d == b && k < i)) {
+                            best = Some((d, k));
+                        }
+                    }
+                }
+            }
+        }
+        best.map_or(0, |(_, k)| k)
+    }
 }
 
 /// What the way from the start to node `k` costs.
@@ -125,6 +217,9 @@ fn rrt_star(
         parent: 0,
         step: 0.0,
     }];
+    let mut buckets = Buckets::new(low, high);
+    buckets.add(0, from);
+    let mut near = Vec::new();
     for _ in 0..BUDGET {
         let target = if random() < GOAL_BIAS {
             to
@@ -132,10 +227,7 @@ fn rrt_star(
             let x = low[0] + (high[0] - low[0]) * random();
             [x, low[1] + (high[1] - low[1]) * random()]
         };
-        let off = |k: usize| apart(nodes[k].at, target);
-        let nearest = (0..nodes.len())
-            .min_by(|&a, &b| off(a).total_cmp(&off(b)))
-            .unwrap_or(0);
+        let nearest = buckets.nearest(&nodes, target);
         let p = nodes[nearest].at;
         let d = apart(p, target);
         if d < 1e-9 {
@@ -143,9 +235,7 @@ fn rrt_star(
         }
         let s = (BRANCH / d).min(1.0);
         let new = [p[0] + s * (target[0] - p[0]), p[1] + s * (target[1] - p[1])];
-        let near: Vec<usize> = (0..nodes.len())
-            .filter(|&k| apart(nodes[k].at, new) <= NEAR)
-            .collect();
+        buckets.near(&nodes, new, &mut near);
         // The parent that makes the way from the start cheapest.
         let mut best: Option<(usize, f64, f64)> = None;
         for &k in &near {
@@ -165,6 +255,7 @@ fn rrt_star(
             step,
         });
         let added = nodes.len() - 1;
+        buckets.add(added, new);
         // Rewiring: the near ones that are reached more cheaply through it.
         for &k in &near {
             if k == 0 || k == parent {
@@ -236,6 +327,42 @@ mod tests {
 
     fn length(path: &[[f64; 2]]) -> f64 {
         path.windows(2).map(|w| apart(w[0], w[1])).sum()
+    }
+
+    #[test]
+    fn buckets_find_what_a_search_through_all_finds() {
+        let mut seed = 9u64;
+        let mut random = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut buckets = Buckets::new([-3.0, -2.0], [5.0, 4.0]);
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut near = Vec::new();
+        for k in 0..400 {
+            // Some outside the squares, and some on a point already there.
+            let p = if k % 10 == 9 {
+                nodes[k / 2].at
+            } else {
+                [12.0 * random() - 5.0, 10.0 * random() - 4.0]
+            };
+            if !nodes.is_empty() {
+                let off = |j: usize| apart(nodes[j].at, p);
+                let all = (0..nodes.len()).min_by(|&a, &b| off(a).total_cmp(&off(b)));
+                assert_eq!(Some(buckets.nearest(&nodes, p)), all);
+                let close: Vec<usize> = (0..nodes.len()).filter(|&j| off(j) <= NEAR).collect();
+                buckets.near(&nodes, p, &mut near);
+                assert_eq!(near, close);
+            }
+            buckets.add(k, p);
+            nodes.push(Node {
+                at: p,
+                parent: 0,
+                step: 0.0,
+            });
+        }
     }
 
     /// Every point stays clear of the wall, give or take half a cell.

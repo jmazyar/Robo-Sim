@@ -232,11 +232,14 @@ pub fn update(
         return;
     }
     sources.checked = Some(Instant::now());
-    sources.made_scan = made_scan(&session.cfg);
+    // The simulation feeds live data to the first robot only, whichever is
+    // chosen.
+    let first = session.cfg_of(0);
+    sources.made_scan = made_scan(first);
     let robot = crate::library::id(&options.robot);
     let wanted = match session.is_real() {
         true => Vec::new(),
-        false => wanted(&session.cfg, &robot, &files.1.live_sources),
+        false => wanted(first, &robot, &files.1.live_sources),
     };
     let live = sources.live.clone();
     sources.running.retain(|running| {
@@ -265,7 +268,7 @@ pub fn update(
             status: Shared::default(),
             live: live.clone(),
             data: files.0.folder().to_owned(),
-            address: address(&session.cfg, &robot, &files),
+            address: address(session.cfg_of(0), &robot, &files),
             waker: Arc::clone(&sources.waker),
         });
         sources.running.push(running);
@@ -494,6 +497,9 @@ fn cameras_of(head: &Value) -> Vec<(u32, String)> {
 
 // In Choose sensors --------------------------------------------------------------
 
+/// Why another robot's sensors offer no live source.
+const FIRST_ONLY: &str = "Live camera and sensor feeds go to the first robot only.";
+
 /// What the Source choice of Choose sensors needs.
 pub struct Choosing<'a> {
     pub sources: &'a mut Sources,
@@ -502,6 +508,9 @@ pub struct Choosing<'a> {
     pub robot: String,
     /// The robot speaks ROS 2, so its topics are at its saved address.
     pub ros: bool,
+    /// The number of the robot whose sensors are shown: live sources are
+    /// only for the first one, 0.
+    pub chosen_robot: usize,
 }
 
 impl Choosing<'_> {
@@ -534,7 +543,7 @@ impl Choosing<'_> {
 /// outside, such as "Live: webcam 0".
 pub fn badge(ui: &mut egui::Ui, choosing: &Choosing<'_>, kind: Kind, name: &str) {
     let source = choosing.chosen(kind, name);
-    if source == Source::Simulated {
+    if source == Source::Simulated || choosing.chosen_robot != 0 {
         return;
     }
     let status = choosing.status(kind, name).unwrap_or_default();
@@ -565,6 +574,10 @@ fn waiting(kind: Kind) -> &'static str {
 /// source needs. `depth`: a camera that measures depth. A depth camera that
 /// is also the robot's laser scanner offers a source for its scan too.
 pub fn choose(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: &str, depth: bool) {
+    if choosing.chosen_robot != 0 {
+        ui.weak(FIRST_ONLY);
+        return;
+    }
     choose_one(ui, choosing, kind, name, depth);
     let scans = choosing.sources.made_scan.as_deref() == Some(name);
     if kind == Kind::Camera && depth && scans {

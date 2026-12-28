@@ -1101,7 +1101,7 @@ fn ask(
         Ok(mut scene) => {
             scene.places.push(place);
             // The editor shows it as a change, to save.
-            options.edited = Some(scene);
+            options.set_edited(Some(scene));
             stop.keep_as(&name);
             route.changed();
             let text = format!("'{name}' is a place now. Save the scene in the scene editor.");

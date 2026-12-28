@@ -27,9 +27,9 @@ use robo_msgs::{
     Sensors, Twist,
 };
 use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
-use scene::{CEILING, FLOOR_GRIP, Names, Surface, Surfaces, Warmth};
+use scene::{CEILING, FLOOR_GRIP, Names, Surface};
 use skin::Skin;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
 
@@ -54,15 +54,19 @@ pub struct Simulation {
     walkers: Vec<scene::Walker>,
     colors: robots::Colors,
     /// The same, to look up quickly.
-    palette: HashMap<ColliderHandle, [f32; 3]>,
+    palette: ByCollider<[f32; 3]>,
     /// The scene's entries in `colors` come first.
     scenery: usize,
     steps: u64,
     /// That of the first robot's sensors; the others' follow it.
     seed: u64,
-    surfaces: Surfaces,
+    /// The objects whose surface is not plain.
+    surfaces: ByCollider<Surface>,
     names: Names,
-    warmth: Warmth,
+    /// Which colliders have a name, to look up quickly.
+    named: ByCollider<()>,
+    /// How warm the objects are that are warmer than the room, in °C.
+    warmth: ByCollider<f32>,
     /// Half the floor's size, plus `OFF_SCENE`: a robot is farther from the
     /// middle only when it left the scene.
     edge: [f32; 2],
@@ -99,6 +103,8 @@ struct Body {
     rescued: bool,
     /// What its colliders' `user_data` is: see `robots::robot_mark`.
     mark: u128,
+    /// The colliders of its bodies, the arm's included.
+    parts: Vec<ColliderHandle>,
 }
 
 impl Body {
@@ -131,6 +137,14 @@ impl Body {
         }
         let mut sensors = FaultySensors::new(1);
         sensors.imu = cfg.imu();
+        let mut moving = robot.bodies(world);
+        if let Robot::Arm(arm) = &robot {
+            moving.extend(arm.bodies());
+        }
+        let parts = (moving.iter())
+            .flat_map(|b| world.bodies[*b].colliders())
+            .copied()
+            .collect();
         Ok(Self {
             robot,
             radius: suite::radius(cfg),
@@ -149,6 +163,7 @@ impl Body {
             home,
             rescued: false,
             mark: ROBOT,
+            parts,
         })
     }
 
@@ -204,9 +219,10 @@ impl Simulation {
             scenery,
             steps: 0,
             seed: 1,
-            surfaces,
+            surfaces: surfaces.into_iter().collect(),
+            named: names.keys().map(|&id| (id, ())).collect(),
             names,
-            warmth,
+            warmth: warmth.into_iter().collect(),
             edge,
             live: None,
         })
@@ -711,31 +727,29 @@ impl Simulation {
             }
             let until = lidar.rays * into as usize / SCAN_EVERY as usize;
             let from = turned.len().min(until);
-            turned.extend(self.cast(i, lidar, from..until));
+            self.cast(i, lidar, from..until, turned);
         }
         self.bodies[i].turned = all;
     }
 
     /// What `lidar`'s rays `which`, on the `i`th robot, measure now, without
-    /// noise.
-    fn cast(&self, i: usize, lidar: &Lidar, which: Range<usize>) -> Vec<f32> {
+    /// noise: added to `out`.
+    fn cast(&self, i: usize, lidar: &Lidar, which: Range<usize>, out: &mut Vec<f32>) {
         let (origin, turn) = self.mount(i, lidar.on.as_deref(), lidar.position);
         let stops = |h: ColliderHandle, c: &Collider| self.stops_light(i, h, c);
         let query = self
             .world
             .query_pipeline_with_filter(QueryFilter::new().predicate(&stops));
         let (start, step) = fan(lidar);
-        which
-            .map(|k| {
-                let a = start + k as f32 * step;
-                let dir = turn * Vector::new(a.cos(), a.sin(), 0.0);
-                let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
-                match hit {
-                    Some((h, d)) if self.reflects(h) => d,
-                    _ => f32::INFINITY,
-                }
-            })
-            .collect()
+        out.extend(which.map(|k| {
+            let a = start + k as f32 * step;
+            let dir = turn * Vector::new(a.cos(), a.sin(), 0.0);
+            let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
+            match hit {
+                Some((h, d)) if self.reflects(h) => d,
+                _ => f32::INFINITY,
+            }
+        }));
     }
 
     /// Whether an upright cylinder of `radius` around `at` stays clear of all
@@ -797,12 +811,12 @@ impl Simulation {
     /// are seen.
     fn stops_light(&self, i: usize, handle: ColliderHandle, c: &Collider) -> bool {
         let seen = c.user_data != self.bodies[i].mark && c.user_data != FENCE;
-        seen && self.surfaces.get(&handle) != Some(&Surface::Glass)
+        seen && self.surfaces.get(handle) != Some(Surface::Glass)
     }
 
     /// Whether a laser or depth camera gets its light back from it.
     fn reflects(&self, handle: ColliderHandle) -> bool {
-        self.surfaces.get(&handle) != Some(&Surface::Dark)
+        self.surfaces.get(handle) != Some(Surface::Dark)
     }
 
     /// What the `i`th robot's `which`th connected scanner measured in its
@@ -818,7 +832,9 @@ impl Simulation {
             let ranges = std::mem::take(&mut self.bodies[i].turned[which]);
             (ranges, stamp, scan_time / lidar.rays as f32)
         } else {
-            (self.cast(i, lidar, 0..lidar.rays), self.time(), 0.0)
+            let mut ranges = Vec::with_capacity(lidar.rays);
+            self.cast(i, lidar, 0..lidar.rays, &mut ranges);
+            (ranges, self.time(), 0.0)
         };
         // A turn that began before the start lacks its first rays.
         ranges.resize(lidar.rays, f32::INFINITY);
@@ -826,12 +842,13 @@ impl Simulation {
         for r in ranges.iter_mut().filter(|r| r.is_finite()) {
             *r = (*r + noise.gauss() * lidar.noise as f32).max(0.0);
         }
-        let frame = match which {
+        let mut header = Header::new(stamp, "");
+        header.frame_id = match which {
             0 => "laser".to_owned(),
             _ => format!("laser_{}", lidar.name),
         };
         LaserScan {
-            header: Header::new(stamp, &frame),
+            header,
             angle_min: start,
             angle_max: start + step * (lidar.rays - 1) as f32,
             angle_increment: step,
@@ -848,7 +865,15 @@ impl Simulation {
     /// each one's cone. Sound comes back from glass and dark things, light
     /// does not.
     fn ranges(&mut self, i: usize) -> Vec<robo_msgs::Range> {
-        let sensors: Vec<RangeSensor> = self.bodies[i].robot.ranges().to_vec();
+        let mut noise = std::mem::replace(&mut self.bodies[i].noise, Noise(0));
+        let out = self.ranges_with(i, &mut noise);
+        self.bodies[i].noise = noise;
+        out
+    }
+
+    /// The same, with the robot's `noise`.
+    fn ranges_with(&self, i: usize, noise: &mut Noise) -> Vec<robo_msgs::Range> {
+        let sensors: &[RangeSensor] = self.bodies[i].robot.ranges();
         let now = self.time();
         let own = self.bodies[i].mark;
         let mut out = Vec::new();
@@ -887,13 +912,15 @@ impl Simulation {
                 .fold(f32::INFINITY, f32::min);
             let spread = if light { 0.02 } else { 0.01 };
             let range = if nearest.is_finite() {
-                let noise = self.bodies[i].noise.gauss();
-                (nearest * (1.0 + spread * noise)).max(near as f32)
+                let wobble = noise.gauss();
+                (nearest * (1.0 + spread * wobble)).max(near as f32)
             } else {
                 f32::INFINITY
             };
+            let mut header = Header::new(now, "");
+            header.frame_id = format!("range_{n}");
             out.push(robo_msgs::Range {
-                header: Header::new(now, &format!("range_{n}")),
+                header,
                 radiation_type: if light {
                     robo_msgs::Range::INFRARED
                 } else {
@@ -918,9 +945,12 @@ impl Simulation {
     pub fn robot_touches_obstacle_of(&self, i: usize) -> bool {
         let floor = self.colors[0].0;
         let own = self.bodies[i].mark;
-        self.world.contact_pairs().any(|p| {
-            let mark = |h: ColliderHandle| self.world.colliders[h].user_data;
-            let robot = |h| mark(h) == own;
+        let mark = |h: ColliderHandle| self.world.colliders[h].user_data;
+        let robot = |h| mark(h) == own;
+        // Only the pairs of its own colliders: much fewer than all.
+        let parts = self.bodies[i].parts.iter().filter(|c| robot(**c));
+        let mut pairs = parts.flat_map(|c| self.world.contact_pairs_with(*c));
+        pairs.any(|p| {
             p.has_any_active_contact()
                 && robot(p.collider1) != robot(p.collider2)
                 && mark(p.collider1) != HELD
@@ -1049,33 +1079,47 @@ impl Simulation {
     /// Position and rotation (x, y, z, w) of every visual, in the same order.
     /// z is up.
     pub fn poses(&self) -> Vec<([f32; 3], [f32; 4])> {
-        let pair = |p: Pose| (p.translation.to_array(), p.rotation.to_array());
-        let shaped = |(id, _): &(ColliderHandle, [f32; 3])| {
-            let p = self.world.colliders[*id].position();
-            pair(*p)
-        };
-        let bodies = &self.world.bodies;
+        let shaped = |&(id, _): &(ColliderHandle, [f32; 3])| self.placed(id);
         let mut out: Vec<_> = self.colors[..self.scenery].iter().map(shaped).collect();
         for body in &self.bodies {
-            out.extend(self.plain(body).iter().map(shaped));
-            let skin = body.skin.as_ref().map_or(Vec::new(), |skin| {
-                if let Robot::Arm(arm) = &body.robot {
-                    skin.place(&links(arm, bodies))
-                } else {
-                    let (base, height) = body.robot.base();
-                    let sunk = match &body.robot {
-                        Robot::Legged(r) => r.sunk(),
-                        _ => 0.0,
-                    };
-                    skin.pose(bodies[base].position(), height, sunk)
-                }
-            });
-            out.extend(skin.into_iter().map(pair));
-            if let (Some(skin), Some(arm)) = (&body.arm_skin, body.robot.carried()) {
-                out.extend(skin.place(&links(arm, bodies)).into_iter().map(pair));
-            }
+            self.poses_into(body, &mut out);
         }
         out
+    }
+
+    /// The same, of the `i`th robot's visuals only: those of `poses` in
+    /// `robot_shapes_of(i)`. Much cheaper, for one robot.
+    pub fn poses_of(&self, i: usize) -> Vec<([f32; 3], [f32; 4])> {
+        let mut out = Vec::with_capacity(self.bodies[i].shown());
+        self.poses_into(&self.bodies[i], &mut out);
+        out
+    }
+
+    /// Where a collider is now: position, and rotation as x, y, z, w.
+    fn placed(&self, id: ColliderHandle) -> ([f32; 3], [f32; 4]) {
+        pair(*self.world.colliders[id].position())
+    }
+
+    /// Adds the poses of `body`'s visuals to `out`, as `poses` gives them.
+    fn poses_into(&self, body: &Body, out: &mut Vec<([f32; 3], [f32; 4])>) {
+        let bodies = &self.world.bodies;
+        out.extend(self.plain(body).iter().map(|&(id, _)| self.placed(id)));
+        let skin = body.skin.as_ref().map_or(Vec::new(), |skin| {
+            if let Robot::Arm(arm) = &body.robot {
+                skin.place(&links(arm, bodies))
+            } else {
+                let (base, height) = body.robot.base();
+                let sunk = match &body.robot {
+                    Robot::Legged(r) => r.sunk(),
+                    _ => 0.0,
+                };
+                skin.pose(bodies[base].position(), height, sunk)
+            }
+        });
+        out.extend(skin.into_iter().map(pair));
+        if let (Some(skin), Some(arm)) = (&body.arm_skin, body.robot.carried()) {
+            out.extend(skin.place(&links(arm, bodies)).into_iter().map(pair));
+        }
     }
 
     /// Which of `visuals` and `poses` are the robot's own shapes: its
@@ -1092,6 +1136,11 @@ impl Simulation {
         let start = self.scenery + before;
         start..start + self.bodies[i].shown()
     }
+}
+
+/// A pose as a position, and a rotation as x, y, z, w.
+fn pair(p: Pose) -> ([f32; 3], [f32; 4]) {
+    (p.translation.to_array(), p.rotation.to_array())
 }
 
 /// Where each link of `arm` is now. Links without a body have nothing to
@@ -1213,6 +1262,42 @@ fn in_the_way(cfg: &RobotConfig) -> Option<[f32; 2]> {
     Some([low.max(0.05) as f32, high as f32])
 }
 
+/// Something known of some colliders, found by the index of a collider's
+/// handle: much quicker than a hash map, for the lookups of every ray.
+struct ByCollider<T>(Vec<Option<(u32, T)>>);
+
+impl<T: Copy> ByCollider<T> {
+    /// What is known of `handle`, if anything.
+    fn get(&self, handle: ColliderHandle) -> Option<T> {
+        let (index, generation) = handle.into_raw_parts();
+        match self.0.get(index as usize) {
+            Some(&Some((known, value))) if known == generation => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Copy> Extend<(ColliderHandle, T)> for ByCollider<T> {
+    fn extend<I: IntoIterator<Item = (ColliderHandle, T)>>(&mut self, all: I) {
+        for (handle, value) in all {
+            let (index, generation) = handle.into_raw_parts();
+            let index = index as usize;
+            if self.0.len() <= index {
+                self.0.resize(index + 1, None);
+            }
+            self.0[index] = Some((generation, value));
+        }
+    }
+}
+
+impl<T: Copy> FromIterator<(ColliderHandle, T)> for ByCollider<T> {
+    fn from_iter<I: IntoIterator<Item = (ColliderHandle, T)>>(all: I) -> Self {
+        let mut out = Self(Vec::new());
+        out.extend(all);
+        out
+    }
+}
+
 /// Repeatable sensor noise.
 pub(crate) struct Noise(u64);
 
@@ -1271,5 +1356,49 @@ mod tests {
         assert_eq!(shapes.start, sim.scenery);
         assert_eq!(shapes.end, sim.visuals().len());
         assert_eq!(shapes.end, sim.poses().len());
+    }
+
+    /// One robot's poses are those of all the poses in its range: also of
+    /// an arm robot, of one that carries an arm, and of one that sits.
+    #[test]
+    fn one_robots_poses_are_its_part_of_all() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let load = |name: &str| {
+            let file = format!("{root}/robots/{name}.toml");
+            RobotConfig::load(file).unwrap()
+        };
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut sim = Simulation::new(&load("amr"), &scene).unwrap();
+        let dog = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
+                   max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n";
+        let dog = RobotConfig::parse(dog).unwrap();
+        let others = [load("arm6"), load("amr_arm"), dog];
+        for (k, cfg) in others.iter().enumerate() {
+            let at = [1.5 * (k + 1) as f32 - 3.0, 1.5, 0.0];
+            sim.add_robot(cfg, at).unwrap();
+        }
+        assert!(sim.set_sitting_of(3, true));
+        for _ in 0..STEPS_PER_SECOND {
+            sim.step();
+        }
+        assert!(sim.sunk_of(3) > 0.0);
+        let all = sim.poses();
+        for i in 0..sim.robots() {
+            assert_eq!(sim.poses_of(i), all[sim.robot_shapes_of(i)]);
+        }
+    }
+
+    /// The dense lookup finds what was put in, and nothing for a handle of
+    /// the same index from another generation.
+    #[test]
+    fn by_collider_tells_generations_apart() {
+        let a = ColliderHandle::from_raw_parts(3, 0);
+        let b = ColliderHandle::from_raw_parts(5, 1);
+        let known: ByCollider<f32> = [(a, 1.5), (b, 2.5)].into_iter().collect();
+        assert_eq!(known.get(a), Some(1.5));
+        assert_eq!(known.get(b), Some(2.5));
+        assert_eq!(known.get(ColliderHandle::from_raw_parts(5, 0)), None);
+        assert_eq!(known.get(ColliderHandle::from_raw_parts(4, 0)), None);
+        assert_eq!(known.get(ColliderHandle::from_raw_parts(9, 0)), None);
     }
 }
