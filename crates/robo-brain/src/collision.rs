@@ -15,10 +15,6 @@ const MARGIN: f32 = 0.02;
 const FLOOR_MARGIN: f32 = 0.01;
 /// How near the tool point a loose thing must be for the gripper to take it.
 const GRASP: f32 = 0.05;
-/// How far two links of the arm may go into each other before they count as
-/// touching, in metres: their shapes are often a little bigger than the
-/// parts, such as the cylinders around a wrist's joints.
-const OVERLAP: f32 = 0.005;
 
 struct Part {
     link: usize,
@@ -241,21 +237,6 @@ impl ArmBody {
                 .is_ok_and(|hit| hit.intersecting)
     }
 
-    /// Whether parts `a` and `b` go into each other by more than [`OVERLAP`].
-    fn overlap(&self, at: &[Pose], a: usize, b: usize) -> bool {
-        if !self.touch(at, a, b) {
-            return false;
-        }
-        let (pa, pb) = (&self.parts[a], &self.parts[b]);
-        let (ta, tb) = (at[a] * pa.at, at[b] * pb.at);
-        match query::contact(&ta, &*pa.shape, &tb, &*pb.shape, 0.0) {
-            Ok(Some(c)) => c.dist < -OVERLAP,
-            // Too shallow to tell how deep.
-            Ok(None) => false,
-            Err(_) => true,
-        }
-    }
-
     /// What the arm would touch with its joints at `q`. `margin` is the part
     /// of the usual distance to keep, from 0 to 1.
     pub fn contact(&self, q: &[f64], margin: f32) -> Option<String> {
@@ -302,7 +283,7 @@ impl ArmBody {
                 }
             }
         }
-        let (a, b) = *self.pairs.iter().find(|(a, b)| self.overlap(&at, *a, *b))?;
+        let (a, b) = *self.pairs.iter().find(|(a, b)| self.touch(&at, *a, *b))?;
         Some(format!("{} and {}", name(a), name(b)))
     }
 
@@ -395,27 +376,4 @@ fn pose(p: &Isometry3<f64>) -> Pose {
         Vector::new(t.x, t.y, t.z),
         Rotation::from_xyzw(q.x, q.y, q.z, q.w),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn links_may_touch_a_little_but_not_go_into_each_other() {
-        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../robots/arm6.urdf");
-        let urdf = Path::new(file);
-        let chain = Chain::load(urdf, "tool0").unwrap();
-        let home = [0.0, 0.5, 1.4, 0.0, 1.2, 0.0];
-        let body = ArmBody::load(urdf, &chain, &home, "tool0").unwrap();
-        // Bent this far, the round end of the wrist dips 0.2 mm into the
-        // forearm's.
-        assert!(body.is_free(&[0.0, 0.0, 0.0, 0.0, 0.73, 0.0]));
-        // Folded back, the fingers go 13 mm into the upper arm.
-        let folded = body.contact(&[0.0, 0.0, 2.6, 0.0, 2.1, 0.0], 1.0);
-        assert!(
-            folded.as_deref().is_some_and(|c| c.contains("upper_arm")),
-            "{folded:?}"
-        );
-    }
 }

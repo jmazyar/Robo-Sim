@@ -810,7 +810,7 @@ pub struct Arm {
     /// Joint angles at start-up, in the order of the URDF.
     pub home: Vec<f64>,
     /// Joint angles with a name, which `Step::Pose` moves the arm to:
-    /// `[type.arm.poses]` with `up = [0, -1.2, 1.0, 0, 0.8, 0]`, one angle
+    /// `[type.arm.poses]` with `up = [0, -1.2, 1.0, 0, 1.0, 0]`, one angle
     /// per joint as for `home`. "home" itself is always there.
     #[serde(default)]
     pub poses: BTreeMap<String, Vec<f64>>,

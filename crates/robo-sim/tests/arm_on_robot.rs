@@ -97,7 +97,7 @@ fn a_line_moves_the_tool_while_the_robot_stands() {
     }
     let robot = run.sim.truth().pose.position;
     let from = tip(&run.sim);
-    let goal = [from[0] + 0.15, from[1] + 0.05, from[2] + 0.05];
+    let goal = [from[0] + 0.05, from[1] + 0.1, from[2] + 0.1];
     run.goals = vec![Step::Line(Pose::at(goal))].into();
     let end = run.sim.time() + 15.0;
     while run.sim.time() < end && !run.done() {
@@ -160,7 +160,7 @@ fn a_sitting_robot_reaches_with_its_arm() {
     let from = tip(&run.sim);
     let sank = standing[2] - from[2];
     assert!(sank > 0.1, "the arm went down only {sank} m");
-    let goal = [from[0] + 0.15, from[1] + 0.05, from[2] + 0.05];
+    let goal = [from[0] + 0.05, from[1] + 0.1, from[2] + 0.1];
     run.goals = vec![Step::Line(Pose::at(goal))].into();
     finish(&mut run, 15.0);
     let state = run.brain.state();

@@ -156,7 +156,7 @@ Poses with names, for routes and programs, go under `poses`, one angle for each 
 
 ```toml
 [type.legged.arm.poses]     # or [type.arm.poses] for an arm robot
-up = [0, -1.2, 1.0, 0, 0.8, 0]
+up = [0, -1.2, 1.0, 0, 1.0, 0]
 look_down = [0, -0.6, 1.4, 0, 1.2, 0]
 ```
 

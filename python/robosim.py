@@ -836,7 +836,7 @@ class Robot:
         its name: "home", or one of the arm's poses in the robot file, such as
 
             [type.arm.poses]
-            up = [0, -1.2, 1.0, 0, 0.8, 0]   # an angle for each joint
+            up = [0, -1.2, 1.0, 0, 1.0, 0]   # an angle for each joint
 
         The app's arm window saves the arm's pose of the moment with "Save
         this pose…". Steps until the arm is there, unless wait=False."""
@@ -1139,7 +1139,7 @@ class Arm:
 
     def pose(self, name, wait=True):
         """Moves it to a pose by its name: "home", or one of its poses in the
-        robot file, such as up = [0, -1.2, 1.0, 0, 0.8, 0] in [type.arm.poses].
+        robot file, such as up = [0, -1.2, 1.0, 0, 1.0, 0] in [type.arm.poses].
         See `Robot.pose`."""
         self._robot.pose(name, wait)
 

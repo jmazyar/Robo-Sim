@@ -1,6 +1,7 @@
 //! Robots on wheels.
 
 use super::{ArmSim, BODY, CARRIER, Colors, DARK, LIGHT, ROBOT, carry, fresh, push};
+use crate::STEPS_PER_SECOND;
 use crate::scene::upright_cylinder;
 use rapier3d::prelude::*;
 use robo_msgs::{Drive, Mobile, Twist};
@@ -13,6 +14,8 @@ pub(crate) struct MobileSim {
     /// Left and right; none for omni robots.
     pub(super) wheels: Vec<ImpulseJointHandle>,
     pub(super) cmd: (Twist, f64),
+    /// How fast the wheels are told to roll now, left and right, in m/s.
+    rolls: [f32; 2],
     /// The arm that it carries, if any.
     pub(crate) arm: Option<ArmSim>,
 }
@@ -114,6 +117,7 @@ impl MobileSim {
             height,
             wheels,
             cmd: (Twist::default(), f64::NEG_INFINITY),
+            rolls: [0.0; 2],
             arm: carry(cfg.arm.as_ref(), world, body, height)?,
         })
     }
@@ -127,10 +131,21 @@ impl MobileSim {
         } else {
             let (r, half) = (self.cfg.wheel_radius as f32, self.cfg.track as f32 / 2.0);
             let gain = motor_gain(&self.cfg);
-            for (wheel, side) in self.wheels.iter().zip([1.0, -1.0]) {
+            // Like a motor driver, it speeds the wheels up gradually: told
+            // to go fast at once, they would spin and lose their grip. They
+            // slow down at once.
+            let most = WHEEL_ACCEL / STEPS_PER_SECOND as f32;
+            let sides = self.wheels.iter().zip([1.0, -1.0]);
+            for ((wheel, side), roll) in sides.zip(&mut self.rolls) {
+                let want = vx - side * turn * half;
+                let faster = want.abs() > roll.abs() && want * *roll >= 0.0;
+                *roll = if faster {
+                    *roll + (want - *roll).clamp(-most, most)
+                } else {
+                    want
+                };
                 if let Some(j) = world.impulse_joints.get_mut(*wheel, true) {
-                    j.data
-                        .set_motor_velocity(JointAxis::AngX, (vx - side * turn * half) / r, gain);
+                    j.data.set_motor_velocity(JointAxis::AngX, *roll / r, gain);
                 }
             }
         }
@@ -139,6 +154,10 @@ impl MobileSim {
 
 /// Torque per rad/s of speed error that brings the whole robot up to speed with
 /// a time constant of 10 ms, if the torque limit allows.
+/// How fast the wheels may speed up, in m/s per second: below what their
+/// grip allows.
+const WHEEL_ACCEL: f32 = 3.0;
+
 fn motor_gain(cfg: &Mobile) -> f32 {
     (cfg.mass / 2.0 * cfg.wheel_radius.powi(2) / 0.01) as f32
 }

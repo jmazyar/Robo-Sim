@@ -2012,7 +2012,7 @@ name = "crate"
              open = [0.05, 0.05]\n\
              closed = [0.036, 0.036]\n\
              [type.mobile.arm.poses]\n\
-             up = [0.0, -1.2, 1.0, 0.0, 0.8, 0.0]\n\
+             up = [0.0, -1.2, 1.0, 0.0, 1.0, 0.0]\n\
              [[type.mobile.camera]]\n\
              name = \"hand\"\n\
              on = \"tool\"\n\
@@ -2151,7 +2151,8 @@ name = "crate"
         let up = joint(2).unwrap_or_default();
         assert!((up + 1.2).abs() < 0.02, "{up}");
         let home = joint(4).unwrap_or_default();
-        assert!((home + 0.3).abs() < 0.02, "{home}");
+        let why = &replies[4]["state"]["reason"];
+        assert!((home + 0.3).abs() < 0.02, "{home}: {why}");
         assert_eq!(replies[4]["state"]["steps"], 0);
         let error = replies[5]["error"].as_str().unwrap_or_default();
         assert!(error.contains("its poses are home, up"), "{error}");
