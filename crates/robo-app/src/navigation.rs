@@ -159,7 +159,16 @@ pub fn tab(
         }
         Page::Settings => methods(ui, nav, session, &options),
     }
-    tell_workings(nav, session);
+    tell_workings(nav, session, show.navigation);
+}
+
+/// Stops keeping what the methods of navigation try once the window is
+/// closed, as it costs time in every step. The window turns it on again.
+pub fn drop_workings(mut nav: ResMut<Navigation>, show: Res<Show>, mut session: ResMut<Session>) {
+    let off = Some((session.generation, false));
+    if !show.navigation && nav.told.is_some() && nav.told != off {
+        tell_workings(&mut nav, &mut session, false);
+    }
 }
 
 /// The Map tab: the map's tools and picture, then the steps to map a real
@@ -297,9 +306,10 @@ fn set_method(
 }
 
 /// Tells a new simulation's brain, or the same one after a change, whether
-/// to keep what its methods try: only then does it cost time.
-fn tell_workings(nav: &mut Navigation, session: &mut Session) {
-    let wanted = (session.generation, nav.workings && !session.is_arm());
+/// to keep what its methods try: only then does it cost time. Only while
+/// the window is `open`.
+fn tell_workings(nav: &mut Navigation, session: &mut Session, open: bool) {
+    let wanted = (session.generation, open && nav.workings && !session.is_arm());
     if nav.told == Some(wanted) {
         return;
     }

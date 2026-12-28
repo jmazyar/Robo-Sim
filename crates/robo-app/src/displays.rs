@@ -207,7 +207,7 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                         rgba: Vec::new(),
                         metres: look.depth,
                     };
-                    let pose = session.truth().pose;
+                    let pose = session.true_pose();
                     Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose))
                 }
             },

@@ -3,7 +3,7 @@
 
 use crate::{Visual, triangulate};
 use anyhow::Context;
-use nalgebra::{Isometry3, Matrix3, Matrix3xX, Unit, UnitQuaternion, Vector3};
+use nalgebra::{Matrix3, Matrix3xX, Vector3};
 use rapier3d::prelude::*;
 use robo_brain::kinematics::Skeleton;
 use robo_msgs::{Gait, RobotConfig, RobotKind};
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
-use urdf_rs::{Geometry, JointType};
+use urdf_rs::Geometry;
 
 struct Part {
     link: usize,
@@ -30,18 +30,6 @@ struct Leg {
     /// Every joint from the root down to the foot, the fixed ones included.
     chain: Vec<usize>,
 }
-
-/// How a joint of the skeleton moves its child link: not at all, along its
-/// axis, or around it.
-#[derive(Clone, Copy)]
-enum Motion {
-    Fixed,
-    Slides(Unit<Vector3<f64>>),
-    Turns(Unit<Vector3<f64>>),
-}
-
-/// A joint of the skeleton: where it is on its parent link, and how it moves.
-type Step = (Isometry3<f64>, Motion);
 
 /// The angles of the joints asked for, how far the body sank, and the
 /// angles that the legs were bent to for them.
@@ -67,9 +55,9 @@ pub(crate) struct Skin {
     last: Option<(Vector, Vector)>,
     /// The legs of a robot that walks, which bend while it sits.
     legs: Vec<Leg>,
-    /// The skeleton's joints, in its order, to find a foot without placing
-    /// every link. Empty where only the skeleton knows them.
-    steps: Vec<Step>,
+    /// Whether a foot can be found along its leg alone, without placing
+    /// every link: not where two joints have the same name or child link.
+    quick: bool,
     /// The legs bent last: a robot that sits still needs them again and
     /// again.
     bent: Mutex<Option<Bent>>,
@@ -193,7 +181,7 @@ impl Skin {
         }
         let skeleton = Skeleton::new(robot)?;
         Ok(Self {
-            steps: steps(robot, &skeleton),
+            quick: !clashes(robot),
             skeleton,
             parts,
             origin: Vector::ZERO,
@@ -309,16 +297,11 @@ impl Skin {
     /// Where the foot of `leg` is, with the joints at `angles`: exactly where
     /// `Skeleton::poses_by` puts it, without placing the other links.
     fn foot(&self, leg: &Leg, angles: &[f64]) -> Vector3<f64> {
-        if self.steps.is_empty() {
+        if !self.quick {
             let links = self.skeleton.poses_by(|i| angles[i]);
             return links[leg.foot].translation.vector;
         }
-        let mut at = Isometry3::<f64>::identity();
-        // In the order and the way that `poses_by` multiplies them.
-        for &i in &leg.chain {
-            let (origin, motion) = self.steps[i];
-            at = at * origin * moved(motion, angles[i]);
-        }
+        let at = self.skeleton.pose_along(&leg.chain, |i| angles[i]);
         at.translation.vector
     }
 
@@ -346,10 +329,9 @@ impl Skin {
     }
 }
 
-/// The joints of `skeleton`, in its order, made from `robot` as
-/// `Skeleton::new` makes them. None when two joints have the same name or
-/// the same child link, as only the skeleton knows which one counts.
-fn steps(robot: &urdf_rs::Robot, skeleton: &Skeleton) -> Vec<Step> {
+/// Whether two joints of `robot` have the same name or the same child
+/// link, as only the skeleton knows which one counts.
+fn clashes(robot: &urdf_rs::Robot) -> bool {
     let joints = &robot.joints;
     let clash = |(k, j): (usize, &urdf_rs::Joint)| {
         let before = &joints[..k];
@@ -357,43 +339,7 @@ fn steps(robot: &urdf_rs::Robot, skeleton: &Skeleton) -> Vec<Step> {
             .iter()
             .any(|o| o.name == j.name || o.child.link == j.child.link)
     };
-    if joints.iter().enumerate().any(clash) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for name in skeleton.names() {
-        let Some(j) = joints.iter().find(|j| j.name == name) else {
-            return Vec::new();
-        };
-        let [r, p, y] = j.origin.rpy.0;
-        let origin = Isometry3::from_parts(
-            Vector3::from(j.origin.xyz.0).into(),
-            UnitQuaternion::from_euler_angles(r, p, y),
-        );
-        let axis = Unit::try_new(Vector3::from(j.axis.xyz.0), 1e-9);
-        let motion = match (&j.joint_type, axis) {
-            (JointType::Revolute | JointType::Continuous, Some(a)) => Motion::Turns(a),
-            (JointType::Prismatic, Some(a)) => Motion::Slides(a),
-            _ => Motion::Fixed,
-        };
-        out.push((origin, motion));
-    }
-    out
-}
-
-/// How a joint that moves as `motion` places its child link at `value`.
-fn moved(motion: Motion, value: f64) -> Isometry3<f64> {
-    match motion {
-        Motion::Fixed => Isometry3::identity(),
-        Motion::Slides(axis) => {
-            let shift = axis.into_inner() * value;
-            Isometry3::from_parts(shift.into(), Default::default())
-        }
-        Motion::Turns(axis) => {
-            let turn = UnitQuaternion::from_axis_angle(&axis, value);
-            Isometry3::from_parts(Default::default(), turn)
-        }
-    }
+    joints.iter().enumerate().any(clash)
 }
 
 /// Whether `a` and `b` are the very same numbers.
@@ -477,7 +423,7 @@ mod tests {
         let mut skin = Skin::from_robot(&robot, Path::new(".")).unwrap();
         skin.legs = skin.find_legs();
         assert!(!skin.legs.is_empty());
-        assert!(!skin.steps.is_empty());
+        assert!(skin.quick);
         let count = skin.skeleton.names().count();
         let angles: Vec<f64> = (0..count).map(|k| 0.3 * k as f64 - 0.4).collect();
         let links = skin.skeleton.poses_by(|i| angles[i]);
@@ -490,7 +436,7 @@ mod tests {
         assert_eq!(skin.crouch(angles.clone(), 0.05), bent);
         assert_eq!(skin.crouch(angles.clone(), 0.0), angles);
         let slow = Skin {
-            steps: Vec::new(),
+            quick: false,
             ..skin
         };
         assert_eq!(slow.bend(angles.clone(), 0.05), bent);

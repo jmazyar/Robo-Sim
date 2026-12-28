@@ -311,7 +311,7 @@ pub fn home(session: &Session) -> Orbit {
         Some(reach) => {
             let r = reach as f32;
             Orbit {
-                target: point(session.truth().pose.position) + Vec3::new(0.2, 0.25, 0.0) * r,
+                target: point(session.true_pose().position) + Vec3::new(0.2, 0.25, 0.0) * r,
                 yaw: 0.7,
                 pitch: 0.35,
                 distance: 2.0 * r,
@@ -353,12 +353,22 @@ pub fn move_shapes(
     shapes: Res<Shapes>,
     mut query: Query<(&Shape, &mut Transform)>,
     mut squashed: Local<Vec<(usize, f32)>>,
+    mut placed: Local<Option<(u32, u64)>>,
 ) {
     if shapes.generation != Some(session.generation) {
         return;
     }
     let sim = session.sim();
+    // Nothing moved since the shapes were placed, and they were not made
+    // again. A real robot's twin is placed in every frame.
+    let now = (session.generation, sim.moves());
+    if *placed == Some(now) && !shapes.is_changed() && !session.is_real() {
+        return;
+    }
     let poses = sim.poses();
+    if poses.len() == shapes.count {
+        *placed = Some(now);
+    }
     // A sitting robot's box is lower: for each robot that sits, its box and
     // the share of its height.
     squashed.clear();
@@ -397,7 +407,7 @@ pub fn look_at_robot(
         RobotKind::Drone(d) => (d.radius(), 0.0),
         RobotKind::Arm(_) => (session.arm.map_or(0.5, |a| 0.5 * a.reach), 0.3),
     };
-    let pose = session.truth().pose;
+    let pose = session.true_pose();
     orbit.target = point(pose.position) + Vec3::Y * up as f32;
     // From the front left of the robot.
     orbit.yaw = pose.yaw() as f32 + 2.2;
@@ -412,7 +422,7 @@ pub fn follow(
     mut last: Local<Option<(u32, Vec3)>>,
     mut orbit: Single<&mut Orbit>,
 ) {
-    let now = point(session.truth().pose.position);
+    let now = point(session.true_pose().position);
     let before = last.replace((session.generation, now));
     if let Some((generation, before)) = before
         && show.follow
@@ -960,7 +970,7 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
         }
     }
     let (p, q) = {
-        let pose = session.truth().pose;
+        let pose = session.true_pose();
         (
             pose.position,
             Quat::from_array(pose.orientation.map(|v| v as f32)),

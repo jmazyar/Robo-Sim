@@ -229,7 +229,13 @@ pub struct Programs {
     /// The program before the AI wrote or fixed it, while the AI's program
     /// shows unchanged.
     undo: Option<Undo>,
+    /// The program in colour, as last laid out: for a dark look or not, with
+    /// the error in this line. It is laid out again only when one changes.
+    coloured: Option<Coloured>,
 }
+
+/// See `Programs::coloured`.
+type Coloured = (bool, Option<usize>, egui::text::LayoutJob);
 
 /// The program before the AI wrote or fixed it, to go back to.
 struct Undo {
@@ -486,8 +492,14 @@ impl Programs {
             }
         });
         let (dark, error_line) = (ui.visuals().dark_mode, self.error_line);
+        let mut coloured = self.coloured.take();
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-            let mut job = code::layout(text.as_str(), dark, error_line);
+            let text = text.as_str();
+            let kept = |c: &Coloured| (c.0, c.1) == (dark, error_line) && c.2.text == text;
+            if !coloured.as_ref().is_some_and(kept) {
+                coloured = Some((dark, error_line, code::layout(text, dark, error_line)));
+            }
+            let mut job = coloured.as_ref().map(|c| c.2.clone()).unwrap_or_default();
             job.wrap.max_width = wrap;
             ui.fonts_mut(|f| f.layout_job(job))
         };
@@ -530,6 +542,7 @@ impl Programs {
                     ui.scroll_to_rect(rect, Some(egui::Align::Center));
                 }
             });
+        self.coloured = coloured;
         let mut insert = None;
         ui.horizontal(|ui| {
             ui.menu_button("Commands", |ui| {

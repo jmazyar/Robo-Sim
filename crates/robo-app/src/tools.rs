@@ -37,6 +37,17 @@ struct ToolRoot;
 /// What is drawn now.
 #[derive(Resource, Default)]
 struct Drawn {
+    /// What is drawn of each robot, by its number.
+    robots: Vec<Kit>,
+    /// One mesh for every line: a cylinder 1 m long and wide.
+    line_mesh: Option<Handle<Mesh>>,
+    /// One paint per colour.
+    paints: HashMap<[u32; 3], Handle<StandardMaterial>>,
+}
+
+/// What is drawn of one robot: the tool on its arm, and its lines.
+#[derive(Default)]
+struct Kit {
     /// The session and the tool, by name, that the tool's shapes are for.
     tool_for: Option<(u32, Option<String>)>,
     /// Holds the tool's shapes, and moves with the tool link.
@@ -47,10 +58,6 @@ struct Drawn {
     lines: usize,
     /// Holds the lines.
     group: Option<Entity>,
-    /// One mesh for every line: a cylinder 1 m long and wide.
-    line_mesh: Option<Handle<Mesh>>,
-    /// One paint per colour.
-    paints: HashMap<[u32; 3], Handle<StandardMaterial>>,
 }
 
 fn setup(mut commands: Commands) {
@@ -61,7 +68,18 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-/// The fitted tool's shapes, at the tool link.
+/// One kit for each of `robots`: those of robots that are gone are taken
+/// away, with what they hold.
+fn fit(kits: &mut Vec<Kit>, robots: usize, commands: &mut Commands) {
+    for kit in kits.iter_mut().skip(robots) {
+        for held in [kit.tool.take(), kit.group.take()].into_iter().flatten() {
+            commands.entity(held).despawn();
+        }
+    }
+    kits.resize_with(robots, Kit::default);
+}
+
+/// The fitted tool's shapes of every robot with an arm, at its tool link.
 fn draw_tool(
     mut commands: Commands,
     session: Res<Session>,
@@ -73,56 +91,60 @@ fn draw_tool(
 ) {
     let drawn = &mut *drawn;
     let sim = session.sim();
-    let view = sim.tool();
-    let name = view.as_ref().map(|v| v.tool.name.as_str());
-    let same = (drawn.tool_for.as_ref())
-        .is_some_and(|(g, n)| *g == session.generation && n.as_deref() == name);
-    let Some(view) = view.as_ref() else {
-        if !same {
-            if let Some(tool) = drawn.tool.take() {
-                commands.entity(tool).despawn();
+    fit(&mut drawn.robots, sim.robots(), &mut commands);
+    for (i, kit) in drawn.robots.iter_mut().enumerate() {
+        let view = sim.tool_of(i);
+        let name = view.as_ref().map(|v| v.tool.name.as_str());
+        let same = (kit.tool_for.as_ref())
+            .is_some_and(|(g, n)| *g == session.generation && n.as_deref() == name);
+        let Some(view) = view.as_ref() else {
+            if !same {
+                if let Some(tool) = kit.tool.take() {
+                    commands.entity(tool).despawn();
+                }
+                kit.tool_for = Some((session.generation, None));
             }
-            drawn.tool_for = Some((session.generation, None));
+            continue;
+        };
+        let (p, q) = view.link;
+        let at = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
+        if same {
+            if let Some(tool) = kit.tool
+                && let Ok(mut place) = places.get_mut(tool)
+            {
+                // A tool that stands still costs nothing to draw again.
+                place.set_if_neq(at);
+            }
+            continue;
         }
-        return;
-    };
-    let (p, q) = view.link;
-    let at = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
-    if same {
-        if let Some(tool) = drawn.tool
-            && let Ok(mut place) = places.get_mut(tool)
-        {
-            // A tool that stands still costs nothing to draw again.
-            place.set_if_neq(at);
+        if let Some(tool) = kit.tool.take() {
+            commands.entity(tool).despawn();
         }
-        return;
+        kit.tool_for = Some((session.generation, Some(view.tool.name.clone())));
+        let visuals = sim.tool_visuals_of(i);
+        if visuals.is_empty() {
+            continue;
+        }
+        let tool = commands.spawn((at, Visibility::default())).id();
+        commands.entity(*root).add_child(tool);
+        for v in visuals {
+            let paint = paint(&mut drawn.paints, &mut materials, v.color);
+            let part = commands
+                .spawn((
+                    Mesh3d(meshes.add(mesh(v))),
+                    MeshMaterial3d(paint),
+                    Transform::default(),
+                ))
+                .id();
+            commands.entity(tool).add_child(part);
+        }
+        kit.tool = Some(tool);
     }
-    if let Some(tool) = drawn.tool.take() {
-        commands.entity(tool).despawn();
-    }
-    drawn.tool_for = Some((session.generation, Some(view.tool.name.clone())));
-    let visuals = sim.tool_visuals();
-    if visuals.is_empty() {
-        return;
-    }
-    let tool = commands.spawn((at, Visibility::default())).id();
-    commands.entity(*root).add_child(tool);
-    for v in visuals {
-        let paint = paint(&mut drawn.paints, &mut materials, v.color);
-        let part = commands
-            .spawn((
-                Mesh3d(meshes.add(mesh(v))),
-                MeshMaterial3d(paint),
-                Transform::default(),
-            ))
-            .id();
-        commands.entity(tool).add_child(part);
-    }
-    drawn.tool = Some(tool);
 }
 
-/// The lines that a pen or torch drew: only the new ones are added. They
-/// are cleared when there are fewer, as when the simulation started again.
+/// The lines that the pens or torches of every robot drew: only the new
+/// ones are added. A robot's are cleared when there are fewer, as when the
+/// simulation started again.
 fn draw_lines(
     mut commands: Commands,
     session: Res<Session>,
@@ -132,48 +154,52 @@ fn draw_lines(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let drawn = &mut *drawn;
-    let strokes = session.sim().drawn();
-    let again = drawn.lines_for != Some(session.generation);
-    if again || strokes.len() < drawn.lines {
-        if let Some(group) = drawn.group.take() {
-            commands.entity(group).despawn();
+    let sim = session.sim();
+    fit(&mut drawn.robots, sim.robots(), &mut commands);
+    for (i, kit) in drawn.robots.iter_mut().enumerate() {
+        let strokes = sim.drawn_of(i);
+        let again = kit.lines_for != Some(session.generation);
+        if again || strokes.len() < kit.lines {
+            if let Some(group) = kit.group.take() {
+                commands.entity(group).despawn();
+            }
+            kit.lines = 0;
+            kit.lines_for = Some(session.generation);
         }
-        drawn.lines = 0;
-        drawn.lines_for = Some(session.generation);
+        if strokes.len() == kit.lines {
+            continue;
+        }
+        let group = *kit.group.get_or_insert_with(|| {
+            let group = commands
+                .spawn((Transform::default(), Visibility::default()))
+                .id();
+            commands.entity(*root).add_child(group);
+            group
+        });
+        let cylinder = drawn.line_mesh.get_or_insert_with(|| meshes.add(LINE));
+        for s in &strokes[kit.lines..] {
+            let (from, to) = (Vec3::from(s.from), Vec3::from(s.to));
+            let along = to - from;
+            let length = along.length();
+            // The cylinder stands along y.
+            let rotation = match along.try_normalize() {
+                Some(way) => Quat::from_rotation_arc(Vec3::Y, way),
+                None => Quat::IDENTITY,
+            };
+            let at = Transform {
+                translation: (from + to) / 2.0,
+                rotation,
+                // As long again as it is wide, so that lines join up.
+                scale: Vec3::new(s.width, length + s.width, s.width),
+            };
+            let paint = paint(&mut drawn.paints, &mut materials, s.color);
+            let line = commands
+                .spawn((Mesh3d(cylinder.clone()), MeshMaterial3d(paint), at))
+                .id();
+            commands.entity(group).add_child(line);
+        }
+        kit.lines = strokes.len();
     }
-    if strokes.len() == drawn.lines {
-        return;
-    }
-    let group = *drawn.group.get_or_insert_with(|| {
-        let group = commands
-            .spawn((Transform::default(), Visibility::default()))
-            .id();
-        commands.entity(*root).add_child(group);
-        group
-    });
-    let cylinder = drawn.line_mesh.get_or_insert_with(|| meshes.add(LINE));
-    for s in &strokes[drawn.lines..] {
-        let (from, to) = (Vec3::from(s.from), Vec3::from(s.to));
-        let along = to - from;
-        let length = along.length();
-        // The cylinder stands along y.
-        let rotation = match along.try_normalize() {
-            Some(way) => Quat::from_rotation_arc(Vec3::Y, way),
-            None => Quat::IDENTITY,
-        };
-        let at = Transform {
-            translation: (from + to) / 2.0,
-            rotation,
-            // As long again as it is wide, so that lines join up.
-            scale: Vec3::new(s.width, length + s.width, s.width),
-        };
-        let paint = paint(&mut drawn.paints, &mut materials, s.color);
-        let line = commands
-            .spawn((Mesh3d(cylinder.clone()), MeshMaterial3d(paint), at))
-            .id();
-        commands.entity(group).add_child(line);
-    }
-    drawn.lines = strokes.len();
 }
 
 /// The paint of a colour, made once.

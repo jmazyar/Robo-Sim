@@ -361,8 +361,9 @@ impl Seen {
 pub(crate) struct Moment {
     generation: u32,
     time: f64,
-    robot: Pose,
-    things: Vec<([f32; 3], [f32; 4])>,
+    /// The simulation's count of what may have moved: the same, and nothing
+    /// moved.
+    moves: u64,
     /// How many live readings came, so that a live picture shows while the
     /// robot rests.
     live: u64,
@@ -374,8 +375,7 @@ impl Moment {
         Self {
             generation: session.generation,
             time: sim.time(),
-            robot: sim.truth().pose,
-            things: sim.poses(),
+            moves: sim.moves(),
             live: sim.live().map_or(0, robo_sim::Live::count),
         }
     }
@@ -579,7 +579,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 return None;
             }
             shown.picture = Some(picture.clone());
-            let pose = session.truth().pose;
+            let pose = session.true_pose();
             return first(cfg, tile).then_some((session.generation, picture, pose));
         }
         View::Thermal => {
@@ -1676,7 +1676,7 @@ fn robot_pose(session: &Session) -> Option<(Vec3, Quat)> {
     let pose = if session.real_robot().is_some() && !session.is_practice() {
         session.pose()?
     } else {
-        session.truth().pose
+        session.true_pose()
     };
     let turn = Quat::from_array(pose.orientation.map(|v| v as f32));
     Some((Vec3::from(pose.position.map(|v| v as f32)), turn))

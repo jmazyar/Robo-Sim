@@ -267,7 +267,7 @@ fn compute(
 /// Where the chosen robot stands: x and y in centimetres, and its heading
 /// in hundredths of a radian.
 fn standing(session: &Session) -> [i64; 3] {
-    let pose = session.truth().pose;
+    let pose = session.true_pose();
     let [x, y, _] = pose.position;
     [x, y, pose.yaw()].map(|v| (v * 100.0).round() as i64)
 }
@@ -286,7 +286,7 @@ fn things_around(session: &Session, options: &Options) -> Vec<Obstacle> {
     let Ok(scene) = scene else {
         return Vec::new();
     };
-    let pose = session.truth().pose;
+    let pose = session.true_pose();
     let [x, y, _] = pose.position;
     from_base(&scene, &session.cfg, [x, y, pose.yaw()])
 }
@@ -445,7 +445,7 @@ fn draw(
 /// robot sits.
 fn arm_place(session: &Session) -> Transform {
     let sim = session.sim();
-    let pose = session.truth().pose;
+    let pose = session.true_pose();
     let at = Vec3::from(pose.position.map(|v| v as f32));
     let (at, turn) = match session.cfg.carried_arm() {
         None => (at, Quat::from_array(pose.orientation.map(|v| v as f32))),

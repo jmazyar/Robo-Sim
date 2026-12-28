@@ -524,7 +524,8 @@ impl Session {
         }
         if let Mode::Simulated { run, .. } = &self.mode {
             let brain = &*run.pilot(i).brain;
-            self.view.update(brain, Some(View::map_of(brain)));
+            self.view.update(brain, None);
+            self.view.update_map(brain);
         }
     }
 
@@ -638,12 +639,12 @@ impl Session {
     /// apart. None for the chosen robot.
     pub fn other(&self, i: usize) -> Option<(&View, Pose)> {
         let member = self.crew.get(i).filter(|_| i != self.chosen)?;
-        Some((&member.view, self.sim().truth_of(i).pose))
+        Some((&member.view, self.sim().pose_of(i)))
     }
 
     /// Where the chosen robot really is.
-    pub fn truth(&self) -> Odometry {
-        self.sim().truth_of(self.chosen)
+    pub fn true_pose(&self) -> Pose {
+        self.sim().pose_of(self.chosen)
     }
 
     /// What `camera`, on the chosen robot, sees now.
@@ -1121,13 +1122,15 @@ impl Session {
     }
 
     /// The goals after the current one.
-    pub fn later(&self) -> Vec<Pose> {
-        match &self.mode {
-            Mode::Simulated { run, .. } => (run.pilot(self.chosen).goals.iter())
-                .filter_map(|g| g.pose().copied())
-                .collect(),
-            Mode::Real { about, .. } => about.later.clone(),
-        }
+    pub fn later(&self) -> impl Iterator<Item = Pose> + '_ {
+        let none: &[Pose] = &[];
+        let (queued, real) = match &self.mode {
+            Mode::Simulated { run, .. } => (Some(&run.pilot(self.chosen).goals), none),
+            Mode::Real { about, .. } => (None, about.later.as_slice()),
+        };
+        let queued = queued.into_iter().flatten();
+        let queued = queued.filter_map(|g| g.pose().copied());
+        queued.chain(real.iter().copied())
     }
 
     /// How many steps wait after the one that it does now.
@@ -1160,7 +1163,7 @@ impl Session {
         };
         let [x, y, _] = pose.position;
         brain.set_map(GridMap::around([x, y]));
-        self.view.map = View::map_of(&**brain);
+        self.view.update_map(&**brain);
         self.notice = Some("The map was cleared. It grows again from what the laser sees.".into());
     }
 
@@ -1340,7 +1343,7 @@ impl Session {
                 values.push(("IMU, acceleration m/s²".into(), x.hypot(y)));
             }
             if let (false, Some(pose)) = (self.is_real(), self.pose()) {
-                let (a, b) = (pose.position, self.truth().pose.position);
+                let (a, b) = (pose.position, self.true_pose().position);
                 let off = (a[0] - b[0]).hypot(a[1] - b[1]);
                 values.push(("Error of its position m".into(), off));
             }
@@ -1370,6 +1373,9 @@ impl Session {
     }
 
     fn run_for(&mut self, dt: f64, may_rest: bool) {
+        // Whether the simulation took a step: without one, its brains have
+        // nothing new to show.
+        let mut took_step = false;
         let result = match &mut self.mode {
             Mode::Simulated { .. } if self.paused => return,
             Mode::Simulated { run, due } if may_rest && at_rest(run, &self.view, self.chosen) => {
@@ -1385,6 +1391,7 @@ impl Session {
                 let mut result = Ok(());
                 while *due >= step && Instant::now() < limit {
                     *due -= step;
+                    took_step = true;
                     let stepped = if self.crew.is_empty() {
                         run.step().map(|s| seen.update(s.unwrap_or_default()))
                     } else {
@@ -1471,23 +1478,33 @@ impl Session {
         };
         match result {
             Ok(seen) => {
-                self.seen.update(seen.clone());
-                if let Mode::Simulated { run, .. } = &self.mode {
+                if took_step && let Mode::Simulated { run, .. } = &self.mode {
                     let brain = &*run.pilot(self.chosen).brain;
-                    let map = seen.scan.is_some().then(|| View::map_of(brain));
-                    self.view.update(brain, map);
+                    self.view.update(brain, None);
+                    if seen.scan.is_some() {
+                        self.view.update_map(brain);
+                    }
                     for (i, member) in self.crew.iter_mut().enumerate() {
                         if std::mem::take(&mut member.fresh) {
                             member.view.update(&*run.pilot(i).brain, None);
                         }
                     }
                 }
-                self.odom = seen.odom.or(self.odom.take());
-                self.scan = seen.scan.or(self.scan.take());
-                self.imu = seen.imu.or(self.imu.take());
-                if let Some(j) = seen.joints {
-                    self.joints = j.name.into_iter().zip(j.position).collect();
+                // Only what is kept here twice is copied, not all of it.
+                if seen.odom.is_some() {
+                    self.odom.clone_from(&seen.odom);
                 }
+                if seen.scan.is_some() {
+                    self.scan.clone_from(&seen.scan);
+                }
+                if seen.imu.is_some() {
+                    self.imu.clone_from(&seen.imu);
+                }
+                if let Some(j) = &seen.joints {
+                    let names = j.name.iter().cloned();
+                    self.joints = names.zip(j.position.iter().copied()).collect();
+                }
+                self.seen.update(seen);
             }
             Err(e) => {
                 self.error = Some(format!("{e:#}"));

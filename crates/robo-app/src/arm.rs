@@ -136,10 +136,11 @@ pub fn window(
         return Ok(());
     }
     let carried = session.cfg.carried_arm().is_some();
-    let name = session.cfg.name.clone();
-    let same = |(known, urdf, _): &(String, PathBuf, Chain)| *known == name && *urdf == arm.urdf;
+    let same = |(known, urdf, _): &(String, PathBuf, Chain)| {
+        *known == session.cfg.name && *urdf == arm.urdf
+    };
     if !state.chain.as_ref().is_some_and(same) {
-        let urdf = arm.urdf.clone();
+        let (name, urdf) = (session.cfg.name.clone(), arm.urdf.clone());
         state.chain = Chain::of(arm).ok().map(|chain| (name, urdf, chain));
         state.tools = arm.tools();
         state.chain_tool = None;
@@ -148,7 +149,7 @@ pub fn window(
         state.held = false;
         state.ask_home = false;
     }
-    let home = arm.home.clone();
+    let home = arm.home.as_slice();
     let ctx = contexts.ctx_mut()?;
     state.reach = Picture::now(state.reach.take(), ctx, &reach, show.reach);
     let Some((name, urdf, mut chain)) = state.chain.take() else {
@@ -206,7 +207,7 @@ pub fn window(
             if carried {
                 ui.weak(CARRIED);
             }
-            order = state.ui(ui, &chain, &now, &home, moves, unit);
+            order = state.ui(ui, &chain, &now, home, moves, unit);
             if let Some(o) = tool_row(ui, &row, moves) {
                 order = Some(o);
             }

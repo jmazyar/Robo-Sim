@@ -152,6 +152,9 @@ pub struct View {
     pub tool: Option<Fitted>,
     /// What the methods of navigation tried, if `Brain::show_workings` asked.
     pub workings: Option<Workings>,
+    /// The version of the brain's map that `map` was made from by
+    /// `update_map`, None for no map, if it was.
+    map_from: Option<Option<u64>>,
 }
 
 impl View {
@@ -162,14 +165,48 @@ impl View {
         self.path = brain.path();
         self.pose = brain.pose();
         self.tool = brain.tool();
-        self.workings = brain.workings().cloned();
+        copy_workings(&mut self.workings, brain.workings());
         if let Some(map) = map {
             self.map = map;
+            self.map_from = None;
+        }
+    }
+
+    /// Takes the walls of the brain's map again, but only if they changed
+    /// since the last time: otherwise `map` stays the very same, so that
+    /// what is drawn of it need not be drawn again.
+    pub fn update_map(&mut self, brain: &dyn Brain) {
+        let version = brain.map().map(GridMap::version);
+        if self.map_from != Some(version) {
+            self.map = Self::map_of(brain);
+            self.map_from = Some(version);
         }
     }
 
     pub fn map_of(brain: &dyn Brain) -> Arc<Vec<[f64; 2]>> {
         Arc::new(brain.map().map_or(Vec::new(), |m| m.occupied().collect()))
+    }
+}
+
+/// Copies what the methods of navigation tried into `to`, in the room that it
+/// has already, as this is done again and again.
+fn copy_workings(to: &mut Option<Workings>, from: Option<&Workings>) {
+    match (to, from) {
+        (Some(to), Some(from)) => {
+            let Workings {
+                particles,
+                expanded,
+                tree,
+                trajectories,
+                chosen,
+            } = from;
+            to.particles.clone_from(particles);
+            to.expanded.clone_from(expanded);
+            to.tree.clone_from(tree);
+            to.trajectories.clone_from(trajectories);
+            to.chosen = *chosen;
+        }
+        (to, from) => *to = from.cloned(),
     }
 }
 
@@ -187,4 +224,32 @@ pub fn make_brain(cfg: &RobotConfig) -> anyhow::Result<Box<dyn Brain>> {
         Some(a) => Box::new(carrier::Carrier::new(base, a, nav.arm_planner)?),
         None => Box::new(base),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the methods tried is copied whole, into room kept or not.
+    #[test]
+    fn workings_are_copied_whole() {
+        let first = Workings {
+            particles: vec![[1.0, 2.0, 0.5, 1.0]],
+            expanded: vec![[2.0, 1.0]; 3],
+            tree: vec![[[0.5, 0.5], [1.0, 0.5]]],
+            trajectories: vec![vec![[1.0, 2.0]; 2]; 2],
+            chosen: Some(1),
+        };
+        let mut to = None;
+        copy_workings(&mut to, Some(&first));
+        assert_eq!(to.as_ref(), Some(&first));
+        let mut second = first.clone();
+        second.expanded.clear();
+        second.trajectories.truncate(1);
+        second.chosen = None;
+        copy_workings(&mut to, Some(&second));
+        assert_eq!(to.as_ref(), Some(&second));
+        copy_workings(&mut to, None);
+        assert_eq!(to, None);
+    }
 }

@@ -541,6 +541,7 @@ fn main() -> anyhow::Result<()> {
                 close_requested,
                 remember_last,
                 sources::update,
+                navigation::drop_workings,
             ),
         )
         .add_systems(

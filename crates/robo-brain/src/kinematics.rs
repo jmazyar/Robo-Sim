@@ -309,6 +309,24 @@ struct Step {
     name: String,
 }
 
+impl Step {
+    /// How the joint places its child link on itself, at the value that
+    /// `value` gives, which is asked only of a joint that moves.
+    fn motion(&self, value: impl FnOnce() -> f64) -> Isometry3<f64> {
+        match &self.drive {
+            None => Isometry3::identity(),
+            Some(d) if d.slides => {
+                let shift = d.axis.into_inner() * value();
+                Isometry3::from_parts(shift.into(), Default::default())
+            }
+            Some(d) => {
+                let turn = UnitQuaternion::from_axis_angle(&d.axis, value());
+                Isometry3::from_parts(Default::default(), turn)
+            }
+        }
+    }
+}
+
 impl Skeleton {
     pub fn new(robot: &urdf_rs::Robot) -> anyhow::Result<Self> {
         let index = |name: &str| {
@@ -374,19 +392,35 @@ impl Skeleton {
         out.clear();
         out.resize(self.links, Isometry3::identity());
         for (i, s) in self.steps.iter().enumerate() {
-            let motion = match &s.drive {
-                None => Isometry3::identity(),
-                Some(d) if d.slides => Isometry3::from_parts(
-                    (d.axis.into_inner() * value(i)).into(),
-                    Default::default(),
-                ),
-                Some(d) => Isometry3::from_parts(
-                    Default::default(),
-                    UnitQuaternion::from_axis_angle(&d.axis, value(i)),
-                ),
-            };
-            out[s.child] = out[s.parent] * s.origin * motion;
+            out[s.child] = out[s.parent] * s.origin * s.motion(|| value(i));
         }
+    }
+
+    /// The joints from a root link down to `link`, in the order that
+    /// `poses_by` counts them: those that place it. Empty for a root. Where
+    /// two joints have the same child, the first counts.
+    pub fn chain_to(&self, link: usize) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut at = link;
+        while let Some(i) = self.steps.iter().position(|s| s.child == at) {
+            chain.push(i);
+            at = self.steps[i].parent;
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// Where the link at the end of `chain`, from `chain_to`, is with the
+    /// joints at `value`: exactly where `poses_by` puts it, unless two joints
+    /// have the same child, but without placing the other links.
+    pub fn pose_along(&self, chain: &[usize], value: impl Fn(usize) -> f64) -> Isometry3<f64> {
+        let mut at = Isometry3::identity();
+        // In the order and the way that `poses_into` multiplies them.
+        for &i in chain {
+            let s = &self.steps[i];
+            at = at * s.origin * s.motion(|| value(i));
+        }
+        at
     }
 
     /// The names of the joints, in the order that `poses_by` counts them.
@@ -429,6 +463,32 @@ mod tests {
              </joint></robot>"
         );
         Chain::from_robot(&urdf_rs::read_from_string(&urdf)?, "tool")
+    }
+
+    /// Each link placed along its chain alone is exactly where placing
+    /// every link puts it.
+    #[test]
+    fn a_link_along_its_chain_is_where_all_links_put_it() -> anyhow::Result<()> {
+        let urdf = "<robot name=\"two\">\
+             <link name=\"base\"/><link name=\"upper\"/><link name=\"tool\"/>\
+             <joint name=\"lift\" type=\"revolute\">\
+             <parent link=\"base\"/><child link=\"upper\"/>\
+             <origin xyz=\"0 0.1 0.3\" rpy=\"0.1 0.2 0.3\"/><axis xyz=\"0 1 0\"/>\
+             <limit lower=\"-2\" upper=\"2\" effort=\"1\" velocity=\"1\"/></joint>\
+             <joint name=\"reach\" type=\"prismatic\">\
+             <parent link=\"upper\"/><child link=\"tool\"/>\
+             <origin xyz=\"0.2 0 0\"/><axis xyz=\"1 0 0\"/>\
+             <limit lower=\"0\" upper=\"1\" effort=\"1\" velocity=\"1\"/></joint></robot>";
+        let skeleton = Skeleton::new(&urdf_rs::read_from_string(urdf)?)?;
+        let value = |i: usize| 0.4 + 0.3 * i as f64;
+        let all = skeleton.poses_by(value);
+        assert_eq!(all.len(), 3);
+        for (link, pose) in all.iter().enumerate() {
+            let chain = skeleton.chain_to(link);
+            assert_eq!(chain.len(), link);
+            assert_eq!(skeleton.pose_along(&chain, value), *pose);
+        }
+        Ok(())
     }
 
     #[test]

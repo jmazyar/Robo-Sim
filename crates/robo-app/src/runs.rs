@@ -609,15 +609,13 @@ fn frame_now(session: &Session, tape: &mut Tape) -> Frame {
         }
         _ => Vec::new(),
     };
-    let pose = session.truth().pose;
+    let pose = sim.pose_of(chosen);
     let tool = sim.tool_point_of(chosen).filter(|_| tape.arm);
-    let poses = sim.poses();
-    let mine = poses.get(sim.robot_shapes_of(chosen)).unwrap_or_default();
     Frame {
         t: 0.0,
         at: tool.unwrap_or(pose.position).map(|v| v as f32),
         heading: pose.yaw() as f32,
-        poses: mine.to_vec(),
+        poses: sim.poses_of(chosen),
         joints: session.joints.iter().map(|(_, q)| *q as f32).collect(),
         goal: session.goal.map(|g| g.position.map(|v| v as f32)),
         values,

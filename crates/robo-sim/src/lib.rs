@@ -73,6 +73,8 @@ pub struct Simulation {
     /// Measurements from outside, such as a webcam's pictures, that some of
     /// the first robot's sensors give instead of their own.
     live: Option<Live>,
+    /// Goes up whenever something may have moved: see `moves`.
+    moves: u64,
 }
 
 /// One robot in a simulation, and what is its own.
@@ -225,6 +227,7 @@ impl Simulation {
             warmth: warmth.into_iter().collect(),
             edge,
             live: None,
+            moves: 0,
         })
     }
 
@@ -277,6 +280,7 @@ impl Simulation {
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         // As in `new`: for the sensors, and for its joints and motors.
         self.world.step();
+        self.moves += 1;
         Ok(i)
     }
 
@@ -370,6 +374,7 @@ impl Simulation {
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         body.velocity = Vector::ZERO;
         body.rescued = true;
+        self.moves += 1;
     }
 
     /// Whether things move by themselves, such as people.
@@ -401,6 +406,7 @@ impl Simulation {
         match &mut self.bodies[i].robot {
             Robot::Legged(r) => {
                 r.sit(sit);
+                self.moves += 1;
                 true
             }
             _ => false,
@@ -528,6 +534,7 @@ impl Simulation {
             w.step(&mut self.world, dt, (robot, first.radius));
         }
         self.world.step();
+        self.moves += 1;
         for i in 0..self.bodies.len() {
             if self.left_scene(i) {
                 self.go_home(i);
@@ -653,6 +660,7 @@ impl Simulation {
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         body.sensors.carried(moved);
+        self.moves += 1;
     }
 
     /// Moves the simulated robot to where a real one says it is, without any
@@ -684,6 +692,7 @@ impl Simulation {
         self.world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.moves += 1;
     }
 
     /// Where the robot really is.
@@ -693,22 +702,37 @@ impl Simulation {
 
     /// Where the `i`th robot really is.
     pub fn truth_of(&self, i: usize) -> Odometry {
-        let (body, height) = self.bodies[i].robot.base();
+        let (body, _) = self.bodies[i].robot.base();
         let body = &self.world.bodies[body];
         let rot = *body.rotation();
-        let at = body.position() * Vector::new(0.0, 0.0, -height);
         Odometry {
             child_frame_id: "base_link".into(),
-            pose: robo_msgs::Pose {
-                position: at.to_array().map(f64::from),
-                orientation: rot.to_array().map(f64::from),
-            },
+            pose: self.pose_of(i),
             twist: Twist {
                 linear: (rot.inverse() * body.linvel()).to_array().map(f64::from),
                 angular: (rot.inverse() * body.angvel()).to_array().map(f64::from),
             },
             ..Default::default()
         }
+    }
+
+    /// Where the `i`th robot really is: the pose of `truth_of` alone, which
+    /// costs less, for every frame.
+    pub fn pose_of(&self, i: usize) -> robo_msgs::Pose {
+        let (body, height) = self.bodies[i].robot.base();
+        let body = &self.world.bodies[body];
+        let at = body.position() * Vector::new(0.0, 0.0, -height);
+        robo_msgs::Pose {
+            position: at.to_array().map(f64::from),
+            orientation: body.rotation().to_array().map(f64::from),
+        }
+    }
+
+    /// Goes up whenever something may have moved: with every step, and
+    /// whenever a robot is put somewhere, sits or stands, follows a real
+    /// one, or is added. While it stays the same, so do `poses`.
+    pub fn moves(&self) -> u64 {
+        self.moves
     }
 
     /// A turning laser scanner measures its rays one after the other: in each
@@ -962,6 +986,7 @@ impl Simulation {
 
     /// Moves the legs. `step` does this by itself; call it after `mirror`.
     pub fn animate(&mut self, dt: f32) {
+        self.moves += 1;
         for body in &mut self.bodies {
             let (base, _) = body.robot.base();
             if let Some(skin) = &mut body.skin {
@@ -1063,14 +1088,24 @@ impl Simulation {
     /// for a tool that has a model file of its own, or whose fingers are part
     /// of the arm's model. They change only when the tool does.
     pub fn tool_visuals(&self) -> Vec<Visual> {
-        let arm = self.bodies[0].robot.arm();
+        self.tool_visuals_of(0)
+    }
+
+    /// The same, for the `i`th robot.
+    pub fn tool_visuals_of(&self, i: usize) -> Vec<Visual> {
+        let arm = self.bodies[i].robot.arm();
         arm.map_or(Vec::new(), ArmSim::tool_visuals)
     }
 
     /// The lines that an arm's pen or torch left on surfaces, as they are
     /// shown: they never move.
     pub fn drawn(&self) -> &[Stroke] {
-        match self.bodies[0].robot.arm() {
+        self.drawn_of(0)
+    }
+
+    /// The same, for the `i`th robot.
+    pub fn drawn_of(&self, i: usize) -> &[Stroke] {
+        match self.bodies[i].robot.arm() {
             Some(arm) => arm.drawn(),
             None => &[],
         }
@@ -1386,6 +1421,25 @@ mod tests {
         for i in 0..sim.robots() {
             assert_eq!(sim.poses_of(i), all[sim.robot_shapes_of(i)]);
         }
+    }
+
+    /// The count of moves goes up with every step and with a robot carried
+    /// away, and the pose alone is that of the whole truth.
+    #[test]
+    fn moves_are_counted_and_the_pose_is_the_truths() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut sim = Simulation::new(&cfg, &scene).unwrap();
+        let before = sim.moves();
+        sim.step();
+        assert!(sim.moves() > before);
+        let before = sim.moves();
+        sim.carry([0.5, 0.0], 0.3);
+        assert!(sim.moves() > before);
+        assert_eq!(sim.pose_of(0), sim.truth_of(0).pose);
+        assert!(sim.drawn_of(0).is_empty());
+        assert!(sim.tool_visuals_of(0).is_empty());
     }
 
     /// The dense lookup finds what was put in, and nothing for a handle of

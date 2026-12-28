@@ -100,15 +100,17 @@ impl ArmBody {
     /// For `arm`, whose chain is `chain`. The gripper's fingers count where
     /// they stand widest, open or closed: they move between the two.
     pub fn of(arm: &Arm, chain: &Chain) -> anyhow::Result<Self> {
-        let fingers: Vec<(String, f64)> = match &arm.gripper {
-            Some(g) => (g.joints.iter().zip(g.open.iter().zip(&g.closed)))
-                .map(|(name, (&open, &closed))| {
-                    let wide = if open.abs() >= closed.abs() { open } else { closed };
-                    (name.clone(), wide)
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let mut fingers = Vec::new();
+        if let Some(g) = &arm.gripper {
+            for (name, (&open, &closed)) in g.joints.iter().zip(g.open.iter().zip(&g.closed)) {
+                let wide = if open.abs() >= closed.abs() {
+                    open
+                } else {
+                    closed
+                };
+                fingers.push((name.clone(), wide));
+            }
+        }
         Self::load(&arm.urdf, chain, &arm.home, &arm.tool_link, &fingers)
     }
 
@@ -525,7 +527,8 @@ mod tests {
     /// The repository's 6-axis arm, with its gripper.
     fn arm6() -> (Arm, Chain) {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        let cfg = robo_msgs::RobotConfig::load(format!("{root}/robots/arm6.toml")).unwrap();
+        let file = format!("{root}/robots/arm6.toml");
+        let cfg = robo_msgs::RobotConfig::load(file).unwrap();
         let arm = cfg.arm().unwrap().clone();
         let chain = Chain::load(&arm.urdf, &arm.tool_link).unwrap();
         (arm, chain)
@@ -550,7 +553,8 @@ mod tests {
         let contact = body.contact(&up, 1.0).unwrap();
         assert!(contact.contains("finger_left"), "{contact}");
         // With the fingers closed it would pass.
-        let mut closed = ArmBody::load(&arm.urdf, &chain, &arm.home, &arm.tool_link, &[]).unwrap();
+        let closed = ArmBody::load(&arm.urdf, &chain, &arm.home, &arm.tool_link, &[]);
+        let mut closed = closed.unwrap();
         closed.set_obstacles(&[wall]);
         assert!(closed.is_free(&up));
     }
@@ -579,11 +583,7 @@ mod tests {
                 .collect();
             for (margin, floor) in [(1.0, true), (0.3, true), (1.0, false)] {
                 let found = body.contact_with(&q, margin, floor);
-                assert_eq!(
-                    body.hits(&q, margin, floor),
-                    found.is_some(),
-                    "{found:?}"
-                );
+                assert_eq!(body.hits(&q, margin, floor), found.is_some(), "{found:?}");
                 hit += usize::from(found.is_some());
                 missed += usize::from(found.is_none());
             }

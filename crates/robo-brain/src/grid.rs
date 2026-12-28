@@ -180,6 +180,12 @@ impl GridMap {
         self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Changes whenever the walls do, and no two maps share one: two maps
+    /// with the same version have the same `occupied` cells.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     /// Call this before adding the rays of a scan. `step` is the angle between
     /// two rays.
     pub fn begin_scan(&mut self, step: f64) {
@@ -292,7 +298,7 @@ impl GridMap {
     }
 
     /// The cells around `cell`, two to each side.
-    fn around((x, y): Cell) -> impl Iterator<Item = Cell> {
+    fn cells_near((x, y): Cell) -> impl Iterator<Item = Cell> {
         let side = |v: usize| v.saturating_sub(2)..(v + 3).min(N);
         side(x).flat_map(move |x| side(y).map(move |y| (x, y)))
     }
@@ -308,14 +314,14 @@ impl GridMap {
 
     /// The known wall nearest to `p`: its cell, and where in it the wall is.
     fn nearest_wall(&self, p: Vector2<f64>) -> Option<(Cell, Vector2<f64>)> {
-        Self::around(self.cell(p.into())?)
+        Self::cells_near(self.cell(p.into())?)
             .filter_map(|c| self.known(c))
             .min_by(|a, b| (a.1 - p).norm().total_cmp(&(b.1 - p).norm()))
     }
 
     /// `surface` for the wall at `wall` in `cell`.
     fn surface_at(&self, cell: Cell, wall: Vector2<f64>) -> Surface {
-        let near: Vec<_> = Self::around(cell)
+        let near: Vec<_> = Self::cells_near(cell)
             .filter_map(|c| self.known(c))
             .map(|(_, m)| m)
             .collect();

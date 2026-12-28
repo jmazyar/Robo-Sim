@@ -25,7 +25,7 @@ impl Plugin for CrewPlugin {
             (
                 // The click that places a robot is not also a goal.
                 click_to_add.before(crate::view::click_goal),
-                draw_crew,
+                draw_crew.run_if(crate::view::shown),
             ),
         )
         .add_systems(EguiPrimaryContextPass, name_crew);
@@ -104,8 +104,8 @@ pub fn cannot_add(session: &Session, options: &Options, editing: bool) -> Option
 }
 
 /// While a robot is to be added, a click on the floor in the view puts it
-/// there, and saves it in the scene. Esc stops. The view does not see the
-/// click.
+/// there, and saves it in the scene. A click beside the floor waits for
+/// another. Esc stops. The view does not see the click.
 fn click_to_add(
     mut session: ResMut<Session>,
     mut options: ResMut<Options>,
@@ -128,10 +128,11 @@ fn click_to_add(
         return;
     }
     buttons.clear_just_pressed(MouseButton::Left);
-    let Some(file) = options.add_robot.take() else {
+    let on_floor = |spot: &[f32; 2]| session.sim().on_floor(*spot);
+    let Some(spot) = floor_under(camera, at, &window).filter(on_floor) else {
         return;
     };
-    let Some(spot) = floor_under(camera, at, &window) else {
+    let Some(file) = options.add_robot.take() else {
         return;
     };
     match add_here(&mut session, &options, &file, spot) {
@@ -347,7 +348,7 @@ fn name_crew(
     for (i, name) in session.names.iter().enumerate() {
         let pose = match session.other(i) {
             Some((_, pose)) => pose,
-            None => session.truth().pose,
+            None => session.true_pose(),
         };
         let [x, y, z] = pose.position.map(|v| v as f32);
         let spot = to_bevy() * Vec3::new(x, y, z + NAME_ABOVE);
