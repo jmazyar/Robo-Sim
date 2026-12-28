@@ -116,8 +116,13 @@ fn main() -> anyhow::Result<ExitCode> {
             format,
             to,
         } => {
-            let (robot, scene) = (RobotConfig::load(robot)?, Scene::load(scene)?);
-            let warnings = export::export(&robot, &scene, format, &to)?;
+            // The scene's other robots are in the robots folder beside its
+            // own folder, as in the data folder.
+            let folder = scene.parent().and_then(Path::parent);
+            let data = folder.unwrap_or(Path::new("."));
+            let (robot, scene) = (RobotConfig::load(robot)?, Scene::load(&scene)?);
+            let others = export::scene_robots(&scene, &data.join("robots"))?;
+            let warnings = export::export_with(&robot, &scene, &others, format, &to)?;
             warnings.iter().for_each(|w| say!("        {w}"));
             say!("ok      {}", to.display());
         }

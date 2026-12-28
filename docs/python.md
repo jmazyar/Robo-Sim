@@ -43,7 +43,7 @@ Everything lives in `Robo-Sim Data/python`: uv, the downloaded Python, its packa
 
 **Program → Terminal…** runs commands in the data folder with the chosen Python first on the `PATH`, and with Robo-Sim's modules, so `python -m robosim_ai --providers` works there. With Robo-Sim's own Python, `pip install …` runs as `uv pip install` into it, and the Terminal shows the command it ran. **Stop** ends a command, and the line below sends an answer, such as `y`, to a command that asks.
 
-Some windows of the app also use Robo-Sim's Python, and install what they need into it when you ask: OpenCV for webcams, phones and videos, pyserial for a lidar in your hand, and rosbags to replay a recording.
+Some windows of the app also use Robo-Sim's Python, and install what they need into it when you ask: OpenCV for webcams, phones and videos, pyserial for a lidar in your hand, rosbags to replay a recording, and pypdfium2 to read a floor plan from a PDF.
 
 ## Examples to start from
 

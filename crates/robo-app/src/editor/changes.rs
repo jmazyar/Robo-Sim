@@ -15,6 +15,8 @@ pub enum Item {
     Place(usize),
     /// An area with a name.
     Zone(usize),
+    /// Where one of the scene's other robots starts.
+    Robot(usize),
 }
 
 const CRATE: [f32; 3] = [0.76, 0.58, 0.36];
@@ -110,7 +112,7 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
     match item {
         Item::Box(i) => scene.boxes[i].name = name,
         Item::Cylinder(i) => scene.cylinders[i].name = name,
-        Item::Start | Item::Place(_) | Item::Zone(_) => {}
+        Item::Start | Item::Place(_) | Item::Zone(_) | Item::Robot(_) => {}
     }
     if let Some(free) = free_place(scene, item, at) {
         place(scene, item, free);
@@ -197,6 +199,10 @@ pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
             let z = scene.zones.get(i)?;
             ([z.at[0], z.at[1], 0.01], [z.size[0], z.size[1], 0.02], 0.0)
         }
+        Item::Robot(i) => {
+            let [x, y, yaw] = scene.robots.get(i)?.start;
+            ([x, y, 0.2], [0.8, 0.8, 0.4], yaw.to_radians())
+        }
     })
 }
 
@@ -206,9 +212,11 @@ pub fn pick(scene: &Scene, from: Vec3, dir: Vec3) -> Option<(Item, f32)> {
     let cylinders = (0..scene.cylinders.len()).map(Item::Cylinder);
     let places = (0..scene.places.len()).map(Item::Place);
     let zones = (0..scene.zones.len()).map(Item::Zone);
+    let robots = (0..scene.robots.len()).map(Item::Robot);
     boxes
         .chain(cylinders)
         .chain([Item::Start])
+        .chain(robots)
         .chain(places)
         .chain(zones)
         .filter_map(|item| {
@@ -255,6 +263,11 @@ pub fn place(scene: &mut Scene, item: Item, to: Vec2) {
                 z.at = to.to_array();
             }
         }
+        Item::Robot(i) => {
+            if let Some(r) = scene.robots.get_mut(i) {
+                (r.start[0], r.start[1]) = (to.x, to.y);
+            }
+        }
     }
 }
 
@@ -271,6 +284,11 @@ pub fn turn(scene: &mut Scene, item: Item, by: f32) {
         Item::Place(i) => {
             if let Some(p) = scene.places.get_mut(i) {
                 p.heading = Some(wrapped(p.heading.unwrap_or(0.0) + by));
+            }
+        }
+        Item::Robot(i) => {
+            if let Some(r) = scene.robots.get_mut(i) {
+                r.start[2] = wrapped(r.start[2] + by);
             }
         }
     }
@@ -294,6 +312,9 @@ pub fn remove(scene: &mut Scene, item: Item) {
         }
         Item::Zone(i) if i < scene.zones.len() => {
             scene.zones.remove(i);
+        }
+        Item::Robot(i) if i < scene.robots.len() => {
+            scene.robots.remove(i);
         }
         _ => {}
     }
@@ -329,7 +350,8 @@ pub fn duplicate(scene: &mut Scene, item: Item) -> Option<Item> {
             });
             Item::Zone(scene.zones.len() - 1)
         }
-        Item::Start => return None,
+        // A robot needs a name of its own: Scene > Add a robot here adds one.
+        Item::Start | Item::Robot(_) => return None,
     };
     place(scene, copy, Vec2::new(pos[0], pos[1] - size[1] - 0.5));
     Some(copy)
@@ -433,6 +455,25 @@ mod tests {
         save(&s, &file).unwrap();
         assert_eq!(Scene::load(&file).unwrap(), s);
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn other_robots_move_turn_and_go() {
+        let mut s = scene();
+        s.robots.push(robo_sim::scene::SceneRobot {
+            name: "helper".into(),
+            file: "amr".into(),
+            start: [2.0, 1.0, 0.0],
+        });
+        let above = Vec3::new(2.0, 1.0, 5.0);
+        let robot = pick(&s, above, -Vec3::Z).unwrap().0;
+        assert_eq!(robot, Item::Robot(0));
+        place(&mut s, robot, Vec2::new(-1.0, 3.0));
+        turn(&mut s, robot, 190.0);
+        assert_eq!(s.robots[0].start, [-1.0, 3.0, -170.0]);
+        assert_eq!(duplicate(&mut s, robot), None);
+        remove(&mut s, robot);
+        assert!(s.robots.is_empty());
     }
 
     #[test]

@@ -18,6 +18,9 @@ struct Parts {
     /// Start positions of all joints and targets of all actuators.
     positions: Vec<f64>,
     controls: Vec<f64>,
+    /// What the robot's solid shapes collide with, beside their class: see
+    /// `Export::contacts`.
+    contact: String,
 }
 
 impl Export<'_> {
@@ -48,35 +51,14 @@ impl Export<'_> {
             }
             p.bodies.push_str("    </body>\n");
         }
-        if let RobotKind::Drone(d) = &self.cfg.kind {
-            for (i, side) in [1.0, -1.0, 1.0, -1.0].iter().enumerate() {
-                writeln!(
-                    p.actuators,
-                    "    <motor name=\"rotor_{}\" site=\"rotor_{}\" gear=\"0 0 1 0 0 {}\" ctrlrange=\"0 {}\"/>",
-                    i + 1,
-                    i + 1,
-                    side * ROTOR_DRAG,
-                    d.max_thrust / 4.0
-                )?;
-                p.controls.push(0.0);
-            }
-        }
-        if let RobotKind::Mobile(m) = &self.cfg.kind
-            && m.drive == Drive::Omni
-        {
-            // Its wheels are not simulated, so it is pushed.
-            let force = m.mass * m.max_accel;
-            for (name, gear, top) in [
-                ("forward", "1 0 0 0 0 0", force),
-                ("left", "0 1 0 0 0 0", force),
-                ("turn", "0 0 0 0 0 1", force * m.radius()),
-            ] {
-                writeln!(
-                    p.actuators,
-                    "    <motor name=\"{name}\" site=\"base\" gear=\"{gear}\" ctrlrange=\"-{top} {top}\"/>"
-                )?;
-                p.controls.push(0.0);
-            }
+        self.motors(&mut p)?;
+        // The other robots come after everything else, so that the first
+        // robot's file stays as it was.
+        for o in &self.others {
+            p.contact = o.contacts(self.others.len());
+            let root = o.robot.root().unwrap_or_default().to_owned();
+            o.body(&root, &o.start, 2, &mut p, meshes)?;
+            o.motors(&mut p)?;
         }
         let files: String = (p.files.iter())
             .map(|f| {
@@ -122,6 +104,54 @@ impl Export<'_> {
         ))
     }
 
+    /// The `contype` and `conaffinity` of the solid shapes of another robot,
+    /// of `others`: they collide with the scene, the first robot and the
+    /// other robots, but not with themselves. Each robot after the first has
+    /// a bit of its own.
+    fn contacts(&self, others: usize) -> String {
+        let bit = |i: usize| 1u32 << (i + 1);
+        let all: u32 = (1..=others).map(bit).sum();
+        let own = bit(self.number);
+        format!(" contype=\"{own}\" conaffinity=\"{}\"", 3 | (all & !own))
+    }
+
+    /// The motors that are not at a joint: a drone's rotors, and what pushes
+    /// a robot on omni wheels.
+    fn motors(&self, p: &mut Parts) -> anyhow::Result<()> {
+        let pre = escape(&self.prefix);
+        if let RobotKind::Drone(d) = &self.cfg.kind {
+            for (i, side) in [1.0, -1.0, 1.0, -1.0].iter().enumerate() {
+                writeln!(
+                    p.actuators,
+                    "    <motor name=\"{pre}rotor_{}\" site=\"{pre}rotor_{}\" gear=\"0 0 1 0 0 {}\" ctrlrange=\"0 {}\"/>",
+                    i + 1,
+                    i + 1,
+                    side * ROTOR_DRAG,
+                    d.max_thrust / 4.0
+                )?;
+                p.controls.push(0.0);
+            }
+        }
+        if let RobotKind::Mobile(m) = &self.cfg.kind
+            && m.drive == Drive::Omni
+        {
+            // Its wheels are not simulated, so it is pushed.
+            let force = m.mass * m.max_accel;
+            for (name, gear, top) in [
+                ("forward", "1 0 0 0 0 0", force),
+                ("left", "0 1 0 0 0 0", force),
+                ("turn", "0 0 0 0 0 1", force * m.radius()),
+            ] {
+                writeln!(
+                    p.actuators,
+                    "    <motor name=\"{pre}{name}\" site=\"{pre}base\" gear=\"{gear}\" ctrlrange=\"-{top} {top}\"/>"
+                )?;
+                p.controls.push(0.0);
+            }
+        }
+        Ok(())
+    }
+
     fn body(
         &self,
         name: &str,
@@ -141,22 +171,24 @@ impl Export<'_> {
         } else {
             ""
         };
+        // The other robots' names start with theirs.
+        let pre = escape(&self.prefix);
         writeln!(
             p.bodies,
-            "{pad}<body name=\"{}\" {}{calm}>",
+            "{pad}<body name=\"{pre}{}\" {}{calm}>",
             escape(name),
             pose(at)
         )?;
         match above {
             None if !self.is_arm() => {
-                writeln!(p.bodies, "{pad}  <freejoint name=\"base_free\"/>")?;
+                writeln!(p.bodies, "{pad}  <freejoint name=\"{pre}base_free\"/>")?;
                 p.positions.extend(free_joint(at));
-                writeln!(p.bodies, "{pad}  <site name=\"base\" group=\"4\"/>")?;
+                writeln!(p.bodies, "{pad}  <site name=\"{pre}base\" group=\"4\"/>")?;
                 if let RobotKind::Drone(d) = &self.cfg.kind {
                     for (i, [x, y]) in rotors(d.arm_length).iter().enumerate() {
                         writeln!(
                             p.bodies,
-                            "{pad}  <site name=\"rotor_{}\" pos=\"{x} {y} 0\" size=\"0.01\" group=\"4\"/>",
+                            "{pad}  <site name=\"{pre}rotor_{}\" pos=\"{x} {y} 0\" size=\"0.01\" group=\"4\"/>",
                             i + 1
                         )?;
                     }
@@ -196,7 +228,8 @@ impl Export<'_> {
         let class = if free { "castor" } else { "collision" };
         for c in &link.collisions {
             for g in geoms(c, meshes, &mut p.files)? {
-                writeln!(p.bodies, "{pad}  <geom class=\"{class}\" {g}/>")?;
+                let contact = &p.contact;
+                writeln!(p.bodies, "{pad}  <geom class=\"{class}\"{contact} {g}/>")?;
             }
         }
         for j in self.robot.joints.iter().filter(|j| j.parent == name) {
@@ -231,7 +264,7 @@ impl Export<'_> {
     }
 
     fn joint(&self, j: &Joint, pad: &str, p: &mut Parts) -> anyhow::Result<()> {
-        let name = escape(&j.name);
+        let name = escape(&format!("{}{}", self.prefix, j.name));
         let kind = match j.kind {
             JointKind::Prismatic => "slide",
             _ => "hinge",

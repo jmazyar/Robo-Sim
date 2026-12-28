@@ -5,10 +5,10 @@
 
 use crate::files::write_atomic;
 use crate::panel::Files;
-use crate::properties::told_apart;
+use crate::properties::{ChosenFile, restart_keeping_notice, told_apart};
 use crate::session::Session;
 use crate::sources::{self, Choosing, Sources};
-use crate::{Options, restart};
+use crate::Options;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
@@ -322,6 +322,8 @@ pub struct Kept {
     undo: Option<Undo>,
     /// The robot's file that the rest is about.
     robot: PathBuf,
+    /// The chosen robot's file.
+    file: ChosenFile,
     /// What to add: the kind, by its place in `KINDS`, and the model.
     kind: usize,
     model: usize,
@@ -454,14 +456,22 @@ fn contents(
         ui.label("Disconnect the real robot first: this changes the robot's file.");
         return;
     }
-    if kept.robot != options.robot {
-        kept.robot.clone_from(&options.robot);
+    let robot = match kept.file.get(session, options) {
+        Ok(robot) => robot,
+        Err(e) => {
+            let e = format!("The robot's file is not found: {e}");
+            ui.colored_label(ui.visuals().error_fg_color, e);
+            return;
+        }
+    };
+    if kept.robot != robot {
+        kept.robot.clone_from(&robot);
         (kept.naming, kept.moving, kept.open) = (None, None, None);
     }
-    kept.read_links(&session.cfg, &options.robot);
+    kept.read_links(&session.cfg, &robot);
     let cfg = &session.cfg;
     let mut w = Window {
-        robot: &options.robot,
+        robot: &robot,
         body: body(cfg),
         may_scan: !matches!(cfg.kind, RobotKind::Arm(_)) && file_lidars(cfg).is_empty(),
         scanning: scanning(cfg),
@@ -496,21 +506,29 @@ fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Cha
     let key = change.key;
     let before = now_text(&session.cfg, key);
     let table = table(&session.cfg);
-    if let Err(e) = write(options, table, key, change.value.as_deref()) {
-        session.error = Some(format!("The robot's file was not changed: {e:#}"));
-        return;
-    }
+    let value = change.value.as_deref();
+    // Another robot whose file is shared gets a copy of its own first.
+    let file = crate::crew::own_file(session, options);
+    let written = file.and_then(|robot| write(&robot, table, key, value).map(|()| robot));
+    kept.file.forget();
+    let robot = match written {
+        Ok(robot) => robot,
+        Err(e) => {
+            session.error = Some(format!("The robot's file was not changed: {e:#}"));
+            return;
+        }
+    };
+    kept.robot.clone_from(&robot);
     let gone = kept.gone.clone();
     if let Some(i) = change.back.filter(|&i| i < kept.gone.len()) {
         kept.gone.remove(i);
     }
     if let Some(part) = change.gone {
-        kept.keep(&options.robot, part);
+        kept.keep(&robot, part);
     }
     match change.undone {
         Some(was) => kept.gone = was,
         None => {
-            let robot = options.robot.clone();
             kept.undo = Some(Undo {
                 robot,
                 key,
@@ -520,7 +538,7 @@ fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Cha
         }
     }
     (kept.naming, kept.moving, kept.open) = (None, None, change.open);
-    restart(session, options);
+    restart_keeping_notice(session, options);
 }
 
 /// Moves sensor `i` of `key` to `place` in the robot's file and starts the
@@ -1801,14 +1819,14 @@ fn ranges_text(all: &[RangeSensor]) -> String {
 }
 
 /// Puts `key = value` into the robot's file, or takes it out without a value.
-fn write(options: &Options, table: &str, key: &str, value: Option<&str>) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(&options.robot)?;
+fn write(robot: &Path, table: &str, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(robot)?;
     let text = RobotConfig::remove(&text, table, key)?;
     let text = match value {
         Some(value) => RobotConfig::change(&text, table, key, value)?,
         None => text,
     };
-    write_atomic(&options.robot, text)?;
+    write_atomic(robot, text)?;
     Ok(())
 }
 

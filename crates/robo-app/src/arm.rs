@@ -735,21 +735,24 @@ fn angle_text(v: f64) -> String {
 
 /// Writes the pose into the robot's file, and gives it to the robot that
 /// runs now, simulated or real: it knows the pose at once, with no new
-/// start. True if it took the pose.
+/// start. True if it took the pose. Another robot whose file is shared gets
+/// a copy of its own first.
 fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) -> bool {
-    if session.chosen() != 0 {
-        session.notice = Some(crate::crew::FIRST_ONLY.into());
-        return false;
-    }
     let Some(table) = arm_table(&session.cfg.kind) else {
         return false;
     };
-    let write = || -> anyhow::Result<()> {
-        let text = std::fs::read_to_string(&options.robot)?;
-        write_atomic(&options.robot, with_pose(&text, table, name, q)?)?;
+    let write = |session: &mut Session| -> anyhow::Result<()> {
+        let robot = crate::crew::own_file(session, options)?;
+        let text = std::fs::read_to_string(&robot)?;
+        write_atomic(&robot, with_pose(&text, table, name, q)?)?;
         Ok(())
     };
-    if let Err(e) = write() {
+    let earlier = session.notice.take();
+    let written = write(session);
+    // That the robot got a file of its own, if it did.
+    let copied = session.notice.take();
+    session.notice = copied.clone().or(earlier);
+    if let Err(e) = written {
         session.error = Some(format!("The pose was not saved: {e:#}"));
         return false;
     }
@@ -759,7 +762,11 @@ fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) ->
         session.error = Some(format!("{saved}, but {later}: {why}"));
         return false;
     }
-    session.notice = Some(format!("{saved}: the robot can go to it now."));
+    let ready = format!("{saved}: the robot can go to it now.");
+    session.notice = Some(match copied {
+        Some(copied) => format!("{copied} {ready}"),
+        None => ready,
+    });
     true
 }
 

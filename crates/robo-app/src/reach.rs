@@ -1,20 +1,23 @@
 //! Where the arm's tool can reach, in the 3D view: a see-through layer at a
 //! chosen height above the arm's base, green where the tool reaches pointing
 //! down, to pick from above, and blue where it reaches only at a slant, with
-//! faint rings for the edge of the reach at several heights. The map is
-//! worked out in the background, once per arm and tool. After that the layer
-//! only moves along with the arm's base, so it costs nearly nothing.
+//! faint rings for the edge of the reach at several heights. Places where
+//! the arm would hit the scene's things, or itself, are left out. The map is
+//! worked out in the background, once per arm, tool and things around it.
+//! After that the layer only moves along with the arm's base, so it costs
+//! nearly nothing. It is the chosen robot's, when there are several.
 
-use crate::Show;
 use crate::session::Session;
 use crate::view::to_bevy;
+use crate::{Options, Show};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use robo_brain::kinematics::Chain;
-use robo_brain::reach::{DOWN, REACH, ReachMap, ReachOptions};
-use robo_msgs::{Arm, Tool, ToolName};
+use robo_brain::reach::{DOWN, REACH, ReachMap, ReachOptions, Room};
+use robo_msgs::{Arm, Obstacle, ObstacleShape, RobotConfig, Tool, ToolName};
+use robo_sim::scene::Scene;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -25,7 +28,11 @@ pub const TIP: &str = "Shades where the arm's tool can reach. Green: pointing do
                        at a slant.";
 /// While the map is worked out.
 pub const WORKING: &str = "Working out the reach…";
-const NOT_COUNTED: &str = "Things in the way are not counted.";
+/// What the map leaves out, for an arm robot and for an arm that a robot
+/// carries, which moves along with it.
+const COUNTED: &str = "Places where the arm would hit something, or itself, are left out.";
+const CARRIED: &str = "Places where the arm would hit itself are left out. Things around the \
+                       robot are not counted, as it moves around.";
 const FAILED: &str = "The reach could not be worked out for this arm.";
 
 /// The colours of the cells where the tool reaches pointing down, and only
@@ -61,13 +68,19 @@ impl Plugin for ReachPlugin {
 /// arrives.
 type Job = (Arc<AtomicBool>, Mutex<Receiver<Option<ReachMap>>>);
 
+/// The session, the robot chosen, the tool fitted and, for an arm robot,
+/// where it stands, from `standing`.
+type Seen = (u32, usize, Option<ToolName>, Option<[i64; 3]>);
+
 /// The arm's reach, once it is worked out, and the height that is shown.
 #[derive(Resource, Default)]
 pub struct Reach {
-    /// The session and the tool fitted when the map was last asked for.
-    seen: Option<(u32, Option<ToolName>)>,
+    /// What there was when the map was last asked for.
+    seen: Option<Seen>,
     /// What the map is for, from `key_of`.
     key: Option<u64>,
+    /// Whether the map counts the things around the arm.
+    counted: bool,
     job: Option<Job>,
     map: Option<Arc<ReachMap>>,
     /// Counts up when the map changes.
@@ -95,11 +108,12 @@ impl Reach {
         Some((height, map.layer(height)?))
     }
 
-    /// Starts working out the map for `arm` with `tool`, in place of what
-    /// was worked on.
-    fn start(&mut self, arm: &Arm, tool: Tool, carried: bool, key: u64) {
+    /// Starts working out the map for `arm` with `tool`, among the things
+    /// `around` it, in place of what was worked on.
+    fn start(&mut self, arm: &Arm, tool: Tool, carried: bool, around: Vec<Obstacle>, key: u64) {
         self.cancel();
         self.key = Some(key);
+        self.counted = !carried;
         self.map = None;
         self.version += 1;
         let arm = arm.clone();
@@ -107,7 +121,7 @@ impl Reach {
         let halt = Arc::clone(&stop);
         let (send, receive) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = send.send(work(&arm, &tool, carried, &halt));
+            let _ = send.send(work(&arm, &tool, carried, &around, &halt));
         });
         self.job = Some((stop, Mutex::new(receive)));
     }
@@ -149,8 +163,8 @@ impl Reach {
 }
 
 /// What the map depends on: the arm's model, its tool, where it sits on a
-/// robot and the pose it starts in.
-fn key_of(arm: &Arm, tool: &Tool) -> u64 {
+/// robot, the pose it starts in and the things around it.
+fn key_of(arm: &Arm, tool: &Tool, around: &[Obstacle]) -> u64 {
     let mut hash = DefaultHasher::new();
     arm.urdf.hash(&mut hash);
     arm.tool_link.hash(&mut hash);
@@ -160,12 +174,38 @@ fn key_of(arm: &Arm, tool: &Tool) -> u64 {
         v.to_bits().hash(&mut hash);
     }
     arm.mount_yaw.to_bits().hash(&mut hash);
+    for o in around {
+        o.loose.hash(&mut hash);
+        let size = match &o.shape {
+            ObstacleShape::Box(size) => *size,
+            ObstacleShape::Cylinder { radius, height } => [*radius, *height, 0.0],
+            ObstacleShape::Mesh {
+                vertices,
+                triangles,
+            } => {
+                for v in vertices.iter().flatten() {
+                    v.to_bits().hash(&mut hash);
+                }
+                triangles.hash(&mut hash);
+                [0.0; 3]
+            }
+        };
+        for v in o.position.iter().chain(&size).chain([&o.yaw]) {
+            v.to_bits().hash(&mut hash);
+        }
+    }
     hash.finish()
 }
 
-/// Works out the map, on its own thread. None if it was stopped, or if the
-/// arm's model cannot be read.
-fn work(arm: &Arm, tool: &Tool, carried: bool, stop: &AtomicBool) -> Option<ReachMap> {
+/// Works out the map, on its own thread, among the things `around` the arm.
+/// None if it was stopped, or if the arm's model cannot be read.
+fn work(
+    arm: &Arm,
+    tool: &Tool,
+    carried: bool,
+    around: &[Obstacle],
+    stop: &AtomicBool,
+) -> Option<ReachMap> {
     let mut chain = Chain::of(arm).ok()?;
     chain.set_tool(tool);
     // An arm robot stands on its table; an arm that a robot carries may
@@ -175,13 +215,20 @@ fn work(arm: &Arm, tool: &Tool, carried: bool, stop: &AtomicBool) -> Option<Reac
         floor: -below - 0.01,
         ..ReachOptions::default()
     };
-    robo_brain::reach::compute(&chain, &arm.home, &options, stop)
+    let room = Room::new(arm, &chain, around, !carried).ok()?;
+    let free = |q: &[f64]| room.is_free(q);
+    robo_brain::reach::compute_with(&chain, &arm.home, &options, stop, free)
 }
 
-/// Starts working out the map when the arm or its tool changes while the
-/// reach is shown, and takes the map once it is ready. Most frames it only
-/// compares two numbers.
-fn compute(session: Res<Session>, show: Res<Show>, mut reach: ResMut<Reach>) {
+/// Starts working out the map when the robot chosen, its arm, its tool or
+/// what is around it changes while the reach is shown, and takes the map
+/// once it is ready. Most frames it only compares a few numbers.
+fn compute(
+    session: Res<Session>,
+    show: Res<Show>,
+    options: Res<Options>,
+    mut reach: ResMut<Reach>,
+) {
     let reach = &mut *reach;
     if let Some(map) = reach.finished() {
         reach.map = map.map(Arc::new);
@@ -191,7 +238,11 @@ fn compute(session: Res<Session>, show: Res<Show>, mut reach: ResMut<Reach>) {
         return;
     }
     let fitted = session.view.tool.map(|f| f.name);
-    let seen = Some((session.generation, fitted));
+    // An arm that a robot carries moves around: what is around it is not
+    // counted.
+    let carried = session.cfg.carried_arm().is_some();
+    let stands = (!carried).then(|| standing(&session));
+    let seen = Some((session.generation, session.chosen(), fitted, stands));
     if reach.seen == seen {
         return;
     }
@@ -203,11 +254,70 @@ fn compute(session: Res<Session>, show: Res<Show>, mut reach: ResMut<Reach>) {
     // A tool that the arm does not list: the one that it starts with.
     let tool = fitted.and_then(|f| arm.tool(f.as_str()));
     let tool = tool.unwrap_or_else(|| arm.fitted_at_start());
-    let key = key_of(arm, &tool);
+    let around = match stands {
+        Some(_) => things_around(&session, &options),
+        None => Vec::new(),
+    };
+    let key = key_of(arm, &tool, &around);
     if reach.key != Some(key) {
-        let carried = session.cfg.carried_arm().is_some();
-        reach.start(arm, tool, carried, key);
+        reach.start(arm, tool, carried, around, key);
     }
+}
+
+/// Where the chosen robot stands: x and y in centimetres, and its heading
+/// in hundredths of a radian.
+fn standing(session: &Session) -> [i64; 3] {
+    let pose = session.truth().pose;
+    let [x, y, _] = pose.position;
+    [x, y, pose.yaw()].map(|v| (v * 100.0).round() as i64)
+}
+
+/// What the chosen arm robot keeps clear of, from its base: the scene's
+/// things, as its brain knows them. The brain of a real robot knows them
+/// only when it is told.
+fn things_around(session: &Session, options: &Options) -> Vec<Obstacle> {
+    if session.is_real() && !options.real_scene {
+        return Vec::new();
+    }
+    let scene = match &options.replay {
+        Some((suite, _)) => Scene::load(&suite.scene),
+        None => options.scene(),
+    };
+    let Ok(scene) = scene else {
+        return Vec::new();
+    };
+    let pose = session.truth().pose;
+    let [x, y, _] = pose.position;
+    from_base(&scene, &session.cfg, [x, y, pose.yaw()])
+}
+
+/// The things of `scene` that an arm robot made from `cfg` keeps clear of,
+/// from its base at x and y, turned `yaw` radians. The scene gives them from
+/// where its first robot starts.
+fn from_base(scene: &Scene, cfg: &RobotConfig, [x, y, yaw]: [f64; 3]) -> Vec<Obstacle> {
+    let Ok(mut things) = scene.obstacles(cfg) else {
+        return Vec::new();
+    };
+    let [sx, sy, heading] = scene.start.map(f64::from);
+    let heading = heading.to_radians();
+    let (hs, hc) = heading.sin_cos();
+    let (ys, yc) = yaw.sin_cos();
+    let turn = heading - yaw;
+    let (ts, tc) = (turn as f32).sin_cos();
+    for o in &mut things {
+        let [px, py, pz] = o.position;
+        // In the scene, then from the base.
+        let dx = sx + hc * px - hs * py - x;
+        let dy = sy + hs * px + hc * py - y;
+        o.position = [yc * dx + ys * dy, yc * dy - ys * dx, pz];
+        o.yaw += turn;
+        if let ObstacleShape::Mesh { vertices, .. } = &mut o.shape {
+            for v in vertices {
+                *v = [tc * v[0] - ts * v[1], ts * v[0] + tc * v[1], v[2]];
+            }
+        }
+    }
+    things
 }
 
 /// Holds the layer: it is put where the arm's base is.
@@ -335,14 +445,14 @@ fn draw(
 /// robot sits.
 fn arm_place(session: &Session) -> Transform {
     let sim = session.sim();
-    let pose = sim.truth().pose;
+    let pose = session.truth().pose;
     let at = Vec3::from(pose.position.map(|v| v as f32));
     let (at, turn) = match session.cfg.carried_arm() {
         None => (at, Quat::from_array(pose.orientation.map(|v| v as f32))),
         Some(arm) => {
             let level = Quat::from_rotation_z(pose.yaw() as f32);
             let mount = Vec3::from(arm.mount.map(|v| v as f32));
-            let floor = Vec3::new(at.x, at.y, -sim.sunk());
+            let floor = Vec3::new(at.x, at.y, -sim.sunk_of(session.chosen()));
             let yaw = Quat::from_rotation_z(arm.mount_yaw.to_radians() as f32);
             (floor + level * mount, level * yaw)
         }
@@ -492,28 +602,83 @@ pub fn controls(ui: &mut egui::Ui, on: &mut bool, reach: &mut Reach) {
         ui.colored_label(colour32(DOWN, 255), "■ pointing down");
         ui.colored_label(colour32(REACH, 255), "■ only at a slant");
     });
-    ui.weak(NOT_COUNTED);
+    ui.weak(if reach.counted { COUNTED } else { CARRIED });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robo_msgs::RobotConfig;
 
     #[test]
     fn the_map_is_worked_out_again_for_another_tool_or_mount() -> anyhow::Result<()> {
         let cfg = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
         let arm = cfg.arm().expect("an arm");
         let tools = arm.tools();
-        let first = key_of(arm, &tools[0]);
-        assert_eq!(first, key_of(arm, &tools[0]));
-        assert_ne!(first, key_of(arm, &tools[1]));
+        let first = key_of(arm, &tools[0], &[]);
+        assert_eq!(first, key_of(arm, &tools[0], &[]));
+        assert_ne!(first, key_of(arm, &tools[1], &[]));
         let mut moved = arm.clone();
         moved.mount = [0.1, 0.0, 0.3];
-        assert_ne!(first, key_of(&moved, &tools[0]));
+        assert_ne!(first, key_of(&moved, &tools[0], &[]));
         let mut turned = arm.clone();
         turned.mount_yaw = 90.0;
-        assert_ne!(first, key_of(&turned, &tools[0]));
+        assert_ne!(first, key_of(&turned, &tools[0], &[]));
+        Ok(())
+    }
+
+    #[test]
+    fn the_map_is_worked_out_again_when_things_move() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        let arm = cfg.arm().expect("an arm");
+        let tools = arm.tools();
+        let tool = &tools[0];
+        let mut block = Obstacle {
+            position: [0.5, 0.0, 0.2],
+            yaw: 0.0,
+            shape: ObstacleShape::Box([0.4; 3]),
+            loose: false,
+        };
+        let here = key_of(arm, tool, std::slice::from_ref(&block));
+        assert_ne!(here, key_of(arm, tool, &[]));
+        block.position[0] = 0.6;
+        assert_ne!(here, key_of(arm, tool, &[block]));
+        Ok(())
+    }
+
+    /// The scene's first robot starts at x 1 and y 2, facing along y. A box
+    /// stands 1 m along x from there, turned 10 degrees.
+    const SCENE: &str = r#"
+        name = "test"
+        floor = [6.0, 6.0]
+        start = [1.0, 2.0, 90.0]
+        [[box]]
+        pos = [2.0, 2.0, 0.1]
+        size = [0.2, 0.2, 0.2]
+        yaw = 10.0
+    "#;
+
+    #[test]
+    fn things_are_seen_from_where_the_arm_stands() -> anyhow::Result<()> {
+        let scene = Scene::parse(SCENE)?;
+        let cfg = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let ten = 10f64.to_radians();
+        // From where the first robot starts, the box is 1 m to the right.
+        let first = from_base(&scene, &cfg, [1.0, 2.0, quarter]);
+        // From the same place, facing along x, it is 1 m ahead.
+        let other = from_base(&scene, &cfg, [1.0, 2.0, 0.0]);
+        let cases = [
+            (first, [0.0, -1.0], ten - quarter),
+            (other, [1.0, 0.0], ten),
+        ];
+        for (things, at, yaw) in cases {
+            assert_eq!(things.len(), 1);
+            let [x, y, z] = things[0].position;
+            assert!((x - at[0]).abs() < 1e-6, "{x}");
+            assert!((y - at[1]).abs() < 1e-6, "{y}");
+            assert!((z - 0.1).abs() < 1e-6, "{z}");
+            assert!((things[0].yaw - yaw).abs() < 1e-6);
+        }
         Ok(())
     }
 

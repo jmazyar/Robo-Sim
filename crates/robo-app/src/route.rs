@@ -15,9 +15,10 @@ use bevy_egui::egui;
 use egui::{Align2, Color32, FontId, RichText, Stroke};
 use robo_brain::{CELL, State};
 use robo_msgs::{Camera, Cameras, Pose, RobotConfig, RobotKind, Step, ToolName, Words};
-use robo_sim::scene::Place;
+use robo_sim::scene::{MAIN, Place};
 use robo_sim::suite::{Goal, Hand, MAX_WAIT, Posture};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -498,9 +499,9 @@ enum Grab {
 /// What the robot can do at a stop, as its file says.
 #[derive(Default)]
 struct Choices {
-    /// The session that it was found for, and how many poses its arm had: a
-    /// real robot's arm learns new ones without a new session.
-    found: Option<(u32, usize)>,
+    /// The session and the robot that it was found for, and how many poses
+    /// its arm had: a real robot's arm learns new ones without a new session.
+    found: Option<(u32, usize, usize)>,
     legged: bool,
     /// It has an arm: it is one, or it carries one.
     arm: bool,
@@ -517,7 +518,8 @@ impl Choices {
     fn refresh(&mut self, session: &Session) {
         let cfg = &session.cfg;
         let arm = cfg.arm();
-        let found = (session.generation, arm.map_or(0, |a| a.poses.len()));
+        let poses = arm.map_or(0, |a| a.poses.len());
+        let found = (session.generation, session.chosen(), poses);
         if self.found == Some(found) {
             return;
         }
@@ -632,10 +634,24 @@ fn free(folder: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// The route, as chosen in the Route tab, and the run of it.
+/// A robot's route and the run of it, while another robot is chosen.
+#[derive(Default)]
+struct Own {
+    plan: RoutePlan,
+    run: Option<Run>,
+    ended: Option<String>,
+}
+
+/// The routes of the robots, each its own: the chosen robot's is the one
+/// that the Route tab shows, and the run of it. Every robot's route runs.
 #[derive(Resource, Default)]
 pub struct Route {
+    /// The chosen robot's route.
     pub plan: RoutePlan,
+    /// Whose route `plan` is: empty for the first robot's.
+    robot: String,
+    /// The other robots' routes, by their names.
+    others: BTreeMap<String, Own>,
     /// A click on the floor of the 3D view adds a spot: from the toolbar.
     pub marking: bool,
     /// Counts up when the stops change, to draw them again.
@@ -659,12 +675,73 @@ pub struct Route {
 }
 
 impl Route {
-    /// Takes the route of a project, and stops the one that runs.
-    pub fn set_plan(&mut self, plan: RoutePlan) {
-        self.plan = plan;
+    /// Takes the routes of a project: the first robot's, and the others' by
+    /// their names. The routes that run stop.
+    pub fn set_plans(&mut self, first: RoutePlan, others: BTreeMap<String, RoutePlan>) {
+        let own = |plan| Own {
+            plan,
+            ..Own::default()
+        };
+        let others = others.into_iter().map(|(name, plan)| (name, own(plan)));
+        self.others = others.collect();
+        self.others.insert(MAIN.to_owned(), own(first));
+        let robot = self.robot().to_owned();
+        let mine = self.others.remove(&robot).unwrap_or_default();
+        self.plan = mine.plan;
         self.run = None;
         self.ended = None;
         self.naming = None;
+        self.changed();
+    }
+
+    /// The route of the robot called `name`.
+    pub fn plan_of(&self, name: &str) -> Option<&RoutePlan> {
+        match name == self.robot() {
+            true => Some(&self.plan),
+            false => self.others.get(name).map(|own| &own.plan),
+        }
+    }
+
+    /// The routes of the robots other than the first, by their names, that
+    /// have stops: to save.
+    pub fn other_plans(&self) -> BTreeMap<String, RoutePlan> {
+        let mut plans: BTreeMap<String, RoutePlan> = (self.others.iter())
+            .map(|(name, own)| (name.clone(), own.plan.clone()))
+            .collect();
+        plans.insert(self.robot().to_owned(), self.plan.clone());
+        plans.remove(MAIN);
+        plans.retain(|_, plan| !plan.is_empty());
+        plans
+    }
+
+    /// Whose route `plan` is.
+    fn robot(&self) -> &str {
+        match self.robot.is_empty() {
+            true => MAIN,
+            false => &self.robot,
+        }
+    }
+
+    /// Shows the chosen robot's route, once another robot was chosen. The
+    /// one shown before keeps running.
+    fn sync(&mut self, session: &Session) {
+        let name = session.names.get(session.chosen());
+        let name = name.map_or(MAIN, String::as_str);
+        if name == self.robot() {
+            return;
+        }
+        let own = Own {
+            plan: std::mem::take(&mut self.plan),
+            run: self.run.take(),
+            ended: self.ended.take(),
+        };
+        let was = self.robot().to_owned();
+        self.others.insert(was, own);
+        let next = self.others.remove(name).unwrap_or_default();
+        (self.plan, self.run, self.ended) = (next.plan, next.run, next.ended);
+        name.clone_into(&mut self.robot);
+        self.naming = None;
+        self.grab = None;
         self.changed();
     }
 
@@ -691,6 +768,7 @@ impl Route {
     /// Adds a spot at x and y, facing `heading` degrees if it has one: from a
     /// click on the map or in the 3D view.
     pub fn add_spot(&mut self, [x, y]: [f64; 2], heading: Option<f64>, session: &mut Session) {
+        self.sync(session);
         if self.run.is_some() {
             session.notice = Some(RUNS.into());
             return;
@@ -731,6 +809,7 @@ impl Route {
     /// The names of the stops and the spots, made again only when the route
     /// or the scene changed.
     fn refresh(&mut self, session: &Session) {
+        self.sync(session);
         self.choices.refresh(session);
         let now = (self.version, session.generation);
         if self.refreshed == Some(now) {
@@ -763,6 +842,7 @@ impl Route {
         };
         let stamp = crate::sensors::stamp_now();
         let mut run = Run {
+            robot: session.chosen(),
             steps,
             names: stop_names(&self.plan.stops),
             round: 1,
@@ -797,6 +877,8 @@ fn spot_height(session: &Session) -> f64 {
 
 /// A route that runs.
 struct Run {
+    /// The robot that runs it, by its number.
+    robot: usize,
     /// The steps of each round, and the stop that each is for.
     steps: Planned,
     /// The stops' names, as they were when it started.
@@ -828,11 +910,11 @@ impl Run {
     /// Gives the robot the steps of a round, instead of what it does now.
     fn send(&mut self, session: &mut Session) -> bool {
         let steps = self.steps.iter().map(|(_, step)| *step).collect();
-        if !session.run_steps(steps) {
+        if !session.run_steps_of(self.robot, steps) {
             return false;
         }
-        self.orders = session.orders;
-        self.failures = session.failures;
+        self.orders = session.orders_of(self.robot);
+        self.failures = session.failures_of(self.robot);
         self.left = usize::MAX;
         self.moved = false;
         self.still = 0.0;
@@ -842,7 +924,7 @@ impl Run {
 
     /// Which of its steps the robot does now.
     fn now(&self, session: &Session) -> usize {
-        let left = session.queued().min(self.steps.len());
+        let left = session.queued_of(self.robot).min(self.steps.len());
         self.steps.len().saturating_sub(left + 1)
     }
 
@@ -857,19 +939,19 @@ impl Run {
         if session.generation != self.generation {
             return Some(RESTARTED.into());
         }
-        if session.failures != self.failures {
+        if session.failures_of(self.robot) != self.failures {
             return Some(FAILED.into());
         }
-        if session.orders != self.orders {
+        if session.orders_of(self.robot) != self.orders {
             return Some(TAKEN_OVER.into());
         }
-        let left = session.queued();
+        let left = session.queued_of(self.robot);
         if left != self.left {
             self.left = left;
             self.moved = false;
             self.still = 0.0;
         }
-        let state = session.view.state;
+        let state = session.state_of(self.robot);
         if state == State::Moving {
             self.moved = true;
             self.still = 0.0;
@@ -884,7 +966,7 @@ impl Run {
             let name = stop.map_or("the next stop", String::as_str);
             return Some(format!("The route stopped: there is no way to {name}."));
         }
-        if !settled || left > 0 || session.busy() || state == State::Moving {
+        if !settled || left > 0 || session.busy_of(self.robot) || state == State::Moving {
             return None;
         }
         if self.rounds.is_some_and(|n| self.round >= n) {
@@ -966,12 +1048,22 @@ pub fn follow(
     if !session.is_real() {
         dt *= session.pace;
     }
-    let Some(run) = &mut route.run else {
-        return;
-    };
-    if let Some(why) = run.follow(session, dt) {
+    if let Some(run) = &mut route.run
+        && let Some(why) = run.follow(session, dt)
+    {
         route.ended = Some(why);
         route.run = None;
+    }
+    // The other robots' routes run too, and say when they end.
+    for (name, own) in &mut route.others {
+        let Some(run) = &mut own.run else {
+            continue;
+        };
+        if let Some(why) = run.follow(session, dt) {
+            session.notice = Some(format!("{name}: {why}"));
+            own.ended = Some(why);
+            own.run = None;
+        }
     }
 }
 
@@ -1023,14 +1115,34 @@ fn ask(
 /// thread: in the route's folder, named by the round, the stop and the
 /// camera.
 fn take_photos(route: &mut Route, session: &mut Session, data: &Path) {
-    let asked = session.take_photos();
+    for i in 0..session.names.len() {
+        take_photos_of(route, session, i, data);
+    }
+}
+
+/// The same for the `i`th robot. Another robot than the first has its name
+/// before its photos' names.
+fn take_photos_of(route: &mut Route, session: &mut Session, i: usize, data: &Path) {
+    let asked = session.take_photos_of(i);
     if asked.is_empty() {
         return;
     }
     let mut shots = Vec::new();
     let mut folder = None;
+    let robot = match i {
+        0 => String::new(),
+        _ => format!("{} ", session.names[i]),
+    };
+    let run = match i == session.chosen() {
+        true => route.run.as_mut(),
+        false => {
+            let own = route.others.get_mut(&session.names[i]);
+            own.and_then(|own| own.run.as_mut())
+        }
+    };
+    let mut run = run.filter(|run| run.robot == i);
     for cameras in asked {
-        let (stop, round) = match &mut route.run {
+        let (stop, round) = match &mut run {
             Some(run) => {
                 let stop = photo_stop(&run.steps, run.photos);
                 run.photos += 1;
@@ -1040,8 +1152,9 @@ fn take_photos(route: &mut Route, session: &mut Session, data: &Path) {
             }
             None => (String::new(), None),
         };
-        for (camera, shot) in pictures(session, cameras, &mut route.photos.problem) {
-            shots.push((photo_name(round, &stop, &camera), shot));
+        for (camera, shot) in pictures(session, i, cameras, &mut route.photos.problem) {
+            let name = photo_name(round, &stop, &camera);
+            shots.push((format!("{robot}{name}"), shot));
         }
     }
     let folder = folder.unwrap_or_else(|| {
@@ -1056,14 +1169,15 @@ fn take_photos(route: &mut Route, session: &mut Session, data: &Path) {
 /// in `problem`.
 fn pictures(
     session: &Session,
+    i: usize,
     cameras: Cameras,
     problem: &mut Option<String>,
 ) -> Vec<(String, Shot)> {
-    let cfg = &session.cfg;
+    let cfg = session.cfg_of(i);
     let chosen = cameras.chosen(cfg);
     if chosen.is_empty() {
         let (camera, _) = cfg.camera();
-        return shot(session, &camera, true, problem).into_iter().collect();
+        return shot(session, i, &camera, true, problem).into_iter().collect();
     }
     let all = cfg.cameras();
     let first = robo_msgs::first_connected(all).map(|c| c.name.as_str());
@@ -1071,23 +1185,24 @@ fn pictures(
     for i in chosen {
         let camera = &all[i];
         let is_first = first == Some(camera.name.as_str());
-        shots.extend(shot(session, camera, is_first, problem));
+        shots.extend(shot(session, i, camera, is_first, problem));
     }
     shots
 }
 
-/// What `camera` sees now: in the simulation, or the real robot's latest
-/// picture from it. `first`: the robot's first connected camera, whose
-/// pictures a real robot sends apart from the others.
+/// What `camera`, on the `i`th robot, sees now: in the simulation, or the
+/// real robot's latest picture from it. `first`: the robot's first connected
+/// camera, whose pictures a real robot sends apart from the others.
 fn shot(
     session: &Session,
+    i: usize,
     camera: &Camera,
     first: bool,
     problem: &mut Option<String>,
 ) -> Option<(String, Shot)> {
     let name = camera.name.clone();
     let Some(robot) = session.real_robot() else {
-        let look = session.look(camera);
+        let look = session.look_of(i, camera);
         let shot = Shot {
             width: look.width,
             height: look.height,

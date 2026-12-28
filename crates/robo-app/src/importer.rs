@@ -89,7 +89,7 @@ impl Importer {
         self.open = true;
     }
 
-    /// Opens the wizard where it finds a picture of a floor plan.
+    /// Opens the wizard where it finds a picture or a PDF of a floor plan.
     pub fn floor_plan(&mut self) {
         self.source = Source::FloorPlan;
         self.page = 1;
@@ -97,7 +97,7 @@ impl Importer {
     }
 
     /// Whether the wizard takes `file`, dropped on the window, as a floor
-    /// plan.
+    /// plan: a picture or a PDF.
     pub fn takes_picture(&self, file: &Path) -> bool {
         self.open && self.source == Source::FloorPlan && fits(Source::FloorPlan, file)
     }
@@ -192,8 +192,8 @@ fn source(
         ),
         (
             Source::FloorPlan,
-            "A floor plan (picture)",
-            "A PNG or JPEG of a building plan. You mark a distance you know, and dark lines become walls.",
+            "A floor plan (picture or PDF)",
+            "A PNG, JPEG or PDF of a building plan. You mark a distance you know, and dark lines become walls.",
         ),
         (
             Source::Network,
@@ -291,7 +291,7 @@ fn title(source: Source) -> &'static str {
         Source::Robot => "Choose the robot's file",
         Source::Scene => "Choose the scene's file",
         Source::Map => "Choose the map's .yaml file",
-        Source::FloorPlan => "Choose the floor plan picture",
+        Source::FloorPlan => "Choose the floor plan picture or PDF",
         Source::Network | Source::Model => "Choose the file",
     }
 }
@@ -302,7 +302,7 @@ fn extensions(source: Source) -> &'static [&'static str] {
         Source::Robot => &["urdf", "xacro", "sdf", "xml", "mjcf"],
         Source::Scene => &["world", "sdf", "xml", "mjcf"],
         Source::Map => &["yaml", "yml"],
-        Source::FloorPlan => &["png", "jpg", "jpeg"],
+        Source::FloorPlan => &["png", "jpg", "jpeg", "pdf"],
         Source::Network | Source::Model => &[],
     }
 }
@@ -313,7 +313,7 @@ fn what(source: Source) -> &'static str {
         Source::Robot => "a robot",
         Source::Scene => "a Gazebo world or a MuJoCo scene",
         Source::Map => "a ROS map: it names no picture",
-        Source::FloorPlan => "a picture",
+        Source::FloorPlan => "a picture or a PDF",
         Source::Network | Source::Model => "what was asked for",
     }
 }
@@ -350,7 +350,7 @@ const MAP_TIPS: &[&str] = &[
 
 const PLAN_TIPS: &[&str] = &[
     "A PNG or JPEG of the plan, such as a scan, a photo taken from straight above, or an export from a drawing program.",
-    "For a PDF, export the page as PNG first, or take a screenshot of it.",
+    "A PDF works too: its first page is read, and another page can be chosen. The first time, Robo-Sim offers to install pypdfium2 into its own Python, which reads it.",
     "Plain plans work best: dark walls on a light background, with a scale bar or a length written on them.",
 ];
 
@@ -424,7 +424,7 @@ fn fits(source: Source, path: &Path) -> bool {
         (Source::Scene, "sdf") => text().contains("<world"),
         (Source::Scene, "xml" | "mjcf") => text().contains("<mujoco"),
         (Source::Map, _) => is_map(path),
-        (Source::FloorPlan, "png" | "jpg" | "jpeg") => true,
+        (Source::FloorPlan, "png" | "jpg" | "jpeg" | "pdf") => true,
         _ => false,
     }
 }
@@ -722,4 +722,18 @@ fn done(
             this.page = 0;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floor_plans_may_be_pdfs() {
+        for name in ["plan.png", "plan.JPG", "plan.jpeg", "plan.pdf", "Plan.PDF"] {
+            assert!(fits(Source::FloorPlan, Path::new(name)), "{name}");
+        }
+        assert!(!fits(Source::FloorPlan, Path::new("plan.txt")));
+        assert!(extensions(Source::FloorPlan).contains(&"pdf"));
+    }
 }

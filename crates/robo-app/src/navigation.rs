@@ -9,6 +9,7 @@ use crate::files::write_atomic;
 use crate::importer::Importer;
 use crate::mapping::{Guide, Reach};
 use crate::panel::{Files, make_scene};
+use crate::properties::restart_keeping_notice;
 use crate::real::RealWindow;
 use crate::session::Session;
 use crate::theme::orange;
@@ -234,11 +235,9 @@ fn methods(ui: &mut egui::Ui, nav: &mut Navigation, session: &mut Session, optio
     } else {
         ui.weak(now.arm_planner.about());
     }
-    if chosen.is_some() && session.chosen() != 0 {
-        session.notice = Some(crate::crew::FIRST_ONLY.into());
-    } else if let Some((key, value)) = chosen {
-        match set_method(options, key, value) {
-            Ok(()) => restart(session, options),
+    if let Some((key, value)) = chosen {
+        match set_method(session, options, key, value) {
+            Ok(()) => restart_keeping_notice(session, options),
             Err(e) => session.error = Some(format!("{e:#}")),
         }
     }
@@ -281,12 +280,19 @@ fn pick<T: Method>(ui: &mut egui::Ui, label: &str, now: T, all: &[T]) -> Option<
     (chosen != now).then_some(chosen)
 }
 
-/// Puts `key = "value"` in the robot file's `[navigation]`.
-fn set_method(options: &Options, key: &str, value: &str) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(&options.robot)?;
+/// Puts `key = "value"` in the chosen robot file's `[navigation]`. Another
+/// robot whose file is shared gets a copy of its own first.
+fn set_method(
+    session: &mut Session,
+    options: &Options,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<()> {
+    let robot = crate::crew::own_file(session, options)?;
+    let text = std::fs::read_to_string(&robot)?;
     let value = format!("{value:?}");
     let text = RobotConfig::change(&text, "navigation", key, &value)?;
-    write_atomic(&options.robot, text)?;
+    write_atomic(&robot, text)?;
     Ok(())
 }
 

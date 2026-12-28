@@ -157,8 +157,10 @@ impl ArmBrain {
             let contact = self.body.contact(to, 1.0).unwrap_or_default();
             return Err(format!("Something is in the way of the pose: {contact}."));
         }
-        let mut path = planner::plan_by(self.planner, &start, to, &self.chain.limits, free)
-            .ok_or("There is no free way to the pose.")?;
+        let levers = self.body.levers();
+        let limits = &self.chain.limits;
+        let path = planner::plan_by(self.planner, &start, to, limits, &levers, free);
+        let mut path = path.ok_or("There is no free way to the pose.")?;
         if start != from {
             path.insert(0, from.to_vec());
         }
@@ -178,8 +180,10 @@ impl ArmBrain {
                 None => "The arm cannot reach this point.".into(),
             }
         })?;
-        let mut path = planner::plan_by(self.planner, &start, &to, &self.chain.limits, free)
-            .ok_or("There is no free way to this point.")?;
+        let levers = self.body.levers();
+        let limits = &self.chain.limits;
+        let path = planner::plan_by(self.planner, &start, &to, limits, &levers, free);
+        let mut path = path.ok_or("There is no free way to this point.")?;
         if start != from {
             path.insert(0, from.to_vec());
         }
@@ -239,6 +243,9 @@ impl ArmBrain {
         let steps = (length / LINE_STEP).max(angle / LINE_TURN);
         let n = steps.ceil().max(1.0) as usize;
         let mut stops = vec![from.to_vec()];
+        // Between the stops too, no link may pass through anything.
+        let levers = self.body.levers();
+        let free = |q: &[f64]| self.body.is_free(q);
         for i in 1..=n {
             let s = i as f64 / n as f64;
             let mut pose = *goal;
@@ -261,6 +268,9 @@ impl ArmBrain {
             if !self.body.is_free(&q) {
                 let contact = self.body.contact(&q, 1.0).unwrap_or_default();
                 return Err(format!("Something is in the way of the line: {contact}."));
+            }
+            if !planner::is_clear(last, &q, &levers, &free) {
+                return Err("Something is in the way of the line.".into());
             }
             stops.push(q);
         }

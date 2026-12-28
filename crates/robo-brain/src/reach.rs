@@ -6,11 +6,13 @@
 //! Joint values are tried at random, the same every time, and each cell that
 //! the tool point lands in is marked. Cells where the tool pointed down are
 //! then grown into their neighbours, with a small search near the joint
-//! values that worked next door. What is in the way is not counted.
+//! values that worked next door. With `compute_with`, joint values where the
+//! arm touches something, or itself, do not count: see `Room`.
 
+use crate::collision::ArmBody;
 use crate::kinematics::Chain;
 use nalgebra::{UnitQuaternion, Vector3};
-use robo_msgs::Pose;
+use robo_msgs::{Arm, Obstacle, Pose};
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +27,9 @@ const TRIED: u8 = 4;
 
 /// Most cells in a map: a very large arm gets larger cells.
 const MOST_CELLS: usize = 2_000_000;
+/// How often joint values that touch something may put the tool point in a
+/// cell before the cell is given up: no time is lost inside things.
+const MOST_MISSES: u8 = 8;
 
 /// How finely and how long to look.
 #[derive(Clone, Debug)]
@@ -213,11 +218,11 @@ impl ReachMap {
 
     /// Marks the cells that the random joint values missed between cells
     /// that they reached: those with at least four of their six neighbours
-    /// reached.
-    fn close(&mut self) {
+    /// reached. Not those where the arm touched something, by `misses`.
+    fn close(&mut self, misses: &[u8]) {
         let mut holes = Vec::new();
         for (at, v) in self.cells.iter().enumerate() {
-            if v & REACH != 0 {
+            if v & REACH != 0 || misses[at] > 0 {
                 continue;
             }
             let around = self.neighbours(at).into_iter().flatten();
@@ -247,13 +252,48 @@ impl Random {
     }
 }
 
+/// What an arm keeps clear of, for `compute_with`: the things around it,
+/// from its base, and its own links, as its brain does.
+pub struct Room {
+    body: ArmBody,
+    floor: bool,
+}
+
+impl Room {
+    /// For `arm`, whose chain is `chain`, among the things `near` it.
+    /// `floor`: whether the plane that its base stands on counts, as for an
+    /// arm on a table. Loose things, which it may pick up, do not count.
+    pub fn new(arm: &Arm, chain: &Chain, near: &[Obstacle], floor: bool) -> anyhow::Result<Self> {
+        let mut body = ArmBody::load(&arm.urdf, chain, &arm.home, &arm.tool_link)?;
+        body.set_obstacles(near);
+        Ok(Self { body, floor })
+    }
+
+    /// Whether the arm touches nothing with its joints at `q`.
+    pub fn is_free(&self, q: &[f64]) -> bool {
+        self.body.is_clear(q, self.floor)
+    }
+}
+
 /// Works out the map of the arm `chain`, starting from the joint values
-/// `home`. Returns None as soon as `stop` is set.
+/// `home`. Returns None as soon as `stop` is set. Nothing is in the way.
 pub fn compute(
     chain: &Chain,
     home: &[f64],
     opt: &ReachOptions,
     stop: &AtomicBool,
+) -> Option<ReachMap> {
+    compute_with(chain, home, opt, stop, |_| true)
+}
+
+/// The same, counting only joint values for which `free` holds, such as
+/// those where the arm touches nothing: see `Room`.
+pub fn compute_with(
+    chain: &Chain,
+    home: &[f64],
+    opt: &ReachOptions,
+    stop: &AtomicBool,
+    free: impl Fn(&[f64]) -> bool,
 ) -> Option<ReachMap> {
     // Joints that turn without end go once around; slides add their length
     // to the reach.
@@ -272,6 +312,9 @@ pub fn compute(
     let down = -opt.down_within.cos();
     let mut random = Random(1);
     let mut q = vec![0.0; bounds.len()];
+    // For each cell: how often joint values that were not free put the tool
+    // point there.
+    let mut misses = vec![0u8; map.cells.len()];
     // Cells where the tool pointed down, and the joint values that did it.
     let mut open = VecDeque::new();
     for s in 0..opt.samples {
@@ -296,14 +339,24 @@ pub fn compute(
         let Some(at) = map.index([p.x, p.y, p.z]) else {
             continue;
         };
-        map.cells[at] |= REACH;
         let axis = tool.rotation * Vector3::z();
-        if axis.z <= down && map.cells[at] & DOWN == 0 {
+        let points_down = axis.z <= down;
+        let wanted = if points_down { DOWN } else { REACH };
+        // Free or not, it would tell nothing new.
+        if map.cells[at] & wanted != 0 || misses[at] >= MOST_MISSES {
+            continue;
+        }
+        if !free(&q) {
+            misses[at] += 1;
+            continue;
+        }
+        map.cells[at] |= REACH;
+        if points_down {
             map.cells[at] |= DOWN;
             open.push_back((at, q.clone()));
         }
     }
-    map.close();
+    map.close(&misses);
     // Grows the cells where the tool points down into the cells beside
     // them, from joint values that worked next door. This also fills cells
     // that the random joint values missed.
@@ -327,6 +380,7 @@ pub fn compute(
             };
             if let Some(found) = chain.solve_near(&goal, &q)
                 && above(chain, &found, opt.floor)
+                && free(&found)
             {
                 map.cells[next] |= REACH | DOWN;
                 open.push_back((next, found));
@@ -357,7 +411,7 @@ fn above(chain: &Chain, q: &[f64], floor: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robo_msgs::RobotConfig;
+    use robo_msgs::{ObstacleShape, RobotConfig};
 
     /// Two links that turn about z, flat on the table: 0.5 m, then 0.4 m.
     const FLAT: &str = r#"<robot name="flat">
@@ -463,6 +517,35 @@ mod tests {
         assert_eq!(map.at([0.5, 0.0, 0.02]), REACH | DOWN);
         // Nothing beyond the arm's length.
         assert_eq!(map.at([1.2 * chain.reach(), 0.0, 0.3]), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_tool_does_not_reach_into_things_in_the_way() -> anyhow::Result<()> {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../robots/arm6.toml");
+        let cfg = RobotConfig::load(file)?;
+        let arm = cfg.arm().expect("an arm");
+        let chain = Chain::of(arm)?;
+        // A box 40 cm wide on the table in front of the arm.
+        let block = Obstacle {
+            position: [0.5, 0.0, 0.2],
+            yaw: 0.0,
+            shape: ObstacleShape::Box([0.4; 3]),
+            loose: false,
+        };
+        let room = Room::new(arm, &chain, &[block], true)?;
+        let opt = ReachOptions {
+            cell: 0.08,
+            samples: 20_000,
+            ..ReachOptions::default()
+        };
+        let stop = AtomicBool::new(false);
+        let map = compute_with(&chain, &arm.home, &opt, &stop, |q| room.is_free(q));
+        let map = map.expect("not stopped");
+        assert_eq!(map.at([0.5, 0.0, 0.02]), 0);
+        assert_eq!(map.at([0.5, 0.0, 0.2]), 0);
+        // Behind the arm, nothing is in the way.
+        assert_ne!(map.at([-0.5, 0.0, 0.3]) & REACH, 0);
         Ok(())
     }
 }

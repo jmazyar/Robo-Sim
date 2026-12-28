@@ -1002,15 +1002,12 @@ impl Menus<'_> {
                 self.show.sensors = true;
                 front(ui, "Sensors");
             }
-            // They change the first robot's file.
-            let first = (self.session.chosen() != 0).then_some(crate::crew::FIRST_ONLY);
-            let own_file = not_real.or(first);
-            if tip(ui, own_file, "Choose sensors…", "Add or remove sensors") {
+            if tip(ui, not_real, "Choose sensors…", "Add or remove sensors") {
                 self.show.fit = true;
                 front(ui, "Choose sensors");
             }
             let hover = "Size, speeds and where its sensors are, without editing its file";
-            if tip(ui, own_file, "Robot properties…", hover) {
+            if tip(ui, not_real, "Robot properties…", hover) {
                 self.show.properties = true;
                 front(ui, "Robot properties");
             }

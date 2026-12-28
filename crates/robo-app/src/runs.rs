@@ -16,6 +16,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::{Color32, RichText, Stroke};
+use robo_sim::scene::MAIN;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
@@ -53,11 +54,13 @@ const IN_STEP: &str = "The ghost is as many seconds into its run as the live rob
                        its own, to compare the two side by side";
 const BOXES: &str = "This run was recorded with another robot shape: the ghost is drawn as \
                      boxes.";
+const NOT_HERE: &str = "which is not in this scene: the ghost is drawn as boxes.";
 const GO_TO: &str = "Go to this moment";
 /// How a failed step starts in a run's events.
 const FAILED: &str = "Step failed: ";
 const RESTARTED: &str = "Recording ended, as the run started again.";
 const TOO_LONG: &str = "Recording ended, as runs are 30 minutes long at most.";
+const OTHER_ROBOT: &str = "Recording ended, as another robot was chosen.";
 
 pub struct RunsPlugin;
 
@@ -80,6 +83,11 @@ pub struct Tape {
     /// The robot's name, and the scene's.
     pub robot: String,
     pub scene: String,
+    /// Which robot of the scene it is of, by its name there: "main" is the
+    /// first. Runs saved before scenes had several robots have none, and
+    /// are of the first.
+    #[serde(default)]
+    pub which: String,
     /// When it was recorded, in local time.
     pub started: String,
     /// Seconds between two frames.
@@ -119,6 +127,7 @@ impl Tape {
         Self {
             robot: robot.to_owned(),
             scene: scene.to_owned(),
+            which: MAIN.to_owned(),
             started: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
             every: EVERY,
             shapes,
@@ -127,6 +136,14 @@ impl Tape {
             joints: Vec::new(),
             events: Vec::new(),
             frames: Vec::new(),
+        }
+    }
+
+    /// The name in the scene of the robot that it is of.
+    pub fn robot_name(&self) -> &str {
+        match self.which.as_str() {
+            "" => MAIN,
+            name => name,
         }
     }
 
@@ -194,8 +211,9 @@ fn between(a: ShapePose, b: ShapePose, share: f32) -> ShapePose {
 
 /// A run that is being recorded.
 struct Recorder {
-    /// The session that it is of.
+    /// The session that it is of, and the robot, by its number.
     generation: u32,
+    robot: usize,
     /// On the live clock: when it started, and its last frame.
     start: f64,
     last: Option<f64>,
@@ -214,6 +232,7 @@ impl Recorder {
     fn new(generation: u32, start: f64, tape: Tape) -> Self {
         Self {
             generation,
+            robot: 0,
             start,
             last: None,
             auto: false,
@@ -224,12 +243,15 @@ impl Recorder {
         }
     }
 
-    /// Why the run ends at `time` in session `generation`, if it does: the
-    /// simulation started again, or the run is long enough.
-    fn ends(&self, generation: u32, time: f64) -> Option<&'static str> {
+    /// Why the run ends at `time` in session `generation`, with robot
+    /// `chosen`, if it does: the simulation started again, another robot
+    /// was chosen, or the run is long enough.
+    fn ends(&self, generation: u32, chosen: usize, time: f64) -> Option<&'static str> {
         let back = self.last.is_some_and(|last| time < last - 1e-9);
         if generation != self.generation || back {
             Some(RESTARTED)
+        } else if chosen != self.robot {
+            Some(OTHER_ROBOT)
         } else if time - self.start >= LONGEST - 1e-9 {
             Some(TOO_LONG)
         } else {
@@ -372,10 +394,15 @@ impl Runs {
 
     /// Starts recording, at `now` on the live clock.
     fn start(&mut self, session: &Session, now: f64, auto: bool) {
-        let shapes = session.sim().robot_shapes().len();
+        let chosen = session.chosen();
+        let shapes = session.sim().robot_shapes_of(chosen).len();
         let (robot, scene) = (&session.cfg.name, &session.scene_name);
-        let tape = Tape::new(robot, scene, shapes, session.is_arm());
+        let mut tape = Tape::new(robot, scene, shapes, session.is_arm());
+        if let Some(name) = session.names.get(chosen) {
+            tape.which.clone_from(name);
+        }
         let mut recorder = Recorder::new(session.generation, now, tape);
+        recorder.robot = chosen;
         recorder.auto = auto;
         recorder.failures = session.failures;
         self.recorder = Some(recorder);
@@ -514,8 +541,9 @@ fn record(
         runs.live_start = now;
         runs.busy = false;
     }
+    let (generation, chosen) = (session.generation, session.chosen());
     let recorder = runs.recorder.as_ref();
-    if let Some(why) = recorder.and_then(|r| r.ends(session.generation, now)) {
+    if let Some(why) = recorder.and_then(|r| r.ends(generation, chosen, now)) {
         runs.stop(data, why);
     }
     // The simulation went back in time.
@@ -564,7 +592,7 @@ fn record(
 /// The robot now, as a frame of `tape`. The names of values and joints that
 /// the run did not have yet are taken in.
 fn frame_now(session: &Session, tape: &mut Tape) -> Frame {
-    let sim = session.sim();
+    let (sim, chosen) = (session.sim(), session.chosen());
     let history = &session.history;
     if tape.names.is_empty() {
         tape.names.clone_from(&history.names);
@@ -581,10 +609,10 @@ fn frame_now(session: &Session, tape: &mut Tape) -> Frame {
         }
         _ => Vec::new(),
     };
-    let pose = sim.truth().pose;
-    let tool = sim.tool_point().filter(|_| tape.arm);
+    let pose = session.truth().pose;
+    let tool = sim.tool_point_of(chosen).filter(|_| tape.arm);
     let poses = sim.poses();
-    let mine = poses.get(sim.robot_shapes()).unwrap_or_default();
+    let mine = poses.get(sim.robot_shapes_of(chosen)).unwrap_or_default();
     Frame {
         t: 0.0,
         at: tool.unwrap_or(pose.position).map(|v| v as f32),
@@ -742,10 +770,21 @@ fn place((p, q): ShapePose) -> Transform {
     Transform::from_translation(p.into()).with_rotation(Quat::from_array(q))
 }
 
-/// Whether the run is of the robot that is loaded now, with the same shapes.
-fn fits(tape: &Tape, session: &Session) -> bool {
-    let shapes = session.sim().robot_shapes().len();
-    tape.robot == session.cfg.name && tape.shapes == shapes
+/// The number of the robot in this scene that the run is of, found by its
+/// name. None when the scene has no robot of that name.
+fn robot_of(tape: &Tape, session: &Session) -> Option<usize> {
+    let name = tape.robot_name();
+    let i = session.names.iter().position(|n| n == name)?;
+    (i < session.sim().robots()).then_some(i)
+}
+
+/// The robot of this scene that the run is of, when it is the same robot
+/// with the same shapes as then.
+fn fits(tape: &Tape, session: &Session) -> Option<usize> {
+    let i = robot_of(tape, session)?;
+    let shapes = session.sim().robot_shapes_of(i).len();
+    let same = tape.robot == session.cfg_of(i).name && tape.shapes == shapes;
+    same.then_some(i)
 }
 
 /// The ghost's meshes: those of the robot's own shapes, or small boxes when
@@ -756,12 +795,12 @@ fn ghost_meshes(
     graphics: Graphics,
     meshes: &mut Assets<Mesh>,
 ) -> Vec<Handle<Mesh>> {
-    if !fits(tape, session) {
+    let Some(robot) = fits(tape, session) else {
         let cube = meshes.add(Cuboid::from_length(BOX));
         return vec![cube; tape.shapes];
-    }
+    };
     let sim = session.sim();
-    let range = sim.robot_shapes();
+    let range = sim.robot_shapes_of(robot);
     let all = sim.visuals();
     let visuals = all.into_iter().skip(range.start).take(range.len());
     visuals
@@ -929,8 +968,14 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) {
         let step = ui.checkbox(&mut runs.in_step, "Keep in step with the live robot");
         step.on_hover_text(IN_STEP);
     });
-    if runs.ghost && !fits(&tape, session) {
-        ui.colored_label(orange(), BOXES);
+    if runs.ghost && fits(&tape, session).is_none() {
+        if robot_of(&tape, session).is_some() {
+            ui.colored_label(orange(), BOXES);
+        } else {
+            let name = tape.robot_name();
+            let text = format!("This run is of the robot \"{name}\", {NOT_HERE}");
+            ui.colored_label(orange(), text);
+        }
     }
     if !tape.events.is_empty() {
         egui::CollapsingHeader::new("Goals and failed steps")
@@ -1178,17 +1223,19 @@ mod tests {
         let mut recorder = Recorder::new(3, 10.0, Tape::new("AMR", "Empty", 1, false));
         recorder.add(12.0, Frame::default());
         assert_eq!(recorder.tape.frames[0].t, 2.0);
-        assert_eq!(recorder.ends(3, 12.5), None);
-        assert_eq!(recorder.ends(4, 12.5), Some(RESTARTED));
+        assert_eq!(recorder.ends(3, 0, 12.5), None);
+        assert_eq!(recorder.ends(4, 0, 12.5), Some(RESTARTED));
         // The simulated time went back.
-        assert_eq!(recorder.ends(3, 1.0), Some(RESTARTED));
+        assert_eq!(recorder.ends(3, 0, 1.0), Some(RESTARTED));
+        // A recording keeps to the robot it started with.
+        assert_eq!(recorder.ends(3, 1, 12.5), Some(OTHER_ROBOT));
     }
 
     #[test]
     fn runs_end_after_half_an_hour() {
         let recorder = Recorder::new(1, 5.0, Tape::new("AMR", "Empty", 1, false));
-        assert_eq!(recorder.ends(1, 5.0 + LONGEST - 1.0), None);
-        assert_eq!(recorder.ends(1, 5.0 + LONGEST), Some(TOO_LONG));
+        assert_eq!(recorder.ends(1, 0, 5.0 + LONGEST - 1.0), None);
+        assert_eq!(recorder.ends(1, 0, 5.0 + LONGEST), Some(TOO_LONG));
     }
 
     #[test]
@@ -1235,6 +1282,18 @@ mod tests {
         assert_eq!(list(&folder), [file]);
         assert_eq!(stem(&list(&folder)[0]), "Empty 2026-12-28 14-05-09");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn older_runs_are_of_the_first_robot() {
+        let tape = Tape::new("AMR", "Empty", 1, false);
+        let mut text = serde_json::to_value(tape).unwrap();
+        text.as_object_mut().unwrap().remove("which");
+        let old: Tape = serde_json::from_value(text).unwrap();
+        assert_eq!((old.which.as_str(), old.robot_name()), ("", MAIN));
+        let mut tape = Tape::new("AMR", "Empty", 1, false);
+        tape.which = "helper".into();
+        assert_eq!(tape.robot_name(), "helper");
     }
 
     #[test]

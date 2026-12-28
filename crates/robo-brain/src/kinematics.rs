@@ -393,6 +393,13 @@ impl Skeleton {
             .iter()
             .map(|s| (s.parent, s.child, s.drive.is_some()))
     }
+
+    /// How far each joint is from its parent link's frame, in metres, in the
+    /// order of `joints`.
+    pub fn offsets(&self) -> impl Iterator<Item = f64> + '_ {
+        let length = |s: &Step| s.origin.translation.vector.norm();
+        self.steps.iter().map(length)
+    }
 }
 
 #[cfg(test)]

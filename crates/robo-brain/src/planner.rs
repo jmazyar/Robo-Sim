@@ -1,11 +1,20 @@
 //! Finds a collision-free joint path with RRT-Connect: two random trees grow
 //! towards each other until they meet. The result is then shortened.
+//!
+//! A way between two joint positions is checked at steps so small that no
+//! joint moves more than `CHECK` and, given the arm's levers, no point of the
+//! arm moves more than `SWEEP`: a long link cannot pass a thin thing between
+//! two checks.
 
 use crate::kinematics::JointLimit;
 use robo_msgs::ArmPlanner;
 
 /// Largest joint change between two collision checks, in rad or m.
 const CHECK: f64 = 0.04;
+/// How far any point of the arm may move between two collision checks, in
+/// metres. Less than half the distance that the arm keeps from obstacles, so
+/// that nothing is passed between two checks.
+const SWEEP: f64 = 0.01;
 /// Largest joint change per tree branch.
 const BRANCH: f64 = 0.25;
 const ATTEMPTS: usize = 4000;
@@ -69,16 +78,17 @@ pub fn nearest_free(q: &[f64], free: impl Fn(&[f64]) -> bool) -> Option<Joints> 
     None
 }
 
+/// `levers`: for each joint, how far the arm's farthest point moves at most
+/// when it turns by one radian or slides by one metre. Empty: only the
+/// joints' steps count.
 pub fn plan(
     from: &[f64],
     to: &[f64],
     limits: &[JointLimit],
+    levers: &[f64],
     free: impl Fn(&[f64]) -> bool,
 ) -> Option<Vec<Joints>> {
-    let clear = |a: &[f64], b: &[f64]| {
-        let n = (distance(a, b) / CHECK).ceil().max(1.0) as usize;
-        (1..=n).all(|i| free(&blend(a, b, i as f64 / n as f64)))
-    };
+    let clear = |a: &[f64], b: &[f64]| is_clear(a, b, levers, &free);
     if clear(from, to) {
         return Some(vec![from.to_vec(), to.to_vec()]);
     }
@@ -150,44 +160,59 @@ pub fn plan(
     Some(path)
 }
 
-/// Plans with the chosen method.
+/// Plans with the chosen method, with `levers` as for `plan`.
 pub fn plan_by(
     how: ArmPlanner,
     from: &[f64],
     to: &[f64],
     limits: &[JointLimit],
+    levers: &[f64],
     free: impl Fn(&[f64]) -> bool,
 ) -> Option<Vec<Joints>> {
     match how {
-        ArmPlanner::RrtConnect => plan(from, to, limits, free),
-        ArmPlanner::Straight => straight(from, to, free),
-        ArmPlanner::RrtStar => rrt_star(from, to, limits, free),
+        ArmPlanner::RrtConnect => plan(from, to, limits, levers, free),
+        ArmPlanner::Straight => straight(from, to, levers, free),
+        ArmPlanner::RrtStar => rrt_star(from, to, limits, levers, free),
     }
 }
 
 /// Every joint straight to its goal at once, if nothing is in the way.
-pub fn straight(from: &[f64], to: &[f64], free: impl Fn(&[f64]) -> bool) -> Option<Vec<Joints>> {
-    is_clear(from, to, &free).then(|| vec![from.to_vec(), to.to_vec()])
+pub fn straight(
+    from: &[f64],
+    to: &[f64],
+    levers: &[f64],
+    free: impl Fn(&[f64]) -> bool,
+) -> Option<Vec<Joints>> {
+    is_clear(from, to, levers, &free).then(|| vec![from.to_vec(), to.to_vec()])
 }
 
-/// Whether every step from `a` to `b` is free.
-fn is_clear(a: &[f64], b: &[f64], free: &impl Fn(&[f64]) -> bool) -> bool {
+/// Whether every step from `a` to `b` is free, with `levers` as for `plan`.
+/// The steps of `CHECK` come first: they find most things in the way with
+/// fewer checks.
+pub fn is_clear(a: &[f64], b: &[f64], levers: &[f64], free: &impl Fn(&[f64]) -> bool) -> bool {
     let n = (distance(a, b) / CHECK).ceil().max(1.0) as usize;
-    (1..=n).all(|i| free(&blend(a, b, i as f64 / n as f64)))
+    let moves = a.iter().zip(b).map(|(a, b)| (b - a).abs());
+    let sweep: f64 = moves.zip(levers).map(|(d, lever)| d * lever).sum();
+    // Each of those steps in `k` smaller ones.
+    let k = (sweep / SWEEP / n as f64).ceil().max(1.0) as usize;
+    let all = n * k;
+    let at = |i: usize| free(&blend(a, b, i as f64 / all as f64));
+    (1..=n).all(|i| at(i * k)) && (1..=all).filter(|i| !i.is_multiple_of(k)).all(at)
 }
 
 /// RRT*: one tree from the start, which keeps improving its ways. A new
 /// branch hangs where the way back to the start is shortest, and branches near
 /// it change over to it when that makes their way shorter. It tries a fixed
 /// number of random joint positions, with the same random numbers every time.
-/// The way is then shortened, as `plan` does.
+/// The way is then shortened, as `plan` does. `levers` as for `plan`.
 pub fn rrt_star(
     from: &[f64],
     to: &[f64],
     limits: &[JointLimit],
+    levers: &[f64],
     free: impl Fn(&[f64]) -> bool,
 ) -> Option<Vec<Joints>> {
-    let clear = |a: &[f64], b: &[f64]| is_clear(a, b, &free);
+    let clear = |a: &[f64], b: &[f64]| is_clear(a, b, levers, &free);
     if clear(from, to) {
         return Some(vec![from.to_vec(), to.to_vec()]);
     }
@@ -345,17 +370,15 @@ mod tests {
         };
         // A wall with a gap at the top.
         let free = |q: &[f64]| q[0].abs() > 0.2 || q[1] > 2.0;
-        let path = plan(&[-1.0, 0.0], &[1.0, 0.0], &[limit(), limit()], free).unwrap();
+        let path = plan(&[-1.0, 0.0], &[1.0, 0.0], &[limit(), limit()], &[], free);
+        let path = path.unwrap();
         assert_eq!((path[0][0], path.last().unwrap()[0]), (-1.0, 1.0));
         for w in path.windows(2) {
             assert!((0..=100).all(|i| free(&blend(&w[0], &w[1], i as f64 / 100.0))));
         }
-        assert!(
-            plan(&[-1.0, 0.0], &[1.0, 0.0], &[limit(), limit()], |q| q[0]
-                .abs()
-                > 0.2)
-            .is_none()
-        );
+        let wall = |q: &[f64]| q[0].abs() > 0.2;
+        let blocked = plan(&[-1.0, 0.0], &[1.0, 0.0], &[limit(), limit()], &[], wall);
+        assert!(blocked.is_none());
     }
 
     fn limits() -> [JointLimit; 2] {
@@ -372,27 +395,51 @@ mod tests {
         // A wall with a gap at the top.
         let free = |q: &[f64]| q[0].abs() > 0.2 || q[1] > 2.0;
         let (a, b) = ([-1.0, 0.0], [1.0, 0.0]);
-        let path = rrt_star(&a, &b, &limits(), free).unwrap();
+        let path = rrt_star(&a, &b, &limits(), &[], free).unwrap();
         assert_eq!((path[0][0], path.last().unwrap()[0]), (-1.0, 1.0));
         for w in path.windows(2) {
             assert!((0..=100).all(|i| free(&blend(&w[0], &w[1], i as f64 / 100.0))));
         }
         // The same goal gives the same way.
-        let again = plan_by(ArmPlanner::RrtStar, &a, &b, &limits(), free);
+        let again = plan_by(ArmPlanner::RrtStar, &a, &b, &limits(), &[], free);
         assert_eq!(again, Some(path));
         let wall = |q: &[f64]| q[0].abs() > 0.2;
-        assert!(rrt_star(&a, &b, &limits(), wall).is_none());
+        assert!(rrt_star(&a, &b, &limits(), &[], wall).is_none());
     }
 
     #[test]
     fn straight_refuses_a_line_that_collides() {
         let free = |q: &[f64]| q[0].abs() > 0.2 || q[1] > 2.0;
         let (a, b) = ([-1.0, 0.0], [1.0, 0.0]);
-        let through = plan_by(ArmPlanner::Straight, &a, &b, &limits(), free);
+        let through = plan_by(ArmPlanner::Straight, &a, &b, &limits(), &[], free);
         assert!(through.is_none());
         // Above the wall, the line is free.
         let (a, b) = ([-1.0, 2.5], [1.0, 2.5]);
-        let over = plan_by(ArmPlanner::Straight, &a, &b, &limits(), free);
+        let over = plan_by(ArmPlanner::Straight, &a, &b, &limits(), &[], free);
+        assert_eq!(over, Some(vec![a.to_vec(), b.to_vec()]));
+    }
+
+    #[test]
+    fn a_long_link_does_not_pass_a_thin_post_between_checks() {
+        // The first joint turns a link 1 m long, the second one 0.5 m long.
+        // Their tip, 1.5 m out, must not touch a post 3 cm wide: from 0.24
+        // to 0.26 rad of the first joint.
+        let free = |q: &[f64]| !(0.24..0.26).contains(&q[0]);
+        let (a, b) = ([0.0, 0.0], [0.5, 0.0]);
+        // At joint steps alone, 0.038 rad apart, the post falls between two
+        // of them.
+        assert!(is_clear(&a, &b, &[], &free));
+        let line = plan_by(ArmPlanner::Straight, &a, &b, &limits(), &[], free);
+        assert!(line.is_some());
+        // With steps of at most 1 cm at the tip, it is found.
+        let levers = [1.5, 0.5];
+        assert!(!is_clear(&a, &b, &levers, &free));
+        for how in [ArmPlanner::Straight, ArmPlanner::RrtConnect] {
+            assert!(plan_by(how, &a, &b, &limits(), &levers, free).is_none());
+        }
+        // Where it is not in the way, a straight line is still one line.
+        let (a, b) = ([0.3, -1.0], [0.6, 1.0]);
+        let over = plan_by(ArmPlanner::Straight, &a, &b, &limits(), &levers, free);
         assert_eq!(over, Some(vec![a.to_vec(), b.to_vec()]));
     }
 }

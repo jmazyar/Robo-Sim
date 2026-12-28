@@ -406,9 +406,42 @@ type Seen = (PathBuf, Option<SystemTime>);
 /// they were looked for.
 type Arms = (usize, Vec<(String, PathBuf)>);
 
+/// Which simulation and robot a file was found for, and the file, or why
+/// it was not found.
+type FileFor = ((u32, usize), Result<PathBuf, String>);
+
+/// The chosen robot's file, as `crate::crew::file_of` finds it. It is found
+/// again only when the simulation or the chosen robot changes, as that may
+/// read the scene's file.
+#[derive(Default)]
+pub(crate) struct ChosenFile(Option<FileFor>);
+
+impl ChosenFile {
+    /// The chosen robot's file, or why it is not found.
+    pub(crate) fn get(&mut self, session: &Session, options: &Options) -> Result<PathBuf, String> {
+        let key = (session.generation, session.chosen());
+        if let Some((known, found)) = &self.0
+            && *known == key
+        {
+            return found.clone();
+        }
+        let found = crate::crew::file_of(session, options);
+        let found = found.map_err(|e| format!("{e:#}"));
+        self.0 = Some((key, found.clone()));
+        found
+    }
+
+    /// Finds the file again next time, as after the scene was saved.
+    pub(crate) fn forget(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// The window's copy of the robot's values.
 #[derive(Default)]
 pub struct Working {
+    /// The chosen robot's file.
+    file: ChosenFile,
     seen: Option<Seen>,
     /// When the file was looked at last, to see whether it changed.
     looked: Option<Instant>,
@@ -534,6 +567,7 @@ pub fn tab(
     let pass = ui.ctx().cumulative_pass_nr();
     if pass > *shown + 1 {
         state.seen = None;
+        state.file.forget();
     }
     *shown = pass;
     let (robots, angles) = (&files.0.robots, files.1.angles);
@@ -554,7 +588,15 @@ fn contents(
         ui.label("Disconnect the real robot first: this changes the robot's file.");
         return;
     }
-    state.load(&options.robot);
+    let robot = match state.file.get(session, options) {
+        Ok(robot) => robot,
+        Err(e) => {
+            let e = format!("The robot's file is not found: {e}");
+            ui.colored_label(ui.visuals().error_fg_color, e);
+            return;
+        }
+    };
+    state.load(&robot);
     // Which of an arm's joints slide, for their start positions.
     let slides = session.sliding();
     let red = ui.visuals().error_fg_color;
@@ -570,9 +612,9 @@ fn contents(
     ui.label(ABOUT);
     let mut changed = fields(ui, &mut v.now, &v.wrong, angles, &slides);
     let arms = &mut state.arms;
-    changed |= carried(ui, v, arms, robots, &options.robot, angles, &slides);
+    changed |= carried(ui, v, arms, robots, &robot, angles, &slides);
     if changed {
-        v.check(&options.robot);
+        v.check(&robot);
     }
     ui.add_space(4.0);
     ui.weak(SENSORS);
@@ -604,12 +646,15 @@ fn contents(
     }
     if redo && let Some(undone) = v.undone.take() {
         v.now = undone;
-        v.check(&options.robot);
+        v.check(&robot);
     }
     if save {
-        match write_file(&options.robot, v) {
+        // Another robot whose file is shared gets a copy of its own first.
+        let file = crate::crew::own_file(session, options);
+        match file.and_then(|file| write_file(&file, v)) {
             Ok(()) => {
-                restart(session, options);
+                restart_keeping_notice(session, options);
+                state.file.forget();
                 state.seen = None;
                 // Saved: nothing to keep for later.
                 state.values = None;
@@ -619,6 +664,16 @@ fn contents(
                 v.wrong.insert(String::new(), e);
             }
         }
+    }
+}
+
+/// Starts the simulation again after the chosen robot's file changed. A
+/// notice, such as that the robot got a file of its own, stays.
+pub(crate) fn restart_keeping_notice(session: &mut Session, options: &Options) {
+    let notice = session.notice.take();
+    restart(session, options);
+    if notice.is_some() {
+        session.notice = notice;
     }
 }
 

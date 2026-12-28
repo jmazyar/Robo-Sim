@@ -20,11 +20,12 @@ use std::time::Duration;
 
 /// The helper scripts that the app carries, by name. They are written into
 /// the data folder before they start, as the Python modules are.
-const SCRIPTS: [(&str, &str); 4] = [
+const SCRIPTS: [(&str, &str); 5] = [
     ("webcam", WEBCAM),
     ("video", VIDEO),
     ("lidar", LIDAR),
     ("bag", BAG),
+    ("pdf", PDF),
 ];
 /// Lists the cameras of this computer, and sends their pictures.
 const WEBCAM: &str = include_str!("../../../python/helpers/webcam.py");
@@ -34,6 +35,8 @@ const VIDEO: &str = include_str!("../../../python/helpers/video.py");
 const LIDAR: &str = include_str!("../../../python/helpers/lidar.py");
 /// Plays a ROS 2 recording, a bag.
 const BAG: &str = include_str!("../../../python/helpers/bag.py");
+/// Makes a picture of a PDF's page, for the floor plan wizard.
+const PDF: &str = include_str!("../../../python/helpers/pdf.py");
 
 #[cfg(windows)]
 const PYTHONS: [&str; 2] = ["python", "py"];

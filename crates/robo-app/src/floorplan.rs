@@ -1,8 +1,9 @@
 //! A scene from a floor plan: a picture of a building's plan, such as a PNG
-//! or a JPEG. A length that is known gives its scale, and its dark lines
-//! become walls.
+//! or a JPEG, or a page of a PDF, which a Python helper makes a picture of.
+//! A length that is known gives its scale, and its dark lines become walls.
 
 use crate::Options;
+use crate::helper::{self, Helper};
 use crate::panel::Files;
 use crate::session::Session;
 use crate::theme::{green, orange, red};
@@ -14,6 +15,9 @@ use robo_link::Picture;
 use robo_msgs::CompressedImage;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Pictures larger than this, in pixels on a side, are made smaller first.
 const LARGEST: usize = 4096;
@@ -32,6 +36,15 @@ const AREA: [f32; 2] = [440.0, 330.0];
 const TINT: egui::Color32 = egui::Color32::from_rgba_premultiplied(140, 20, 20, 140);
 const CLEAR: egui::Color32 = egui::Color32::TRANSPARENT;
 const STEPS: [&str; 3] = ["Scale", "Walls", "Start and name"];
+/// The package that Robo-Sim's Python reads PDFs with.
+const PDF_PACKAGE: &str = "pypdfium2";
+const NEEDS_PDF: &str = "To read a PDF, Robo-Sim's Python needs the package pypdfium2. It is \
+                         installed once, into Robo-Sim's own Python.";
+const READING: &str = "Reading the PDF…";
+/// How long making a picture of a PDF's page may take.
+const PDF_WAIT: Duration = Duration::from_secs(120);
+/// Counts the pictures made of PDFs' pages, for their file names.
+static PICTURES: AtomicU64 = AtomicU64::new(0);
 
 /// A floor plan's picture in shades of grey, row by row from the top: 0 is
 /// black and 255 white.
@@ -45,6 +58,10 @@ pub(crate) struct Plan {
 
 /// Pixels in shades of grey, with how many there are across and down.
 type Pixels = ([usize; 2], Vec<u8>);
+
+/// A PDF's page read as a plan, with how many pages the PDF has, or why it
+/// cannot be.
+type PdfPage = Result<(Plan, usize), String>;
 
 /// Cells across, cells down, and whether each is a wall, row by row from
 /// the top.
@@ -80,6 +97,75 @@ pub(crate) fn read(path: &Path) -> anyhow::Result<Plan> {
         grey,
         shrunk,
     })
+}
+
+/// Whether `file` is a PDF, by its name.
+pub(crate) fn is_pdf(file: &Path) -> bool {
+    let ext = file.extension().unwrap_or_default();
+    ext.eq_ignore_ascii_case("pdf")
+}
+
+/// What the PDF helper is given, to put page `page` of `file`, from 1, as a
+/// PNG in `out`.
+fn pdf_args(file: &Path, page: usize, out: &Path) -> Vec<String> {
+    vec![
+        "--page".into(),
+        page.to_string(),
+        "--out".into(),
+        out.display().to_string(),
+        "--".into(),
+        file.display().to_string(),
+    ]
+}
+
+/// A new file in a temporary folder for the picture of a PDF's page.
+fn page_picture() -> PathBuf {
+    let n = PICTURES.fetch_add(1, Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("robo-sim-{}", std::process::id()));
+    folder.join(format!("floor-plan-page-{n}.png"))
+}
+
+/// Deletes the picture of a PDF's page, and its folder once it is empty.
+fn remove_picture(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    if let Some(folder) = file.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
+}
+
+/// Reads page `page` of the PDF in `file`, from 1, with a helper that runs
+/// with Robo-Sim's Python, and tells how many pages it has. Waits until
+/// that is done, so it runs in a thread of its own.
+fn read_pdf(file: &Path, page: usize, data: &Path) -> PdfPage {
+    let out = page_picture();
+    let args = pdf_args(file, page, &out);
+    let helper = Helper::start("pdf", &args, data);
+    let mut helper = helper.map_err(|e| format!("{e:#}"))?;
+    let began = Instant::now();
+    loop {
+        // Before its messages: all that it said is in them once it ended.
+        let ended = helper.ended();
+        for message in helper.take() {
+            if message.head["kind"] == "page" {
+                let pages = message.head["pages"].as_u64().unwrap_or(1) as usize;
+                let plan = read(&out).map_err(|e| format!("{e:#}"));
+                remove_picture(&out);
+                return Ok((plan?, pages));
+            }
+        }
+        if ended {
+            // Its last error line may come a moment after its output ends.
+            std::thread::sleep(Duration::from_millis(100));
+            let why = helper.problem();
+            remove_picture(&out);
+            return Err(why.unwrap_or_default());
+        }
+        if began.elapsed() > PDF_WAIT {
+            remove_picture(&out);
+            return Err("making a picture of the page took too long".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Shades of grey of RGBA pixels, on white where they are see-through.
@@ -301,6 +387,13 @@ pub(crate) struct FloorPlan {
     /// The picture's file, and the picture read from it or why it cannot be.
     file: PathBuf,
     plan: Option<Result<Arc<Plan>, String>>,
+    /// For a PDF: the page read, from 1, the page chosen, and how many
+    /// pages it has, once that is known.
+    page: usize,
+    want: usize,
+    pages: Option<usize>,
+    /// The PDF's page, being read in the background.
+    reading: Option<JoinHandle<PdfPage>>,
     /// The picture as it shows, made once.
     picture: Option<egui::TextureHandle>,
     /// The step shown, from 0.
@@ -327,6 +420,10 @@ impl Default for FloorPlan {
         Self {
             file: PathBuf::new(),
             plan: None,
+            page: 1,
+            want: 1,
+            pages: None,
+            reading: None,
             picture: None,
             step: 0,
             zoom: 100.0,
@@ -343,13 +440,33 @@ impl Default for FloorPlan {
 }
 
 impl FloorPlan {
-    /// Starts again with the picture in `file`.
+    /// Starts again with the picture in `file`. A PDF is read later, in
+    /// the background.
     fn open(&mut self, file: &Path) {
         let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        let plan = if is_pdf(file) {
+            None
+        } else {
+            Some(read(file).map(Arc::new).map_err(|e| format!("{e:#}")))
+        };
         *self = Self {
             file: file.to_owned(),
-            plan: Some(read(file).map(Arc::new).map_err(|e| format!("{e:#}"))),
+            plan,
             name: format!("Plan {stem}"),
+            ..Self::default()
+        };
+    }
+
+    /// Starts again with another page of the PDF, keeping the name.
+    fn turn_to(&mut self, page: usize) {
+        let file = std::mem::take(&mut self.file);
+        let name = std::mem::take(&mut self.name);
+        *self = Self {
+            file,
+            name,
+            page,
+            want: page,
+            pages: self.pages,
             ..Self::default()
         };
     }
@@ -376,10 +493,20 @@ pub(crate) fn check(
     if fp.file != file {
         fp.open(file);
     }
+    let pdf = is_pdf(file);
+    if pdf {
+        if fp.plan.is_none() {
+            read_page(ui, fp, files.0.folder());
+        }
+        page_choice(ui, fp);
+    }
     let plan = match &fp.plan {
         Some(Ok(plan)) => plan.clone(),
         Some(Err(e)) => {
-            ui.colored_label(red(), format!("This picture cannot be used: {e}"));
+            ui.colored_label(red(), format!("This file cannot be used: {e}"));
+            if pdf && ui.button("Try again").clicked() {
+                fp.plan = None;
+            }
             return None;
         }
         None => return None,
@@ -430,6 +557,82 @@ pub(crate) fn check(
         }
     }
     made
+}
+
+/// Reads the PDF's page in the background, once Robo-Sim's Python has what
+/// it needs, and says so meanwhile.
+fn read_page(ui: &mut egui::Ui, fp: &mut FloorPlan, data: &Path) {
+    if let Some(reading) = fp.reading.take_if(|r| r.is_finished()) {
+        let read = match reading.join() {
+            Ok(read) => read,
+            Err(_) => Err("reading the PDF stopped".into()),
+        };
+        match read {
+            Ok((plan, pages)) => {
+                fp.pages = Some(pages);
+                fp.plan = Some(Ok(Arc::new(plan)));
+            }
+            Err(e) => fp.plan = Some(Err(e)),
+        }
+        return;
+    }
+    if fp.reading.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(READING);
+        });
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        return;
+    }
+    if !can_read_pdf(ui, data) {
+        return;
+    }
+    let (file, page, data) = (fp.file.clone(), fp.page, data.to_owned());
+    fp.reading = Some(std::thread::spawn(move || read_pdf(&file, page, &data)));
+    ui.ctx().request_repaint();
+}
+
+/// Whether Robo-Sim's Python can read PDFs. If it cannot, says so, with a
+/// button that installs what it needs.
+fn can_read_pdf(ui: &mut egui::Ui, data: &Path) -> bool {
+    let Some(missing) = helper::missing(&[PDF_PACKAGE], data) else {
+        helper::checking(ui);
+        return false;
+    };
+    if missing.is_empty() {
+        return true;
+    }
+    ui.colored_label(orange(), NEEDS_PDF);
+    let busy = helper::busy();
+    let button = egui::Button::new("Install pypdfium2");
+    if ui.add_enabled(!busy, button).clicked() {
+        helper::install(&[PDF_PACKAGE], data);
+    }
+    if let Some(said) = helper::installing() {
+        ui.weak(said);
+    }
+    // Once it is installed, Python is asked again.
+    if busy {
+        ui.ctx().request_repaint_after(Duration::from_millis(300));
+    }
+    false
+}
+
+/// Which page of a PDF of several pages is read.
+fn page_choice(ui: &mut egui::Ui, fp: &mut FloorPlan) {
+    let Some(pages) = fp.pages.filter(|n| *n > 1) else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label("Page");
+        ui.add(egui::DragValue::new(&mut fp.want).range(1..=pages));
+        ui.label(format!("of {pages}"));
+        let other = fp.want != fp.page && fp.reading.is_none();
+        if other && ui.button("Show this page").clicked() {
+            let want = fp.want;
+            fp.turn_to(want);
+        }
+    });
 }
 
 /// Step 1: two clicks and a length give the scale.
@@ -699,6 +902,42 @@ mod tests {
         let e = read(&file).err().unwrap();
         std::fs::remove_file(&file).ok();
         assert!(format!("{e:#}").contains("cannot be read"), "{e:#}");
+    }
+
+    #[test]
+    fn pdfs_by_their_names() {
+        assert!(is_pdf(Path::new("plans/floor 2.PDF")));
+        assert!(is_pdf(Path::new("plan.pdf")));
+        assert!(!is_pdf(Path::new("plan.png")));
+        assert!(!is_pdf(Path::new("pdf")));
+    }
+
+    #[test]
+    fn the_pdf_helper_is_told_the_page_and_where_to_put_it() {
+        let (file, out) = (Path::new("-odd name.pdf"), Path::new("out.png"));
+        let args = pdf_args(file, 3, out);
+        let want = ["--page", "3", "--out", "out.png", "--", "-odd name.pdf"];
+        assert_eq!(args, want);
+    }
+
+    #[test]
+    fn each_page_picture_has_its_own_file() {
+        let (a, b) = (page_picture(), page_picture());
+        assert_ne!(a, b);
+        assert!(a.extension().is_some_and(|e| e == "png"));
+        assert!(a.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn a_pdf_waits_to_be_read() {
+        let mut fp = FloorPlan::default();
+        fp.open(Path::new("no such plan.pdf"));
+        assert!(fp.plan.is_none() && fp.reading.is_none());
+        assert_eq!(fp.name, "Plan no such plan");
+        fp.pages = Some(4);
+        fp.turn_to(3);
+        assert_eq!((fp.page, fp.want, fp.pages), (3, 3, Some(4)));
+        assert_eq!(fp.name, "Plan no such plan");
     }
 
     #[test]

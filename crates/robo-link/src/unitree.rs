@@ -85,6 +85,8 @@ pub(crate) struct Unitree {
     state: Latest<SportModeState>,
     /// The `mode` of the last `SportModeState`.
     mode: Option<u8>,
+    /// Its `body_height`, if it gave one.
+    height: Option<f64>,
     scan: Latest<LaserScan>,
     goal: Latest<PoseStamped>,
     sent: i64,
@@ -102,6 +104,7 @@ impl Unitree {
         Ok(Self {
             state: link.latest(model.state())?,
             mode: None,
+            height: None,
             scan: link.latest(&cfg.topics.scan)?,
             goal: link.latest(&cfg.topics.goal)?,
             arm,
@@ -182,11 +185,19 @@ fn sits(model: Model, mode: Option<u8>) -> Option<bool> {
     }
 }
 
+/// The height of the robot's body above the floor, as it reports it. None
+/// if it leaves it at 0, as for a field that it does not fill.
+fn height(s: &SportModeState) -> Option<f64> {
+    let h = f64::from(s.body_height);
+    (h.is_finite() && h > 0.0).then_some(h)
+}
+
 impl RobotLink for Unitree {
     fn sensors(&mut self) -> Sensors {
         let state = self.state.take();
         if let Some(s) = &state {
             self.mode = Some(s.mode);
+            self.height = height(s);
         }
         Sensors {
             odom: state.map(|s| odometry(&s)),
@@ -219,6 +230,10 @@ impl RobotLink for Unitree {
 
     fn sitting(&self) -> Option<bool> {
         sits(self.model, self.mode)
+    }
+
+    fn body_height(&self) -> Option<f64> {
+        self.height
     }
 
     fn goal(&mut self) -> Option<PoseStamped> {
@@ -262,6 +277,17 @@ mod tests {
         assert_eq!(sit, Some((3, 1009)));
         assert_eq!(posture(Model::Go2, 4, false).map(|r| r.api_id), Some(1010));
         assert!(posture(Model::G1, 5, true).is_none() && posture(Model::H1, 5, false).is_none());
+    }
+
+    #[test]
+    fn robots_report_the_height_of_their_body() {
+        let at = |body_height| SportModeState {
+            body_height,
+            ..Default::default()
+        };
+        assert_eq!(height(&at(0.25)), Some(f64::from(0.25f32)));
+        assert_eq!(height(&at(0.0)), None);
+        assert_eq!(height(&at(f32::NAN)), None);
     }
 
     #[test]

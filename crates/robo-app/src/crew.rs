@@ -3,7 +3,7 @@
 //! names and paths of the robots in the 3D view.
 
 use crate::editor::Editor;
-use crate::session::{ONLY_SIMULATED, Session};
+use crate::session::{ONLY_SIMULATED, Session, robot_file};
 use crate::view::{over_view, to_bevy};
 use crate::{Options, Show};
 use bevy::prelude::*;
@@ -14,7 +14,7 @@ use robo_msgs::RobotConfig;
 use robo_sim::MOST_ROBOTS;
 use robo_sim::scene::{MAIN, Scene, SceneRobot};
 use std::f32::consts::FRAC_PI_2;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct CrewPlugin;
 
@@ -25,17 +25,12 @@ impl Plugin for CrewPlugin {
             (
                 // The click that places a robot is not also a goal.
                 click_to_add.before(crate::view::click_goal),
-                close_first_only,
                 draw_crew,
             ),
         )
         .add_systems(EguiPrimaryContextPass, name_crew);
     }
 }
-
-/// Why a window that changes the robot's file does nothing now.
-pub const FIRST_ONLY: &str = "This changes the first robot's file. Choose 'main' in the Robot \
-                              list at the top of the panel first.";
 
 /// Said where robots are added.
 pub const SLOWER: &str = "More robots make it slower.";
@@ -196,14 +191,106 @@ fn free_name(scene: &Scene, id: &str) -> String {
     name
 }
 
-/// Choose sensors and Robot properties change the first robot's file, so
-/// they close while another robot is chosen, and say why.
-fn close_first_only(mut session: ResMut<Session>, mut show: ResMut<Show>) {
-    if session.chosen() == 0 || !(show.fit || show.properties) {
-        return;
+/// The robot file of the chosen robot, to read: the first robot's own, or
+/// the one in the robots folder that the scene names for another robot.
+pub fn file_of(session: &Session, options: &Options) -> anyhow::Result<PathBuf> {
+    let i = session.chosen();
+    if i == 0 {
+        return Ok(options.robot.clone());
     }
-    (show.fit, show.properties) = (false, false);
-    session.notice = Some(FIRST_ONLY.into());
+    let scene = options.scene()?;
+    let name = session.names[i].as_str();
+    let other = scene.robot(name);
+    let other = anyhow::Context::with_context(other, || no_robot(name))?;
+    let file = robot_file(&options.robots, &other.file);
+    anyhow::Context::with_context(file, || no_file(&other.file, &options.robots))
+}
+
+/// The same, to write into. Another robot whose file the first robot or
+/// another one uses too gets a copy of its own first, in the robots folder,
+/// which the scene names from then on: the others stay as they are.
+pub fn own_file(session: &mut Session, options: &Options) -> anyhow::Result<PathBuf> {
+    let i = session.chosen();
+    if i == 0 {
+        return Ok(options.robot.clone());
+    }
+    anyhow::ensure!(
+        options.edited.is_none(),
+        "Save or discard the scene's changes in the scene editor first."
+    );
+    let mut scene = Scene::load(&options.scene)?;
+    let name = session.names[i].clone();
+    let same = |r: &SceneRobot| r.name.trim().eq_ignore_ascii_case(&name);
+    let k = scene.robots.iter().position(same);
+    let k = anyhow::Context::with_context(k, || no_robot(&name))?;
+    let id = scene.robots[k].file.trim().to_owned();
+    let file = robot_file(&options.robots, &id);
+    let file = anyhow::Context::with_context(file, || no_file(&id, &options.robots))?;
+    let others = scene.robots.iter().enumerate().filter(|(j, _)| *j != k);
+    let shared = others.map(|(_, r)| r.file.trim()).any(|f| f == id);
+    if !shared && id != crate::library::id(&options.robot) {
+        return Ok(file);
+    }
+    let copy = free_file(&options.robots, &format!("{id} {name}"));
+    if file.ends_with("robot.toml") {
+        let folder = file.parent().unwrap_or(options.robots.as_path());
+        copy_folder(folder, &options.robots.join(&copy))?;
+    } else {
+        std::fs::copy(&file, options.robots.join(format!("{copy}.toml")))?;
+    }
+    scene.robots[k].file.clone_from(&copy);
+    scene.save(&options.scene)?;
+    let text = format!(
+        "'{name}' has a robot file of its own now, '{copy}', so that the other robots stay \
+         as they are."
+    );
+    session.notice = Some(text);
+    let file = robot_file(&options.robots, &copy);
+    anyhow::Context::with_context(file, || no_file(&copy, &options.robots))
+}
+
+/// Why the chosen robot is not found in the scene.
+fn no_robot(name: &str) -> String {
+    format!("the scene has no robot called '{name}'")
+}
+
+/// Why a robot's file is not found.
+fn no_file(id: &str, robots: &Path) -> String {
+    format!("the robot '{id}' is not in {}", robots.display())
+}
+
+/// A name for a robot file in `robots` from `wanted`, with only letters,
+/// digits, spaces, - and _, and a number added when it is taken.
+fn free_file(robots: &Path, wanted: &str) -> String {
+    let fits = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_');
+    let safe = |c: char| if fits(c) { c } else { '_' };
+    let base: String = wanted.chars().map(safe).collect();
+    let taken = |id: &str| {
+        let file = robots.join(format!("{id}.toml"));
+        file.exists() || robots.join(id).exists()
+    };
+    let mut id = base.clone();
+    let mut n = 1;
+    while taken(&id) {
+        n += 1;
+        id = format!("{base} {n}");
+    }
+    id
+}
+
+/// Copies the folder `from`, with all that is in it, to `to`.
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// A ring around each robot that is not chosen, and the way that it plans,

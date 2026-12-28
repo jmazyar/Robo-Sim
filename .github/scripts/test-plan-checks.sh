@@ -72,6 +72,34 @@ for line in lint=true linux=false scripts=true "robots=unitree_go2 abb_irb120" c
   grep -qxF -- "$line" <<< "$got" || { echo "By hand: expected $line, got: $got"; failed=1; }
 done
 
+# show-failures.sh: one note per failed test, also from logs with Windows line
+# ends, whose carriage returns would break the notes.
+notes() { # what, expected note title, show-failures.sh's arguments...
+  local what=$1 want=$2 got
+  shift 2
+  got=$(bash .github/scripts/show-failures.sh "$@")
+  if [[ "$got" == *$'\r'* ]] || ! grep -qF -- "::error title=$want::" <<< "$got"; then
+    echo "Notes for $what: expected a note titled $want, got: $got"
+    failed=1
+  fi
+}
+scratch=$(mktemp -d)
+printf -- '---- tests::moves stdout ----\r\nwrong pose\r\nfailures:\r\n' > "$scratch/cargo.log"
+notes "cargo, Windows line ends" "Failed%3A tests%3A%3Amoves" cargo "$scratch/cargo.log"
+printf 'the end\r\n' > "$scratch/tail.log"
+notes "a title with a carriage return" "Robots" tail "$scratch/tail.log" $'Robots\r'
+cat > "$scratch/junit.xml" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><testsuite name="robo-sim::arm">
+<testcase classname="robo-sim::arm" name="reaches"><failure message="failed">panicked at 90° → 45°</failure><system-out>tried&#13;
+</system-out></testcase>
+<testcase classname="robo-sim::arm" name="passes"/>
+</testsuite></testsuites>
+EOF
+printf '  FAIL [ 0.1s] robo-sim::arm reaches\r\n' > "$scratch/tests.log"
+notes "nextest" "Failed%3A robo-sim%3A%3Aarm reaches" nextest "$scratch/tests.log" "$scratch/junit.xml"
+rm -rf "$scratch"
+
 if (( failed )); then
   echo "::error title=CI scripts::A script of the Check workflow does not work as expected: see above."
   exit 1

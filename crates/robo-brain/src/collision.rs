@@ -63,6 +63,9 @@ pub struct ArmBody {
     /// The link that the tool is on.
     tool_link: usize,
     held: Option<Held>,
+    /// For each joint of the chain: how far it slides at most, in metres,
+    /// or None if it turns.
+    slides: Vec<Option<f64>>,
 }
 
 impl ArmBody {
@@ -124,6 +127,9 @@ impl ArmBody {
         let slots = (skeleton.names())
             .map(|name| chain.limits.iter().position(|l| l.name == name))
             .collect();
+        let slides = (chain.moving().iter().zip(&chain.limits))
+            .map(|(&(_, slides), l)| slides.then_some(l.min.abs().max(l.max.abs())))
+            .collect();
         let mut body = Self {
             skeleton,
             slots,
@@ -138,6 +144,7 @@ impl ArmBody {
                 .position(|l| l.name == tool_link)
                 .unwrap_or_default(),
             held: None,
+            slides,
         };
         // Neighbours overlap at their joint by design. Parts that touch in the
         // home position are modelled too thick to be judged.
@@ -237,9 +244,54 @@ impl ArmBody {
                 .is_ok_and(|hit| hit.intersecting)
     }
 
+    /// How far any point of the arm, or of what it holds, moves at most when
+    /// a joint of the chain turns by one radian or slides by one metre, for
+    /// each joint of the chain: the farthest that such a point can be from
+    /// the joint, whatever the other joints do.
+    pub fn levers(&self) -> Vec<f64> {
+        let joints = self.skeleton.joints();
+        let steps: Vec<_> = joints.zip(self.skeleton.offsets()).collect();
+        let mut levers = vec![0.0; self.slides.len()];
+        let parts = self.parts.iter().map(|p| (p.link, p.center, p.radius));
+        let held = self.held.as_ref();
+        let held = held.map(|h| (self.tool_link, h.at * h.center, h.radius));
+        for (link, center, radius) in parts.chain(held) {
+            // From the frame of `link` up to the base: how far the point can
+            // be from the frame of each link on the way.
+            let mut far = f64::from(center.length() + radius);
+            let mut at = link;
+            for _ in 0..steps.len() {
+                let Some(s) = steps.iter().position(|((_, child, _), _)| *child == at) else {
+                    break;
+                };
+                let ((parent, _, _), offset) = steps[s];
+                let slot = self.slots[s];
+                let slides = slot.and_then(|j| self.slides[j]);
+                if let Some(j) = slot {
+                    let lever = if slides.is_some() { 1.0 } else { far };
+                    levers[j] = f64::max(levers[j], lever);
+                }
+                far += offset + slides.unwrap_or(0.0);
+                at = parent;
+            }
+        }
+        levers
+    }
+
     /// What the arm would touch with its joints at `q`. `margin` is the part
     /// of the usual distance to keep, from 0 to 1.
     pub fn contact(&self, q: &[f64], margin: f32) -> Option<String> {
+        self.contact_with(q, margin, true)
+    }
+
+    /// Whether the arm touches nothing with its joints at `q`, keeping the
+    /// usual distance. The plane that it stands on counts only if `floor`.
+    pub(crate) fn is_clear(&self, q: &[f64], floor: bool) -> bool {
+        self.contact_with(q, 1.0, floor).is_none()
+    }
+
+    /// The same as `contact`, with the floor only if `floor`.
+    fn contact_with(&self, q: &[f64], margin: f32, floor: bool) -> Option<String> {
         let links = self.links(q);
         let at = self.place(&links);
         let name = |part: usize| &self.names[self.parts[part].link];
@@ -251,7 +303,7 @@ impl ArmBody {
         {
             for (n, w) in self.walls.iter().enumerate() {
                 let is_floor = n + 1 == self.walls.len();
-                if is_floor && self.mounted[i] {
+                if is_floor && (self.mounted[i] || !floor) {
                     continue;
                 }
                 let margin = w.margin * margin;
@@ -270,14 +322,17 @@ impl ArmBody {
             // must not go into them.
             let at = links[self.tool_link] * held.at;
             for (n, w) in self.walls.iter().enumerate() {
+                let is_floor = n + 1 == self.walls.len();
+                if held.supports.contains(&n) || (is_floor && !floor) {
+                    continue;
+                }
                 let apart = (at * held.center - w.center).length();
-                if held.supports.contains(&n) || apart > held.radius + w.radius {
+                if apart > held.radius + w.radius {
                     continue;
                 }
                 if query::intersection_test(&at, &*held.shape, &w.at, &*w.shape)
                     .is_ok_and(|hit| hit.intersecting)
                 {
-                    let is_floor = n + 1 == self.walls.len();
                     let what = if is_floor { "the floor" } else { "an obstacle" };
                     return Some(format!("what it holds and {what}"));
                 }

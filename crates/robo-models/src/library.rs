@@ -717,9 +717,13 @@ fn curl(args: &[&str], input: &str) -> anyhow::Result<()> {
         "--proto",
         "=https",
     ])
+    // A busy server, such as one that answers 503 for a while, gets about a
+    // minute: curl waits 1, 2, 4, … seconds between tries.
     .args([
         "--retry",
-        "3",
+        "6",
+        "--retry-max-time",
+        "120",
         "--max-filesize",
         "100M",
         "--connect-timeout",

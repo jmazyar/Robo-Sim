@@ -723,6 +723,12 @@ pub struct Legged {
     /// mode.
     #[serde(default)]
     pub plan_sideways: bool,
+    /// How far its body goes down when it sits, in metres. None: 40% of its
+    /// height, as in the simulation. A real robot that does not report the
+    /// height of its body uses it to aim an arm that it carries while it
+    /// sits.
+    #[serde(default)]
+    pub sit_drop: Option<f64>,
     /// As for wheeled robots.
     #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
     pub lidars: Vec<Lidar>,
@@ -749,9 +755,19 @@ pub struct Legged {
     pub arm: Option<Arm>,
 }
 
+/// How much of its height a walking robot loses when it sits, unless its
+/// file says `sit_drop`. The simulation's own sitting uses the same share.
+pub const SIT_SHARE: f64 = 0.4;
+
 impl Legged {
     pub fn radius(&self) -> f64 {
         self.size[0].hypot(self.size[1]) / 2.0
+    }
+
+    /// How far its body goes down when it sits, in metres: `sit_drop`, or
+    /// else `SIT_SHARE` of its height.
+    pub fn sitting_drop(&self) -> f64 {
+        self.sit_drop.unwrap_or(SIT_SHARE * self.size[2])
     }
 }
 
@@ -2069,6 +2085,14 @@ impl RobotConfig {
                     "{section}.max_sideways is {}; it must not be below 0",
                     l.max_sideways
                 );
+                if let Some(drop) = l.sit_drop {
+                    ensure!(
+                        drop.is_finite() && (0.0..l.size[2]).contains(&drop),
+                        "{section}.sit_drop is {drop}; it must be at least 0 and less than the \
+                         robot's height, {} m",
+                        l.size[2]
+                    );
+                }
                 cameras("camera", &l.cameras)?;
                 cameras("thermal", &l.thermals)?;
                 ranges(&l.ranges)?;
@@ -2471,6 +2495,24 @@ mod tests {
             anyhow::bail!("not legged");
         };
         assert_eq!((l.max_speed, l.max_sideways), (0.5, 0.3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_walking_robot_sits_down_by_its_own_drop() -> anyhow::Result<()> {
+        let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+                    max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.0\n";
+        let drop = |text: &str| -> anyhow::Result<f64> {
+            match RobotConfig::parse(text)?.kind {
+                RobotKind::Legged(l) => Ok(l.sitting_drop()),
+                _ => anyhow::bail!("not legged"),
+            }
+        };
+        // 40% of its height, as in the simulation, unless its file says.
+        assert!((drop(text)? - 0.16).abs() < 1e-9);
+        assert_eq!(drop(&format!("{text}sit_drop = 0.1\n"))?, 0.1);
+        assert!(drop(&format!("{text}sit_drop = 0.5\n")).is_err());
+        assert!(drop(&format!("{text}sit_drop = -0.1\n")).is_err());
         Ok(())
     }
 

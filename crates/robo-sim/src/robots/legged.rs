@@ -6,8 +6,6 @@ use rapier3d::prelude::*;
 use robo_msgs::{Legged, Twist};
 use std::f32::consts::PI;
 
-/// How much of its height a walking robot loses when it sits.
-const SIT_DROP: f32 = 0.4;
 /// How fast its body goes down and up again, in m/s.
 const SIT_SPEED: f32 = 0.15;
 /// Closer than this, in metres, it has sat down or stood up.
@@ -79,10 +77,11 @@ impl LeggedSim {
         self.sit
     }
 
-    /// How far its body goes down for `sit`.
+    /// How far its body goes down for `sit`: its file's `sit_drop`, as for
+    /// the real robot, or else a share of its height.
     fn low(&self) -> f32 {
         if self.sit {
-            SIT_DROP * 2.0 * self.height
+            self.cfg.sitting_drop() as f32
         } else {
             0.0
         }

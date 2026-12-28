@@ -206,6 +206,8 @@ Take sizes, weights, and speeds from the maker's data sheet. If you had to estim
 
 For walking robots, `max_sideways` in `[type.legged]` says how fast it can walk sideways when told to, in m/s: with the drive pad's side arrows, **Q** and **E**, or by a program. 0, the default, gives half its speed ahead. The brain itself walks it sideways on its way only with `plan_sideways = true`, as for Spot. Leave that out when the robot's usual mode walks best ahead and back and turns, as a Go2's sport mode does: the brain then turns it instead.
 
+`sit_drop` in `[type.legged]` says how far a walking robot's body goes down when it sits, in metres, such as `sit_drop = 0.15`, in the simulation and on the real robot. An arm it carries is that much lower then, and the app aims it from there. Leave it out to use 40% of the robot's height. A robot that reports the height of its body, such as a Unitree Go2, is measured instead.
+
 For walking robots, `[type.legged.gait]` lists the leg joints: `swing` moves the leg back and forth, `lift` bends it while it is in the air, and `phase` from 0 to 1 says when. If the robot seems to walk backwards, change the signs.
 
 ## 3. List the files it needs

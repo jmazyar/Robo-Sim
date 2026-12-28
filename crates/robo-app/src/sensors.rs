@@ -1236,20 +1236,16 @@ fn about(cfg: &RobotConfig, view: View, real: bool) -> Option<&'static str> {
 /// Starts the simulation again with a sensor ticked on or off. The robot's
 /// file stays as it is.
 fn connect(session: &mut Session, options: &Options, kind: SensorKind, name: &str, on: bool) {
-    if session.chosen() != 0 {
-        session.notice = Some(crate::crew::FIRST_ONLY.into());
-        return;
-    }
     let mut cfg = session.cfg.clone();
     if let Some(connected) = flag(&mut cfg.kind, kind, name) {
         *connected = on;
     }
-    let started = (options.scene()).and_then(|scene| {
-        let mut new = Session::simulate_as(cfg, &scene)?;
-        new.add_crew(&scene, &options.robots)?;
-        Ok(new)
-    });
-    match started {
+    // The other robots go on as they run now.
+    let again = || -> anyhow::Result<Session> {
+        let scene = options.scene()?;
+        session.again_with(&scene, &options.robots, cfg)
+    };
+    match again() {
         Ok(mut new) => {
             new.set_faults(options.faults);
             session.replace(new);

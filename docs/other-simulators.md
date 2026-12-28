@@ -21,6 +21,7 @@ robo-check export robots/amr.toml scenes/warehouse.toml --for gazebo --to amr-in
 
 Good to know:
 
+- The scene's other robots, those added with **Scene → Add a robot here…**, come along, each at its start. Their names are made plain and kept apart, such as `helper` or `amr_2`. In Gazebo and Isaac Sim their topics and frames start with that name, such as `/helper/cmd_vel`; in MuJoCo their parts' names do, such as `helper/base_free`; as URDF each is a file of its own, such as `helper.urdf`. The folder's `README.txt` lists them. `robo-check export` finds their robot files in the `robots` folder beside the scene's folder.
 - People and other moving objects stand still in the exported scene.
 - In Gazebo and Isaac Sim, robots that aren't arms move as one solid body, as they do here. Wheels don't turn and legs don't step.
 - In MuJoCo, walking robots stand on their own legs. They need a controller to walk, and humanoids fall over without one.

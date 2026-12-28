@@ -58,6 +58,50 @@ struct Export<'a> {
     carried: Option<Carried>,
     floor: [f64; 2],
     things: Vec<Object>,
+    /// Its number among the robots: 0 for the first.
+    number: usize,
+    /// What its topics and frames start with, such as `helper/`: nothing for
+    /// the first robot.
+    prefix: String,
+    /// The scene's other robots, each without the scene.
+    others: Vec<Export<'a>>,
+}
+
+/// Another robot of the scene, beside the first one.
+pub struct Other {
+    /// What the scene calls it, such as "helper".
+    pub name: String,
+    pub cfg: RobotConfig,
+    /// Where it starts: x and y in metres, and the heading in degrees.
+    pub start: [f32; 3],
+}
+
+/// The scene's other robots, made from the robot files in `robots`, the data
+/// folder's: `<file>.toml`, or `<file>/robot.toml` for a robot with a 3D
+/// model.
+pub fn scene_robots(scene: &Scene, robots: &Path) -> anyhow::Result<Vec<Other>> {
+    let mut out = Vec::new();
+    for r in &scene.robots {
+        let name = r.file.trim();
+        let files = [
+            robots.join(format!("{name}.toml")),
+            robots.join(name).join("robot.toml"),
+        ];
+        let file = (files.into_iter().find(|f| f.is_file())).with_context(|| {
+            format!(
+                "the scene's robot '{}' is '{}', which is not in {}",
+                r.name,
+                r.file,
+                robots.display()
+            )
+        })?;
+        out.push(Other {
+            name: r.name.trim().to_owned(),
+            cfg: RobotConfig::load(file)?,
+            start: r.start,
+        });
+    }
+    Ok(out)
 }
 
 /// An object of the scene.
@@ -70,17 +114,39 @@ struct Object {
     mass: Option<f64>,
 }
 
-/// Writes everything into the new folder `to`.
+/// Writes everything into the new folder `to`, without the scene's other
+/// robots: see `export_with`.
 pub fn export(
     robot: &RobotConfig,
     scene: &Scene,
     format: Format,
     to: &Path,
 ) -> anyhow::Result<Warnings> {
+    export_with(robot, scene, &[], format, to)
+}
+
+/// Writes everything into the new folder `to`, with `others`, the scene's
+/// other robots, as `scene_robots` makes them.
+pub fn export_with(
+    robot: &RobotConfig,
+    scene: &Scene,
+    others: &[Other],
+    format: Format,
+    to: &Path,
+) -> anyhow::Result<Warnings> {
     ensure!(!to.exists(), "{} exists already", to.display());
     let mut warnings = Warnings::new();
-    let export = Export::new(robot, scene, &mut warnings)?;
-    warnings.extend(export.carried_note(format).map(String::from));
+    if others.len() < scene.robots.len() {
+        let left = scene.robots.len() - others.len();
+        warnings.push(format!("The scene's other robots are left out: {left}."));
+    }
+    let export = Export::new(robot, scene, others, &mut warnings)?;
+    for e in std::iter::once(&export).chain(&export.others) {
+        let note = e.carried_note(format).map(String::from);
+        if let Some(note) = note.filter(|n| !warnings.contains(n)) {
+            warnings.push(note);
+        }
+    }
     fs::create_dir_all(to).with_context(|| format!("cannot write to {}", to.display()))?;
     let result = (|| {
         let mut meshes = MeshWriter::new(to)?;
@@ -106,9 +172,14 @@ pub fn export(
                     to.join("scene.urdf"),
                     export.scene_model().urdf(&mut meshes)?,
                 )?;
+                for o in &export.others {
+                    let file = to.join(format!("{}.urdf", o.name));
+                    fs::write(file, o.robot.urdf(&mut meshes)?)?;
+                }
                 export.about_urdf()
             }
         };
+        let about = about + &export.about_others(format);
         let notes: String = warnings.iter().map(|w| format!("- {w}\n")).collect();
         let title = format!("{} in '{}', from Robo-Sim", robot.name, scene.name);
         fs::write(
@@ -125,68 +196,48 @@ pub fn export(
 }
 
 impl<'a> Export<'a> {
-    fn new(cfg: &'a RobotConfig, scene: &Scene, warnings: &mut Warnings) -> anyhow::Result<Self> {
+    fn new(
+        cfg: &'a RobotConfig,
+        scene: &Scene,
+        others: &'a [Other],
+        warnings: &mut Warnings,
+    ) -> anyhow::Result<Self> {
+        let start = scene.start_radians().map(f64::from);
+        let mut first = Self::member(cfg, start, scene)?;
+        first.things = things(scene, warnings);
+        // Names that no other robot may have, as models and files.
+        let mut taken = BTreeSet::from(["robot", "scene", "floor", "world"].map(String::from));
+        taken.insert(first.name.clone());
+        taken.extend(first.things.iter().map(|t| t.name.clone()));
+        for (i, o) in others.iter().enumerate() {
+            let [x, y, heading] = o.start.map(f64::from);
+            let start = [x, y, heading.to_radians()];
+            let mut other = Self::member(&o.cfg, start, scene)
+                .with_context(|| format!("the scene's robot '{}'", o.name))?;
+            other.name = unique(&o.name, &mut taken);
+            other.robot.name = other.name.clone();
+            other.number = i + 1;
+            other.prefix = format!("{}/", other.name);
+            first.others.push(other);
+        }
+        Ok(first)
+    }
+
+    /// A robot made from `cfg`, at `start`: x, y and its heading in radians,
+    /// with nothing around it.
+    fn member(cfg: &'a RobotConfig, start: [f64; 3], scene: &Scene) -> anyhow::Result<Self> {
         let Built {
             model: robot,
             home,
             laser,
             carried,
         } = robot(cfg)?;
-        let [x, y, heading] = scene.start_radians().map(f64::from);
+        let [x, y, heading] = start;
         let mut start = at([x, y, 0.0], heading);
         if let RobotKind::Drone(_) = cfg.kind {
             // Standing on its feet.
             let bottom = robot.bounds_of(|l| &l.collisions)?.0[2];
             start.translation.z = -bottom + 0.002;
-        }
-        let mut things = Vec::new();
-        let mut moving = 0;
-        for (i, b) in scene.boxes.iter().enumerate() {
-            moving += usize::from(b.walk_to.is_some());
-            let mut pose = at(b.pos.map(f64::from), b.yaw.to_radians().into());
-            // A ramp.
-            let pitch = f64::from(b.pitch.to_radians());
-            pose.rotation *= UnitQuaternion::from_euler_angles(0.0, pitch, 0.0);
-            things.push(Object {
-                name: format!("box_{}", i + 1),
-                pose,
-                geometry: Geometry::Box(b.size.map(f64::from)),
-                color: Some(color(b.color)),
-                mass: b.mass.map(f64::from).filter(|_| b.walk_to.is_none()),
-            });
-        }
-        for (i, c) in scene.cylinders.iter().enumerate() {
-            moving += usize::from(c.walk_to.is_some());
-            things.push(Object {
-                name: format!("cylinder_{}", i + 1),
-                pose: at(c.pos.map(f64::from), 0.0),
-                geometry: Geometry::Cylinder {
-                    radius: c.radius.into(),
-                    length: c.height.into(),
-                },
-                color: Some(color(c.color)),
-                mass: c.mass.map(f64::from).filter(|_| c.walk_to.is_none()),
-            });
-        }
-        for (i, m) in scene.meshes.iter().enumerate() {
-            things.push(Object {
-                name: format!("model_{}", i + 1),
-                pose: at(m.pos.map(f64::from), m.yaw.to_radians().into()),
-                geometry: Geometry::Mesh {
-                    file: m.file.clone(),
-                    scale: [m.scale.into(); 3],
-                    // A model whose up is y is stood up.
-                    pose: match m.y_up {
-                        true => Pose::rotation(Vector3::x() * FRAC_PI_2),
-                        false => Pose::identity(),
-                    },
-                },
-                color: m.color.map(|c| color(Some(c))),
-                mass: None,
-            });
-        }
-        if moving > 0 {
-            warnings.push(format!("Moving objects stand still there: {moving}."));
         }
         Ok(Self {
             cfg,
@@ -198,10 +249,118 @@ impl<'a> Export<'a> {
             laser,
             carried,
             floor: scene.floor.map(f64::from),
-            things,
+            things: Vec::new(),
+            number: 0,
+            prefix: String::new(),
+            others: Vec::new(),
         })
     }
 
+    /// A topic of the robot's, in its namespace.
+    fn topic(&self, name: &str) -> String {
+        match self.prefix.is_empty() {
+            true => name.to_owned(),
+            false => format!("{}{}", self.prefix, name.trim_start_matches('/')),
+        }
+    }
+
+    /// What the README says of the other robots, if there are any.
+    fn about_others(&self, format: Format) -> String {
+        if self.others.is_empty() {
+            return String::new();
+        }
+        let mut s = String::from("\nThe scene's other robots:\n");
+        for o in &self.others {
+            let [x, y, z]: [f64; 3] = o.start.translation.vector.into();
+            let heading = o.start.rotation.euler_angles().2.to_degrees();
+            let name = &o.name;
+            s += &format!(
+                "  {name}: starts at x {x:.3}, y {y:.3}, z {z:.3} m, facing {heading:.1} degrees"
+            );
+            s += &match format {
+                Format::Urdf => format!(", in {}.urdf.\n", o.name),
+                Format::Mujoco => format!(". Its parts' names start with {}.\n", o.prefix),
+                Format::Gazebo | Format::Isaac => {
+                    format!(". Its topics are under /{}.\n", o.name)
+                }
+            };
+        }
+        s
+    }
+}
+
+/// A name for another robot, from what the scene calls it, that is not in
+/// `taken`, and is then taken. It is a ROS name too.
+fn unique(wanted: &str, taken: &mut BTreeSet<String>) -> String {
+    let mut base = crate::library::file_id(wanted).unwrap_or_else(|_| "robot".into());
+    if base.starts_with(|c: char| c.is_ascii_digit()) {
+        base = format!("robot_{base}");
+    }
+    let mut name = base.clone();
+    let mut n = 1;
+    while taken.contains(&name) {
+        n += 1;
+        name = format!("{base}_{n}");
+    }
+    taken.insert(name.clone());
+    name
+}
+
+/// The objects of the scene. Says how many of them move.
+fn things(scene: &Scene, warnings: &mut Warnings) -> Vec<Object> {
+    let mut things = Vec::new();
+    let mut moving = 0;
+    for (i, b) in scene.boxes.iter().enumerate() {
+        moving += usize::from(b.walk_to.is_some());
+        let mut pose = at(b.pos.map(f64::from), b.yaw.to_radians().into());
+        // A ramp.
+        let pitch = f64::from(b.pitch.to_radians());
+        pose.rotation *= UnitQuaternion::from_euler_angles(0.0, pitch, 0.0);
+        things.push(Object {
+            name: format!("box_{}", i + 1),
+            pose,
+            geometry: Geometry::Box(b.size.map(f64::from)),
+            color: Some(color(b.color)),
+            mass: b.mass.map(f64::from).filter(|_| b.walk_to.is_none()),
+        });
+    }
+    for (i, c) in scene.cylinders.iter().enumerate() {
+        moving += usize::from(c.walk_to.is_some());
+        things.push(Object {
+            name: format!("cylinder_{}", i + 1),
+            pose: at(c.pos.map(f64::from), 0.0),
+            geometry: Geometry::Cylinder {
+                radius: c.radius.into(),
+                length: c.height.into(),
+            },
+            color: Some(color(c.color)),
+            mass: c.mass.map(f64::from).filter(|_| c.walk_to.is_none()),
+        });
+    }
+    for (i, m) in scene.meshes.iter().enumerate() {
+        things.push(Object {
+            name: format!("model_{}", i + 1),
+            pose: at(m.pos.map(f64::from), m.yaw.to_radians().into()),
+            geometry: Geometry::Mesh {
+                file: m.file.clone(),
+                scale: [m.scale.into(); 3],
+                // A model whose up is y is stood up.
+                pose: match m.y_up {
+                    true => Pose::rotation(Vector3::x() * FRAC_PI_2),
+                    false => Pose::identity(),
+                },
+            },
+            color: m.color.map(|c| color(Some(c))),
+            mass: None,
+        });
+    }
+    if moving > 0 {
+        warnings.push(format!("Moving objects stand still there: {moving}."));
+    }
+    things
+}
+
+impl Export<'_> {
     fn is_arm(&self) -> bool {
         matches!(self.cfg.kind, RobotKind::Arm(_))
     }
@@ -741,5 +900,180 @@ fn quadcopter(d: &Drone) -> Model {
         name: "robot".into(),
         links: vec![body],
         joints: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robo_sim::scene::SceneRobot;
+    use std::path::PathBuf;
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn load(robot: &str) -> RobotConfig {
+        RobotConfig::load(root().join(format!("robots/{robot}.toml"))).unwrap()
+    }
+
+    /// An empty folder's path, for one test.
+    fn fresh_folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("robo-export-{name}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The first robot is an AMR. Beside it, "helper", another AMR, and an
+    /// arm whose name, made plain, is the first robot's.
+    fn crew() -> (RobotConfig, Scene, Vec<Other>) {
+        let mut scene = Scene::load(root().join("scenes/empty.toml")).unwrap();
+        let others = vec![
+            Other {
+                name: "helper".into(),
+                cfg: load("amr"),
+                start: [2.0, 1.0, 90.0],
+            },
+            Other {
+                name: "AMR differential drive".into(),
+                cfg: load("arm6"),
+                start: [-2.0, 0.0, 0.0],
+            },
+        ];
+        for o in &others {
+            scene.robots.push(SceneRobot {
+                name: o.name.clone(),
+                file: "amr".into(),
+                start: o.start,
+            });
+        }
+        (load("amr"), scene, others)
+    }
+
+    #[test]
+    fn other_robots_get_names_of_their_own() {
+        let mut taken: BTreeSet<String> = ["robot", "helper"].map(String::from).into();
+        assert_eq!(unique("Helper", &mut taken), "helper_2");
+        assert_eq!(unique("helper", &mut taken), "helper_3");
+        assert_eq!(unique("2nd one", &mut taken), "robot_2nd_one");
+        assert_eq!(unique("", &mut taken), "robot_2");
+        assert_eq!(unique("Fetch & carry", &mut taken), "fetch_carry");
+    }
+
+    #[test]
+    fn the_scene_names_the_files_of_its_other_robots() {
+        let (_, mut scene, _) = crew();
+        let robots = root().join("robots");
+        let others = scene_robots(&scene, &robots).unwrap();
+        assert_eq!(others.len(), 2);
+        assert_eq!(others[0].name, "helper");
+        assert_eq!(others[1].start, [-2.0, 0.0, 0.0]);
+        scene.robots[1].file = "no such robot".into();
+        let Err(why) = scene_robots(&scene, &robots) else {
+            panic!("a robot file that is not there was found");
+        };
+        let why = why.to_string();
+        assert!(why.contains("AMR differential drive"), "{why}");
+    }
+
+    #[test]
+    fn without_them_the_other_robots_are_left_out() {
+        let dir = fresh_folder("left-out");
+        let (cfg, scene, _) = crew();
+        let to = dir.join("urdf");
+        let warnings = export(&cfg, &scene, Format::Urdf, &to).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("left out")),
+            "{warnings:?}"
+        );
+        assert!(!to.join("helper.urdf").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_format_has_the_other_robots() {
+        let dir = fresh_folder("crew");
+        let (cfg, scene, others) = crew();
+        let write = |format: Format| {
+            let to = dir.join(format.name().to_lowercase().replace(' ', "_"));
+            let warnings = export_with(&cfg, &scene, &others, format, &to).unwrap();
+            assert!(
+                !warnings.iter().any(|w| w.contains("left out")),
+                "{warnings:?}"
+            );
+            let about = fs::read_to_string(to.join("README.txt")).unwrap();
+            assert!(
+                about.contains("  helper: starts at x 2.000, y 1.000"),
+                "{about}"
+            );
+            assert!(
+                about.contains("  amr_differential_drive_2: starts"),
+                "{about}"
+            );
+            to
+        };
+
+        let to = write(Format::Gazebo);
+        let sdf = fs::read_to_string(to.join("world.sdf")).unwrap();
+        assert!(
+            sdf.contains("<model name=\"amr_differential_drive\">"),
+            "{sdf}"
+        );
+        assert!(
+            sdf.contains("<model name=\"helper\">\n      <pose>2 1 0 "),
+            "{sdf}"
+        );
+        assert!(sdf.contains("<model name=\"amr_differential_drive_2\">"));
+        assert!(sdf.contains("<topic>helper/cmd_vel</topic>"));
+        assert!(sdf.contains("<odom_frame>helper/odom</odom_frame>"));
+        assert!(sdf.contains("<topic>amr_differential_drive_2/joint_1/position</topic>"));
+        // Each laser scanner sees the other robots, but not its own.
+        assert!(sdf.contains("<visibility_flags>2</visibility_flags>"));
+        assert!(sdf.contains("<visibility_flags>4</visibility_flags>"));
+        assert!(sdf.contains(&format!("<visibility_mask>{}</visibility_mask>", !2u32)));
+        assert!(sdf.contains(&format!("<visibility_mask>{}</visibility_mask>", !4u32)));
+
+        let to = write(Format::Mujoco);
+        let xml = fs::read_to_string(to.join("scene.xml")).unwrap();
+        assert!(xml.contains("<freejoint name=\"base_free\"/>"), "{xml}");
+        assert!(xml.contains("<freejoint name=\"helper/base_free\"/>"));
+        assert!(xml.contains("<position name=\"amr_differential_drive_2/joint_1\""));
+        // They collide with each other and the first robot, not themselves.
+        assert!(xml.contains(" contype=\"4\" conaffinity=\"11\" "), "{xml}");
+        assert!(xml.contains(" contype=\"8\" conaffinity=\"7\" "));
+        for tag in ["body", "joint", "freejoint", "site", "position", "velocity"] {
+            let start = format!("<{tag} name=\"");
+            let mut names = BTreeSet::new();
+            for line in xml.lines().map(str::trim) {
+                if let Some(rest) = line.strip_prefix(&start) {
+                    let name = rest.split('"').next().unwrap();
+                    assert!(names.insert(name.to_owned()), "two {tag}s named {name}");
+                }
+            }
+        }
+
+        let to = write(Format::Urdf);
+        let helper = fs::read_to_string(to.join("helper.urdf")).unwrap();
+        assert!(helper.contains("<robot name=\"helper\">"), "{helper}");
+        assert!(to.join("amr_differential_drive_2.urdf").is_file());
+
+        let to = write(Format::Isaac);
+        let setup = fs::read_to_string(to.join("setup.json")).unwrap();
+        let setup: serde_json::Value = serde_json::from_str(&setup).unwrap();
+        assert_eq!(setup["robot"], "robot.urdf");
+        let crew = setup["others"].as_array().unwrap();
+        assert_eq!(crew.len(), 2);
+        assert_eq!(crew[0]["robot"], "helper.urdf");
+        assert_eq!(crew[0]["prim"], "helper");
+        assert_eq!(crew[0]["frame_prefix"], "helper/");
+        assert_eq!(crew[0]["topics"]["cmd_vel"], "helper/cmd_vel");
+        assert_eq!(crew[0]["start"][0], 2.0);
+        assert_eq!(crew[0]["start"][1], 1.0);
+        assert_eq!(crew[1]["kind"], "arm");
+        assert_eq!(crew[1]["fixed_base"], true);
+        assert!(to.join("helper.urdf").is_file());
+        assert!(to.join("amr_differential_drive_2.urdf").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

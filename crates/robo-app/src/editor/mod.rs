@@ -394,12 +394,53 @@ pub fn outline(editor: Res<Editor>, options: Res<Options>, mut gizmos: Gizmos) {
         }
     }
     view::draw_marks(&mut gizmos, &scene.places, &scene.zones);
-    let [x, y, yaw] = scene.start_radians();
-    let from = root * Vec3::new(x, y, 0.05);
-    let to = Vec3::new(x + yaw.cos(), y + yaw.sin(), 0.05);
-    gizmos.arrow(from, root * to, Color::srgb(0.2, 0.95, 0.5));
+    let others = scene.robots.iter().map(|r| r.start);
+    for [x, y, heading] in others.chain([scene.start]) {
+        let yaw = heading.to_radians();
+        let from = root * Vec3::new(x, y, 0.05);
+        let to = Vec3::new(x + yaw.cos(), y + yaw.sin(), 0.05);
+        gizmos.arrow(from, root * to, START);
+    }
 }
 
+/// The colour of the arrows where the robots start.
+const START: Color = Color::srgb(0.2, 0.95, 0.5);
+
+/// The names of the scene's other robots, beside where they start.
+fn name_robots(ctx: &egui::Context, scene: &Scene, (camera, at): View<'_>, primary: &Window) {
+    if scene.robots.is_empty() || !camera.is_active {
+        return;
+    }
+    let Some(shown) = camera.logical_viewport_rect() else {
+        return;
+    };
+    // From the window's pixels to egui's points.
+    let scale = primary.scale_factor() / ctx.pixels_per_point();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let font = egui::FontId::proportional(13.0);
+    let bottom = egui::Align2::CENTER_BOTTOM;
+    let green = egui::Color32::from_rgb(51, 242, 128);
+    for robot in &scene.robots {
+        let [x, y, _] = robot.start;
+        let spot = view::to_bevy() * Vec3::new(x, y, 0.5);
+        let Ok(spot) = camera.world_to_viewport(at, spot) else {
+            continue;
+        };
+        if !shown.contains(spot) {
+            continue;
+        }
+        let spot = egui::pos2(spot.x * scale, spot.y * scale);
+        let below = spot + egui::vec2(1.0, 1.0);
+        let name = robot.name.as_str();
+        painter.text(below, bottom, name, font.clone(), egui::Color32::BLACK);
+        painter.text(spot, bottom, name, font.clone(), green);
+    }
+}
+
+/// The camera of the 3D view, and where it is.
+type View<'a> = (&'a Camera, &'a GlobalTransform);
+
+#[allow(clippy::too_many_arguments)]
 pub fn window(
     mut contexts: EguiContexts,
     mut editor: ResMut<Editor>,
@@ -407,6 +448,8 @@ pub fn window(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     orbit: Single<&Orbit>,
+    camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    primary: Single<&Window, With<PrimaryWindow>>,
 ) -> Result {
     if !editor.open {
         return Ok(());
@@ -415,6 +458,7 @@ pub fn window(
     let Some(mut scene) = options.edited.clone().or_else(|| editor.shown.clone()) else {
         return Ok(());
     };
+    name_robots(ctx, &scene, *camera, &primary);
     let mut open = true;
     // While a value is dragged, only the frame follows. The rest comes at the end.
     let mut busy = editor.drag.is_some();

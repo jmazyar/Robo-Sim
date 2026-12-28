@@ -17,7 +17,7 @@ use bevy_egui::egui;
 use egui::{Color32, RichText};
 use robo_link::Description;
 use robo_models::Warnings;
-use robo_models::export::{Format, export};
+use robo_models::export::{Format, export_with, scene_robots};
 use robo_models::import::world;
 use robo_models::library::{self, Entry, Kind};
 use robo_msgs::{RobotConfig, RobotKind, Support};
@@ -117,9 +117,14 @@ impl Shop {
             .find(|f| !f.exists())
             .expect("numbers do not run out");
         let scene = options.scene();
+        let robots = options.robots.clone();
         self.open = true;
         self.start("Exporting", move |_| {
-            let warnings = export(&RobotConfig::load(&robot)?, &scene?, format, &to)?;
+            let scene = scene?;
+            // With the scene's other robots.
+            let others = scene_robots(&scene, &robots)?;
+            let robot = RobotConfig::load(&robot)?;
+            let warnings = export_with(&robot, &scene, &others, format, &to)?;
             Ok((Made::Export(to), warnings))
         });
     }

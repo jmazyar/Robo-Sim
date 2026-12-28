@@ -30,8 +30,17 @@ impl Export<'_> {
     /// Writes everything but the README into `to`.
     pub fn isaac(&self, to: &Path, meshes: &mut MeshWriter) -> anyhow::Result<()> {
         fs::write(to.join("robot.urdf"), self.robot.urdf(meshes)?)?;
+        for o in &self.others {
+            let file = to.join(format!("{}.urdf", o.name));
+            fs::write(file, o.robot.urdf(meshes)?)?;
+        }
         fs::write(to.join("scene.usda"), self.usd()?)?;
-        let setup = serde_json::to_string_pretty(&self.setup())?;
+        let mut setup = self.setup();
+        if !self.others.is_empty() {
+            let others: Vec<Value> = self.others.iter().map(Self::setup).collect();
+            setup["others"] = Value::Array(others);
+        }
+        let setup = serde_json::to_string_pretty(&setup)?;
         fs::write(to.join("setup.json"), setup + "\n")?;
         fs::write(to.join("isaac_sim.py"), SCRIPT)?;
         Ok(())
@@ -129,11 +138,11 @@ impl Export<'_> {
             _ => (Vec::new(), Vec::new()),
         };
         let t = &cfg.topics;
-        let topic = |name: &str| name.trim_start_matches('/').to_owned();
+        let topic = |name: &str| self.topic(name.trim_start_matches('/'));
         let p = self.start.translation;
         let yaw = self.start.rotation.euler_angles().2;
         let start = [p.x, p.y, p.z, yaw].map(round);
-        json!({
+        let mut setup = json!({
             "name": cfg.name,
             "robot": "robot.urdf",
             "scene": "scene.usda",
@@ -156,7 +165,14 @@ impl Export<'_> {
             "limits": {"forward": forward, "sideways": sideways, "turn": turn, "up": up},
             "arm_joints": arm_joints,
             "gripper_joints": gripper_joints,
-        })
+        });
+        // Another robot: its own file, prim, and frames.
+        if !self.prefix.is_empty() {
+            setup["robot"] = json!(format!("{}.urdf", self.name));
+            setup["prim"] = json!(self.name);
+            setup["frame_prefix"] = json!(self.prefix);
+        }
+        setup
     }
 
     pub fn about_isaac(&self) -> String {

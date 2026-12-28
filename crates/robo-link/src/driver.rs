@@ -3,7 +3,8 @@
 
 use crate::slam::{self, Call, SlamOrder};
 use crate::{
-    Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic, connect,
+    Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Sinking, Traffic,
+    connect,
 };
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, State, View, make_brain};
@@ -281,6 +282,7 @@ impl Driver {
             legged: false,
             sitting: false,
             posture: None,
+            sinking: None,
             manual: None,
             limits: None,
             moving: false,
@@ -444,6 +446,9 @@ struct Work {
     legged: bool,
     sitting: bool,
     posture: Option<(bool, f64)>,
+    /// How far the body of a walking robot that carries an arm went down,
+    /// which the brain needs to aim the arm.
+    sinking: Option<Sinking>,
     manual: Option<(Twist, f64)>,
     /// The fastest it may go each way when moved directly. None: not at all.
     limits: Option<limits::Limits>,
@@ -553,6 +558,12 @@ impl Work {
             }
             let mut error = error_from_map.take();
             self.follow_posture(now, &mut error);
+            if let Some(sinking) = &mut self.sinking {
+                let settled = self.posture.is_none();
+                let height = self.robot.body_height();
+                let drop = sinking.follow(self.sitting, settled, height, now);
+                self.brain.set_drop(drop);
+            }
             // Sense at 100 Hz, think at 20 Hz.
             if self.driving && tick.is_multiple_of(5) {
                 let unattended = {
@@ -820,9 +831,6 @@ impl Work {
     fn begin_here(&mut self, step: Step) -> bool {
         match step {
             Step::Go(pose) => self.brain.set_goal(pose),
-            // The brain is not told how far a sitting robot's body went down
-            // (`Brain::set_drop`): connections do not report it, so the goals
-            // of an arm that it carries are from where it is when it stands.
             Step::Line(pose) => self.brain.set_line(pose),
             Step::Grip(close) => self.brain.grip(close),
             Step::UseTool(_) if !self.changes_tools => {
@@ -1016,6 +1024,17 @@ impl Work {
         self.changes_tools = cfg.arm().is_some_and(|a| a.changer.is_some());
         self.carries_arm = cfg.carried_arm().is_some();
         self.legged = matches!(cfg.kind, RobotKind::Legged(_));
+        // Unless the robot reports the height of its body, it goes down
+        // evenly for as long as sitting down takes. A robot that sits stays
+        // down when the robot file changes.
+        self.sinking = match &cfg.kind {
+            RobotKind::Legged(l) if self.carries_arm => {
+                let mut sinking = self.sinking.take().unwrap_or_default();
+                sinking.sit_by(l.sitting_drop(), POSTURE_TIME);
+                Some(sinking)
+            }
+            _ => None,
+        };
         self.position = cfg.position();
         self.mapping = cfg.mapping();
         self.slam = cfg.roles.slam;

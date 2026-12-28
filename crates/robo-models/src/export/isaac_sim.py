@@ -8,6 +8,9 @@ limits) and this script. The script:
 
 1. starts Isaac Sim and opens scene.usda,
 2. imports robot.urdf, puts it at its start pose with its joints at home,
+   and does the same for the scene's other robots, if setup.json lists them
+   under "others": each has a URDF file of its own, and its topics and
+   frames start with its name, such as /helper/cmd_vel,
 3. runs the simulation and speaks ROS 2, like a real robot does:
    - mobile, legged and drone robots follow cmd_vel and publish odom (and a
      laser scan if they have a lidar),
@@ -326,7 +329,7 @@ def import_robot_5x(urdf, fixed_base):
     return str(path)
 
 
-def import_robot_6x(urdf, fixed_base, importer, importer_config):
+def import_robot_6x(urdf, fixed_base, importer, importer_config, prim):
     """Isaac Sim 6.x and newer: convert to a USD file, then reference it."""
     out = tempfile.mkdtemp(prefix="robo_sim_robot_")
     config = importer_config(
@@ -341,19 +344,22 @@ def import_robot_6x(urdf, fixed_base, importer, importer_config):
         override_joint_damping=JOINT_DAMPING,
     )
     usd = importer(config).import_urdf()
-    path = "/World/robot"
+    path = "/World/" + plain_name(prim)
     add_reference_to_stage(usd_path=usd, prim_path=path)
     return path
 
 
-def import_robot(urdf, fixed_base):
+def import_robot(urdf, fixed_base, prim="robot"):
+    """Adds the robot of `urdf` to the stage. Returns its prim path. In 6.x
+    and newer it goes at /World/<prim>; in 5.x the importer names it after
+    the robot in the URDF, which differs for each robot of the scene."""
     say(f"Importing the robot {urdf}")
     enable_extension("isaacsim.asset.importer.urdf", "omni.importer.urdf")
     try:
         from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
     except ImportError:
         return import_robot_5x(urdf, fixed_base)
-    return import_robot_6x(urdf, fixed_base, URDFImporter, URDFImporterConfig)
+    return import_robot_6x(urdf, fixed_base, URDFImporter, URDFImporterConfig, prim)
 
 
 def find_articulation_root(stage, robot_path):
@@ -579,7 +585,8 @@ def make_scan(ros, node, robot, state, setup):
 
     msg = ros["LaserScan"]()
     msg.header.stamp = node.get_clock().now().to_msg()
-    msg.header.frame_id = lidar.get("link") or setup.get("base_link") or "base_link"
+    link = lidar.get("link") or setup.get("base_link") or "base_link"
+    msg.header.frame_id = (setup.get("frame_prefix") or "") + link
     msg.angle_min = -fov / 2.0
     msg.angle_max = -fov / 2.0 + step * (samples - 1)
     msg.angle_increment = step
@@ -603,7 +610,7 @@ def make_joint_states(ros, node, robot):
     return msg
 
 
-def make_odometry(ros, node, robot, base_frame):
+def make_odometry(ros, node, robot, base_frame, odom_frame="odom"):
     """nav_msgs/Odometry: pose in the scene's frame, twist in the robot's."""
     position, orientation = robot.get_world_pose()
     position, orientation = as_array(position), as_array(orientation)
@@ -615,7 +622,7 @@ def make_odometry(ros, node, robot, base_frame):
     stamp = node.get_clock().now().to_msg()
     odom = ros["Odometry"]()
     odom.header.stamp = stamp
-    odom.header.frame_id = "odom"
+    odom.header.frame_id = odom_frame
     odom.child_frame_id = base_frame
     p = odom.pose.pose
     p.position.x, p.position.y, p.position.z = (float(v) for v in position)
@@ -630,7 +637,7 @@ def make_odometry(ros, node, robot, base_frame):
     if ros["TFMessage"] is not None:
         link = ros["TransformStamped"]()
         link.header.stamp = stamp
-        link.header.frame_id = "odom"
+        link.header.frame_id = odom_frame
         link.child_frame_id = base_frame
         link.transform.translation.x = p.position.x
         link.transform.translation.y = p.position.y
@@ -643,11 +650,15 @@ def make_odometry(ros, node, robot, base_frame):
 # --- ROS 2 node -----------------------------------------------------------
 
 
-def make_node(ros, setup, state):
-    """A plain rclpy node with this robot's subscriptions and publishers."""
+def make_node(ros):
+    """A plain rclpy node, for every robot's subscriptions and publishers."""
     rclpy = ros["rclpy"]
     rclpy.init()
-    node = ros["Node"]("robo_sim_isaac")
+    return ros["Node"]("robo_sim_isaac")
+
+
+def add_topics(ros, node, setup, state):
+    """This robot's subscriptions and publishers on `node`."""
     topics = setup.get("topics") or {}
     pubs = {"joint_states": node.create_publisher(ros["JointState"], topic(topics["joint_states"]), 10)}
 
@@ -677,7 +688,7 @@ def make_node(ros, setup, state):
                 node.create_subscription(
                     ros["JointTrajectory"], topic(topics[name]), lambda msg: start_trajectory(state, msg), 10
                 )
-    return node, pubs
+    return pubs
 
 
 def has_arm(setup):
@@ -692,14 +703,13 @@ def print_topics(setup, state):
         out += [topic(topics["odom"]), "/tf"]
     if setup.get("lidar"):
         out.append(topic(topics["scan"]))
-    say("Ready: ROS 2 topics published: " + ", ".join(out))
+    say(f"Ready: {setup.get('name') or 'the robot'} publishes on ROS 2: " + ", ".join(out))
     if state["drives"]:
         kind = "TwistStamped" if topics.get("cmd_vel_stamped") else "Twist"
         say(f"Waiting for cmd_vel ({kind}) on {topic(topics['cmd_vel'])}")
     if has_arm(setup):
         names = [topic(topics[n]) for n in ("joint_trajectory", "gripper") if topics.get(n)]
         say("Waiting for joint trajectories on " + ", ".join(names))
-    say("To drive it from Robo-Sim, run zenoh-bridge-ros2dds and connect under Real robot.")
 
 
 # --- Main -----------------------------------------------------------------
@@ -716,17 +726,15 @@ def after_reset(robot, state, setup):
     robot.apply_action(ArticulationAction(joint_positions=state["targets"]))
 
 
-def main():
-    setup = load_setup()
+def place_robot(world, stage, setup):
+    """Import one robot of setup.json and put it at its start. Returns its
+    articulation and its state, which `ready_robot` completes after the
+    world's reset."""
     kind = setup.get("kind", "mobile")
     fixed_base = bool(setup.get("fixed_base", kind == "arm"))
-    ros = load_ros()
-
-    open_scene(os.path.join(HERE, setup.get("scene", "scene.usda")))
-    world = World(stage_units_in_meters=1.0, physics_dt=STEP, rendering_dt=STEP)
-    stage = omni.usd.get_context().get_stage()
-
-    robot_path = import_robot(os.path.join(HERE, setup.get("robot", "robot.urdf")), fixed_base)
+    urdf = os.path.join(HERE, setup.get("robot", "robot.urdf"))
+    prim = setup.get("prim") or "robot"
+    robot_path = import_robot(urdf, fixed_base, prim)
     start = list(setup.get("start") or [0.0, 0.0, 0.0, 0.0]) + [0.0] * 4
     SingleXFormPrim(robot_path).set_world_pose(
         position=np.array(start[:3], dtype=float), orientation=quat_of_yaw(float(start[3]))
@@ -746,10 +754,13 @@ def main():
     if setup.get("lidar"):
         state["lidar_offset"] = lidar_offset(stage, robot_path, setup)
 
-    robot = SingleArticulation(prim_path=find_articulation_root(stage, robot_path), name="robot")
+    robot = SingleArticulation(prim_path=find_articulation_root(stage, robot_path), name=plain_name(prim))
     world.scene.add(robot)
-    world.reset()
+    return robot, state
 
+
+def ready_robot(robot, state, setup):
+    """Joints at home, gains and gravity, once the world was reset."""
     state["index"] = joint_index(robot)
     state["home"] = home_positions(robot, state["index"], setup)
     robot.set_joints_default_state(positions=state["home"])
@@ -758,12 +769,52 @@ def main():
         robot.disable_gravity()
     after_reset(robot, state, setup)
 
-    node, pubs = make_node(ros, setup, state)
-    print_topics(setup, state)
 
-    base_frame = setup.get("base_link") or "base_link"
-    lidar_rate = float((setup.get("lidar") or {}).get("rate", 10.0))
-    due = {"joint_states": 0.0, "odom": 0.0, "scan": 0.0}
+def publish(ros, node, unit, now):
+    """Send what is due of one robot."""
+    robot, state, setup, pubs, due = unit["robot"], unit["state"], unit["setup"], unit["pubs"], unit["due"]
+    if now >= due["joint_states"]:
+        pubs["joint_states"].publish(make_joint_states(ros, node, robot))
+        due["joint_states"] = now + 1.0 / JOINT_STATE_RATE
+    if "odom" in pubs and now >= due["odom"]:
+        prefix = setup.get("frame_prefix") or ""
+        base_frame = prefix + (setup.get("base_link") or "base_link")
+        odom, tf = make_odometry(ros, node, robot, base_frame, prefix + "odom")
+        pubs["odom"].publish(odom)
+        if tf is not None and "tf" in pubs:
+            pubs["tf"].publish(tf)
+        due["odom"] = now + 1.0 / ODOM_RATE
+    if "scan" in pubs and now >= due["scan"]:
+        pubs["scan"].publish(make_scan(ros, node, robot, state, setup))
+        lidar_rate = float((setup.get("lidar") or {}).get("rate", 10.0))
+        due["scan"] = now + 1.0 / lidar_rate
+
+
+def main():
+    first = load_setup()
+    # The scene's other robots, if it has any, come after the first one.
+    setups = [first] + list(first.get("others") or [])
+    ros = load_ros()
+
+    open_scene(os.path.join(HERE, first.get("scene", "scene.usda")))
+    world = World(stage_units_in_meters=1.0, physics_dt=STEP, rendering_dt=STEP)
+    stage = omni.usd.get_context().get_stage()
+
+    units = []
+    for setup in setups:
+        robot, state = place_robot(world, stage, setup)
+        units.append({"setup": setup, "robot": robot, "state": state})
+    world.reset()
+    for unit in units:
+        ready_robot(unit["robot"], unit["state"], unit["setup"])
+
+    node = make_node(ros)
+    for unit in units:
+        unit["pubs"] = add_topics(ros, node, unit["setup"], unit["state"])
+        unit["due"] = {"joint_states": 0.0, "odom": 0.0, "scan": 0.0}
+        print_topics(unit["setup"], unit["state"])
+    say("To drive it from Robo-Sim, run zenoh-bridge-ros2dds and connect under Real robot.")
+
     reset_needed = False
     clock = None  # (wall time, sim time) when the pacing started
 
@@ -771,14 +822,16 @@ def main():
         while simulation_app.is_running():
             playing = world.is_playing()
             if playing and not reset_needed:
-                state["sim_time"] = world.current_time
-                if state["drives"]:
-                    drive_base(robot, state, setup)
-                follow_trajectories(state)
-                robot.apply_action(ArticulationAction(joint_positions=state["targets"]))
+                for unit in units:
+                    robot, state = unit["robot"], unit["state"]
+                    state["sim_time"] = world.current_time
+                    if state["drives"]:
+                        drive_base(robot, state, unit["setup"])
+                    follow_trajectories(state)
+                    robot.apply_action(ArticulationAction(joint_positions=state["targets"]))
 
             world.step(render=not args.headless)
-            for _ in range(5):
+            for _ in range(5 * len(units)):
                 ros["rclpy"].spin_once(node, timeout_sec=0.0)
 
             if world.is_stopped():
@@ -791,25 +844,16 @@ def main():
             if reset_needed:
                 # Play was pressed again after Stop in the window.
                 world.reset()
-                after_reset(robot, state, setup)
-                if state["flies"]:
-                    robot.disable_gravity()
+                for unit in units:
+                    after_reset(unit["robot"], unit["state"], unit["setup"])
+                    if unit["state"]["flies"]:
+                        unit["robot"].disable_gravity()
                 reset_needed = False
                 continue
 
             now = world.current_time
-            if now >= due["joint_states"]:
-                pubs["joint_states"].publish(make_joint_states(ros, node, robot))
-                due["joint_states"] = now + 1.0 / JOINT_STATE_RATE
-            if "odom" in pubs and now >= due["odom"]:
-                odom, tf = make_odometry(ros, node, robot, base_frame)
-                pubs["odom"].publish(odom)
-                if tf is not None and "tf" in pubs:
-                    pubs["tf"].publish(tf)
-                due["odom"] = now + 1.0 / ODOM_RATE
-            if "scan" in pubs and now >= due["scan"]:
-                pubs["scan"].publish(make_scan(ros, node, robot, state, setup))
-                due["scan"] = now + 1.0 / lidar_rate
+            for unit in units:
+                publish(ros, node, unit, now)
 
             # Keep simulated time in step with the clock on the wall, so
             # speeds and the cmd_vel timeout mean the same as on a real robot.

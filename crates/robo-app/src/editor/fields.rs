@@ -128,6 +128,19 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item, angles: Angles) 
                 keep_out(ui, &mut z.keep_out);
                 busy |= label(ui, &mut z.name);
             }
+            Item::Robot(i) => {
+                let Some(r) = scene.robots.get_mut(i) else {
+                    return;
+                };
+                ui.label("Robot").on_hover_text(ROBOT);
+                ui.label(r.name.as_str());
+                ui.weak(r.file.as_str());
+                ui.end_row();
+                let [x, y, yaw] = &mut r.start;
+                let turning = turn(ui, "Turn", yaw, 360.0);
+                row(ui, "Start", &mut [x, y], place, " m");
+                busy |= turning;
+            }
         }
     });
     if item != Item::Start {
@@ -135,6 +148,10 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item, angles: Angles) 
     }
     (busy, gone)
 }
+
+/// What the scene's other robots are.
+const ROBOT: &str = "Another robot in the scene, by the name that programs call it, \
+                     and the robot it is. Drag it to where it starts; R turns it.";
 
 /// The name that programs, missions and test suites call a place or a zone
 /// by. Returns whether it is being typed.

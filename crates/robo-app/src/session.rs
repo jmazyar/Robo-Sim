@@ -14,7 +14,7 @@ use robo_msgs::{
     Arm, Camera, Cameras, Imu, LaserScan, Lidar3d, Odometry, Pose, RobotConfig, RobotKind, Sensors,
     Step, Twist, Words,
 };
-use robo_sim::scene::{MAIN, Place, Zone};
+use robo_sim::scene::{MAIN, Place, SceneRobot, Zone};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{
     Faults, Heat, LEFT_SCENE, Look, Runner, STEPS_PER_SECOND, Scene, Simulation, ToolView,
@@ -164,8 +164,10 @@ pub struct Session {
     /// Counts up each time the robot is given something else to do, or is
     /// stopped: a route sees so that it was taken over.
     pub orders: u32,
-    /// Counts up each time a step of the robot fails.
+    /// Counts up each time a step of the chosen robot fails.
     pub failures: u32,
+    /// The same for each robot, by its number, whichever is chosen.
+    failed: Vec<u32>,
     /// The names of the robots, the first one first: "main", then those that
     /// the scene adds. Only one for a real robot.
     pub names: Vec<String>,
@@ -195,6 +197,7 @@ struct Member {
     seen: Sensors,
     by_hand: bool,
     finding: Option<Words>,
+    orders: u32,
     /// Its laser scanner measured since its view was last updated.
     fresh: bool,
 }
@@ -218,6 +221,7 @@ impl Member {
             seen: Sensors::default(),
             by_hand: false,
             finding: None,
+            orders: 0,
             fresh: false,
         })
     }
@@ -406,6 +410,7 @@ impl Session {
             photos: Vec::new(),
             orders: 0,
             failures: 0,
+            failed: vec![0],
             names: vec![MAIN.to_owned()],
             chosen: 0,
             crew: Vec::new(),
@@ -435,6 +440,7 @@ impl Session {
         self.crew.extend(spare);
         self.crew.push(member);
         self.names.push(name.to_owned());
+        self.failed.push(0);
         // Its shapes are drawn too.
         self.generation += 1;
         Ok(())
@@ -444,19 +450,38 @@ impl Session {
     /// robot files in `robots`, the data folder's.
     pub fn add_crew(&mut self, scene: &Scene, robots: &Path) -> anyhow::Result<()> {
         for other in &scene.robots {
-            let file = robot_file(robots, &other.file).with_context(|| {
-                format!(
-                    "the scene's robot '{}' is '{}', which is not in {}",
-                    other.name,
-                    other.file,
-                    robots.display()
-                )
-            })?;
-            let cfg = RobotConfig::load(file)?;
+            let cfg = crew_cfg(robots, other)?;
             let added = self.add_robot(other.name.trim(), cfg, scene, other.start);
             added.with_context(|| format!("the scene's robot '{}'", other.name))?;
         }
         Ok(())
+    }
+
+    /// A new simulation of the same robots in `scene`, each as it runs now,
+    /// with `cfg` for the chosen one, such as with a sensor ticked off. A
+    /// robot of the scene that does not run now comes from its file in
+    /// `robots`.
+    pub fn again_with(
+        &self,
+        scene: &Scene,
+        robots: &Path,
+        cfg: RobotConfig,
+    ) -> anyhow::Result<Self> {
+        let pick = |i: usize| match i == self.chosen {
+            true => cfg.clone(),
+            false => self.cfg_of(i).clone(),
+        };
+        let mut new = Self::simulate_as(pick(0), scene)?;
+        for other in &scene.robots {
+            let name = other.name.trim();
+            let cfg = match self.index_of(name) {
+                Some(i) => pick(i),
+                None => crew_cfg(robots, other)?,
+            };
+            let added = new.add_robot(name, cfg, scene, other.start);
+            added.with_context(|| format!("the scene's robot '{name}'"))?;
+        }
+        Ok(new)
     }
 
     /// Which robot is chosen: 0 for the first.
@@ -487,8 +512,76 @@ impl Session {
             let brain = &*run.pilot(i).brain;
             self.view.update(brain, Some(View::map_of(brain)));
         }
-        // A route that runs stops: only the chosen robot's goes on.
-        self.orders = self.orders.wrapping_add(1);
+    }
+
+    /// Does `f` with the `i`th robot's fields in the session's place, as if
+    /// it were chosen, and then chooses the one that was again. Only its
+    /// fields trade: nothing else changes.
+    fn as_robot<T>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = self.chosen;
+        if i == was || i >= self.crew.len() {
+            return f(self);
+        }
+        let mut crew = std::mem::take(&mut self.crew);
+        self.trade(&mut crew[was]);
+        self.trade(&mut crew[i]);
+        self.crew = crew;
+        self.chosen = i;
+        let out = f(self);
+        let mut crew = std::mem::take(&mut self.crew);
+        self.trade(&mut crew[i]);
+        self.trade(&mut crew[was]);
+        self.crew = crew;
+        self.chosen = was;
+        out
+    }
+
+    /// The number of the robot called `name`, if there is one.
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n == name)
+    }
+
+    /// `run_steps` for the `i`th robot, chosen or not.
+    pub fn run_steps_of(&mut self, i: usize, steps: Vec<Step>) -> bool {
+        self.as_robot(i, |s| s.run_steps(steps))
+    }
+
+    /// `queued` for the `i`th robot.
+    pub fn queued_of(&self, i: usize) -> usize {
+        match &self.mode {
+            Mode::Simulated { run, .. } if i != self.chosen => run.pilot(i).goals.len(),
+            _ => self.queued(),
+        }
+    }
+
+    /// `busy` for the `i`th robot.
+    pub fn busy_of(&self, i: usize) -> bool {
+        match &self.mode {
+            Mode::Simulated { run, .. } if i != self.chosen => run.pilot(i).busy(),
+            _ => self.busy(),
+        }
+    }
+
+    /// What the `i`th robot's brain does now: moving, blocked, there…
+    pub fn state_of(&self, i: usize) -> State {
+        match &self.mode {
+            Mode::Simulated { run, .. } if i != self.chosen => run.pilot(i).brain.state(),
+            _ => self.view.state,
+        }
+    }
+
+    /// `orders` for the `i`th robot: it counts up each time that robot is
+    /// given something else to do, or is stopped.
+    pub fn orders_of(&self, i: usize) -> u32 {
+        match self.crew.get(i) {
+            Some(member) if i != self.chosen => member.orders,
+            _ => self.orders,
+        }
+    }
+
+    /// How many steps of the `i`th robot failed.
+    pub fn failures_of(&self, i: usize) -> u32 {
+        self.failed.get(i).copied().unwrap_or_default()
     }
 
     /// Trades the chosen robot's fields with `member`'s.
@@ -509,6 +602,7 @@ impl Session {
         swap(&mut self.seen, &mut member.seen);
         swap(&mut self.by_hand, &mut member.by_hand);
         swap(&mut self.finding, &mut member.finding);
+        swap(&mut self.orders, &mut member.orders);
     }
 
     /// The robot file of the `i`th robot, as it runs.
@@ -537,6 +631,11 @@ impl Session {
         self.sim().look_of(self.chosen, camera)
     }
 
+    /// What `camera`, on the `i`th robot, sees now.
+    pub fn look_of(&self, i: usize, camera: &Camera) -> Look {
+        self.sim().look_of(i, camera)
+    }
+
     /// The same for a thermal camera.
     pub fn feel(&self, camera: &Camera) -> Heat {
         self.sim().feel_of(self.chosen, camera)
@@ -558,6 +657,10 @@ impl Session {
         new.pace = self.pace;
         new.angles = self.angles;
         new.recording = self.recording.take();
+        // The same robots: the one that was chosen stays so.
+        if new.names == self.names {
+            new.choose(self.chosen);
+        }
         if new.mission.is_empty() && new.is_arm() == self.is_arm() {
             new.mission = std::mem::take(&mut self.mission);
             new.put_aside = self.put_aside.take();
@@ -639,6 +742,14 @@ impl Session {
             self.photos.append(&mut pilot.take_photos());
         }
         std::mem::take(&mut self.photos)
+    }
+
+    /// The same for the `i`th robot, chosen or not.
+    pub fn take_photos_of(&mut self, i: usize) -> Vec<Cameras> {
+        match &mut self.mode {
+            Mode::Simulated { run, .. } if i != self.chosen => run.pilot_mut(i).take_photos(),
+            _ => self.take_photos(),
+        }
     }
 
     /// What the real robot's microphone heard since this was last asked.
@@ -1311,6 +1422,7 @@ impl Session {
                 // once: a route and a running program hear of it.
                 if let Some(why) = report.failed {
                     self.failures = self.failures.wrapping_add(1);
+                    self.failed[0] = self.failures;
                     self.error = Some(crate::programs::stopped(&why));
                 }
                 if report.notice.is_some() {
@@ -1349,10 +1461,22 @@ impl Session {
             if run.sim.take_rescued() {
                 self.notice = Some(LEFT_SCENE.into());
             }
+            // The others' failed steps: a route of theirs hears of them.
+            for i in (0..run.sim.robots()).filter(|&i| i != self.chosen) {
+                if let Some(why) = run.pilot_mut(i).failed.take() {
+                    let count = &mut self.failed[i];
+                    *count = count.wrapping_add(1);
+                    let name = &self.names[i];
+                    let text = crate::programs::stopped(&why);
+                    self.notice = Some(format!("{name}: {text}"));
+                }
+            }
             let lead = run.pilot_mut(self.chosen);
             // A running program hears why through the count and the error.
             if let Some(why) = lead.failed.take() {
                 self.failures = self.failures.wrapping_add(1);
+                let count = &mut self.failed[self.chosen];
+                *count = count.wrapping_add(1);
                 self.error = Some(crate::programs::stopped(&why));
             }
             // What a Find step looks for, also once it is the last step and
@@ -1420,6 +1544,20 @@ pub fn robot_file(robots: &Path, name: &str) -> Option<PathBuf> {
         robots.join(name).join("robot.toml"),
     ];
     files.into_iter().find(|f| f.is_file())
+}
+
+/// The robot file of `other`, one of the scene's robots beside the first,
+/// from the `robots` folder.
+fn crew_cfg(robots: &Path, other: &SceneRobot) -> anyhow::Result<RobotConfig> {
+    let file = robot_file(robots, &other.file).with_context(|| {
+        format!(
+            "the scene's robot '{}' is '{}', which is not in {}",
+            other.name,
+            other.file,
+            robots.display()
+        )
+    })?;
+    RobotConfig::load(file)
 }
 
 /// Where the robot stands in the scene when it starts, with its heading in

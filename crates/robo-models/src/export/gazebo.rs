@@ -7,7 +7,8 @@ use robo_msgs::RobotKind;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-/// The robot's own shapes, which its laser scanner does not see.
+/// The first robot's own shapes, which its laser scanner does not see. The
+/// other robots' are the next bits.
 const ROBOT: u32 = 2;
 
 impl Export<'_> {
@@ -67,10 +68,12 @@ impl Export<'_> {
             }
             s.push_str("      </link>\n    </model>\n");
         }
-        if self.is_arm() {
-            self.arm(&mut s, meshes)?;
-        } else {
-            self.mover(&mut s, meshes)?;
+        for robot in std::iter::once(self).chain(&self.others) {
+            if robot.is_arm() {
+                robot.arm(&mut s, meshes)?;
+            } else {
+                robot.mover(&mut s, meshes)?;
+            }
         }
         s.push_str("  </world>\n</sdf>\n");
         Ok(s)
@@ -124,7 +127,8 @@ impl Export<'_> {
                 for (geometry, color) in shapes(&v.geometry, meshes)? {
                     n += 1;
                     let color = v.color.or(color).unwrap_or(GREY);
-                    writeln!(s, "        {}", visual(n, &place, &geometry, color))?;
+                    let shown = visual(n, &place, &geometry, color, self.flag());
+                    writeln!(s, "        {shown}")?;
                 }
             }
         }
@@ -148,13 +152,13 @@ impl Export<'_> {
           </lidar>
         </sensor>"#,
                 list(&place),
-                escape(&topics.scan),
+                escape(&self.topic(&topics.scan)),
                 lidar.rays,
                 std::f64::consts::PI * (1.0 - 2.0 / lidar.rays as f64),
                 lidar.min_range,
                 lidar.range,
                 lidar.noise,
-                !ROBOT
+                !self.flag()
             )?;
         }
         writeln!(
@@ -166,14 +170,16 @@ impl Export<'_> {
       </plugin>
       <plugin filename="gz-sim-odometry-publisher-system" name="gz::sim::systems::OdometryPublisher">
         <odom_topic>{}</odom_topic>
-        <odom_frame>odom</odom_frame>
-        <robot_base_frame>base</robot_base_frame>
+        <odom_frame>{}odom</odom_frame>
+        <robot_base_frame>{}base</robot_base_frame>
         <odom_publish_frequency>50</odom_publish_frequency>
         <dimensions>{}</dimensions>
       </plugin>
     </model>"#,
-            escape(&topics.cmd_vel),
-            escape(&topics.odom),
+            escape(&self.topic(&topics.cmd_vel)),
+            escape(&self.topic(&topics.odom)),
+            escape(&self.prefix),
+            escape(&self.prefix),
             if flies { 3 } else { 2 }
         )?;
         Ok(())
@@ -209,7 +215,8 @@ impl Export<'_> {
                 for (geometry, color) in shapes(&v.geometry, meshes)? {
                     n += 1;
                     let color = v.color.or(color).unwrap_or(GREY);
-                    writeln!(s, "        {}", visual(n, &v.pose, &geometry, color))?;
+                    let shown = visual(n, &v.pose, &geometry, color, self.flag());
+                    writeln!(s, "        {shown}")?;
                 }
             }
             for c in &l.collisions {
@@ -251,7 +258,7 @@ impl Export<'_> {
       </joint>
       <plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">
         <joint_name>{name}</joint_name>
-        <topic>{name}/position</topic>
+        <topic>{}{name}/position</topic>
         <use_velocity_commands>true</use_velocity_commands>
         <p_gain>5</p_gain>
         <cmd_max>{}</cmd_max><cmd_min>{}</cmd_min>
@@ -261,6 +268,7 @@ impl Export<'_> {
                 escape(&j.child),
                 list(j.axis.as_slice()),
                 j.speed.unwrap_or(1.0),
+                escape(&self.prefix),
                 j.speed.unwrap_or(1.0),
                 -j.speed.unwrap_or(1.0),
                 self.home.get(&j.name).copied().unwrap_or(0.0)
@@ -272,9 +280,15 @@ impl Export<'_> {
         <topic>{}</topic>
       </plugin>
     </model>"#,
-            escape(&self.cfg.topics.joint_states)
+            escape(&self.topic(&self.cfg.topics.joint_states))
         )?;
         Ok(())
+    }
+
+    /// What its visuals are marked with, so that its own laser scanner does
+    /// not see them, and the other robots' do.
+    fn flag(&self) -> u32 {
+        ROBOT << self.number
     }
 
     pub fn about_gazebo(&self) -> String {
@@ -326,9 +340,10 @@ fn material([r, g, b, a]: [f64; 4]) -> String {
     )
 }
 
-fn visual(n: usize, at: &Pose, geometry: &str, color: [f64; 4]) -> String {
+/// `flag`: the robot's, as `Export::flag` gives it.
+fn visual(n: usize, at: &Pose, geometry: &str, color: [f64; 4], flag: u32) -> String {
     format!(
-        "<visual name=\"visual_{n}\">{}<geometry>{geometry}</geometry>{}<visibility_flags>{ROBOT}</visibility_flags></visual>",
+        "<visual name=\"visual_{n}\">{}<geometry>{geometry}</geometry>{}<visibility_flags>{flag}</visibility_flags></visual>",
         pose(at),
         material(color)
     )

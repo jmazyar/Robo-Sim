@@ -12,6 +12,7 @@ mod mav;
 pub mod net;
 mod practice;
 mod ros;
+mod sinking;
 mod slam;
 mod topics;
 mod unitree;
@@ -24,6 +25,7 @@ pub use feed::{Feed, FeedControl, Kind as FeedKind, Playing, Source, offer, with
 pub use frames::Frames;
 pub use practice::{Practice, act_as_robot};
 pub use ros::{Description, ToBrain, ToRobot, describe};
+pub use sinking::Sinking;
 pub use slam::SlamOrder;
 pub use topics::{Listened, Measured, SensorTopic, sensor_topics};
 
@@ -148,6 +150,13 @@ pub trait RobotLink: Send + Sync {
     /// connection does not tell, or nothing came yet: then a sit or stand
     /// step just waits a moment.
     fn sitting(&self) -> Option<bool> {
+        None
+    }
+    /// How high a walking robot's body is above the floor, in metres, as it
+    /// last reported. None if its connection does not tell: then an arm
+    /// that it carries goes down by its robot file's `sit_drop` while it
+    /// sits.
+    fn body_height(&self) -> Option<f64> {
         None
     }
     /// Where the robot's parts are, from ROS's tf, if it sends them.
