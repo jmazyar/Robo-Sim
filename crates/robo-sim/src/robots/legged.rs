@@ -4,11 +4,14 @@ use super::{ArmSim, BODY, CARRIER, Colors, ROBOT, carry, fresh, push};
 use crate::STEPS_PER_SECOND;
 use rapier3d::prelude::*;
 use robo_msgs::{Legged, Twist};
+use std::f32::consts::PI;
 
 /// How much of its height a walking robot loses when it sits.
 const SIT_DROP: f32 = 0.4;
 /// How fast its body goes down and up again, in m/s.
 const SIT_SPEED: f32 = 0.15;
+/// Closer than this, in metres, it has sat down or stood up.
+const CLOSE: f32 = 1e-6;
 
 /// A walking robot with its own balance controller, which takes velocity
 /// commands. Only the motion of the body is simulated, not the steps.
@@ -22,6 +25,9 @@ pub(crate) struct LeggedSim {
     /// metres.
     sit: bool,
     sunk: f32,
+    /// Whether its shape is turned half a turn, which leaves the box as it
+    /// is: see `bend`.
+    turned: bool,
     pub(super) cmd: (Twist, f64),
     /// The arm that it carries, if any.
     pub(crate) arm: Option<ArmSim>,
@@ -57,6 +63,7 @@ impl LeggedSim {
             height,
             sit: false,
             sunk: 0.0,
+            turned: false,
             cmd: (Twist::default(), f64::NEG_INFINITY),
             arm: carry(cfg.arm.as_ref(), world, body, height)?,
         })
@@ -94,7 +101,7 @@ impl LeggedSim {
 
     /// Whether it has sat down or stood up, as `sit` asked.
     pub(crate) fn settled(&self) -> bool {
-        (self.sunk - self.low()).abs() < 1e-6
+        (self.sunk - self.low()).abs() < CLOSE
     }
 
     /// Its shape gets lower while it sits, so that the body sinks with
@@ -102,16 +109,29 @@ impl LeggedSim {
     fn bend(&mut self, world: &mut PhysicsWorld) {
         let low = self.low();
         let step = SIT_SPEED / STEPS_PER_SECOND as f32;
-        self.sunk = if low > self.sunk {
+        let next = if low > self.sunk {
             (self.sunk + step).min(low)
         } else {
             (self.sunk - step).max(low)
         };
+        // Steps in f32 do not add up to `low` exactly, and stopping a little
+        // short would leave it a little down for good.
+        let there = (low - next).abs() < CLOSE;
+        self.sunk = if there { low } else { next };
         let [l, w, _] = self.cfg.size.map(|s| s as f32);
         let half = self.height - self.sunk / 2.0;
+        // The contacts keep their points on the shape while it only moves
+        // up or down, also when its size changed: on the old bottom, which
+        // holds the body above the floor while it sits down, and lets it
+        // sink into the floor while it gets up. Half a turn, which leaves
+        // the box as it is, moves those points away, so that they are found
+        // anew on the new shape.
+        self.turned = !self.turned;
+        let turn = if self.turned { PI } else { 0.0 };
         let shape = &mut world.colliders[self.shape];
         shape.set_shape(SharedShape::cuboid(l / 2.0, w / 2.0, half));
         shape.set_translation_wrt_parent(Vector::new(0.0, 0.0, self.sunk / 2.0));
+        shape.set_rotation_wrt_parent(Vector::Z * turn);
         world.bodies[self.body].wake_up(true);
     }
 
@@ -120,12 +140,43 @@ impl LeggedSim {
             self.bend(world);
         }
         // It does not walk while it sits, or sits down, or gets up.
-        let cmd = if self.sit || self.sunk > 0.0 {
+        let cmd = if self.sit || !self.settled() {
             Twist::default()
         } else {
             fresh(&self.cmd, now)
         };
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
         push(&mut world.bodies[self.body], vx, vy, cmd.angular[2] as f32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robo_msgs::{RobotConfig, RobotKind};
+
+    /// It sits all the way down and stands all the way up again, to where it
+    /// walks.
+    #[test]
+    fn sits_and_stands_all_the_way() {
+        let text = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
+                    max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.5\n";
+        let RobotKind::Legged(cfg) = RobotConfig::parse(text).unwrap().kind else {
+            panic!("not a walking robot");
+        };
+        let mut world = PhysicsWorld::new();
+        let mut colors = Vec::new();
+        let dog = LeggedSim::new(&cfg, &mut world, [0.0; 3], &mut colors);
+        let mut dog = dog.unwrap();
+        for sit in [true, false] {
+            dog.sit(sit);
+            for _ in 0..2 * STEPS_PER_SECOND {
+                dog.actuate(&mut world, 0.0);
+            }
+            assert!(dog.settled());
+            // Exactly there.
+            assert_eq!(dog.sunk().to_bits(), dog.low().to_bits());
+        }
+        assert_eq!(dog.sunk().to_bits(), 0, "{}", dog.sunk());
     }
 }

@@ -32,8 +32,15 @@ fn a_robot_stops_at_the_edge_of_the_floor() {
         sim.step();
     }
     assert!(!sim.take_rescued(), "the fence held it");
-    let [x, y, z] = position(&sim);
-    assert!(x > 9.0, "it drove: {x}, {y}, {z}");
+    let truth = sim.truth();
+    let [x, y, z] = truth.pose.position;
+    // If it stops short: which way it faces, and how fast it goes.
+    let [.., qz, qw] = truth.pose.orientation;
+    let (heading, speed) = (2.0 * qz.atan2(qw), truth.twist.linear[0]);
+    assert!(
+        x > 9.0,
+        "it drove: {x}, {y}, {z}, faces {heading} rad, goes {speed} m/s"
+    );
     assert!(x < 10.0 && y.abs() < 10.0, "on the floor: {x}, {y}");
     assert!(z > -0.1, "not fallen: z = {z}");
 }

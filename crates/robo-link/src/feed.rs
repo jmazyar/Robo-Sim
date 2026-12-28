@@ -139,8 +139,13 @@ impl Carried {
             .collect();
         let guess = self.pose * self.step;
         match fit(&self.map, &few, guess) {
-            Some(at) => {
+            Some(mut at) => {
+                // Rounding makes rotations a little longer or shorter than 1,
+                // and inverting one, which assumes that it is 1, makes that
+                // worse with every scan, until points are drawn too far out.
+                at.rotation.renormalize();
                 self.step = self.pose.inverse() * at;
+                self.step.rotation.renormalize();
                 self.pose = at;
                 self.found = true;
                 self.lost = false;

@@ -1035,6 +1035,8 @@ class Test(unittest.TestCase):
                 with self.assertRaisesRegex(robosim.RoboSimError, "could not get to"):
                     robot.pose("up")
                 plan.update(until=1e9, failed=None)
+                # Waiting goes by the last answer: one step brings the new plan.
+                sim.step(0.1)
                 with self.assertRaisesRegex(robosim.RoboSimError, "took longer than 1 seconds"):
                     robot._finish("waiting", timeout=1)
         steps = [r for r in asked if r["do"] != "step"]

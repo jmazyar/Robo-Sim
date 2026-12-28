@@ -5,6 +5,7 @@ use crate::kinematics::Chain;
 use crate::planner::{self, blend};
 use crate::{Brain, SENSOR_TIMEOUT, State};
 use anyhow::ensure;
+use nalgebra::{Quaternion, UnitQuaternion};
 use robo_msgs::{
     Arm, Command, Fitted, JointState, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose,
     Sensors, Time, Tool, ToolKind, ToolName,
@@ -17,6 +18,8 @@ const ARRIVED: f64 = 0.005;
 const SWITCH_TIME: f64 = 0.2;
 /// The tool's steps along a straight line, in metres.
 const LINE_STEP: f64 = 0.01;
+/// How far the tool turns in a step along a straight line, at most, in rad.
+const LINE_TURN: f64 = 0.05;
 /// The most that a joint may turn from one step of a line to the next, in rad.
 const LINE_JUMP: f64 = 0.2;
 /// Why a pose cannot be called "home".
@@ -218,17 +221,30 @@ impl ArmBrain {
     }
 
     /// The tool along a straight line to `goal`, like MoveL in ABB's RAPID.
-    /// Every point on the way must be within reach and free.
+    /// Every point on the way must be within reach and free. The tool turns
+    /// evenly on the way, from where it points now to where the goal points.
     fn straight(&mut self, from: &[f64], goal: &Pose, now: f64) -> Result<Command, String> {
-        let a: [f64; 3] = self.chain.tool(from).translation.vector.into();
+        let start = self.chain.tool(from);
+        let a: [f64; 3] = start.translation.vector.into();
         let b = goal.position;
         let length = (0..3).map(|k| (b[k] - a[k]).powi(2)).sum::<f64>().sqrt();
-        let n = (length / LINE_STEP).ceil().max(1.0) as usize;
+        let turn = goal.has_orientation().then(|| {
+            let [x, y, z, w] = goal.orientation;
+            UnitQuaternion::from_quaternion(Quaternion::new(w, x, y, z))
+        });
+        let angle = turn.map_or(0.0, |r| start.rotation.angle_to(&r));
+        let steps = (length / LINE_STEP).max(angle / LINE_TURN);
+        let n = steps.ceil().max(1.0) as usize;
         let mut stops = vec![from.to_vec()];
         for i in 1..=n {
             let s = i as f64 / n as f64;
             let mut pose = *goal;
             pose.position = [0, 1, 2].map(|k| a[k] + s * (b[k] - a[k]));
+            if let Some(r) = turn {
+                // Half a turn has no one way: then it turns at once.
+                let c = start.rotation.try_slerp(&r, s, 1e-9).unwrap_or(r).coords;
+                pose.orientation = [c.x, c.y, c.z, c.w];
+            }
             let last = &stops[i - 1];
             let Some(q) = self.chain.solve_near(&pose, last) else {
                 return Err("The arm cannot reach every point of this line.".into());

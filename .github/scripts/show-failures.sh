@@ -35,8 +35,15 @@ build_errors() {
 }
 
 # One note per block of a file: blocks end with \x1e, and their first line
-# names the test.
+# names the test. GitHub shows only the first notes of a step, so when
+# several tests failed, a first note names them all.
 notes() { # file
+  local names count
+  names=$(awk -v RS='\x1e' '{ sub(/^\n+/, ""); split($0, line, "\n"); if (line[1] != "") print line[1] }' "$1")
+  count=$(grep -c . <<< "$names")
+  if (( count > 1 )); then
+    note "$count tests failed" "$names"
+  fi
   while IFS= read -r -d $'\x1e' block; do
     block=${block#$'\n'}
     [[ -z "$block" ]] && continue

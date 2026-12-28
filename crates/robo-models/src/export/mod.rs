@@ -400,35 +400,38 @@ impl Carried {
     }
 }
 
-/// A name for a link or joint of the arm: its own, or with `arm_` in front if
-/// it is `taken` already.
-fn fresh(name: &str, taken: &BTreeSet<String>) -> String {
-    if !taken.contains(name) {
-        return name.to_owned();
+/// New names for the links or joints of the arm, `own`: each keeps its name,
+/// unless the body has one of that name, in `body`. Then it gets `arm_` in
+/// front, and as many `_` after as it takes to be a name that neither has.
+fn fresh(own: Vec<String>, body: &BTreeSet<String>) -> BTreeMap<String, String> {
+    let mut taken: BTreeSet<String> = body.iter().chain(&own).cloned().collect();
+    let mut names = BTreeMap::new();
+    for name in own {
+        let mut new = name.clone();
+        if body.contains(&name) {
+            new = format!("arm_{name}");
+            while taken.contains(&new) {
+                new.push('_');
+            }
+            taken.insert(new.clone());
+        }
+        names.insert(name, new);
     }
-    let mut new = format!("arm_{name}");
-    while taken.contains(&new) {
-        new.push('_');
-    }
-    new
+    names
 }
 
 /// Fixes the arm of `arm` on `body`, at the link `base`, with a fixed joint
 /// at `mount` and `mount_yaw`.
 fn carry(body: &mut Model, base: &str, arm: &Arm, model: Model) -> anyhow::Result<Carried> {
     let Model { links, joints, .. } = model;
-    let names =
-        |links: &[Link]| -> BTreeSet<String> { links.iter().map(|l| l.name.clone()).collect() };
-    let mut taken = names(&body.links);
-    taken.extend(names(&links));
-    let renamed: BTreeMap<String, String> = (links.iter())
-        .map(|l| (l.name.clone(), fresh(&l.name, &taken)))
-        .collect();
+    // Only names that the body has already are changed.
+    let body_links: BTreeSet<String> = body.links.iter().map(|l| l.name.clone()).collect();
+    let own_links: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
+    let renamed = fresh(own_links, &body_links);
     let mut taken: BTreeSet<String> = body.joints.iter().map(|j| j.name.clone()).collect();
-    taken.extend(joints.iter().map(|j| j.name.clone()));
-    let joint_names: BTreeMap<String, String> = (joints.iter())
-        .map(|j| (j.name.clone(), fresh(&j.name, &taken)))
-        .collect();
+    let own_joints: Vec<String> = joints.iter().map(|j| j.name.clone()).collect();
+    let joint_names = fresh(own_joints, &taken);
+    taken.extend(joint_names.values().cloned());
     let arm_model = Model {
         name: String::new(),
         links,
@@ -455,7 +458,11 @@ fn carry(body: &mut Model, base: &str, arm: &Arm, model: Model) -> anyhow::Resul
         .map(|j| new(&j.name))
         .collect();
     let mount = at(arm.mount, arm.mount_yaw.to_radians());
-    let joint = fixed(&fresh("arm_mount", &taken), base, &root, mount);
+    let mut name = String::from("arm_mount");
+    while taken.contains(&name) {
+        name.push('_');
+    }
+    let joint = fixed(&name, base, &root, mount);
     body.joints.push(joint);
     for mut l in links {
         l.name = renamed[&l.name].clone();

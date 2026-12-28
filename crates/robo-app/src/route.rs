@@ -1865,13 +1865,13 @@ mod tests {
         // A place that is gone, or a camera that is not there, is told.
         let missing = round_steps(&route(), &[], &dog()).unwrap_err();
         assert!(missing.contains("Kitchen"), "{missing}");
-        let side = vec![Stop {
+        let side = [Stop {
             actions: vec![Action::Photo(vec!["side".into()])],
             ..Stop::default()
         }];
         let wrong = round_steps(&side, &[], &dog()).unwrap_err();
         assert!(wrong.starts_with("At Stop 1: "), "{wrong}");
-        let silent = vec![Stop {
+        let silent = [Stop {
             actions: vec![Action::Say("  ".into())],
             ..Stop::default()
         }];
