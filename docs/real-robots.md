@@ -241,6 +241,18 @@ A wheeled or walking robot with an arm, such as a Unitree Go2 with a D1 arm, or 
 
 On the Drive page, choose who drives, this app or Nav2, and who moves the arm, this app or MoveIt, and **Move the arm…** opens the arm window. The robot stands still while its arm moves. Without the app, `robo-brain-node robot.toml --goal 2,1 --reach 2.4,1,0.8 --once` drives there, then reaches the tool to that point.
 
+## Several robots at once
+
+While one real robot is connected, **Connect another robot…**, in the panel's real-robot part and on the Connect page, leads through the same steps for one more, up to 8 in all. Choose its robot file on the first page, which may be another kind of robot than the first, then enter its address on the Connect page, or practise with a virtual robot. Robots that use ROS 2 need a namespace each, such as `robot1` and `robot2`, so that their topics are told apart; the Namespace field is used for the robot that is connected next.
+
+Each robot gets a driver, a brain and a digital twin of its own, drawn where it says it is, with its name above it, such as `amr` or `amr 2`. With **The robot stands at the start of the scene** ticked, the second robot stands where the scene's first `[[robot]]` starts, and so on, or else a metre to the left of the one before it, facing the same way.
+
+The **Robot:** list at the top of the panel chooses the robot that the panel, the Drive pad, goals, routes, **STOP**, the arm window and **Save this pose** act on; a robot is chosen as soon as it is connected, and the Check and Drive pages are about the chosen one. Let each robot drive on its own Drive page, with its own speed limit. A robot that is not chosen goes on with what it was told, but nothing from the keyboard or the mouse moves it.
+
+With several robots, the red button of the real-robot window is **STOP ALL**, which stops every robot; Space and the panel's **STOP** stop the chosen one. **Disconnect** ends every connection, and each robot stops. When nothing is heard from one robot for 2 seconds, the panel names it in red, such as "amr 2 lost its connection", and its steps end, while the others go on. Its own timeout must stop it, as for one robot.
+
+A project remembers the first robot's address only: connect the others again by hand.
+
 ## Before the first run
 
 The software stop is not an emergency stop. Work with a hardware one within reach.

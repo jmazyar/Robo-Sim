@@ -338,7 +338,7 @@ pub fn window(
     mut contexts: EguiContexts,
     mut this: ResMut<Feeds>,
     mut session: ResMut<Session>,
-    mut options: ResMut<Options>,
+    options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut show: ResMut<Show>,
 ) -> Result {
@@ -359,7 +359,9 @@ pub fn window(
     }
     this.collect_ports();
     let this = &mut *this;
-    let (session, options) = (&mut *session, &mut *options);
+    let session = &mut *session;
+    // The options count as changed only when a button writes them.
+    let options = &mut Mut::from(options);
     if this.lidar {
         let mut open = true;
         let shown = egui::Window::new(LIDAR_TITLE)
@@ -447,7 +449,7 @@ fn lidar(
     ui: &mut egui::Ui,
     this: &mut Feeds,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
     show: &mut Show,
 ) {
@@ -528,7 +530,7 @@ fn carrying(
     this: &mut Feeds,
     control: &FeedControl,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
     show: &mut Show,
 ) {
@@ -590,7 +592,7 @@ fn replay(
     ui: &mut egui::Ui,
     this: &mut Feeds,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
     show: &mut Show,
 ) {
@@ -669,7 +671,7 @@ fn playing(
     this: &mut Feeds,
     control: &FeedControl,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     show: &mut Show,
 ) {
     ui.add_space(4.0);

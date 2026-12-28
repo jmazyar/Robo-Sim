@@ -8,6 +8,7 @@ use crate::files::write_atomic;
 use crate::panel::Files;
 use crate::session::{RealRobot, Session};
 use crate::theme::orange;
+use bevy::prelude::Mut;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Offer;
@@ -75,7 +76,7 @@ pub(super) fn ready(session: &Session) -> bool {
 pub(super) fn inspect(
     ui: &mut egui::Ui,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
 ) {
     let real = session.real_robot().cloned();

@@ -8,6 +8,7 @@ use crate::files::write_atomic;
 use crate::session::Session;
 use crate::text_menu;
 use crate::theme::orange;
+use bevy::prelude::{DetectChangesMut, Mut};
 use bevy_egui::egui;
 use egui::RichText;
 use robo_brain::GridMap;
@@ -21,7 +22,7 @@ pub(super) fn drive(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     ready: bool,
     arm_window: &mut bool,
 ) {
@@ -32,21 +33,31 @@ pub(super) fn drive(
         return;
     }
     let name = scene_name(options);
+    // The boxes and the slider hold the options in every frame: they count
+    // as changed only when one of them moved.
+    let before = (
+        options.real_scene,
+        options.at_start,
+        options.find,
+        options.real_speed,
+        options.real_ok,
+    );
+    let o = options.bypass_change_detection();
     ui.checkbox(
-        &mut options.real_scene,
+        &mut o.real_scene,
         format!("The real place looks like '{name}'"),
     )
     .on_hover_text("The robot then keeps clear of what is in this scene.");
     if !session.is_arm() {
         ui.checkbox(
-            &mut options.at_start,
+            &mut o.at_start,
             "The robot stands at the start of the scene, and faces the same way",
         )
         .on_hover_text(
-            "Goals then lead to the same places as in the simulation. Without this, positions count from the robot's own origin.",
+            "Goals then lead to the same places as in the simulation. Without this, positions count from the robot's own origin. Each robot connected beside the first stands a metre to the left of the one before, or where the scene's robot of its number starts.",
         );
     }
-    let map_file = options.map_file();
+    let map_file = o.map_file();
     let has_map = !session.is_arm() && map_file.exists();
     if session.is_arm() {
         who_moves_the_arm(ui, this, session, options);
@@ -57,13 +68,14 @@ pub(super) fn drive(
             who_moves_the_arm(ui, this, session, options);
         }
     }
-    let use_map = has_map && options.use_map && session.cfg.mapping() == Mapping::App;
+    let o = options.bypass_change_detection();
+    let use_map = has_map && o.use_map && session.cfg.mapping() == Mapping::App;
     let can_find = session.cfg.lidar().is_some() && session.cfg.position() == Position::App;
     if use_map && can_find {
-        ui.checkbox(&mut options.find, "Let it find where it stands on the map")
+        ui.checkbox(&mut o.find, "Let it find where it stands on the map")
             .on_hover_text("With its laser scanner, from what it sees. Then it does not need to stand at the start.");
     }
-    if session.cfg.lidar().is_none() && !options.real_scene {
+    if session.cfg.lidar().is_none() && !o.real_scene {
         ui.colored_label(
             orange(),
             "This robot has no laser scanner. It only avoids obstacles that are in the scene.",
@@ -72,14 +84,18 @@ pub(super) fn drive(
     ui.horizontal(|ui| {
         let help = "Of the speeds in the robot file. Start low with a real robot.";
         ui.label("Max. speed").on_hover_text(help);
-        let speed = &mut options.real_speed;
+        let speed = &mut o.real_speed;
         let slider = ui.add(egui::Slider::new(speed, 5..=100).suffix(" %"));
         slider.on_hover_text(help);
     });
     ui.checkbox(
-        &mut options.real_ok,
+        &mut o.real_ok,
         "The area is clear and I can reach the emergency stop",
     );
+    let after = (o.real_scene, o.at_start, o.find, o.real_speed, o.real_ok);
+    if after != before {
+        options.set_changed();
+    }
     let button = if driving {
         "Start again with these settings"
     } else {
@@ -248,7 +264,7 @@ fn who_does_what(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     name: &str,
     has_map: bool,
 ) {
@@ -408,7 +424,7 @@ fn who_moves_the_arm(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
 ) {
     let Some(arm) = session.cfg.arm() else {
         return;

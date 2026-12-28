@@ -9,6 +9,7 @@ use crate::real::{Purpose, RealWindow};
 use crate::session::Session;
 use crate::theme::{green, orange};
 use crate::{Options, Show};
+use bevy::prelude::Mut;
 use bevy_egui::egui;
 use egui::RichText;
 
@@ -96,7 +97,9 @@ impl Guide {
 /// What the steps reach: the app, and the windows that they open.
 pub struct Reach<'a> {
     pub session: &'a mut Session,
-    pub options: &'a mut Options,
+    /// Taken as `&mut Options` only to write, so that the options count as
+    /// changed only then.
+    pub options: Mut<'a, Options>,
     pub files: &'a mut Files,
     pub show: &'a mut Show,
     pub real: &'a mut RealWindow,
@@ -254,7 +257,7 @@ fn make(ui: &mut egui::Ui, reach: &mut Reach<'_>, can: bool) -> bool {
     if reach.session.is_real() {
         ui.weak(WHILE_REAL);
     }
-    clicked && crate::panel::make_scene(reach.session, reach.options, reach.files)
+    clicked && crate::panel::make_scene(reach.session, &mut reach.options, reach.files)
 }
 
 fn use_it(ui: &mut egui::Ui, reach: &mut Reach<'_>) {
@@ -263,7 +266,7 @@ fn use_it(ui: &mut egui::Ui, reach: &mut Reach<'_>) {
     let can_edit = !session.is_real() && !reach.editor.open;
     let button = ui.add_enabled(can_edit, egui::Button::new("Scene editor"));
     if button.on_disabled_hover_text(EDIT_LATER).clicked() {
-        reach.editor.start(session, reach.options);
+        reach.editor.start(session, &mut reach.options);
     }
     if !session.places.is_empty() {
         let text = format!("This scene has {} places.", session.places.len());

@@ -109,7 +109,7 @@ pub fn style(mut contexts: EguiContexts, files: Res<Files>) -> Result {
 pub fn panel(
     mut contexts: EguiContexts,
     mut session: ResMut<Session>,
-    mut options: ResMut<Options>,
+    options: ResMut<Options>,
     mut show: ResMut<Show>,
     mut files: ResMut<Files>,
     mut updater: ResMut<Updater>,
@@ -127,6 +127,10 @@ pub fn panel(
     if session.angles != files.1.angles {
         session.angles = files.1.angles;
     }
+    // The options count as changed only in a frame that writes them: what
+    // remembers the robot and the scene looks only then. A `&mut Options`
+    // is taken from it only to write.
+    let mut options = Mut::from(options);
     let messages = &mut *messages;
     messages.note(session.notice.as_deref());
     let unsaved = programs.unsaved() || editor.unsaved();
@@ -667,10 +671,11 @@ fn badge(ui: &mut egui::Ui, name: &str, colour: Color32, url: &str) {
     }
 }
 
-/// Everything the menus change.
-struct Menus<'a> {
+/// Everything the menus change. The options count as changed only when an
+/// entry writes them.
+struct Menus<'a, 'w> {
     session: &'a mut Session,
-    options: &'a mut Options,
+    options: &'a mut Mut<'w, Options>,
     show: &'a mut Show,
     files: &'a mut Files,
     shop: &'a mut Shop,
@@ -786,7 +791,7 @@ fn export_tip(format: Format) -> &'static str {
     }
 }
 
-impl Menus<'_> {
+impl Menus<'_, '_> {
     /// The entry that opens the wizard that adds a 3D model to the scene.
     fn add_model(&mut self, ui: &mut egui::Ui) {
         let why_not = self.session.is_real().then_some(NOT_REAL);
@@ -1551,7 +1556,7 @@ fn is_sample(file: &Path) -> bool {
 fn what(
     ui: &mut egui::Ui,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
     show: &mut Show,
 ) {
@@ -1729,16 +1734,22 @@ fn controls(
 }
 
 /// Where to send the robot, and the keys and clicks that do.
-fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &mut Show) {
+fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>, show: &mut Show) {
     if !session.can_move() {
         return;
     }
     if let Some(arm) = session.arm {
         ui.label(RichText::new("Move the tool to").strong());
-        let [x, y, z] = &mut options.tool;
+        // The sliders hold the goal in every frame: it counts as changed
+        // only when they moved it.
+        let before = options.tool;
+        let [x, y, z] = &mut options.bypass_change_detection().tool;
         ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
         ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
         ui.add(egui::Slider::new(z, 0.02..=arm.reach).text("z  m"));
+        if options.tool != before {
+            options.set_changed();
+        }
         ui.horizontal(|ui| {
             if ui.button("Go").clicked() {
                 session.go(options.tool);
@@ -1774,8 +1785,13 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Options, show: &
             .on_hover_text("It takes what is at the tool point. After what it does now.");
         }
     } else if matches!(session.cfg.kind, RobotKind::Drone(_)) {
-        ui.add(egui::Slider::new(&mut options.height, 0.3..=5.0).text("height  m"))
+        let before = options.height;
+        let height = &mut options.bypass_change_detection().height;
+        ui.add(egui::Slider::new(height, 0.3..=5.0).text("height  m"))
             .on_hover_text("How high it flies for clicks on the floor");
+        if options.height != before {
+            options.set_changed();
+        }
     } else if session.has_arm() {
         let text = if show.arm {
             "Hide the arm"
@@ -2247,15 +2263,17 @@ pub fn faults_tab(
         ui.label("Faults are for the simulated robot. Disconnect the real robot first.");
         return;
     }
-    faults(ui, &mut session, &mut options);
+    faults(ui, &mut session, &mut options.reborrow());
 }
 
 /// Makes the simulated robot as imperfect as real ones, or worse: its sensors,
 /// its motors, and the connection to it.
-fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
+fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>) {
     {
+        // The sliders hold the faults in every frame: they count as changed
+        // only when they moved.
         let before = options.faults;
-        let f = &mut options.faults;
+        let f = &mut options.bypass_change_detection().faults;
         ui.weak(FAULTS);
         ui.add_space(4.0);
         ui.strong("Sensors");
@@ -2293,6 +2311,7 @@ fn faults(ui: &mut egui::Ui, session: &mut Session, options: &mut Options) {
         }
         if *f != before {
             session.set_faults(*f);
+            options.set_changed();
         }
     }
 }
@@ -2305,7 +2324,7 @@ const LASER_NOISE: &str = "How far off each laser distance may be. 0.02 is about
 fn real_robot(
     ui: &mut egui::Ui,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     real: &mut RealWindow,
 ) {
     let Some(about) = session.real_robot() else {
@@ -2344,6 +2363,8 @@ fn real_robot(
             options.place_robot = !options.place_robot;
         }
     }
+    // Lost connections of several robots, and Connect another robot….
+    crate::real::several(ui, session, real);
     let mut end = false;
     ui.horizontal(|ui| {
         if ui.button("Show the steps").clicked() {

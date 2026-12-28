@@ -16,18 +16,20 @@ pub(crate) use widgets::{PictureView, check, step};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, STATUS_HEIGHT};
 use crate::session::Session;
 use crate::terminal::Terminal;
-use crate::theme::green;
+use crate::theme::{green, red};
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
-use robo_sim::Faults;
+use robo_msgs::RobotConfig;
 use robo_sim::suite::{Expect, Pass, Report, Suite, Vary};
+use robo_sim::{Faults, MOST_ROBOTS};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 
-use connect::{choose_robot, connect};
+use connect::{choose_another, choose_robot, connect};
 use drive::drive;
 use inspect::{inspect, ready};
 use rehearse::rehearse;
@@ -37,6 +39,21 @@ const RUNS: u64 = 20;
 
 const STOP_HELP: &str = "Stops the robot at once: driving, the mission and the arm. Space does \
                          the same.";
+
+const STOP_ALL_HELP: &str = "Stops every connected robot at once: driving, the missions and the \
+                             arms. Space and the panel's STOP stop the chosen robot only.";
+
+const ANOTHER: &str = "Connects one more robot, beside those connected, through the same \
+                       steps. Each gets a brain and a picture of its own in the view, and the \
+                       Robot list chooses which one the panel, the drive pad and the windows act \
+                       on. Up to 8.";
+
+/// Another robot to connect beside those connected: its robot file, and
+/// what the file says, once it is chosen.
+#[derive(Default)]
+struct Another {
+    robot: Option<(PathBuf, RobotConfig)>,
+}
 
 struct Testing {
     suite: Suite,
@@ -91,6 +108,8 @@ pub struct RealWindow {
     /// Run anyway was pressed, for a mission that did not pass its test, and
     /// waits for Run or Cancel.
     ask_run: bool,
+    /// While another robot is being connected, beside those connected.
+    another: Option<Another>,
 }
 
 impl RealWindow {
@@ -111,6 +130,7 @@ impl RealWindow {
             carry: false,
             net: network::Network::default(),
             ask_run: false,
+            another: None,
         }
     }
 
@@ -122,6 +142,14 @@ impl RealWindow {
     pub fn connect_to(&mut self) {
         self.show(Purpose::Watch);
         self.page = 1;
+    }
+
+    /// Opens the window at its first page, to connect another robot beside
+    /// those connected.
+    pub fn connect_another(&mut self) {
+        self.show(Purpose::Watch);
+        self.page = 0;
+        self.another = Some(Another::default());
     }
 
     /// Opens the window at its Drive page, where the robot is let move.
@@ -218,7 +246,7 @@ pub fn window(
     mut contexts: EguiContexts,
     mut this: ResMut<RealWindow>,
     mut session: ResMut<Session>,
-    mut options: ResMut<Options>,
+    options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut terminal: ResMut<Terminal>,
     mut show: ResMut<Show>,
@@ -235,12 +263,23 @@ pub fn window(
     if !this.open {
         return Ok(());
     }
+    // The options count as changed only in a frame that writes them.
+    let mut options = Mut::from(options);
     let ctx = contexts.ctx_mut()?;
     let real = session.real_robot();
     let live = real.is_some_and(|r| r.silence.is_some_and(|s| s < 1.0));
     let driving = real.is_some_and(|r| r.driving);
     let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    // Without a real robot, there is nothing to connect another one beside.
+    if !session.is_real() && this.another.is_some() {
+        this.another = None;
+    }
+    let adding = this.another.as_ref().map(|a| a.robot.is_some());
     let (title, pages) = match this.purpose {
+        Purpose::Watch if adding.is_some() => (
+            "Connect another robot",
+            ["The robot", "Connect", "Check", "What it senses"],
+        ),
         Purpose::Watch => (
             "Connect to a real robot",
             ["The robot", "Connect", "Check", "What it senses"],
@@ -250,15 +289,17 @@ pub fn window(
             ["Test", "Connect", "Check", "Drive"],
         ),
     };
-    let first = match this.purpose {
-        Purpose::Watch => session.is_real(),
-        Purpose::Drive => passed,
+    let first = match (this.purpose, adding) {
+        (Purpose::Watch, Some(chosen)) => chosen,
+        (Purpose::Watch, None) => session.is_real(),
+        (Purpose::Drive, _) => passed,
     };
     let last = match this.purpose {
         Purpose::Watch => live,
         Purpose::Drive => driving,
     };
-    let done = [first, session.is_real(), ready(&session), last];
+    let connected = session.is_real() && adding.is_none();
+    let done = [first, connected, ready(&session), last];
     let mut open = true;
     egui::Window::new(title)
         .id(egui::Id::new("real robot"))
@@ -288,6 +329,9 @@ pub fn window(
             egui::ScrollArea::vertical()
                 .max_height(room)
                 .show(ui, |ui| match (this.purpose, this.page) {
+                    (Purpose::Watch, 0) if adding.is_some() => {
+                        choose_another(ui, &mut this, &mut session, &files);
+                    }
                     (Purpose::Watch, 0) => choose_robot(ui, &mut session, &mut options, &files),
                     (Purpose::Drive, 0) => rehearse(ui, &mut this, &mut session, &mut options),
                     (_, 1) => connect(ui, &mut this, &mut session, &mut options, &mut files),
@@ -325,17 +369,42 @@ pub fn window(
 }
 
 /// A big red button that stops the real robot, as Space does: its driving,
-/// its mission and its arm.
+/// its mission and its arm. With several robots, it stops them all.
 fn stop(ui: &mut egui::Ui, session: &mut Session) {
-    let text = RichText::new("STOP")
+    let all = session.names.len() > 1;
+    let (label, help) = match all {
+        true => ("STOP ALL", STOP_ALL_HELP),
+        false => ("STOP", STOP_HELP),
+    };
+    let text = RichText::new(label)
         .strong()
         .size(18.0)
         .color(Color32::WHITE);
     let button = egui::Button::new(text)
         .fill(Color32::from_rgb(190, 40, 40))
         .min_size(egui::vec2(ui.available_width(), 34.0));
-    if ui.add(button).on_hover_text(STOP_HELP).clicked() {
-        session.stop();
+    if ui.add(button).on_hover_text(help).clicked() {
+        if all {
+            session.stop_all();
+        } else {
+            session.stop();
+        }
     }
     ui.add_space(4.0);
+}
+
+/// For the panel, while a real robot is connected: the robots that lost
+/// their connection, by name, and a button to connect another robot.
+pub fn several(ui: &mut egui::Ui, session: &Session, real: &mut RealWindow) {
+    for (i, name) in session.names.iter().enumerate() {
+        if session.lost_of(i) {
+            ui.colored_label(red(), format!("{name} {}", crate::session::LOST));
+        }
+    }
+    if session.names.len() < MOST_ROBOTS {
+        let button = ui.button("Connect another robot…").on_hover_text(ANOTHER);
+        if button.clicked() {
+            real.connect_another();
+        }
+    }
 }

@@ -215,8 +215,9 @@ impl Editor {
         session.paused = false;
     }
 
-    /// Shows the changes since the last call, and remembers how it was.
-    fn apply(&mut self, scene: &Scene, session: &mut Session, options: &mut Options) {
+    /// Shows the changes since the last call, and remembers how it was. The
+    /// options count as changed only when there are changes.
+    fn apply(&mut self, scene: &Scene, session: &mut Session, options: &mut Mut<'_, Options>) {
         if self.shown.as_ref() == Some(scene) {
             return;
         }
@@ -336,7 +337,7 @@ pub fn mouse(
     }
     if editor.drag.is_some() && !buttons.pressed(MouseButton::Left) {
         editor.drag = None;
-        editor.apply(&scene, &mut session, &mut options);
+        editor.apply(&scene, &mut session, &mut options.reborrow());
     }
 }
 
@@ -382,7 +383,7 @@ pub fn keys(
     } else {
         turn(&mut scene, item, 15.0);
     }
-    editor.apply(&scene, &mut session, &mut options);
+    editor.apply(&scene, &mut session, &mut options.reborrow());
 }
 
 /// Draws a frame around the selected item, and where people walk.
@@ -685,7 +686,7 @@ pub fn window(
             options.set_edited(Some(scene.clone()));
         }
     } else if look {
-        editor.apply(&scene, &mut session, &mut options);
+        editor.apply(&scene, &mut session, &mut options.reborrow());
         if done {
             // It is what the file says now.
             options.set_edited(None);

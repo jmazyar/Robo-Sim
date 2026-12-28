@@ -1,20 +1,22 @@
 //! Choosing the robot, what to start on it, and connecting to it.
 
-use super::{RealWindow, step};
+use super::{ANOTHER, Another, RealWindow, step};
 use crate::panel::Files;
 use crate::session::{RealRobot, Session};
 use crate::text_menu;
 use crate::theme::orange;
 use crate::{Options, restart};
+use bevy::prelude::Mut;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Address;
 use robo_msgs::{Connection, RobotConfig};
+use std::path::Path;
 
 pub(super) fn choose_robot(
     ui: &mut egui::Ui,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &Files,
 ) {
     step(ui, 1, "Choose the robot", session.is_real());
@@ -43,6 +45,47 @@ pub(super) fn choose_robot(
     }
     let more = "Not in the list? Robot > Get robots… has many more, and Robot > Read from a real robot… makes one from what a ROS 2 robot tells about itself.";
     ui.weak(more);
+}
+
+/// The same for another robot, to connect beside those connected.
+pub(super) fn choose_another(
+    ui: &mut egui::Ui,
+    this: &mut RealWindow,
+    session: &mut Session,
+    files: &Files,
+) {
+    let Some(another) = &mut this.another else {
+        return;
+    };
+    let now = another.robot.as_ref().map(|(file, _)| file);
+    step(ui, 1, "Choose the other robot", now.is_some());
+    let text = "Which kind of robot is the next one? It may be another kind than the first.";
+    ui.label(text);
+    let name = match now {
+        Some(file) => crate::library::label(file),
+        None => "Choose…".to_owned(),
+    };
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("another robot to connect")
+        .selected_text(name)
+        .width(300.0)
+        .show_ui(ui, |ui| {
+            for file in &files.0.robots {
+                let text = crate::library::label(file);
+                if ui.selectable_label(now == Some(file), text).clicked() {
+                    chosen = Some(file.clone());
+                }
+            }
+        });
+    if let Some(file) = chosen {
+        match RobotConfig::load(&file) {
+            Ok(cfg) => another.robot = Some((file, cfg)),
+            Err(e) => session.error = Some(format!("{e:#}")),
+        }
+    }
+    if ui.button("Cancel").clicked() {
+        this.another = None;
+    }
 }
 
 /// The Zenoh bridge for ROS 2, to start on the robot.
@@ -172,11 +215,12 @@ pub(super) fn connect(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
 ) {
-    step(ui, 2, "Connect", session.is_real());
-    if session.is_real() {
+    let adding = this.another.is_some();
+    step(ui, 2, "Connect", session.is_real() && !adding);
+    if session.is_real() && !adding {
         ui.horizontal(|ui| {
             ui.label(if session.is_practice() {
                 "Connected to a virtual robot."
@@ -187,11 +231,30 @@ pub(super) fn connect(
                 restart(session, options);
             }
         });
+        if session.names.len() < robo_sim::MOST_ROBOTS {
+            let button = ui.button("Connect another robot…").on_hover_text(ANOTHER);
+            if button.clicked() {
+                this.connect_another();
+            }
+        }
         return;
     }
-    let connection = session.cfg.connection;
+    // The robot to connect: the first one, or another one beside it.
+    let (file, cfg) = match &this.another {
+        Some(Another {
+            robot: Some((file, cfg)),
+        }) => (file.as_path(), cfg),
+        Some(_) => {
+            ui.weak("Choose the other robot first, on page 1.");
+            return;
+        }
+        None => (options.robot.as_path(), &session.cfg),
+    };
+    let file = file.to_owned();
+    let connection = cfg.connection;
+    let note = arm_note(cfg);
     prepare(ui, connection);
-    if let Some((text, works)) = arm_note(&session.cfg) {
+    if let Some((text, works)) = note {
         if works {
             ui.weak(text);
         } else {
@@ -199,7 +262,7 @@ pub(super) fn connect(
         }
     }
     let settings = &mut files.1;
-    let robot = crate::library::id(&options.robot);
+    let robot = crate::library::id(&file);
     let recent = settings.recent_addresses.get(&robot);
     let recent = recent.map_or(&[][..], Vec::as_slice);
     let address = settings.addresses.entry(robot).or_default();
@@ -236,15 +299,20 @@ pub(super) fn connect(
             .on_disabled_hover_text("Enter the robot's address first.")
             .clicked()
         {
-            let robot = crate::library::id(&options.robot);
+            let robot = crate::library::id(&file);
             files.1.remember_address(&robot, &saved);
             files.0.save_settings(&files.1);
-            options.address = Address {
+            let address = Address {
                 connect: (!address.is_empty()).then_some(address),
                 listen: None,
                 namespace: files.1.namespace.clone(),
             };
-            listen(session, options);
+            if adding {
+                connect_another(this, session, options, &file, Some(&address));
+            } else {
+                options.address = address;
+                listen(session, options);
+            }
             this.result = None;
         }
         if ui
@@ -252,6 +320,10 @@ pub(super) fn connect(
             .on_hover_text("Everything is the same, but the robot is simulated.")
             .clicked()
         {
+            if adding {
+                connect_another(this, session, options, &file, None);
+                return;
+            }
             let scene = options.scene();
             match scene.and_then(|s| Session::practise(&options.robot, &s)) {
                 Ok(new) => {
@@ -264,11 +336,40 @@ pub(super) fn connect(
             this.result = None;
         }
     });
-    let replay = ui.button("Replay a recording…").on_hover_text(REPLAY);
-    if replay.clicked() {
-        crate::feeds::open(ui.ctx(), crate::feeds::Which::Replay);
+    if !adding {
+        let replay = ui.button("Replay a recording…").on_hover_text(REPLAY);
+        if replay.clicked() {
+            crate::feeds::open(ui.ctx(), crate::feeds::Which::Replay);
+        }
     }
     ui.weak("The app only listens at first. Nothing moves yet.");
+}
+
+/// Connects another robot from `file`, beside those connected, at `address`
+/// or, without one, a virtual one. It is chosen then, and the window goes on
+/// to check it.
+fn connect_another(
+    this: &mut RealWindow,
+    session: &mut Session,
+    options: &Options,
+    file: &Path,
+    address: Option<&Address>,
+) {
+    let added = options.scene().and_then(|s| {
+        session.connect_another(file, &s, address, options.at_start)
+    });
+    match added {
+        Ok(name) => {
+            let text = format!(
+                "'{name}' is connected, beside the others, and chosen. The Robot list chooses \
+                 which one the panel and the drive pad act on."
+            );
+            session.notice = Some(text);
+            this.another = None;
+            this.page = 2;
+        }
+        Err(e) => session.error = Some(format!("The robot was not connected: {e:#}")),
+    }
 }
 
 const ARM_ON_ROS: &str = "Its arm: start the arm's ROS 2 driver on the robot too, such as its \

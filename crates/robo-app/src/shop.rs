@@ -403,15 +403,18 @@ pub fn tab(
                 .desired_width(f32::INFINITY),
         );
     });
-    list(ui, &mut shop, &files, &mut session, &mut options);
+    let options = &mut options.reborrow();
+    list(ui, &mut shop, &files, &mut session, options);
 }
 
+/// The robots to get or use. The options count as changed only when one is
+/// chosen.
 fn list(
     ui: &mut egui::Ui,
     shop: &mut Shop,
     files: &Files,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
 ) {
     let robots = files.0.robots_folder();
     let words: Vec<String> = shop

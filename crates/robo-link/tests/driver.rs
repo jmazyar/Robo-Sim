@@ -117,3 +117,67 @@ fn listens_first_and_then_drives_to_the_same_places() {
     assert!(failed.is_some_and(|why| why.contains("Nothing was heard")));
     assert!(driver.poll().goal.is_none());
 }
+
+/// Two virtual robots at once, each with a driver of its own, as the app
+/// connects several real robots.
+#[test]
+fn two_robots_are_driven_apart() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let amr = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+    let mut scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+    // Two metres apart, each under a namespace of its own.
+    let mut connect = |y: f32, namespace: &str| {
+        scene.start = [0.0, y, 0.0];
+        let (practice, cfg, address) = Practice::start_as(&amr, &scene, namespace).unwrap();
+        let at = scene.start_radians().map(f64::from);
+        let driver = Driver::listen(&cfg, &address, Some(at)).unwrap();
+        driver.drive(Terms {
+            obstacles: scene.obstacles(&cfg).unwrap(),
+            keep_out: scene.keep_out(),
+            stands_at: Some(at),
+            map: None,
+            find: false,
+            cfg,
+        });
+        (practice, driver)
+    };
+    let (_first, one) = connect(0.0, "first");
+    let (second, two) = connect(2.0, "second");
+    let near = |r: &Report, to: [f64; 2], d: f64| {
+        let p = r.view.pose.map(|p| p.position);
+        p.is_some_and(|p| (p[0] - to[0]).hypot(p[1] - to[1]) < d)
+    };
+    // Both are polled all the time, as the window does.
+    let both = |until: &mut dyn FnMut(&Report, &Report) -> bool| {
+        let start = Instant::now();
+        loop {
+            let (a, b) = (one.poll(), two.poll());
+            assert_eq!(a.error, None);
+            if until(&a, &b) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "too slow");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    both(&mut |a: &Report, b: &Report| {
+        let driving = a.driving && b.driving;
+        driving && near(a, [0.0, 0.0], 0.05) && near(b, [0.0, 2.0], 0.05)
+    });
+
+    // A goal for the second moves only the second.
+    two.go(vec![Step::Go(Pose::at([1.5, 2.0, 0.0]))]);
+    both(&mut |a: &Report, b: &Report| {
+        assert!(near(a, [0.0, 0.0], 0.1), "the first moved");
+        b.goal.is_none() && near(b, [1.5, 2.0], 0.3)
+    });
+
+    // The second falls silent: the first goes on.
+    drop(second);
+    one.go(vec![Step::Go(Pose::at([1.0, 0.0, 0.0]))]);
+    both(&mut |a: &Report, b: &Report| {
+        let silent = b.silence.is_some_and(|s| s > 1.0);
+        silent && a.goal.is_none() && near(a, [1.0, 0.0], 0.3)
+    });
+    assert!(one.poll().silence.is_some_and(|s| s < 1.0));
+}

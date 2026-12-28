@@ -8,7 +8,8 @@ use bevy::prelude::Resource;
 use robo_brain::kinematics::Chain;
 use robo_brain::{GridMap, State, View};
 use robo_link::{
-    Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, SlamOrder, Terms, Traffic,
+    Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, Report, SlamOrder, Terms,
+    Traffic,
 };
 use robo_msgs::{
     Arm, Camera, Cameras, Imu, LaserScan, Lidar3d, Odometry, Pose, RobotConfig, RobotKind, Sensors,
@@ -17,7 +18,8 @@ use robo_msgs::{
 use robo_sim::scene::{MAIN, Place, SceneRobot, Zone};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{
-    Faults, Heat, LEFT_SCENE, Look, Runner, STEPS_PER_SECOND, Scene, Simulation, ToolView,
+    Faults, Heat, LEFT_SCENE, Look, MOST_ROBOTS, Runner, STEPS_PER_SECOND, Scene, Simulation,
+    ToolView,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -27,8 +29,16 @@ use std::time::{Duration, Instant};
 /// Why steps were put aside: "3 steps were …".
 pub const REPLACED: &str = "put aside for the new goal";
 
-/// Why a real robot has no other robots beside it.
-pub const ONLY_SIMULATED: &str = "Several robots: simulation only.";
+/// Why a real robot has no robots of the scene beside it.
+pub const ONLY_SIMULATED: &str = "Not with a real robot: connect another robot instead.";
+
+/// Said of a real robot, one of several, that nothing was heard from for a
+/// while: "helper lost its connection".
+pub const LOST: &str = "lost its connection";
+
+/// How long a real robot, one of several, may be silent before it counts as
+/// lost, in seconds: as long as its driver waits before it ends its steps.
+const LOST_AFTER: f64 = 2.0;
 
 /// Why an arm that a robot carries does not move to a place yet.
 const UNPLACED: &str = "The robot does not know where it stands yet, so its arm cannot reach for \
@@ -45,13 +55,47 @@ enum Mode {
         due: f64,
     },
     Real {
-        driver: Driver,
+        /// Each real robot, by its number: the first one first.
+        links: Vec<Link>,
+        /// The digital twins of all of them, in one simulation.
         twin: Box<Simulation>,
         start: Instant,
-        about: RealRobot,
-        /// The robot is a virtual one, which ends with the session.
-        practice: Option<Practice>,
     },
+}
+
+/// A real robot of the session: the way to it, and what is known of it.
+struct Link {
+    driver: Driver,
+    about: RealRobot,
+    /// The robot is a virtual one, which ends with the session.
+    practice: Option<Practice>,
+    /// Its robot file, and where it answers.
+    file: PathBuf,
+    address: Address,
+    /// Where it stands in the scene when it starts: x and y in metres, and
+    /// its heading in degrees. None for the first one, which stands at the
+    /// scene's start.
+    spot: Option<[f32; 3]>,
+    /// The cameras that its Photo steps asked for while another robot was
+    /// chosen.
+    photos: Vec<Cameras>,
+    /// Nothing was heard from it for a while, which was said.
+    lost: bool,
+}
+
+impl Link {
+    fn new(driver: Driver, file: &Path, address: Address, spot: Option<[f32; 3]>) -> Self {
+        Self {
+            driver,
+            about: RealRobot::default(),
+            practice: None,
+            file: file.to_owned(),
+            address,
+            spot,
+            photos: Vec::new(),
+            lost: false,
+        }
+    }
 }
 
 /// What is known about the real robot.
@@ -323,35 +367,132 @@ impl Session {
         let cfg = RobotConfig::load(robot)?;
         // Only the simulation has the scene's true map and position.
         cfg.navigation.check_real()?;
-        Self::real(cfg, scene, address, at_start, None)
+        let driver = Driver::listen(&cfg, address, stands_at(&cfg, scene, at_start))?;
+        let link = Link::new(driver, robot, address.clone(), None);
+        Self::real(cfg, scene, link)
     }
 
     /// The same with a virtual robot.
     pub fn practise(robot: &Path, scene: &Scene) -> anyhow::Result<Self> {
         let cfg = RobotConfig::load(robot)?;
         let (practice, cfg, address) = Practice::start(&cfg, scene)?;
-        Self::real(cfg, scene, &address, true, Some(practice))
+        let driver = Driver::listen(&cfg, &address, stands_at(&cfg, scene, true))?;
+        let mut link = Link::new(driver, robot, address, None);
+        link.practice = Some(practice);
+        Self::real(cfg, scene, link)
     }
 
-    fn real(
-        cfg: RobotConfig,
-        scene: &Scene,
-        address: &Address,
-        at_start: bool,
-        practice: Option<Practice>,
-    ) -> anyhow::Result<Self> {
+    fn real(cfg: RobotConfig, scene: &Scene, link: Link) -> anyhow::Result<Self> {
         let mode = Mode::Real {
-            driver: Driver::listen(&cfg, address, stands_at(&cfg, scene, at_start))?,
+            links: vec![link],
             twin: Box::new(Simulation::new(&cfg, scene)?),
             start: Instant::now(),
-            about: RealRobot::default(),
-            practice,
         };
         Self::new(cfg, scene, mode)
     }
 
-    /// Lets the real robot move, with this share of its speed limits. It keeps
-    /// clear of what is in `scene`.
+    /// Connects to another real robot, made from the file `robot`, beside
+    /// those connected already, and chooses it. Without `address`, it is a
+    /// virtual one. It stands where the scene's next robot starts, or else a
+    /// metre to the left of the one before, if `at_start`. Nothing moves
+    /// before `drive`. Returns its name, such as "amr 2".
+    pub fn connect_another(
+        &mut self,
+        robot: &Path,
+        scene: &Scene,
+        address: Option<&Address>,
+        at_start: bool,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(self.is_real(), "connect to the first robot first");
+        let k = self.names.len();
+        anyhow::ensure!(
+            k < MOST_ROBOTS,
+            "up to {MOST_ROBOTS} robots can be connected"
+        );
+        let cfg = RobotConfig::load(robot)?;
+        let spot = spot_for(scene, k);
+        let (link, cfg) = match address {
+            Some(address) => {
+                cfg.navigation.check_real()?;
+                anyhow::ensure!(
+                    !self.connected_to(address),
+                    "that robot is connected already"
+                );
+                let at = standing(&cfg, spot, at_start);
+                let driver = Driver::listen(&cfg, address, at)?;
+                (Link::new(driver, robot, address.clone(), Some(spot)), cfg)
+            }
+            None => {
+                // A virtual robot in a scene of its own, where it stands.
+                let there = Scene {
+                    start: spot,
+                    ..scene.clone()
+                };
+                let namespace = format!("practice{k}");
+                let (practice, cfg, address) = Practice::start_as(&cfg, &there, &namespace)?;
+                let driver = Driver::listen(&cfg, &address, standing(&cfg, spot, true))?;
+                let mut link = Link::new(driver, robot, address, Some(spot));
+                link.practice = Some(practice);
+                (link, cfg)
+            }
+        };
+        let member = Member::new(cfg)?;
+        // The chosen robot's entry, which `enlist` needs, before anything
+        // changes.
+        if self.crew.is_empty() {
+            self.crew.push(Member::new(self.cfg.clone())?);
+        }
+        let Mode::Real { twin, .. } = &mut self.mode else {
+            anyhow::bail!("connect to the first robot first");
+        };
+        twin.add_robot(&member.cfg, spot)?;
+        let name = free_name(&self.names, &crate::library::id(robot));
+        self.enlist(&name, member)?;
+        if let Mode::Real { links, .. } = &mut self.mode {
+            links.push(link);
+        }
+        // Its shapes are drawn too.
+        self.generation += 1;
+        self.choose(k);
+        Ok(name)
+    }
+
+    /// Whether a real robot is connected at `address` already.
+    fn connected_to(&self, address: &Address) -> bool {
+        let Mode::Real { links, .. } = &self.mode else {
+            return false;
+        };
+        let same = |a: &Address| a.connect == address.connect && a.namespace == address.namespace;
+        links.iter().any(|link| same(&link.address))
+    }
+
+    /// The chosen real robot. None in the simulation.
+    fn link(&self) -> Option<&Link> {
+        match &self.mode {
+            Mode::Real { links, .. } => links.get(self.chosen),
+            Mode::Simulated { .. } => None,
+        }
+    }
+
+    /// The robot file of the `i`th real robot. None in the simulation.
+    pub fn real_file_of(&self, i: usize) -> Option<&Path> {
+        match &self.mode {
+            Mode::Real { links, .. } => links.get(i).map(|link| link.file.as_path()),
+            Mode::Simulated { .. } => None,
+        }
+    }
+
+    /// Whether nothing was heard from the `i`th real robot for a while, while
+    /// there are several.
+    pub fn lost_of(&self, i: usize) -> bool {
+        match &self.mode {
+            Mode::Real { links, .. } => links.get(i).is_some_and(|link| link.lost),
+            Mode::Simulated { .. } => false,
+        }
+    }
+
+    /// Lets the chosen real robot move, with this share of its speed limits.
+    /// It keeps clear of what is in `scene`.
     /// With `map`, positions are on that map; with `find` too, the robot finds
     /// out by itself where on it it stands.
     pub fn drive(
@@ -364,14 +505,27 @@ impl Session {
     ) -> anyhow::Result<()> {
         let mut cfg = self.cfg.clone();
         cfg.slow_down(speed);
-        let Mode::Real { driver, twin, .. } = &mut self.mode else {
+        if !self.is_real() {
+            return Ok(());
+        }
+        let new_twin = self.twin_with(scene, &cfg)?;
+        let chosen = self.chosen;
+        let Mode::Real { links, twin, .. } = &mut self.mode else {
             return Ok(());
         };
-        **twin = Simulation::new(&cfg, scene)?;
-        driver.drive(Terms {
+        let Some(link) = links.get(chosen) else {
+            return Ok(());
+        };
+        **twin = new_twin;
+        let at_start = at_start && !find;
+        let stands = match link.spot {
+            Some(spot) => standing(&cfg, spot, at_start),
+            None => stands_at(&cfg, scene, at_start),
+        };
+        link.driver.drive(Terms {
             obstacles: scene.obstacles(&cfg)?,
             keep_out: scene.keep_out(),
-            stands_at: stands_at(&cfg, scene, at_start && !find),
+            stands_at: stands,
             map,
             find,
             cfg,
@@ -381,6 +535,27 @@ impl Session {
         self.generation += 1;
         self.scan = None;
         Ok(())
+    }
+
+    /// The digital twins of the real robots in `scene`, anew, with `cfg` for
+    /// the chosen one: each other one stands where it was connected until it
+    /// is heard again.
+    fn twin_with(&self, scene: &Scene, cfg: &RobotConfig) -> anyhow::Result<Simulation> {
+        let first = match self.chosen {
+            0 => cfg,
+            _ => self.cfg_of(0),
+        };
+        let mut twin = Simulation::new(first, scene)?;
+        if let Mode::Real { links, .. } = &self.mode {
+            for (i, link) in links.iter().enumerate().skip(1) {
+                let own = match i == self.chosen {
+                    true => cfg,
+                    false => self.cfg_of(i),
+                };
+                twin.add_robot(own, link.spot.unwrap_or(scene.start))?;
+            }
+        }
+        Ok(twin)
     }
 
     fn new(cfg: RobotConfig, scene: &Scene, mode: Mode) -> anyhow::Result<Self> {
@@ -565,6 +740,9 @@ impl Session {
     pub fn queued_of(&self, i: usize) -> usize {
         match &self.mode {
             Mode::Simulated { run, .. } if i != self.chosen => run.pilot(i).goals.len(),
+            Mode::Real { links, .. } if i != self.chosen => {
+                links.get(i).map_or(0, |link| link.about.steps_left)
+            }
             _ => self.queued(),
         }
     }
@@ -573,6 +751,9 @@ impl Session {
     pub fn busy_of(&self, i: usize) -> bool {
         match &self.mode {
             Mode::Simulated { run, .. } if i != self.chosen => run.pilot(i).busy(),
+            Mode::Real { links, .. } if i != self.chosen => {
+                links.get(i).is_some_and(|link| link.about.doing)
+            }
             _ => self.busy(),
         }
     }
@@ -581,6 +762,9 @@ impl Session {
     pub fn state_of(&self, i: usize) -> State {
         match &self.mode {
             Mode::Simulated { run, .. } if i != self.chosen => run.pilot(i).brain.state(),
+            Mode::Real { .. } if i != self.chosen => {
+                self.crew.get(i).map_or(State::Idle, |m| m.view.state)
+            }
             _ => self.view.state,
         }
     }
@@ -709,20 +893,12 @@ impl Session {
 
     /// None in the simulation.
     pub fn real_robot(&self) -> Option<&RealRobot> {
-        match &self.mode {
-            Mode::Real { about, .. } => Some(about),
-            Mode::Simulated { .. } => None,
-        }
+        self.link().map(|link| &link.about)
     }
 
+    /// Whether the chosen robot is a virtual one, to practise with.
     pub fn is_practice(&self) -> bool {
-        matches!(
-            &self.mode,
-            Mode::Real {
-                practice: Some(_),
-                ..
-            }
-        )
+        self.link().is_some_and(|link| link.practice.is_some())
     }
 
     /// Whether goals have any effect: not while it only listens.
@@ -737,7 +913,7 @@ impl Session {
 
     pub fn land(&mut self) {
         self.goal = None;
-        if let Mode::Real { driver, .. } = &self.mode {
+        if let Some(Link { driver, .. }) = self.link() {
             driver.land();
         }
     }
@@ -745,7 +921,7 @@ impl Session {
     /// Tells the real robot's own navigation that it stands at x, y and
     /// heading.
     pub fn set_pose(&mut self, at: [f64; 3]) {
-        if let Mode::Real { driver, .. } = &self.mode {
+        if let Some(Link { driver, .. }) = self.link() {
             driver.set_pose(at);
             self.notice = Some("The robot was told where it stands.".into());
         }
@@ -753,7 +929,7 @@ impl Session {
 
     /// Says `text` on the real robot's speaker.
     pub fn say(&self, text: String) {
-        if let Mode::Real { driver, .. } = &self.mode {
+        if let Some(Link { driver, .. }) = self.link() {
             driver.say(text);
         }
     }
@@ -772,9 +948,17 @@ impl Session {
     /// The cameras that Photo steps asked to take pictures with since this
     /// was last asked: the app takes the pictures.
     pub fn take_photos(&mut self) -> Vec<Cameras> {
-        if let Mode::Simulated { run, .. } = &mut self.mode {
-            let pilot = run.pilot_mut(self.chosen);
-            self.photos.append(&mut pilot.take_photos());
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                let pilot = run.pilot_mut(self.chosen);
+                self.photos.append(&mut pilot.take_photos());
+            }
+            // Those that it asked for while another robot was chosen.
+            Mode::Real { links, .. } => {
+                if let Some(link) = links.get_mut(self.chosen) {
+                    self.photos.append(&mut link.photos);
+                }
+            }
         }
         std::mem::take(&mut self.photos)
     }
@@ -783,6 +967,10 @@ impl Session {
     pub fn take_photos_of(&mut self, i: usize) -> Vec<Cameras> {
         match &mut self.mode {
             Mode::Simulated { run, .. } if i != self.chosen => run.pilot_mut(i).take_photos(),
+            Mode::Real { links, .. } if i != self.chosen => match links.get_mut(i) {
+                Some(link) => std::mem::take(&mut link.photos),
+                None => Vec::new(),
+            },
             _ => self.take_photos(),
         }
     }
@@ -790,14 +978,14 @@ impl Session {
     /// What the real robot's microphone heard since this was last asked.
     pub fn take_sound(&mut self) -> Option<robo_link::Audio> {
         match &mut self.mode {
-            Mode::Real { about, .. } => about.sound.take(),
+            Mode::Real { links, .. } => links.get_mut(self.chosen)?.about.sound.take(),
             Mode::Simulated { .. } => None,
         }
     }
 
     /// Tells the real robot's SLAM something, such as to save its map.
     pub fn slam(&mut self, order: SlamOrder) {
-        if let Mode::Real { driver, .. } = &self.mode {
+        if let Some(Link { driver, .. }) = self.link() {
             driver.slam(order);
             self.notice = Some("Sent to the robot. Its answer comes in a moment.".into());
         }
@@ -858,8 +1046,8 @@ impl Session {
     pub fn add_pose(&mut self, name: &str, q: &[f64]) -> Result<(), String> {
         let added = match &mut self.mode {
             Mode::Simulated { run, .. } => run.pilot_mut(self.chosen).add_pose(name, q),
-            Mode::Real { driver, .. } => {
-                driver.add_pose(name, q);
+            Mode::Real { links, .. } => {
+                links[self.chosen].driver.add_pose(name, q);
                 Ok(())
             }
         };
@@ -1055,7 +1243,7 @@ impl Session {
                 // It takes the first one as soon as it has seen something.
                 pilot.goals = steps.into();
             }
-            Mode::Real { driver, .. } => driver.go(steps),
+            Mode::Real { links, .. } => links[self.chosen].driver.go(steps),
         }
     }
 
@@ -1117,7 +1305,7 @@ impl Session {
                 pilot.goal = pilot.goal.or(now);
                 pilot.goals.push_back(goal);
             }
-            Mode::Real { driver, .. } => driver.go_later(goal),
+            Mode::Real { links, .. } => links[self.chosen].driver.go_later(goal),
         }
     }
 
@@ -1126,7 +1314,7 @@ impl Session {
         let none: &[Pose] = &[];
         let (queued, real) = match &self.mode {
             Mode::Simulated { run, .. } => (Some(&run.pilot(self.chosen).goals), none),
-            Mode::Real { about, .. } => (None, about.later.as_slice()),
+            Mode::Real { links, .. } => (None, links[self.chosen].about.later.as_slice()),
         };
         let queued = queued.into_iter().flatten();
         let queued = queued.filter_map(|g| g.pose().copied());
@@ -1137,7 +1325,7 @@ impl Session {
     pub fn queued(&self) -> usize {
         match &self.mode {
             Mode::Simulated { run, .. } => run.pilot(self.chosen).goals.len(),
-            Mode::Real { about, .. } => about.steps_left,
+            Mode::Real { links, .. } => links[self.chosen].about.steps_left,
         }
     }
 
@@ -1146,7 +1334,7 @@ impl Session {
     pub fn busy(&self) -> bool {
         match &self.mode {
             Mode::Simulated { run, .. } => run.pilot(self.chosen).busy(),
-            Mode::Real { about, .. } => about.doing,
+            Mode::Real { links, .. } => links[self.chosen].about.doing,
         }
     }
 
@@ -1195,10 +1383,10 @@ impl Session {
                 }
                 pilot.manual = twist;
             }
-            Mode::Real { driver, .. } => {
+            Mode::Real { links, .. } => {
                 if let Some(twist) = twist {
                     self.goal = None;
-                    driver.manual(twist);
+                    links[self.chosen].driver.manual(twist);
                 }
             }
         }
@@ -1228,7 +1416,7 @@ impl Session {
                     Err(e) => self.error = Some(format!("The map was not saved: {e:#}")),
                 }
             }
-            Mode::Real { driver, .. } => driver.save_map(file),
+            Mode::Real { links, .. } => links[self.chosen].driver.save_map(file),
         }
     }
 
@@ -1243,7 +1431,7 @@ impl Session {
                 pilot.manual = None;
                 pilot.brain.cancel();
             }
-            Mode::Real { driver, .. } => driver.stop(),
+            Mode::Real { links, .. } => links[self.chosen].driver.stop(),
         }
     }
 
@@ -1254,12 +1442,21 @@ impl Session {
         for member in &mut self.crew {
             member.orders = member.orders.wrapping_add(1);
         }
-        if let Mode::Simulated { run, .. } = &mut self.mode {
-            for i in (0..run.sim.robots()).filter(|&i| i != self.chosen) {
-                let pilot = run.pilot_mut(i);
-                pilot.forget_steps();
-                pilot.manual = None;
-                pilot.brain.cancel();
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => {
+                for i in (0..run.sim.robots()).filter(|&i| i != self.chosen) {
+                    let pilot = run.pilot_mut(i);
+                    pilot.forget_steps();
+                    pilot.manual = None;
+                    pilot.brain.cancel();
+                }
+            }
+            Mode::Real { links, .. } => {
+                for (i, link) in links.iter().enumerate() {
+                    if i != self.chosen {
+                        link.driver.stop();
+                    }
+                }
             }
         }
     }
@@ -1405,19 +1602,49 @@ impl Session {
                 }
                 result.map(|()| seen)
             }
-            Mode::Real {
-                driver,
-                twin,
-                about,
-                ..
-            } => {
-                let report = driver.poll();
-                let mut sound = about.sound.take();
-                if let Some(more) = report.sound {
-                    robo_link::Audio::gather(&mut sound, more);
+            Mode::Real { links, twin, .. } => {
+                let chosen = self.chosen;
+                // The robots not chosen, which go on with what they were
+                // told: each one's fields are its own.
+                for (i, link) in links.iter_mut().enumerate() {
+                    if i == chosen {
+                        continue;
+                    }
+                    let name = self.names.get(i).map_or(MAIN, String::as_str);
+                    let mut report = link.driver.poll();
+                    twin.mirror_of(i, &report.sensors);
+                    keep(&mut link.about, &mut report);
+                    link.photos.append(&mut report.photos);
+                    self.said.append(&mut report.said);
+                    if let Some(member) = self.crew.get_mut(i) {
+                        member.goal = match &report.goal {
+                            Some(step) => step.pose().copied().or(member.goal),
+                            None => None,
+                        };
+                        member.view = report.view;
+                        member.seen.update(report.sensors);
+                    }
+                    if let Some(file) = report.saved {
+                        let text = format!("{name}: the map was saved as {}", file.display());
+                        self.notice = Some(text);
+                    }
+                    if let Some(e) = report.error {
+                        self.error = Some(format!("{name}: {e}"));
+                    }
+                    if let Some(why) = report.failed {
+                        let text = crate::programs::stopped(&why);
+                        self.notice = Some(format!("{name}: {text}"));
+                        count(&mut self.failed, i, why);
+                    }
+                    if let Some(notice) = report.notice {
+                        self.notice = Some(format!("{name}: {notice}"));
+                    }
                 }
-                twin.mirror(&report.sensors);
+                let link = &mut links[chosen];
+                let mut report = link.driver.poll();
+                twin.mirror_of(chosen, &report.sensors);
                 twin.animate(dt as f32);
+                keep(&mut link.about, &mut report);
                 self.view = report.view;
                 // A step that goes somewhere is the new goal; another, such
                 // as gripping, keeps it.
@@ -1427,39 +1654,9 @@ impl Session {
                 };
                 self.said.extend(report.said);
                 self.photos.extend(report.photos);
-                let steps_left = report.later.len();
-                let doing = (report.goal.as_ref()).is_some_and(|s| s.pose().is_none());
                 if let Some(file) = report.saved {
                     self.notice = Some(format!("The map was saved as {}", file.display()));
                 }
-                *about = RealRobot {
-                    driving: report.driving,
-                    rates: report.rates,
-                    silence: report.silence,
-                    offers: report.offers,
-                    traffic: report.traffic,
-                    status: report.status,
-                    can_land: report.can_land,
-                    robot_map: report.robot_map,
-                    picture: report.picture,
-                    depth: report.depth,
-                    thermal: report.thermal,
-                    cloud: report.cloud,
-                    pictures: report.pictures,
-                    thermals: report.thermals,
-                    clouds: report.clouds,
-                    frames: report.frames,
-                    costmaps: report.costmaps,
-                    plan: report.plan,
-                    later: (report.later.iter())
-                        .filter_map(|g| g.pose().copied())
-                        .collect(),
-                    sound,
-                    microphone: report.microphone,
-                    speaker: report.speaker,
-                    steps_left,
-                    doing,
-                };
                 if report.error.is_some() {
                     self.error = report.error;
                 }
@@ -1468,10 +1665,28 @@ impl Session {
                 if let Some(why) = report.failed {
                     self.failures = self.failures.wrapping_add(1);
                     self.error = Some(crate::programs::stopped(&why));
-                    count(&mut self.failed, 0, why);
+                    count(&mut self.failed, chosen, why);
                 }
                 if report.notice.is_some() {
                     self.notice = report.notice;
+                }
+                // With several, one that falls silent is said by its name,
+                // and the others go on.
+                if links.len() > 1 {
+                    for (i, link) in links.iter_mut().enumerate() {
+                        let lost = link.about.silence.is_some_and(|s| s > LOST_AFTER);
+                        if lost == link.lost {
+                            continue;
+                        }
+                        link.lost = lost;
+                        let name = self.names.get(i).map_or(MAIN, String::as_str);
+                        if lost {
+                            let text = format!("{name} {LOST}. The other robots go on.");
+                            self.error = Some(text);
+                        } else {
+                            self.notice = Some(format!("{name} is heard again."));
+                        }
+                    }
                 }
                 Ok(report.sensors)
             }
@@ -1619,6 +1834,78 @@ fn stands_at(cfg: &RobotConfig, scene: &Scene, at_start: bool) -> Option<[f64; 3
     let moves = !matches!(cfg.kind, RobotKind::Arm(_));
     let start = scene.start_radians().map(f64::from);
     (moves && at_start).then_some(start)
+}
+
+/// The same for a robot that stands at `spot`, x and y in metres and its
+/// heading in degrees.
+fn standing(cfg: &RobotConfig, spot: [f32; 3], at_start: bool) -> Option<[f64; 3]> {
+    let moves = !matches!(cfg.kind, RobotKind::Arm(_));
+    let [x, y, heading] = spot;
+    let at = [x, y, heading.to_radians()].map(f64::from);
+    (moves && at_start).then_some(at)
+}
+
+/// Where the `k`th robot, one of several real ones, stands in `scene`: where
+/// the scene's robot of that number starts, or else `k` metres to the left of
+/// the scene's start. X and y in metres, and the heading in degrees.
+fn spot_for(scene: &Scene, k: usize) -> [f32; 3] {
+    if let Some(other) = k.checked_sub(1).and_then(|j| scene.robots.get(j)) {
+        return other.start;
+    }
+    let [x, y, heading] = scene.start;
+    let (s, c) = heading.to_radians().sin_cos();
+    let d = k as f32;
+    [x - s * d, y + c * d, heading]
+}
+
+/// A name for another robot of `id`, such as "amr", or "amr 2" when one of
+/// `names` is that already.
+fn free_name(names: &[String], id: &str) -> String {
+    let taken = |name: &str| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+    let mut name = id.to_owned();
+    let mut n = 1;
+    while taken(&name) {
+        n += 1;
+        name = format!("{id} {n}");
+    }
+    name
+}
+
+/// Keeps what `report` tells about a real robot in `about`, the sound that it
+/// heard added to what was not taken yet, and leaves the rest in `report`.
+fn keep(about: &mut RealRobot, report: &mut Report) {
+    use std::mem::take;
+    let mut sound = about.sound.take();
+    if let Some(more) = report.sound.take() {
+        robo_link::Audio::gather(&mut sound, more);
+    }
+    let later = report.later.iter().filter_map(|g| g.pose().copied());
+    *about = RealRobot {
+        driving: report.driving,
+        rates: report.rates,
+        silence: report.silence,
+        offers: take(&mut report.offers),
+        traffic: take(&mut report.traffic),
+        status: report.status.take(),
+        can_land: report.can_land,
+        robot_map: report.robot_map,
+        picture: report.picture.take(),
+        depth: report.depth.take(),
+        thermal: report.thermal.take(),
+        cloud: report.cloud.take(),
+        pictures: take(&mut report.pictures),
+        thermals: take(&mut report.thermals),
+        clouds: take(&mut report.clouds),
+        frames: report.frames.take(),
+        costmaps: take(&mut report.costmaps),
+        plan: take(&mut report.plan),
+        later: later.collect(),
+        sound,
+        microphone: report.microphone,
+        speaker: report.speaker,
+        steps_left: report.later.len(),
+        doing: (report.goal.as_ref()).is_some_and(|s| s.pose().is_none()),
+    };
 }
 
 /// Nothing moves, and nothing will until it is told to: no robot has a goal
@@ -1861,6 +2148,68 @@ mod tests {
         assert_eq!(session.failure_of(1), "found no 'piano'");
         let told = session.notice.unwrap_or_default();
         assert!(told.starts_with("helper: "), "{told}");
+        Ok(())
+    }
+
+    /// Polls the real robots, as each frame does, until `done`.
+    fn poll_until(session: &mut Session, mut done: impl FnMut(&Session) -> bool) {
+        let start = Instant::now();
+        while !done(&*session) {
+            assert!(start.elapsed() < Duration::from_secs(40), "too slow");
+            std::thread::sleep(Duration::from_millis(20));
+            session.advance(0.02);
+        }
+    }
+
+    /// Whether the twin of the `i`th robot stands within `d` of `to`.
+    fn near(session: &Session, i: usize, to: [f64; 2], d: f64) -> bool {
+        let [x, y, _] = session.sim().pose_of(i).position;
+        (x - to[0]).hypot(y - to[1]) < d
+    }
+
+    #[test]
+    fn two_virtual_robots_are_driven_apart() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene = Scene::load(root.join("scenes/empty.toml"))?;
+        let amr = root.join("robots/amr.toml");
+        let mut session = Session::practise(&amr, &scene)?;
+        let name = session.connect_another(&amr, &scene, None, true)?;
+        assert_eq!(session.names, ["main", "amr"]);
+        assert_eq!((name.as_str(), session.chosen()), ("amr", 1));
+        assert_eq!(session.sim().robots(), 2);
+        // Each is let move, as the Drive page does for the chosen one.
+        session.drive(&scene, 0.5, true, None, false)?;
+        session.choose(0);
+        session.drive(&scene, 0.5, true, None, false)?;
+        let driving = |s: &Session, i: usize| match &s.mode {
+            Mode::Real { links, .. } => links[i].about.driving,
+            Mode::Simulated { .. } => false,
+        };
+        // The second stands a metre to the left of the start.
+        poll_until(&mut session, |s| {
+            let both = driving(s, 0) && driving(s, 1);
+            both && near(s, 0, [0.0, 0.0], 0.1) && near(s, 1, [0.0, 1.0], 0.1)
+        });
+
+        // A goal for the second moves only the second.
+        session.choose(1);
+        session.go([1.0, 1.0, 0.0]);
+        poll_until(&mut session, |s| {
+            assert!(near(s, 0, [0.0, 0.0], 0.1), "the first moved");
+            near(s, 1, [1.0, 1.0], 0.3) && s.goal.is_none()
+        });
+
+        // The second falls silent: it is said, and the first goes on.
+        if let Mode::Real { links, .. } = &mut session.mode {
+            links[1].practice = None;
+        }
+        poll_until(&mut session, |s| s.lost_of(1));
+        let told = session.error.clone().unwrap_or_default();
+        assert!(told.starts_with("amr lost its connection"), "{told}");
+        session.choose(0);
+        session.go([1.0, -1.0, 0.0]);
+        poll_until(&mut session, |s| near(s, 0, [1.0, -1.0], 0.3));
+        assert!(!session.lost_of(0));
         Ok(())
     }
 

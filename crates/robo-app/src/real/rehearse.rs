@@ -4,6 +4,7 @@
 use super::{RUNS, RealWindow, check, step};
 use crate::session::Session;
 use crate::{Options, restart};
+use bevy::prelude::Mut;
 use bevy_egui::egui;
 use std::sync::atomic::Ordering;
 
@@ -11,7 +12,7 @@ pub(super) fn rehearse(
     ui: &mut egui::Ui,
     this: &mut RealWindow,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
 ) {
     let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
     step(ui, 1, "Test the mission in the simulation", passed);

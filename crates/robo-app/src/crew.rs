@@ -205,6 +205,11 @@ pub fn file_of(session: &Session, options: &Options) -> anyhow::Result<PathBuf> 
     if i == 0 {
         return Ok(options.robot.clone());
     }
+    // A real robot connected beside the first: the file it was connected
+    // with.
+    if let Some(file) = session.real_file_of(i) {
+        return Ok(file.to_owned());
+    }
     let scene = options.scene()?;
     let name = session.names[i].as_str();
     let other = scene.robot(name);
@@ -220,6 +225,9 @@ pub fn own_file(session: &mut Session, options: &Options) -> anyhow::Result<Path
     let i = session.chosen();
     if i == 0 {
         return Ok(options.robot.clone());
+    }
+    if let Some(file) = session.real_file_of(i) {
+        return Ok(file.to_owned());
     }
     anyhow::ensure!(
         options.edited.is_none(),

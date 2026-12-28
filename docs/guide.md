@@ -118,7 +118,7 @@ file = "amr"
 start = [2.0, 1.0, 90.0]  # x, y, heading in degrees
 ```
 
-Several robots work in the simulation, in [test suites](test-suites.md#several-robots) and in exports to other simulators. Real robots have one robot.
+Several robots work in the simulation, in [test suites](test-suites.md#several-robots), in exports to other simulators, and with real robots: see [several real robots at once](real-robots.md#several-robots-at-once).
 
 ### A scene from a map
 

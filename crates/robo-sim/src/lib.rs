@@ -666,7 +666,16 @@ impl Simulation {
     /// Moves the simulated robot to where a real one says it is, without any
     /// physics: a digital twin. Do not mix with `step`.
     pub fn mirror(&mut self, measured: &Sensors) {
-        let robot = &mut self.bodies[0].robot;
+        self.mirror_of(0, measured);
+    }
+
+    /// The same for the `i`th robot, one of several real ones. Nothing
+    /// happens for a robot that is not there.
+    pub fn mirror_of(&mut self, i: usize, measured: &Sensors) {
+        let Some(body) = self.bodies.get_mut(i) else {
+            return;
+        };
+        let robot = &mut body.robot;
         if let Some(odom) = &measured.odom {
             let (base, height) = robot.base();
             let p = odom.pose.position.map(|v| v as f32);

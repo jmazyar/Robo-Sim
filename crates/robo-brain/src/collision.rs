@@ -14,6 +14,9 @@ use std::path::Path;
 const MARGIN: f32 = 0.02;
 /// Distance to keep from the plane the arm stands on.
 const FLOOR_MARGIN: f32 = 0.01;
+/// Distance that a gripper's fingers keep from obstacles: they work close to
+/// things, such as the table under what they take.
+const FINGER_MARGIN: f32 = 0.01;
 /// How near the tool point a loose thing must be for the gripper to take it.
 const GRASP: f32 = 0.05;
 
@@ -85,6 +88,9 @@ pub struct ArmBody {
     mounted: Vec<bool>,
     /// Parts that can move at all.
     moving: Vec<bool>,
+    /// Parts on a link that a joint outside the chain moves, such as a
+    /// finger: they keep `FINGER_MARGIN` from obstacles.
+    fingers: Vec<bool>,
     walls: Vec<Wall>,
     /// Things that the gripper can take, which are not in the way.
     loose: Vec<Wall>,
@@ -186,6 +192,11 @@ impl ArmBody {
                 found.map_or(0.0, |(_, v)| *v)
             })
             .collect();
+        let placed: Vec<usize> = (skeleton.joints().zip(skeleton.names()))
+            .filter(|(_, name)| fixed.iter().any(|(n, _)| n == name))
+            .map(|((_, child, _), _)| child)
+            .collect();
+        let fingers = parts.iter().map(|p| placed.contains(&p.link)).collect();
         let slides = (chain.moving().iter().zip(&chain.limits))
             .map(|(&(_, slides), l)| slides.then_some(l.min.abs().max(l.max.abs())))
             .collect();
@@ -198,6 +209,7 @@ impl ArmBody {
             parts,
             pairs: Vec::new(),
             moving,
+            fingers,
             walls: Vec::new(),
             loose: Vec::new(),
             tool_link: (robot.links.iter())
@@ -395,7 +407,12 @@ impl ArmBody {
                 if is_floor && (self.mounted[i] || !floor) {
                     continue;
                 }
-                let margin = w.margin * margin;
+                let keep = if self.fingers[i] {
+                    w.margin.min(FINGER_MARGIN)
+                } else {
+                    w.margin
+                };
+                let margin = keep * margin;
                 let apart = (at * p.center - w.center).length();
                 if apart < p.radius + w.radius + margin
                     && query::distance(&(at * p.at), &*p.shape, &w.at, &*w.shape)
@@ -538,9 +555,10 @@ mod tests {
     fn open_fingers_keep_clear_of_a_thin_wall_beside_them() {
         let (arm, chain) = arm6();
         // Straight up, the open left finger stands 5 cm beside the flange's
-        // axis, along y, from 1.23 m to 1.275 m high.
+        // axis, along y, from 1.23 m to 1.275 m high. The wall is 5 mm from
+        // it, nearer than the fingers keep.
         let wall = Obstacle {
-            position: [0.0, 0.075, 1.25],
+            position: [0.0, 0.065, 1.25],
             yaw: 0.0,
             shape: ObstacleShape::Box([0.1, 0.01, 0.05]),
             loose: false,

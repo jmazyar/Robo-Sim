@@ -205,7 +205,7 @@ pub fn toolbar(
             ask,
             &mut session,
             &mut show,
-            &mut options,
+            &mut options.reborrow(),
             &mut orbit,
             &mut route,
         );
@@ -226,12 +226,13 @@ fn remember_hidden(show: &mut Show, files: &mut Files, started: &mut bool) {
     }
 }
 
-/// Does what a button asked for, as its key or menu entry does.
+/// Does what a button asked for, as its key or menu entry does. The options
+/// count as changed only when it writes them.
 fn apply(
     ask: Ask,
     session: &mut Session,
     show: &mut Show,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     orbit: &mut Orbit,
     route: &mut Route,
 ) {

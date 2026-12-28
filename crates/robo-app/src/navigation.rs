@@ -149,7 +149,7 @@ pub fn tab(
         Page::Map => {
             let mut reach = Reach {
                 session: &mut *session,
-                options: &mut options,
+                options: options.reborrow(),
                 files: &mut files,
                 show: &mut show,
                 real: &mut real,
@@ -190,7 +190,7 @@ fn map_tab(
         ui,
         nav,
         reach.session,
-        reach.options,
+        &mut reach.options,
         reach.files,
         importer,
         there,
@@ -309,7 +309,10 @@ fn set_method(
 /// to keep what its methods try: only then does it cost time. Only while
 /// the window is `open`.
 fn tell_workings(nav: &mut Navigation, session: &mut Session, open: bool) {
-    let wanted = (session.generation, open && nav.workings && !session.is_arm());
+    let wanted = (
+        session.generation,
+        open && nav.workings && !session.is_arm(),
+    );
     if nav.told == Some(wanted) {
         return;
     }
@@ -350,7 +353,7 @@ fn map(
     ui: &mut egui::Ui,
     nav: &mut Navigation,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
     importer: &mut Importer,
     there: bool,

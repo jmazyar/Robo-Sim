@@ -111,7 +111,7 @@ pub fn window(
     mut this: ResMut<Importer>,
     mut shop: ResMut<Shop>,
     mut session: ResMut<Session>,
-    mut options: ResMut<Options>,
+    options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut real: ResMut<RealWindow>,
     mut editor: ResMut<Editor>,
@@ -119,6 +119,8 @@ pub fn window(
     if !this.open {
         return Ok(());
     }
+    // The options count as changed only when a page writes them.
+    let mut options = Mut::from(options);
     if this.waiting && !shop.busy() {
         this.waiting = false;
         if let Some(told) = &shop.told {
@@ -172,7 +174,7 @@ fn source(
     this: &mut Importer,
     editor: &mut Editor,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
 ) {
     let choices = [
         (
@@ -437,7 +439,7 @@ fn check(
     this: &mut Importer,
     shop: &mut Shop,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
 ) {
     let file = PathBuf::from(shop.file.trim().trim_matches('"'));

@@ -49,6 +49,16 @@ pub struct Practice {
 impl Practice {
     /// Also returns the robot file and the address to connect with.
     pub fn start(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<(Self, RobotConfig, Address)> {
+        Self::start_as(cfg, scene, "practice")
+    }
+
+    /// The same, with its topics under `namespace`: several virtual robots
+    /// at once need one each, or they would hear each other.
+    pub fn start_as(
+        cfg: &RobotConfig,
+        scene: &Scene,
+        namespace: &str,
+    ) -> anyhow::Result<(Self, RobotConfig, Address)> {
         // Whatever the real robot speaks, this one speaks ROS 2.
         let cfg = RobotConfig {
             connection: Connection::Ros2,
@@ -62,7 +72,7 @@ impl Practice {
         let here = |connect, listen| Address {
             connect,
             listen,
-            namespace: "practice".into(),
+            namespace: namespace.to_owned(),
         };
         let brain = ToBrain::connect(&cfg, &here(None, Some(at.clone())))?;
         let mut sim = Simulation::new(&cfg, scene)?;

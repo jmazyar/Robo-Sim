@@ -8,6 +8,7 @@ use crate::panel::Files;
 use crate::session::Session;
 use crate::theme::{green, orange, red};
 use anyhow::{Context, ensure};
+use bevy::prelude::Mut;
 use bevy_egui::egui;
 use image::imageops::FilterType;
 use robo_brain::{CELL, GridMap};
@@ -487,7 +488,7 @@ pub(crate) fn check(
     fp: &mut FloorPlan,
     file: &Path,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
 ) -> Option<anyhow::Result<()>> {
     if fp.file != file {
@@ -711,7 +712,7 @@ fn start(
     ui: &mut egui::Ui,
     fp: &mut FloorPlan,
     session: &mut Session,
-    options: &mut Options,
+    options: &mut Mut<'_, Options>,
     files: &mut Files,
 ) -> Option<anyhow::Result<()>> {
     let (Some(mpp), Some(walls)) = (fp.scale(), &fp.walls) else {
