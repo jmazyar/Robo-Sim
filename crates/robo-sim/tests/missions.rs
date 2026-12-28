@@ -374,7 +374,7 @@ fn a_carried_robot_finds_itself_again() {
         state,
         State::Reached,
         "ended at {at:?}: {:?}",
-        run.brain.reason()
+        run.lead.brain.reason()
     );
     assert!(distance(at, goal) < 0.3, "ended at {at:?}");
 }
@@ -533,12 +533,12 @@ fn arm_reaches_around_an_obstacle() {
     let mut run = Runner::new(&cfg, &Scene::parse(wall).unwrap()).unwrap();
     for y in [0.1, 0.5, 0.1] {
         let (state, hit) = run.run_to(goal(y), 40.0).unwrap();
-        assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+        assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
         assert!(!hit, "touched the wall");
     }
     // Inside the wall.
     assert_eq!(run.run_to(goal(0.3), 2.0).unwrap().0, State::Blocked);
-    assert!(run.brain.reason().unwrap().contains("obstacle"));
+    assert!(run.lead.brain.reason().unwrap().contains("obstacle"));
 }
 
 #[test]
@@ -597,20 +597,21 @@ fn empty_links_do_not_shift_the_3d_model() {
 
 /// Runs the steps of a mission until all are done.
 fn run_steps(run: &mut Runner, steps: Vec<Step>, timeout: f64) {
-    run.goals = steps.into();
+    run.lead.goals = steps.into();
     let end = run.sim.time() + timeout;
     while run.sim.time() < end {
         run.step().unwrap();
-        if run.goals.is_empty() && run.goal.is_some() && run.brain.state() == State::Reached {
+        let lead = &run.lead;
+        if lead.goals.is_empty() && lead.goal.is_some() && lead.brain.state() == State::Reached {
             return;
         }
     }
     panic!(
         "not done in time: {:?} {:?} at {:?}, {} steps left",
-        run.brain.state(),
-        run.brain.reason(),
-        run.goal,
-        run.goals.len()
+        run.lead.brain.state(),
+        run.lead.brain.reason(),
+        run.lead.goal,
+        run.lead.goals.len()
     );
 }
 
@@ -655,16 +656,16 @@ fn an_arm_moves_its_tool_in_a_straight_line() {
         orientation: [0.0, 1.0, 0.0, 0.0],
     };
     run_steps(&mut run, vec![Step::Go(down([0.4, -0.2, 0.35]))], 30.0);
-    run.goals = vec![Step::Line(down([0.4, 0.2, 0.35]))].into();
+    run.lead.goals = vec![Step::Line(down([0.4, 0.2, 0.35]))].into();
     let mut path = Vec::new();
     for _ in 0..STEPS_PER_SECOND {
         run.step().unwrap();
-        path = run.brain.path();
+        path = run.lead.brain.path();
         if !path.is_empty() {
             break;
         }
     }
-    assert!(!path.is_empty(), "{:?}", run.brain.reason());
+    assert!(!path.is_empty(), "{:?}", run.lead.brain.reason());
     for &[x, y, z] in &path {
         let off = (x - 0.4).abs().max((z - 0.35).abs());
         assert!(off < 0.005 && (-0.205..0.205).contains(&y), "{x} {y} {z}");
@@ -673,10 +674,10 @@ fn an_arm_moves_its_tool_in_a_straight_line() {
         run.step().unwrap();
     }
     assert_eq!(
-        run.brain.state(),
+        run.lead.brain.state(),
         State::Reached,
         "{:?}",
-        run.brain.reason()
+        run.lead.brain.reason()
     );
 }
 
@@ -687,12 +688,12 @@ fn an_arm_without_a_gripper_says_so() {
         a.gripper = None;
     }
     let mut run = Runner::new(&cfg, &scene).unwrap();
-    run.goals = vec![Step::Grip(true)].into();
+    run.lead.goals = vec![Step::Grip(true)].into();
     for _ in 0..2 * STEPS_PER_SECOND {
         run.step().unwrap();
     }
-    assert_eq!(run.brain.state(), State::Blocked);
-    assert!(run.brain.reason().unwrap().contains("gripper"));
+    assert_eq!(run.lead.brain.state(), State::Blocked);
+    assert!(run.lead.brain.reason().unwrap().contains("gripper"));
 }
 
 #[test]
@@ -742,7 +743,7 @@ fn a_saved_map_tells_the_robot_where_it_stands() {
     let file = std::env::temp_dir()
         .join(format!("robo-sim-map-{}", std::process::id()))
         .join("warehouse.yaml");
-    run.brain.map().unwrap().save(&file).unwrap();
+    run.lead.brain.map().unwrap().save(&file).unwrap();
 
     // The map as a scene: the robot drives back to the start in it.
     let mapped = Scene::from_map(
@@ -760,20 +761,21 @@ fn a_saved_map_tells_the_robot_where_it_stands() {
     // Somewhere else, turned, and without being told where.
     scene.start = [9.0, 6.5, 143.0];
     let mut run = Runner::new(&cfg, &scene).unwrap();
-    run.brain = robo_brain::make_brain(&cfg).unwrap();
-    run.brain.set_map(robo_brain::GridMap::load(&file).unwrap());
-    run.brain.find_position();
+    run.lead.brain = robo_brain::make_brain(&cfg).unwrap();
+    let map = robo_brain::GridMap::load(&file).unwrap();
+    run.lead.brain.set_map(map);
+    run.lead.brain.find_position();
     for _ in 0..3 * STEPS_PER_SECOND {
         run.step().unwrap();
     }
     std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     assert_ne!(
-        run.brain.state(),
+        run.lead.brain.state(),
         State::Locating,
         "{:?}",
-        run.brain.reason()
+        run.lead.brain.reason()
     );
-    let found = run.brain.pose().unwrap();
+    let found = run.lead.brain.pose().unwrap();
     let truth = run.sim.truth().pose;
     println!("found {:?}, really {:?}", found.position, truth.position);
     assert!(distance(found.position, truth.position) < 0.15);
@@ -877,7 +879,7 @@ fn legged_robots_step_sideways_only_if_they_may() {
         for _ in 0..STEPS_PER_SECOND / 2 {
             run.step().unwrap();
         }
-        run.brain.set_goal(Pose::at([0.0, 3.0, 0.0]));
+        run.lead.brain.set_goal(Pose::at([0.0, 3.0, 0.0]));
         let mut sideways: f64 = 0.0;
         let mut last = run.sim.truth().pose;
         // Over quarter seconds, so that the gait's sway does not count.

@@ -12,6 +12,7 @@ mod editor;
 mod feeds;
 mod files;
 mod fit;
+mod floorplan;
 mod graphs;
 mod helper;
 mod icon;
@@ -28,8 +29,10 @@ mod programs;
 mod projects;
 mod properties;
 mod pyenv;
+mod reach;
 mod real;
 mod route;
+mod runs;
 mod sensors;
 mod session;
 mod settings;
@@ -279,6 +282,11 @@ pub struct Show {
     /// coverage. It also shows while Choose sensors or Robot properties is
     /// open.
     coverage: bool,
+    /// The window that records runs and plays them back, with a ghost.
+    runs: bool,
+    /// Where the arm's tool can reach, shaded in the 3D view, from View > Arm
+    /// reach or Move the arm.
+    reach: bool,
 }
 
 /// The user guide, for Help > User guide and F1.
@@ -417,6 +425,8 @@ fn main() -> anyhow::Result<()> {
     app.add_plugins(DefaultPlugins.set(window).set(graphics).set(threads))
         .add_plugins(EguiPlugin::default())
         .add_plugins(tools::ToolsPlugin)
+        .add_plugins(runs::RunsPlugin)
+        .add_plugins(reach::ReachPlugin)
         .insert_resource(ClearColor(Color::srgb(0.09, 0.10, 0.12)))
         .insert_resource(GlobalAmbientLight {
             brightness: 450.0,
@@ -469,6 +479,8 @@ fn main() -> anyhow::Result<()> {
             toolbar: true,
             click_to_send: false,
             coverage: false,
+            runs: false,
+            reach: false,
         })
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()

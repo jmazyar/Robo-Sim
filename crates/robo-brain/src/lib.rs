@@ -13,6 +13,7 @@ mod navigator;
 mod particles;
 mod paths;
 mod planner;
+pub mod reach;
 mod workings;
 
 pub use grid::{CELL, GridMap, NoWay};

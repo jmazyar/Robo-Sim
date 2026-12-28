@@ -29,20 +29,21 @@ fn tool(name: &str) -> Step {
 
 /// Runs the steps of a mission until all are done.
 fn run_steps(run: &mut Runner, steps: Vec<Step>, timeout: f64) {
-    run.goals = steps.into();
+    run.lead.goals = steps.into();
     let end = run.sim.time() + timeout;
     while run.sim.time() < end {
         run.step().unwrap();
-        if run.goals.is_empty() && run.goal.is_some() && run.brain.state() == State::Reached {
+        let lead = &run.lead;
+        if lead.goals.is_empty() && lead.goal.is_some() && lead.brain.state() == State::Reached {
             return;
         }
     }
     panic!(
         "not done in time: {:?} {:?} at {:?}, {} steps left",
-        run.brain.state(),
-        run.brain.reason(),
-        run.goal,
-        run.goals.len()
+        run.lead.brain.state(),
+        run.lead.brain.reason(),
+        run.lead.goal,
+        run.lead.goals.len()
     );
 }
 
@@ -214,5 +215,5 @@ fn a_suite_can_change_tools() {
     let (cfg, scene) = load("arm6", "workcell");
     let mut run = Runner::new(&cfg, &scene).unwrap();
     run_steps(&mut run, steps, 30.0);
-    assert_eq!(run.brain.tool().map(|t| t.on), Some(true));
+    assert_eq!(run.lead.brain.tool().map(|t| t.on), Some(true));
 }

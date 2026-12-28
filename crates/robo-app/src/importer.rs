@@ -5,6 +5,7 @@ use crate::Options;
 use crate::browse::{self, Browser};
 use crate::editor::Editor;
 use crate::files::write_atomic;
+use crate::floorplan::FloorPlan;
 use crate::library::{id, label};
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::real::RealWindow;
@@ -32,6 +33,8 @@ enum Source {
     Network,
     /// A 3D model for the scene, which the "Add a 3D model" wizard adds.
     Model,
+    /// A picture of a building's plan.
+    FloorPlan,
 }
 
 #[derive(Resource)]
@@ -50,6 +53,8 @@ pub struct Importer {
     namespace: String,
     /// It listens to a robot, and goes on when the robot has answered.
     waiting: bool,
+    /// The floor plan's scale, walls and start, on the third page.
+    plan: FloorPlan,
 }
 
 impl Default for Importer {
@@ -64,6 +69,7 @@ impl Default for Importer {
             address: String::new(),
             namespace: String::new(),
             waiting: false,
+            plan: FloorPlan::default(),
         }
     }
 }
@@ -81,6 +87,19 @@ impl Importer {
         self.source = Source::Map;
         self.page = 1;
         self.open = true;
+    }
+
+    /// Opens the wizard where it finds a picture of a floor plan.
+    pub fn floor_plan(&mut self) {
+        self.source = Source::FloorPlan;
+        self.page = 1;
+        self.open = true;
+    }
+
+    /// Whether the wizard takes `file`, dropped on the window, as a floor
+    /// plan.
+    pub fn takes_picture(&self, file: &Path) -> bool {
+        self.open && self.source == Source::FloorPlan && fits(Source::FloorPlan, file)
     }
 }
 
@@ -170,6 +189,11 @@ fn source(
             Source::Map,
             "A map that a ROS robot drew",
             "The .yaml file of map_server, slam_toolbox or Cartographer, with its picture beside it. It becomes a scene with walls where the map is occupied.",
+        ),
+        (
+            Source::FloorPlan,
+            "A floor plan (picture)",
+            "A PNG or JPEG of a building plan. You mark a distance you know, and dark lines become walls.",
         ),
         (
             Source::Network,
@@ -267,6 +291,7 @@ fn title(source: Source) -> &'static str {
         Source::Robot => "Choose the robot's file",
         Source::Scene => "Choose the scene's file",
         Source::Map => "Choose the map's .yaml file",
+        Source::FloorPlan => "Choose the floor plan picture",
         Source::Network | Source::Model => "Choose the file",
     }
 }
@@ -277,6 +302,7 @@ fn extensions(source: Source) -> &'static [&'static str] {
         Source::Robot => &["urdf", "xacro", "sdf", "xml", "mjcf"],
         Source::Scene => &["world", "sdf", "xml", "mjcf"],
         Source::Map => &["yaml", "yml"],
+        Source::FloorPlan => &["png", "jpg", "jpeg"],
         Source::Network | Source::Model => &[],
     }
 }
@@ -287,6 +313,7 @@ fn what(source: Source) -> &'static str {
         Source::Robot => "a robot",
         Source::Scene => "a Gazebo world or a MuJoCo scene",
         Source::Map => "a ROS map: it names no picture",
+        Source::FloorPlan => "a picture",
         Source::Network | Source::Model => "what was asked for",
     }
 }
@@ -321,12 +348,19 @@ const MAP_TIPS: &[&str] = &[
     "That makes map.yaml and map.pgm. Keep them in the same folder, and choose the .yaml file.",
 ];
 
+const PLAN_TIPS: &[&str] = &[
+    "A PNG or JPEG of the plan, such as a scan, a photo taken from straight above, or an export from a drawing program.",
+    "For a PDF, export the page as PNG first, or take a screenshot of it.",
+    "Plain plans work best: dark walls on a light background, with a scale bar or a length written on them.",
+];
+
 /// Where files of the kind to import usually are.
 fn tips(source: Source) -> &'static [&'static str] {
     match source {
         Source::Robot => ROBOT_TIPS,
         Source::Scene => SCENE_TIPS,
         Source::Map => MAP_TIPS,
+        Source::FloorPlan => PLAN_TIPS,
         Source::Network | Source::Model => &[],
     }
 }
@@ -390,6 +424,7 @@ fn fits(source: Source, path: &Path) -> bool {
         (Source::Scene, "sdf") => text().contains("<world"),
         (Source::Scene, "xml" | "mjcf") => text().contains("<mujoco"),
         (Source::Map, _) => is_map(path),
+        (Source::FloorPlan, "png" | "jpg" | "jpeg") => true,
         _ => false,
     }
 }
@@ -444,6 +479,16 @@ fn check(
             ui.weak(text);
             if ui.button("Make the scene").clicked() {
                 let result = import_map(&file, session, options, files);
+                shop.made = None;
+                shop.failed = result.is_err();
+                shop.message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+                this.page = 3;
+            }
+        }
+        Source::FloorPlan => {
+            let plan = &mut this.plan;
+            let made = crate::floorplan::check(ui, plan, &file, session, options, files);
+            if let Some(result) = made {
                 shop.made = None;
                 shop.failed = result.is_err();
                 shop.message = result.err().map(|e| format!("{e:#}")).unwrap_or_default();

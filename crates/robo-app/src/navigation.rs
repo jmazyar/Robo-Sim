@@ -296,7 +296,7 @@ fn tell_workings(nav: &mut Navigation, session: &mut Session) {
         return;
     }
     if let Some((run, _)) = session.for_program() {
-        run.brain.show_workings(wanted.1);
+        run.lead.brain.show_workings(wanted.1);
     }
     nav.told = Some(wanted);
 }

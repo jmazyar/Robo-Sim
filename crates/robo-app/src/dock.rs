@@ -38,11 +38,12 @@ enum Tab {
     Terminal,
     Python,
     Navigation,
+    Runs,
 }
 
 impl Tab {
     /// Every window that can close.
-    const TOOLS: [Tab; 13] = [
+    const TOOLS: [Tab; 14] = [
         Tab::Program,
         Tab::Missions,
         Tab::Graphs,
@@ -56,6 +57,7 @@ impl Tab {
         Tab::Terminal,
         Tab::Python,
         Tab::Navigation,
+        Tab::Runs,
     ];
 
     fn title(self) -> &'static str {
@@ -74,6 +76,7 @@ impl Tab {
             Tab::Terminal => "Terminal",
             Tab::Python => "Python setup",
             Tab::Navigation => "Navigation",
+            Tab::Runs => "Runs",
         }
     }
 
@@ -95,6 +98,7 @@ impl Tab {
             Tab::Fit => (520.0, 560.0),
             Tab::Robots | Tab::Sensors | Tab::Missions | Tab::Navigation => (480.0, 540.0),
             Tab::Properties => (460.0, 560.0),
+            Tab::Runs => (440.0, 560.0),
             Tab::Terminal => (640.0, 360.0),
             Tab::Python => (440.0, 520.0),
             Tab::Graphs | Tab::Voice => (420.0, 400.0),
@@ -126,6 +130,7 @@ fn is_wanted(world: &World, tab: Tab) -> bool {
         Tab::Terminal => show.terminal,
         Tab::Python => show.python,
         Tab::Navigation => show.navigation,
+        Tab::Runs => show.runs,
     }
 }
 
@@ -149,6 +154,7 @@ fn set_wanted(world: &mut World, tab: Tab, open: bool) {
                 Tab::Terminal => &mut show.terminal,
                 Tab::Python => &mut show.python,
                 Tab::Navigation => &mut show.navigation,
+                Tab::Runs => &mut show.runs,
                 _ => return,
             };
             *flag = open;
@@ -722,6 +728,7 @@ fn body(world: &mut World, tab: Tab, ui: &mut egui::Ui) {
         Tab::Terminal => world.run_system_cached_with(crate::terminal::tab, ui),
         Tab::Python => world.run_system_cached_with(crate::pyenv::tab, ui),
         Tab::Navigation => world.run_system_cached_with(crate::navigation::tab, ui),
+        Tab::Runs => world.run_system_cached_with(crate::runs::tab, ui),
     };
     if let Err(e) = shown {
         warn!("The {} window could not be shown: {e}", tab.title());

@@ -1,6 +1,6 @@
 //! Robot arms.
 
-use super::{DARK, FENCE, HELD, LIGHT, METAL, ROBOT};
+use super::{DARK, FENCE, HELD, LIGHT, METAL, ROBOT, is_robot};
 use crate::{Visual, triangulate};
 use anyhow::Context;
 use nalgebra::Isometry3;
@@ -107,6 +107,24 @@ const CARRIED: InteractionGroups = InteractionGroups::new(
     Group::ALL.difference(Group::GROUP_32),
     InteractionTestMode::And,
 );
+
+/// The groups of a collider of the `i`th robot, which has `groups` as the
+/// first robot's would: each robot is in a group of its own, so that the arm
+/// that it carries sits on it, but still touches the other robots.
+pub(crate) fn groups_of(groups: InteractionGroups, i: usize) -> InteractionGroups {
+    let own = Group::from_bits_retain(Group::GROUP_32.bits() >> i);
+    if groups == CARRIER {
+        InteractionGroups::new(own, Group::ALL, InteractionTestMode::And)
+    } else if groups == CARRIED {
+        InteractionGroups::new(
+            Group::ALL,
+            Group::ALL.difference(own),
+            InteractionTestMode::And,
+        )
+    } else {
+        groups
+    }
+}
 
 impl ArmSim {
     /// An arm robot, bolted to the floor at `start`: x, y and heading.
@@ -537,7 +555,7 @@ impl ArmSim {
         }
         let tip = tool.translation;
         let near = (world.colliders.iter())
-            .filter(|(_, c)| c.user_data != ROBOT)
+            .filter(|(_, c)| !is_robot(c.user_data))
             .filter(|(_, c)| kind != ToolKind::Magnet || c.user_data == METAL)
             .filter_map(|(_, c)| {
                 let body = c.parent()?;
@@ -596,7 +614,8 @@ impl ArmSim {
         let cfg = &self.hand.tools[self.hand.fitted];
         let (reach, tip) = (cfg.reach as f32, tool.translation);
         let touched = (world.colliders.iter())
-            .filter(|(_, c)| ![ROBOT, HELD, FENCE].contains(&c.user_data))
+            .filter(|(_, c)| !is_robot(c.user_data))
+            .filter(|(_, c)| ![HELD, FENCE].contains(&c.user_data))
             .map(|(_, c)| {
                 let on = c.shape().project_point(c.position(), tip, false);
                 (on.point, (on.point - tip).length())

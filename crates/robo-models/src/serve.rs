@@ -329,9 +329,9 @@ fn pose_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
 /// app forgets the last step once it began, so sitting down, or an arm on
 /// its way to a pose, counts as one too.
 fn steps_left(runner: &Runner) -> usize {
-    let doing = runner.goal.is_some() && !runner.done();
-    let busy = runner.busy() || runner.brain.state() == State::Moving;
-    runner.goals.len() + usize::from(doing || busy)
+    let doing = runner.lead.goal.is_some() && !runner.done();
+    let busy = runner.busy() || runner.lead.brain.state() == State::Moving;
+    runner.lead.goals.len() + usize::from(doing || busy)
 }
 
 /// Whether a request is `say`, and whether it is `hear`.
@@ -886,9 +886,9 @@ impl Guest {
     /// Gives the runner a step to do after those it has, such as sitting
     /// down. A step that failed before is forgotten.
     fn queue(&mut self, runner: &mut Runner, step: Step) {
-        runner.manual = None;
-        (runner.failed, self.failed) = (None, None);
-        runner.goals.push_back(step);
+        runner.lead.manual = None;
+        (runner.lead.failed, self.failed) = (None, None);
+        runner.lead.goals.push_back(step);
     }
 
     /// Tells the program to save its photos in the `captures` folder of
@@ -974,18 +974,18 @@ impl Guest {
                 straight,
             } => {
                 let goal = goal(to, heading, down)?;
-                runner.manual = None;
+                runner.lead.manual = None;
                 if straight {
-                    runner.brain.set_line(goal);
+                    runner.lead.brain.set_line(goal);
                 } else {
-                    runner.brain.set_goal(goal);
+                    runner.lead.brain.set_goal(goal);
                 }
             }
             Request::Drive { linear, turn } => {
                 // As a real robot is limited.
                 let (twist, note) = drive(&self.robot, linear, turn)?;
-                runner.brain.cancel();
-                runner.manual = Some(twist);
+                runner.lead.brain.cancel();
+                runner.lead.manual = Some(twist);
                 self.note = note;
             }
             Request::Joints { positions, seconds } => {
@@ -993,27 +993,27 @@ impl Guest {
             }
             Request::Grip { close } => {
                 ensure!(self.chain.is_some(), "this robot has no arm");
-                runner.brain.grip(close);
+                runner.lead.brain.grip(close);
             }
             Request::ToolOn => {
                 ensure!(self.chain.is_some(), "this robot has no arm");
-                runner.brain.grip(true);
+                runner.lead.brain.grip(true);
             }
             Request::ToolOff => {
                 ensure!(self.chain.is_some(), "this robot has no arm");
-                runner.brain.grip(false);
+                runner.lead.brain.grip(false);
             }
             Request::UseTool { name, .. } => {
                 let tool = tool_of(&self.robot, &name)?;
                 if let Some(chain) = &mut self.chain {
                     chain.set_tool(&tool);
                 }
-                runner.brain.use_tool(robo_msgs::ToolName::new(&name)?);
+                runner.lead.brain.use_tool(robo_msgs::ToolName::new(&name)?);
             }
             Request::Stop => {
-                runner.manual = None;
+                runner.lead.manual = None;
                 runner.forget_steps();
-                runner.brain.cancel();
+                runner.lead.brain.cancel();
             }
             Request::Faults { faults } => {
                 faults.check()?;
@@ -1155,9 +1155,9 @@ impl Guest {
                 limit.max
             );
         }
-        if runner.brain.state() == State::Moving {
+        if runner.lead.brain.state() == State::Moving {
             // Its own command to stop would come after this one.
-            runner.brain.cancel();
+            runner.lead.brain.cancel();
             simulate(runner, seen, 0.05)?;
         }
         let (joint_names, positions) = to.into_iter().unzip();
@@ -1176,18 +1176,19 @@ impl Guest {
     fn state(&self, runner: &Runner, seen: &Sensors, touched: bool) -> Value {
         let truth = runner.sim.truth();
         // As the brain takes goals.
-        let believed = runner.brain.pose().or(seen.odom.as_ref().map(|o| o.pose));
+        let brain = &runner.lead.brain;
+        let believed = brain.pose().or(seen.odom.as_ref().map(|o| o.pose));
         let base = arm_base(&self.robot, believed);
         let [odom, scan, joints, tool, imu, ranges] = readings(seen, self.chain.as_ref(), base);
-        let estimate = (runner.brain.pose())
+        let estimate = (runner.lead.brain.pose())
             .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
         let mut state = json!({
             "robot": self.robot.name,
             "arm": arm_kind(&self.robot),
             "real": false,
             "time": runner.sim.time(),
-            "status": status(runner.brain.state(), runner.manual.is_some()),
-            "reason": runner.brain.reason(),
+            "status": status(runner.lead.brain.state(), runner.lead.manual.is_some()),
+            "reason": runner.lead.brain.reason(),
             "position": truth.pose.position.map(round),
             "heading": round(truth.pose.yaw()),
             "estimate": estimate,
@@ -1200,10 +1201,10 @@ impl Guest {
             "touching": touched,
             "places": self.scene.places,
             "steps": steps_left(runner),
-            "failed": runner.failed.as_ref().or(self.failed.as_ref()),
+            "failed": runner.lead.failed.as_ref().or(self.failed.as_ref()),
         });
         add_sensors(&self.robot, seen, &mut state);
-        add_tools(&self.robot, runner.brain.tool(), &mut state);
+        add_tools(&self.robot, runner.lead.brain.tool(), &mut state);
         if let Some(note) = runner.sim.tool().and_then(|t| t.note) {
             state["tool_note"] = json!(note);
         }

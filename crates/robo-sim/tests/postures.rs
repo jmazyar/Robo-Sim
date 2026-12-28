@@ -34,18 +34,18 @@ fn words(text: &str) -> Words {
 /// Runs the steps until all are done or one failed, for at most `timeout`
 /// simulated seconds.
 fn run_steps(run: &mut Runner, steps: Vec<Step>, timeout: f64) {
-    run.goals = steps.into();
+    run.lead.goals = steps.into();
     let end = run.sim.time() + timeout;
     while run.sim.time() < end {
         run.step().unwrap();
-        if run.failed.is_some() || (run.goals.is_empty() && run.done()) {
+        if run.lead.failed.is_some() || (run.lead.goals.is_empty() && run.done()) {
             return;
         }
     }
     panic!(
         "not done in time: {:?}, {} steps left",
-        run.goal,
-        run.goals.len()
+        run.lead.goal,
+        run.lead.goals.len()
     );
 }
 
@@ -58,7 +58,7 @@ fn height(run: &Runner) -> f64 {
 fn a_walking_robot_sits_and_stands() {
     let mut run = Runner::new(&dog(), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Sit], 10.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     assert!(run.sim.sitting());
     // Let the body settle.
     for _ in 0..STEPS_PER_SECOND / 2 {
@@ -94,8 +94,8 @@ fn a_sitting_robot_stands_up_to_go() {
     let mut run = Runner::new(&dog(), &scene()).unwrap();
     let steps = vec![Step::Sit, Step::Go(Pose::at([1.5, 0.0, 0.0]))];
     run_steps(&mut run, steps, 30.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
-    assert_eq!(run.brain.state(), State::Reached);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    assert_eq!(run.lead.brain.state(), State::Reached);
     assert!(!run.sim.sitting());
     let [x, y, _] = run.sim.truth().pose.position;
     assert!((x - 1.5).hypot(y) < 0.3, "it stopped at {x} {y}");
@@ -106,7 +106,7 @@ fn a_sitting_robot_stands_up_to_go() {
 fn driving_by_hand_stands_it_up() {
     let mut run = Runner::new(&dog(), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Sit], 10.0);
-    run.manual = Some(Twist {
+    run.lead.manual = Some(Twist {
         linear: [0.5, 0.0, 0.0],
         ..Twist::default()
     });
@@ -123,7 +123,7 @@ fn driving_by_hand_stands_it_up() {
 fn other_robots_go_on_at_once() {
     let mut run = Runner::new(&robot("amr"), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Sit, Step::Stand], 2.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     assert!(!run.sim.sitting());
 }
 
@@ -133,7 +133,7 @@ fn photos_are_reported_once() {
     let mut run = Runner::new(&robot("amr"), &scene()).unwrap();
     let steps = vec![Step::Photo(Cameras(1)), Step::Photo(Cameras::all())];
     run_steps(&mut run, steps, 2.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     assert_eq!(run.take_photos(), [Cameras(1), Cameras::all()]);
     assert!(run.take_photos().is_empty());
 }
@@ -158,17 +158,17 @@ fn goes_to(mut cfg: RobotConfig, pose: Vec<f64>) {
     arm.poses.insert("up".into(), pose.clone());
     let mut run = Runner::new(&cfg, &scene()).unwrap();
     run_steps(&mut run, vec![Step::Pose(words("up"))], 30.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
-    let state = run.brain.state();
-    assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
     let q = joints(&mut run);
     for (a, b) in q.iter().zip(&pose) {
         assert!((a - b).abs() < 0.02, "the joints are {q:?}, not {pose:?}");
     }
     // And home again.
     run_steps(&mut run, vec![Step::Pose(words("home"))], 30.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
-    assert_eq!(run.brain.state(), State::Reached);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    assert_eq!(run.lead.brain.state(), State::Reached);
 }
 
 #[test]
@@ -189,12 +189,12 @@ fn a_carried_arm_goes_to_a_pose_by_name() {
 fn unknown_poses_fail_with_a_reason() {
     let mut run = Runner::new(&robot("arm6"), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Pose(words("dance")), Step::Sit], 10.0);
-    let why = run.failed.as_deref();
+    let why = run.lead.failed.as_deref();
     assert_eq!(why, Some("this arm has no pose 'dance', only home"));
-    assert!(run.goals.is_empty());
+    assert!(run.lead.goals.is_empty());
     let mut run = Runner::new(&robot("amr"), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Pose(words("home"))], 10.0);
-    assert_eq!(run.failed.as_deref(), Some("this robot has no arm"));
+    assert_eq!(run.lead.failed.as_deref(), Some("this robot has no arm"));
 }
 
 /// Test suites take "sit", "stand" and `{ pose = "up" }`.

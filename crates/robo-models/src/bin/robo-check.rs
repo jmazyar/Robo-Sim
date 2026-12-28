@@ -344,7 +344,8 @@ fn check_arm(robot: &RobotConfig, chain: &Chain, home: &[f64]) -> anyhow::Result
         let (state, hit) = run.run_to(target, 60.0)?;
         ensure!(!hit, "it touched something");
         if state != State::Reached {
-            problem = run.brain.reason().unwrap_or("it did not arrive").to_owned();
+            let brain = &run.lead.brain;
+            problem = brain.reason().unwrap_or("it did not arrive").to_owned();
             continue;
         }
         let joints = loop {

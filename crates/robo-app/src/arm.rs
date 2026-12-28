@@ -9,6 +9,7 @@ use crate::files::write_atomic;
 use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{Chats, Programs};
+use crate::reach::{Picture, Reach};
 use crate::session::Session;
 use crate::theme::orange;
 use crate::{Options, Show};
@@ -99,6 +100,9 @@ pub struct ArmWindow {
     ask_home: bool,
     /// The name of a pose to save, while it is typed.
     naming: Option<String>,
+    /// Where the tool can reach, under the view from above, while it is
+    /// shown.
+    reach: Option<Picture>,
 }
 
 /// What the row of the tool shows.
@@ -122,7 +126,7 @@ pub fn window(
     mut options: ResMut<Options>,
     files: Res<Files>,
     mut state: Local<ArmWindow>,
-    (mut programs, mut chats): (ResMut<Programs>, ResMut<Chats>),
+    (mut programs, mut chats, mut reach): (ResMut<Programs>, ResMut<Chats>, ResMut<Reach>),
 ) -> Result {
     // An arm robot, or the arm that a wheeled or legged robot carries.
     let Some(arm) = session.cfg.arm() else {
@@ -146,6 +150,7 @@ pub fn window(
     }
     let home = arm.home.clone();
     let ctx = contexts.ctx_mut()?;
+    state.reach = Picture::now(state.reach.take(), ctx, &reach, show.reach);
     let Some((name, urdf, mut chain)) = state.chain.take() else {
         return Ok(());
     };
@@ -205,6 +210,7 @@ pub fn window(
             if let Some(o) = tool_row(ui, &row, moves) {
                 order = Some(o);
             }
+            crate::reach::controls(ui, &mut show.reach, &mut reach);
         });
     show.arm = open;
     state.tools = tools;
@@ -425,6 +431,14 @@ impl ArmWindow {
         let view = View::new(response.rect, above, self.across, reach);
         let looks = ui.visuals();
         painter.rect_filled(response.rect, 4.0, looks.extreme_bg_color);
+        if above && let Some(picture) = &self.reach {
+            // The row of the largest y is at the top.
+            let [x0, y0, x1, y1] = picture.area;
+            let corners = [[x0, y1, 0.0], [x1, y0, 0.0]].map(|p| view.screen(p));
+            let rect = Rect::from_two_pos(corners[0], corners[1]);
+            let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(picture.id(), rect, whole, Color32::WHITE);
+        }
         let weak = looks.weak_text_color();
         let base = view.screen([0.0; 3]);
         if above {

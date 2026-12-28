@@ -46,7 +46,7 @@ const AXES: [(Vec3, Color); 3] = [
 const MOST_POINTS: usize = 20_000;
 
 /// With light graphics, larger meshes are drawn with fewer triangles.
-const MOST_TRIANGLES: usize = 4_000;
+pub(crate) const MOST_TRIANGLES: usize = 4_000;
 
 fn point(p: [f64; 3]) -> Vec3 {
     to_bevy() * Vec3::from(p.map(|v| v as f32))
@@ -331,7 +331,7 @@ fn fingerprint(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> (u64, usize, us
     (hasher.finish(), vertices.len(), triangles.len())
 }
 
-fn mesh(vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Mesh {
+pub(crate) fn mesh(vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Mesh {
     Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,

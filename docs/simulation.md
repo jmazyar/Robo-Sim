@@ -58,6 +58,8 @@ A robot's 3D model is only for show. The physics uses simple shapes: a box on wh
 
 A scene is a floor with boxes, cylinders, people, and 3D models of buildings or machines, in a short text file. The scene editor writes the same file.
 
+A scene can also come from a map that a robot drew, or from a picture of a floor plan (**Scene → Make a scene from a floor plan…**): the plan's dark lines become boxes 1 m high, in cells of 10 cm, so its walls follow the plan to within about 10 cm.
+
 - **Angles are in degrees**, everywhere in the file: the heading in `start = [x, y, heading]`, a box's turn `yaw` and tilt `pitch`, a 3D model's `yaw`, and a place's `heading`. A heading of 0 is along x, 90 along y. Test suites use degrees too. **View → Settings… → Units** only changes how the app shows angles.
 
 - **Fixed or loose.** A box or cylinder with a `mass` is loose: the robot can push it, and an arm can pick it up. Without one it stays where it is, like a wall.
@@ -97,3 +99,5 @@ The 3D view is drawn with [Bevy](https://bevy.org/). **View → Graphics** has t
 - **Full**: shadows, smoothed edges, and every triangle of the models.
 
 Both show the same simulation; only the picture differs. The panels and menus are drawn with [egui](https://www.egui.rs/), in a light or a dark theme.
+
+The ghost of a recorded run, from **Robot → Runs and ghost…**, is a see-through copy of the robot's own shapes, made lighter as the other models are with **Light**. It is built once for each run, and as the run plays only the places of its shapes change, between the two nearest of the ten frames a second that the run kept. Runs are saved and read in the background, as JSON files in the `runs` folder of `Robo-Sim Data`.

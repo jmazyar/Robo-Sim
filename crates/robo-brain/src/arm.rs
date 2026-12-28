@@ -14,6 +14,9 @@ use robo_msgs::{
 const POINTS_PER_SECOND: f64 = 20.0;
 /// Every joint must get this close for a motion to count as done, in rad.
 const ARRIVED: f64 = 0.005;
+/// An arm that holds out a load may sag this far, in rad, and still be where
+/// it was sent: it stopped short, but nothing holds it.
+const SAGGED: f64 = 0.03;
 /// How long changing the tool takes, in seconds.
 const SWITCH_TIME: f64 = 0.2;
 /// The tool's steps along a straight line, in metres.
@@ -555,11 +558,15 @@ impl Brain for ArmBrain {
                 self.state = State::Reached;
                 self.motion = None;
             } else if now - m.started > m.duration + 2.0 {
-                // Something holds the arm. Do not keep pushing.
-                self.state = State::Blocked;
-                self.reason = Some("Something holds the arm.".into());
                 self.motion = None;
-                self.stop = true;
+                if error < SAGGED {
+                    self.state = State::Reached;
+                } else {
+                    // Something holds the arm. Do not keep pushing.
+                    self.state = State::Blocked;
+                    self.reason = Some("Something holds the arm.".into());
+                    self.stop = true;
+                }
             }
         }
         None

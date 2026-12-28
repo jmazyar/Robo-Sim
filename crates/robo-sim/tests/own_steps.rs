@@ -44,18 +44,18 @@ fn words(text: &str) -> Words {
 /// Runs the steps until all are done or one failed, for at most `timeout`
 /// simulated seconds.
 fn run_steps(run: &mut Runner, steps: Vec<Step>, timeout: f64) {
-    run.goals = steps.into();
+    run.lead.goals = steps.into();
     let end = run.sim.time() + timeout;
     while run.sim.time() < end {
         run.step().unwrap();
-        if run.failed.is_some() || (run.goals.is_empty() && run.done()) {
+        if run.lead.failed.is_some() || (run.lead.goals.is_empty() && run.done()) {
             return;
         }
     }
     panic!(
         "not done in time: {:?}, {} steps left",
-        run.goal,
-        run.goals.len()
+        run.lead.goal,
+        run.lead.goals.len()
     );
 }
 
@@ -70,8 +70,8 @@ fn waits_and_says() {
     // It starts after half a second.
     let time = run.sim.time();
     assert!((2.5..2.7).contains(&time), "done after {time} s");
-    assert_eq!(run.said, [words("hello")]);
-    assert!(run.failed.is_none());
+    assert_eq!(run.lead.said, [words("hello")]);
+    assert!(run.lead.failed.is_none());
     let [x, y, _] = run.sim.truth().pose.position;
     assert!(x.hypot(y) < 0.05, "it moved to {x} {y}");
 }
@@ -83,13 +83,13 @@ fn finds_what_is_there() {
     let (cfg, scene) = amr_and_crate();
     let mut run = Runner::new(&cfg, &scene).unwrap();
     run_steps(&mut run, vec![Step::Find(words("a crate"))], 30.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     let turned = run.sim.truth().pose.yaw().abs();
     assert!(turned > 1.5, "turned only {turned} rad");
 
     let mut run = Runner::new(&cfg, &scene).unwrap();
     run_steps(&mut run, vec![Step::Find(words("piano"))], 40.0);
-    assert_eq!(run.failed.as_deref(), Some("found no 'piano'"));
+    assert_eq!(run.lead.failed.as_deref(), Some("found no 'piano'"));
 }
 
 /// Test suites take `{ wait = 2.0 }`, `{ say = "hello" }` and

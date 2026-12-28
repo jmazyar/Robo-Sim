@@ -499,12 +499,12 @@ impl Suite {
         let mut runner = Runner::new(robot, &scene)?;
         runner.sim.set_seed(seed);
         runner.sim.set_faults(self.faults);
-        runner.goals = self.goals.iter().map(Goal::step).collect();
+        runner.lead.goals = self.goals.iter().map(Goal::step).collect();
         if self.vary.carry > 0.0 {
             let mut random = Noise::new(seed ^ 0xca22);
             // Early in the mission, while there is still a way to go.
             let spare = (self.pass.max_time / 4.0 - 3.0).max(0.0);
-            runner.carry = Some(Carry {
+            runner.lead.carry = Some(Carry {
                 at: 3.0 + spare * f64::from(random.uniform()),
                 far: self.vary.carry,
                 scene: scene.clone(),
@@ -635,7 +635,8 @@ impl Suite {
         'goals: for (i, goal) in self.goals.iter().enumerate() {
             loop {
                 if run.sim.time() >= self.pass.max_time {
-                    let why = run.brain.reason().unwrap_or(match run.brain.state() {
+                    let brain = &run.lead.brain;
+                    let why = brain.reason().unwrap_or(match brain.state() {
                         State::Blocked => "no way to the goal",
                         State::NoSensors => "no sensor data",
                         _ => "too slow",
@@ -644,9 +645,9 @@ impl Suite {
                     break 'goals;
                 }
                 // Takes the next goal by itself.
-                let carried = run.carry.is_some();
+                let carried = run.lead.carry.is_some();
                 joints = run.step()?.and_then(|s| s.joints).or(joints);
-                if carried && run.carry.is_none() {
+                if carried && run.lead.carry.is_none() {
                     // Carried, not driven.
                     at = run.sim.truth().pose.position;
                 }
@@ -657,7 +658,7 @@ impl Suite {
                 out.distance += distance(now, at);
                 at = now;
                 let off = |p: Pose| (p.position[0] - now[0]).hypot(p.position[1] - now[1]);
-                let wrong = run.brain.pose().is_some_and(|p| off(p) > LOST);
+                let wrong = run.lead.brain.pose().is_some_and(|p| off(p) > LOST);
                 out.lost += u32::from(wrong && !lost);
                 lost = wrong;
                 if out.collisions > self.pass.max_collisions {
@@ -668,7 +669,7 @@ impl Suite {
                     out.problem = Some(why);
                     break 'goals;
                 }
-                if let Some(why) = run.failed.take() {
+                if let Some(why) = run.lead.failed.take() {
                     out.problem = Some(format!("goal {}: {why}", i + 1));
                     break 'goals;
                 }
@@ -678,7 +679,7 @@ impl Suite {
             }
             // Goals are for the tool point of the tool fitted now.
             if let (Some(chain), RobotKind::Arm(a)) = (&mut chain, &robot.kind)
-                && let Some(tool) = run.brain.tool().and_then(|f| a.tool(f.name.as_str()))
+                && let Some(tool) = run.lead.brain.tool().and_then(|f| a.tool(f.name.as_str()))
             {
                 chain.set_tool(&tool);
             }

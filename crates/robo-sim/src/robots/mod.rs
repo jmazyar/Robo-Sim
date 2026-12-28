@@ -6,7 +6,7 @@ mod drone;
 mod legged;
 mod mobile;
 
-pub(crate) use arm::{ArmSim, CARRIER, TOOL};
+pub(crate) use arm::{ArmSim, CARRIER, TOOL, groups_of};
 pub use arm::{Stroke, ToolView};
 pub(crate) use drone::DroneSim;
 pub(crate) use legged::LeggedSim;
@@ -16,8 +16,11 @@ use anyhow::{Context, bail};
 use rapier3d::prelude::*;
 use robo_msgs::{Arm, Command, RangeSensor, Twist};
 
-/// Marks the robot's own colliders, which its laser scanner does not see.
+/// Marks the first robot's own colliders, which its laser scanner does not
+/// see. The other robots' marks follow, `NEXT_ROBOT` apart: see `robot_mark`.
 pub(crate) const ROBOT: u128 = 1;
+/// How far apart the marks of the robots in a simulation are.
+const NEXT_ROBOT: u128 = 16;
 /// Marks what a gripper holds.
 pub(crate) const HELD: u128 = 2;
 /// Marks things made of metal, which a magnet takes.
@@ -26,6 +29,16 @@ pub(crate) const METAL: u128 = 3;
 /// robot, and what it pushes, in the scene. No sensor sees them, and they
 /// are not drawn.
 pub(crate) const FENCE: u128 = 4;
+
+/// The mark of the `i`th robot's colliders: `ROBOT` for the first.
+pub(crate) fn robot_mark(i: usize) -> u128 {
+    ROBOT + NEXT_ROBOT * i as u128
+}
+
+/// Whether `mark` is that of a robot's collider, of any robot.
+pub(crate) fn is_robot(mark: u128) -> bool {
+    mark % NEXT_ROBOT == ROBOT
+}
 
 /// Like real drivers, robots stop when no command came for this long.
 const COMMAND_TIMEOUT: f64 = 0.5;

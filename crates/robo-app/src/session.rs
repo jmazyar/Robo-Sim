@@ -410,7 +410,7 @@ impl Session {
     /// them.
     pub fn take_said(&mut self) -> Vec<Words> {
         if let Mode::Simulated { run, .. } = &mut self.mode {
-            self.said.append(&mut run.said);
+            self.said.append(&mut run.lead.said);
         }
         std::mem::take(&mut self.said)
     }
@@ -677,10 +677,10 @@ impl Session {
         self.orders = self.orders.wrapping_add(1);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
-                run.manual = None;
+                run.lead.manual = None;
                 run.forget_steps();
                 // It takes the first one as soon as it has seen something.
-                run.goals = steps.into();
+                run.lead.goals = steps.into();
             }
             Mode::Real { driver, .. } => driver.go(steps),
         }
@@ -737,8 +737,8 @@ impl Session {
         self.orders = self.orders.wrapping_add(1);
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
-                run.goal = run.goal.or(now);
-                run.goals.push_back(goal);
+                run.lead.goal = run.lead.goal.or(now);
+                run.lead.goals.push_back(goal);
             }
             Mode::Real { driver, .. } => driver.go_later(goal),
         }
@@ -747,7 +747,7 @@ impl Session {
     /// The goals after the current one.
     pub fn later(&self) -> Vec<Pose> {
         match &self.mode {
-            Mode::Simulated { run, .. } => (run.goals.iter())
+            Mode::Simulated { run, .. } => (run.lead.goals.iter())
                 .filter_map(|g| g.pose().copied())
                 .collect(),
             Mode::Real { about, .. } => about.later.clone(),
@@ -757,7 +757,7 @@ impl Session {
     /// How many steps wait after the one that it does now.
     pub fn queued(&self) -> usize {
         match &self.mode {
-            Mode::Simulated { run, .. } => run.goals.len(),
+            Mode::Simulated { run, .. } => run.lead.goals.len(),
             Mode::Real { about, .. } => about.steps_left,
         }
     }
@@ -778,12 +778,12 @@ impl Session {
         let Mode::Simulated { run, .. } = &mut self.mode else {
             return;
         };
-        let Some(pose) = run.brain.pose() else {
+        let Some(pose) = run.lead.brain.pose() else {
             return;
         };
         let [x, y, _] = pose.position;
-        run.brain.set_map(GridMap::around([x, y]));
-        self.view.map = View::map_of(&*run.brain);
+        run.lead.brain.set_map(GridMap::around([x, y]));
+        self.view.map = View::map_of(&*run.lead.brain);
         self.notice = Some("The map was cleared. It grows again from what the laser sees.".into());
     }
 
@@ -810,9 +810,9 @@ impl Session {
                 if twist.is_some() {
                     self.goal = None;
                     run.forget_steps();
-                    run.brain.cancel();
+                    run.lead.brain.cancel();
                 }
-                run.manual = twist;
+                run.lead.manual = twist;
             }
             Mode::Real { driver, .. } => {
                 if let Some(twist) = twist {
@@ -828,7 +828,7 @@ impl Session {
     /// draw on their own thread.
     pub fn drawn_map(&self) -> Option<GridMap> {
         match &self.mode {
-            Mode::Simulated { run, .. } => run.brain.map().cloned(),
+            Mode::Simulated { run, .. } => run.lead.brain.map().cloned(),
             Mode::Real { .. } => None,
         }
     }
@@ -836,7 +836,7 @@ impl Session {
     pub fn save_map(&mut self, file: PathBuf) {
         match &self.mode {
             Mode::Simulated { run, .. } => {
-                let saved = match run.brain.map() {
+                let saved = match run.lead.brain.map() {
                     Some(map) => map.save(&file),
                     None => Err(anyhow::anyhow!("this robot draws no map")),
                 };
@@ -858,8 +858,8 @@ impl Session {
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 run.forget_steps();
-                run.manual = None;
-                run.brain.cancel();
+                run.lead.manual = None;
+                run.lead.brain.cancel();
             }
             Mode::Real { driver, .. } => driver.stop(),
         }
@@ -880,7 +880,7 @@ impl Session {
     pub fn is_moving(&self) -> bool {
         match &self.mode {
             Mode::Simulated { run, .. } => {
-                !self.paused && (self.view.state == State::Moving || run.manual.is_some())
+                !self.paused && (self.view.state == State::Moving || run.lead.manual.is_some())
             }
             Mode::Real { .. } => self.view.state == State::Moving,
         }
@@ -1073,8 +1073,8 @@ impl Session {
             Ok(seen) => {
                 self.seen.update(seen.clone());
                 if let Mode::Simulated { run, .. } = &self.mode {
-                    let map = seen.scan.is_some().then(|| View::map_of(&*run.brain));
-                    self.view.update(&*run.brain, map);
+                    let map = seen.scan.is_some().then(|| View::map_of(&*run.lead.brain));
+                    self.view.update(&*run.lead.brain, map);
                 }
                 self.odom = seen.odom.or(self.odom.take());
                 self.scan = seen.scan.or(self.scan.take());
@@ -1091,7 +1091,7 @@ impl Session {
         self.measure();
         if let Mode::Simulated { run, .. } = &mut self.mode {
             // A running program hears why through the count and the error.
-            if let Some(why) = run.failed.take() {
+            if let Some(why) = run.lead.failed.take() {
                 self.failures = self.failures.wrapping_add(1);
                 self.error = Some(crate::programs::stopped(&why));
             }
@@ -1100,20 +1100,20 @@ impl Session {
             }
             // What a Find step looks for, also once it is the last step and
             // no longer the runner's goal, until it has looked.
-            self.finding = match &run.goal {
+            self.finding = match &run.lead.goal {
                 Some(Step::Find(words)) => Some(*words),
                 Some(_) => None,
                 None if run.busy() => self.finding,
                 None => None,
             };
-            let reached = run.brain.state() == State::Reached;
-            let more = !run.goals.is_empty();
-            if let Some(p) = run.goal.as_ref().and_then(Step::pose) {
+            let reached = run.lead.brain.state() == State::Reached;
+            let more = !run.lead.goals.is_empty();
+            if let Some(p) = run.lead.goal.as_ref().and_then(Step::pose) {
                 self.goal = Some(*p);
             }
             if !more {
                 // The last one is like a goal that was clicked.
-                run.goal = None;
+                run.lead.goal = None;
             } else if reached {
                 return;
             }
@@ -1166,7 +1166,7 @@ fn stands_at(cfg: &RobotConfig, scene: &Scene, at_start: bool) -> Option<[f64; 3
 /// held, and every body stands still.
 fn at_rest(run: &Runner, view: &View) -> bool {
     let done = matches!(view.state, State::Idle | State::Reached);
-    let told = !run.goals.is_empty() || run.manual.is_some() || run.busy();
+    let told = !run.lead.goals.is_empty() || run.lead.manual.is_some() || run.busy();
     done && !told && run.sim.time() > 1.0 && run.sim.at_rest()
 }
 

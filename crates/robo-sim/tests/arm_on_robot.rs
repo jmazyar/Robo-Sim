@@ -98,13 +98,13 @@ fn a_line_moves_the_tool_while_the_robot_stands() {
     let robot = run.sim.truth().pose.position;
     let from = tip(&run.sim);
     let goal = [from[0] + 0.05, from[1] + 0.1, from[2] + 0.1];
-    run.goals = vec![Step::Line(Pose::at(goal))].into();
+    run.lead.goals = vec![Step::Line(Pose::at(goal))].into();
     let end = run.sim.time() + 15.0;
     while run.sim.time() < end && !run.done() {
         run.step().unwrap();
     }
-    let state = run.brain.state();
-    assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
     let off = distance(tip(&run.sim), goal);
     assert!(off < 0.02, "the tool stopped {off} m from the goal");
     let moved = distance(run.sim.truth().pose.position, robot);
@@ -131,7 +131,7 @@ fn dog_with_arm() -> RobotConfig {
 /// Steps until the steps are all done, for at most `seconds`.
 fn finish(run: &mut Runner, seconds: f64) {
     let end = run.sim.time() + seconds;
-    while run.sim.time() < end && !(run.goals.is_empty() && run.done()) {
+    while run.sim.time() < end && !(run.lead.goals.is_empty() && run.done()) {
         run.step().unwrap();
     }
 }
@@ -149,22 +149,22 @@ fn a_sitting_robot_reaches_with_its_arm() {
         run.step().unwrap();
     }
     let standing = tip(&run.sim);
-    run.goals = vec![Step::Sit].into();
+    run.lead.goals = vec![Step::Sit].into();
     finish(&mut run, 10.0);
     // Let the body settle.
     for _ in 0..STEPS_PER_SECOND / 2 {
         run.step().unwrap();
     }
-    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     assert!(run.sim.sitting());
     let from = tip(&run.sim);
     let sank = standing[2] - from[2];
     assert!(sank > 0.1, "the arm went down only {sank} m");
     let goal = [from[0] + 0.05, from[1] + 0.1, from[2] + 0.1];
-    run.goals = vec![Step::Line(Pose::at(goal))].into();
+    run.lead.goals = vec![Step::Line(Pose::at(goal))].into();
     finish(&mut run, 15.0);
-    let state = run.brain.state();
-    assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
     let off = distance(tip(&run.sim), goal);
     assert!(off < 0.02, "the tool stopped {off} m from the goal");
     // It did not stand up for it.

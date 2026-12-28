@@ -764,6 +764,7 @@ const CARRIED_ARM: &str = "The arm on the robot: drag its tip or turn its joints
 const FAULTS_TIP: &str = "Make the simulated robot as imperfect as a real one";
 const EDIT_SCENE: &str = "Add walls, things and places, and save the scene";
 const MAPS: &str = "Drive around so the robot maps the place, then keep the map as a scene";
+const FLOOR_PLAN: &str = "A picture of a building's plan becomes a scene: dark lines become walls";
 const PROGRAM: &str = "Tell it what to do: in plain words, or write or record a Python program";
 const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
 const BY_HAND: &str = "Map a room with a 2D lidar, such as an RPLIDAR, carried by hand and \
@@ -818,6 +819,7 @@ impl Menus<'_> {
             (&mut show.navigation, "Navigation"),
             (&mut show.missions, "AI missions"),
             (&mut self.graphs.open, "Graphs"),
+            (&mut show.runs, "Runs"),
             (&mut show.terminal, "Terminal"),
             (&mut show.python, "Python setup"),
             (&mut self.shop.open, "Get robots"),
@@ -982,6 +984,11 @@ impl Menus<'_> {
                 self.graphs.open = true;
                 front(ui, "Graphs");
             }
+            let hover = "Record what the robot does, play it back, and compare it with a ghost";
+            if tip(ui, None, "Runs and ghost…", hover) {
+                self.show.runs = true;
+                front(ui, "Runs");
+            }
         });
         ui.menu_button("Scene", |ui| {
             let changed = self.options.edited.is_some().then_some(SCENE_CHANGED);
@@ -1029,6 +1036,9 @@ impl Menus<'_> {
                 self.show.open_map = true;
                 self.show.navigation = true;
                 front(ui, "Navigation");
+            }
+            if tip(ui, not_real, "Make a scene from a floor plan…", FLOOR_PLAN) {
+                self.importer.floor_plan();
             }
         });
         ui.menu_button("Run", |ui| {
@@ -1169,6 +1179,10 @@ impl Menus<'_> {
                 .on_hover_text(TOOLBAR);
             ui.checkbox(&mut self.show.coverage, "Sensor coverage")
                 .on_hover_text("Shows what each sensor sees, around the robot in the 3D view.");
+            let reach = egui::Checkbox::new(&mut self.show.reach, "Arm reach");
+            let reach = ui.add_enabled(has_arm, reach);
+            let reach = reach.on_hover_text(crate::reach::TIP);
+            reach.on_disabled_hover_text(NO_ARM);
             ui.menu_button("Windows", |ui| self.windows(ui));
             ui.separator();
             if tip(ui, None, "Settings…", SETTINGS) {

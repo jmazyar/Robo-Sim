@@ -99,6 +99,12 @@ impl History {
         self.forget_old(time);
     }
 
+    /// The newest sample: its time, and one value per name.
+    pub fn last(&self) -> Option<(f64, &[f64])> {
+        let (time, values) = self.samples.back()?;
+        Some((*time, values.as_slice()))
+    }
+
     fn forget_old(&mut self, time: f64) {
         while self.samples.front().is_some_and(|(t, _)| time - t > KEEP) {
             self.samples.pop_front();

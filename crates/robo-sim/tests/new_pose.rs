@@ -20,15 +20,15 @@ fn robot(name: &str) -> RobotConfig {
 /// Runs the steps until all are done or one failed, for at most `timeout`
 /// simulated seconds.
 fn run_steps(run: &mut Runner, steps: Vec<Step>, timeout: f64) {
-    run.goals = steps.into();
+    run.lead.goals = steps.into();
     let end = run.sim.time() + timeout;
     while run.sim.time() < end {
         run.step().unwrap();
-        if run.failed.is_some() || (run.goals.is_empty() && run.done()) {
+        if run.lead.failed.is_some() || (run.lead.goals.is_empty() && run.done()) {
             return;
         }
     }
-    panic!("not done in time: {:?}", run.goal);
+    panic!("not done in time: {:?}", run.lead.goal);
 }
 
 /// The arm's joints now, once the runner has measured them.
@@ -52,14 +52,14 @@ fn a_pose_added_while_running_is_known_at_once() {
     let home = cfg.arm().expect("an arm").home.clone();
     let mut run = Runner::new(&cfg, &scene()).unwrap();
     run_steps(&mut run, vec![Step::Pose(up)], 10.0);
-    assert!(run.failed.is_some(), "the arm knows no 'up' yet");
-    run.failed = None;
+    assert!(run.lead.failed.is_some(), "the arm knows no 'up' yet");
+    run.lead.failed = None;
     let pose = [0.8, 0.5, 1.4, 0.0, 1.2, 0.0];
     assert_eq!(run.add_pose("up", &pose), Ok(()));
     run_steps(&mut run, vec![Step::Pose(up)], 30.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
-    let state = run.brain.state();
-    assert_eq!(state, State::Reached, "{:?}", run.brain.reason());
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
     let q = joints(&mut run);
     for (a, b) in q.iter().zip(&pose) {
         assert!((a - b).abs() < 0.02, "the joints are {q:?}, not {pose:?}");
@@ -67,7 +67,7 @@ fn a_pose_added_while_running_is_known_at_once() {
     // Saved again, the pose takes the place of the old one.
     assert_eq!(run.add_pose("up", &home), Ok(()));
     run_steps(&mut run, vec![Step::Pose(up)], 30.0);
-    assert!(run.failed.is_none(), "{:?}", run.failed);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     let q = joints(&mut run);
     for (a, b) in q.iter().zip(&home) {
         assert!((a - b).abs() < 0.02, "the joints are {q:?}, not {home:?}");

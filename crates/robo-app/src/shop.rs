@@ -287,6 +287,9 @@ pub fn drop_file(
                 programs.open_file(path_buf, files.0.folder());
                 show.program = true;
             }
+            Dropped::Other if importer.takes_picture(path_buf) => {
+                shop.file = path_buf.display().to_string();
+            }
             Dropped::Other => session.error = Some(cannot_use(path_buf)),
             _ if importer.open => shop.file = path_buf.display().to_string(),
             Dropped::Map => {

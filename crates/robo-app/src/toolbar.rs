@@ -6,6 +6,7 @@
 
 use crate::editor::Editor;
 use crate::panel::Files;
+use crate::reach::Reach;
 use crate::route::Route;
 use crate::session::Session;
 use crate::view::{Orbit, SEND};
@@ -55,6 +56,9 @@ const MARK: &str = "While on, a click on the floor adds a spot to the route, in 
                     there. Esc stops.";
 const COVERAGE: &str = "Show what each sensor covers: where its cameras look, how far its \
                         lasers reach. Also in View > Sensor coverage.";
+const REACH: &str = "Shade where the arm's tool can reach: green pointing down, to pick from \
+                     above, blue only at a slant. Set the height in Move the arm. Also in View \
+                     > Arm reach.";
 
 /// Why a button cannot be used now.
 const NOT_REAL: &str = "Not for a real robot";
@@ -82,6 +86,7 @@ enum Ask {
     Pad,
     Arm,
     Coverage,
+    Reach,
 }
 
 /// What the buttons show now, and why some cannot be used.
@@ -100,6 +105,9 @@ struct Now {
     /// window is open. None for other robots.
     carried: Option<bool>,
     coverage: bool,
+    /// For a robot with an arm: whether its reach is shown, and the tip.
+    reach: Option<bool>,
+    reach_tip: &'static str,
     /// Why the time cannot be changed: a real robot, or the scene editor.
     time: Option<&'static str>,
     step: Option<&'static str>,
@@ -127,6 +135,8 @@ impl Now {
             pad: if arm { show.arm } else { show.pad },
             carried: session.cfg.carried_arm().map(|_| show.arm),
             coverage: show.coverage,
+            reach: session.has_arm().then_some(show.reach),
+            reach_tip: REACH,
             time,
             step: time.or((!session.paused).then_some(NOT_PAUSED)),
             send_not: editor.or(watching),
@@ -149,6 +159,7 @@ pub fn toolbar(
     mut orbit: Single<&mut Orbit, With<Camera3d>>,
     (mut files, picture, mut started): (ResMut<Files>, Option<Res<Picture>>, Local<bool>),
     mut route: ResMut<Route>,
+    reach: Res<Reach>,
 ) -> Result {
     if picture.is_some() {
         return Ok(());
@@ -161,7 +172,10 @@ pub fn toolbar(
     let Some(view) = crate::dock::view_rect(ctx) else {
         return Ok(());
     };
-    let now = Now::of(&session, &show, &options, route.marking, editor.open);
+    let mut now = Now::of(&session, &show, &options, route.marking, editor.open);
+    if show.reach && reach.working() {
+        now.reach_tip = crate::reach::WORKING;
+    }
     let mut folded = files.1.toolbar_folded;
     let mut asked = None;
     egui::Area::new("toolbar".into())
@@ -250,6 +264,7 @@ fn apply(
         Ask::Pad => show.pad = !show.pad,
         Ask::Arm => show.arm = !show.arm,
         Ask::Coverage => show.coverage = !show.coverage,
+        Ask::Reach => show.reach = !show.reach,
     }
 }
 
@@ -353,6 +368,11 @@ fn buttons(ui: &mut egui::Ui, now: &Now, folded: &mut bool) -> Option<Ask> {
         let coverage = toggle(now.coverage, "📡 Sensor coverage");
         if add(ui, coverage, COVERAGE, None) {
             asked = Some(Ask::Coverage);
+        }
+        if let Some(on) = now.reach
+            && add(ui, toggle(on, "💪 Reach"), now.reach_tip, None)
+        {
+            asked = Some(Ask::Reach);
         }
         ui.separator();
         let send = toggle(now.send, "⌖ Click to send");

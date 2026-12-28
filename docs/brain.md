@@ -75,6 +75,7 @@ An arm's goal is a position of its tool, from the arm's base, and possibly a dir
 - **Straight lines**, like MoveL in ABB's RAPID, move the tool along a line in 1 cm steps, for welding, gluing, or going straight down into a box.
 - **Speed.** Every motion starts and ends gently, and no joint moves faster than its limit in the robot's file.
 - **Grippers** close and open on command. In the simulation, a closed gripper takes the loose thing at its tool point.
+- **Reach.** To show where the tool can reach, the app tries 150,000 sets of joint angles at random, the same ones every time, and marks each 4 cm cube that the tool point lands in, leaving out poses that put a joint below the arm's base. Cubes where the tool pointed nearly straight down, within 15°, then grow into the cubes beside them: inverse kinematics, started from the joint angles that worked next door, looks for a way to point straight down there too. It runs in the background, once for each arm and tool, and does not count obstacles or the arm's own links.
 
 ## Choosing how the robot maps, finds itself and plans
 

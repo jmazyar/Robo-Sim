@@ -150,7 +150,7 @@ mount = [0.15, 0.0, 0.40]   # where the arm's base sits: x ahead, y left, z up f
 mount_yaw = 0.0             # degrees, + turns it left
 ```
 
-The arm moves with the robot, and the robot stands still while the arm moves. Keep the robot heavy enough that it does not tip over with the arm stretched out; [robots/amr_arm.toml](../robots/amr_arm.toml) is an example. **Robot → Robot properties… → Add an arm…** writes the table for you from an arm robot in your library, pointing at that robot's own URDF, so keep both robots' folders where they are.
+The arm moves with the robot, and the robot stands still while the arm moves. **View → Arm reach** shows where its tool can reach from the `mount`, down to the floor beside the robot, and moves with the robot: a quick way to check that the mount puts the arm where it can work. Keep the robot heavy enough that it does not tip over with the arm stretched out; [robots/amr_arm.toml](../robots/amr_arm.toml) is an example. **Robot → Robot properties… → Add an arm…** writes the table for you from an arm robot in your library, pointing at that robot's own URDF, so keep both robots' folders where they are.
 
 Poses with names, for routes and programs, go under `poses`, one angle for each joint, in radians. `home` is always there. **Save this pose…** in the app's arm window writes the joint angles of the moment here:
 
