@@ -143,7 +143,7 @@ impl MobileSim {
             let gain = motor_gain(&self.cfg);
             // Like a motor driver, it speeds the wheels up gradually: told
             // to go fast at once, they would spin and lose their grip. They
-            // slow down, and stop to roll back, at once.
+            // slow down at once.
             let accel = match speed_up > 0.0 {
                 true => speed_up as f32,
                 false => WHEEL_ACCEL,
@@ -152,11 +152,13 @@ impl MobileSim {
             let sides = self.wheels.iter().zip([1.0, -1.0]);
             for ((wheel, side), roll) in sides.zip(&mut self.rolls) {
                 let want = vx - side * turn * half;
-                // Told to roll back, it stops at once and speeds up again.
-                if want * *roll < 0.0 {
+                // Told to roll back with a speed-up of the robot file's, it
+                // stops at once and speeds up again from there; else the
+                // wheels turn back at once, as they always did.
+                if speed_up > 0.0 && want * *roll < 0.0 {
                     *roll = 0.0;
                 }
-                let faster = want.abs() > roll.abs();
+                let faster = want.abs() > roll.abs() && want * *roll >= 0.0;
                 *roll = if faster {
                     *roll + (want - *roll).clamp(-most, most)
                 } else {

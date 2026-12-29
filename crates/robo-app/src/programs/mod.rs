@@ -1276,7 +1276,7 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut a
     }
     if let Some(link) = &mut job.link {
         // A program that closed its connection drives nothing any more.
-        if link.left(&mut session) {
+        if link.left(&session) {
             say(&programs.output, LEFT.to_owned());
         }
         // A mission is held while the simulation is paused.
