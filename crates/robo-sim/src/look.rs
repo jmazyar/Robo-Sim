@@ -72,7 +72,10 @@ impl Simulation {
 
     /// What `camera` on the `i`th robot sees now, or its live picture.
     pub fn look_of(&self, i: usize, camera: &Camera) -> Look {
-        let live = self.live.as_ref().and_then(|l| l.picture_of(i, &camera.name));
+        let live = self
+            .live
+            .as_ref()
+            .and_then(|l| l.picture_of(i, &camera.name));
         let Some(frame) = live else {
             return self.traced(i, camera);
         };

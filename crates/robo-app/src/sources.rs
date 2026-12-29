@@ -686,7 +686,8 @@ impl Choosing<'_> {
             return None;
         }
         let same = |r: &&Running| r.job.kind == kind && r.job.source == source;
-        let owner = self.sources.running.iter().find(same)?.job.sensors.first()?;
+        let running = self.sources.running.iter().find(same)?;
+        let owner = running.job.sensors.first()?;
         Some(format!(
             "{} is the live feed of {} already. A camera on a cable is on one robot: \
              choose another camera, or a phone or network camera, which several sensors \
@@ -1136,9 +1137,7 @@ mod tests {
         let names = ["main", "amr 2", "amr 3"].map(String::from);
         let first = Path::new("/robots/amr.toml");
         let scene = Path::new("/scenes/hall.toml");
-        let keys: Vec<String> = (0..3)
-            .map(|i| robot_key(first, scene, &names, i))
-            .collect();
+        let keys: Vec<String> = (0..3).map(|i| robot_key(first, scene, &names, i)).collect();
         // The first robot's settings are as before several robots.
         assert_eq!(keys, ["amr", "hall@amr 2", "hall@amr 3"]);
         // Two robots of the same file each have their own source.
