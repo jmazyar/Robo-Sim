@@ -674,10 +674,12 @@ fn robot(cfg: &RobotConfig) -> anyhow::Result<Built> {
         RobotKind::Legged(l) => (&l.skin, "base_footprint"),
         RobotKind::Drone(d) => (&d.skin, "base"),
     };
+    // Exports show the robot at rest, without its body poses.
     let Skin {
         model,
         origin,
         pose,
+        ..
     } = skin;
     let mut model = match (model, &cfg.kind) {
         (Some(file), _) => load(file)?,

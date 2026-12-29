@@ -12,7 +12,7 @@ use bevy::prelude::*;
 use robo_models::serve::{Answer, Guest};
 use robo_msgs::Twist;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -596,6 +596,20 @@ pub(crate) fn add_pose(
     let job = programs.job.as_mut().and_then(|job| job.link.as_mut());
     for link in job.into_iter().chain(chats.link.as_mut()) {
         link.guest.add_pose(robot, name, q);
+    }
+}
+
+/// The same for a body pose of the `robot`th robot's 3D model.
+pub(crate) fn add_body_pose(
+    programs: &mut Programs,
+    chats: &mut Chats,
+    robot: usize,
+    name: &str,
+    angles: &BTreeMap<String, f64>,
+) {
+    let job = programs.job.as_mut().and_then(|job| job.link.as_mut());
+    for link in job.into_iter().chain(chats.link.as_mut()) {
+        link.guest.add_body_pose(robot, name, angles.clone());
     }
 }
 

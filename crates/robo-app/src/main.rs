@@ -3,6 +3,7 @@
 
 mod ai;
 mod arm;
+mod body;
 mod browse;
 mod chrome;
 mod code;
@@ -266,6 +267,8 @@ pub struct Show {
     pad: bool,
     /// The picture of an arm, to move it with the mouse.
     arm: bool,
+    /// The window that turns the robot's joints by hand and saves poses.
+    pub body: bool,
     /// The window with all the settings.
     settings: bool,
     /// The window to choose the AI.
@@ -488,6 +491,7 @@ fn main() -> anyhow::Result<()> {
             program: false,
             pad: true,
             arm: true,
+            body: false,
             settings: false,
             ai: false,
             missions: false,
@@ -512,6 +516,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<view::Shapes>()
         .init_resource::<view::Pace>()
         .init_resource::<mount::Mount>()
+        .init_resource::<body::Posing>()
         .init_resource::<fit::Kept>()
         .init_resource::<importer::Importer>()
         .init_resource::<sensors::Seen>()
@@ -556,7 +561,9 @@ fn main() -> anyhow::Result<()> {
                 shop::drop_file,
                 editor::keys,
                 editor::mouse,
-                view::click_goal,
+                // A joint's handle takes the mouse before a click on the
+                // floor does.
+                (body::drag, view::click_goal).chain(),
                 // The route follows what the robot did, and takes its photos.
                 (advance, route::follow).chain(),
                 (programs::serve, programs::serve_chats, missions::serve).chain(),
@@ -571,7 +578,8 @@ fn main() -> anyhow::Result<()> {
                 displays::measure,
                 // Not while another tab hides the 3D view.
                 view::draw_kept.run_if(view::shown),
-                (view::draw_overlays, missions::draw, mount::draw).run_if(view::shown),
+                (view::draw_overlays, missions::draw, mount::draw, body::draw)
+                    .run_if(view::shown),
                 editor::outline.run_if(view::shown),
             )
                 .chain(),
@@ -587,7 +595,7 @@ fn main() -> anyhow::Result<()> {
                 // taken by them.
                 shortcuts,
                 panel::panel,
-                (view::name_marks, mount::names),
+                (view::name_marks, mount::names, body::names),
                 shop::finish,
                 importer::window,
                 real::window,
@@ -597,7 +605,7 @@ fn main() -> anyhow::Result<()> {
                 // buttons over the view, where it now is.
                 (dock::dock, toolbar::toolbar).chain(),
                 pad::pad,
-                arm::window,
+                (arm::window, body::window),
                 settings::window,
                 ai::window,
                 // The lidar and recording windows.

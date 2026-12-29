@@ -174,6 +174,19 @@ pub enum Goal {
     Find {
         find: Words,
     },
+    /// Goes to `distance` metres in front of the thing with this name that
+    /// the camera sees, facing it, written
+    /// `{ approach = "crate", distance = 1.5 }`. 1 m without a distance.
+    Approach {
+        approach: Words,
+        #[serde(default = "one_metre")]
+        distance: f64,
+    },
+    /// The robot's 3D model takes its body pose with this name, written
+    /// `{ body = "wave" }`.
+    Body {
+        body: Words,
+    },
     /// A walking robot sits down or stands up, written "sit" or "stand".
     Posture(Posture),
     /// The arm goes to its pose with this name, written `{ pose = "up" }`:
@@ -213,6 +226,8 @@ impl Goal {
             Goal::Wait { wait } => Step::Wait(*wait),
             Goal::Say { say } => Step::Say(*say),
             Goal::Find { find } => Step::Find(*find),
+            Goal::Approach { approach, distance } => Step::Approach(*approach, *distance),
+            Goal::Body { body } => Step::Body(*body),
             Goal::Posture(Posture::Sit) => Step::Sit,
             Goal::Posture(Posture::Stand) => Step::Stand,
             Goal::Pose { pose } => Step::Pose(*pose),
@@ -224,6 +239,7 @@ impl Goal {
             Goal::At(p) | Goal::Line { line: p } | Goal::Facing { at: p, .. } => Some(*p),
             Goal::Hand(_) | Goal::Tool { .. } => None,
             Goal::Wait { .. } | Goal::Say { .. } | Goal::Find { .. } => None,
+            Goal::Approach { .. } | Goal::Body { .. } => None,
             Goal::Posture(_) | Goal::Pose { .. } => None,
         }
     }
@@ -243,6 +259,10 @@ const MAX_BOXES: u32 = 1000;
 
 fn runs() -> u64 {
     20
+}
+
+fn one_metre() -> f64 {
+    1.0
 }
 
 /// What is different in every run.
@@ -1000,6 +1020,13 @@ fn check_goals(goals: &[Goal], who: &str) -> anyhow::Result<()> {
             "{who}goal {}: its x, y, z and heading must not hold inf or nan",
             i + 1
         );
+        if let Goal::Approach { distance, .. } = goal {
+            ensure!(
+                distance.is_finite() && *distance >= 0.0,
+                "{who}goal {}: distance must be 0 or more metres, not {distance}",
+                i + 1
+            );
+        }
         if let Goal::Wait { wait } = goal {
             ensure!(
                 wait.is_finite() && *wait > 0.0 && *wait <= MAX_WAIT,

@@ -17,6 +17,7 @@ pub use look::{Heat, Look, ROOM, Thing};
 pub use pilot::{Pilot, Runner};
 pub use robots::{Stroke, ToolView};
 pub use scene::Scene;
+pub use skin::BodyJoint;
 
 use faults::FaultySensors;
 use rapier3d::parry::shape::TypedShape;
@@ -29,7 +30,7 @@ use robo_msgs::{
 use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
 use scene::{CEILING, FLOOR_GRIP, Names, Surface};
 use skin::Skin;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
 
@@ -109,6 +110,8 @@ struct Body {
     mark: u128,
     /// The colliders of its bodies, the arm's included.
     parts: Vec<ColliderHandle>,
+    /// What its last `Step::Find` found, by its name, and where: x, y, z.
+    found: Option<(String, [f64; 3])>,
 }
 
 impl Body {
@@ -169,6 +172,7 @@ impl Body {
             rescued: false,
             mark: ROBOT,
             parts,
+            found: None,
         })
     }
 
@@ -1038,6 +1042,65 @@ impl Simulation {
         if moved {
             self.moves += 1;
         }
+    }
+
+    /// The 3D model of the `i`th robot, when it has one that can take body
+    /// poses: not an arm's.
+    fn body_skin(&self, i: usize) -> Option<&Skin> {
+        let body = self.bodies.get(i)?;
+        match body.robot {
+            Robot::Arm(_) => None,
+            _ => body.skin.as_ref(),
+        }
+    }
+
+    /// The moving joints of the `i`th robot's 3D model, where they are now
+    /// in the world: none for arms or robots without a model.
+    pub fn body_joints_of(&self, i: usize) -> Vec<BodyJoint> {
+        let Some(skin) = self.body_skin(i) else {
+            return Vec::new();
+        };
+        let (base, height) = self.bodies[i].robot.base();
+        let at = self.world.bodies[base].position();
+        skin.joints(at, height, self.sunk_of(i))
+    }
+
+    /// Holds the joints of the `i`th robot's 3D model at these angles, in
+    /// rad by name, the others at rest; with None, all go back to rest. They
+    /// get there in up to a second as the simulation steps or animates. Only
+    /// the model moves: the physics keeps its shape. Nothing for arms or
+    /// robots without a model.
+    pub fn hold_body_of(&mut self, i: usize, angles: Option<BTreeMap<String, f64>>) {
+        let Some(body) = self.bodies.get_mut(i) else {
+            return;
+        };
+        if matches!(body.robot, Robot::Arm(_)) {
+            return;
+        }
+        if let Some(skin) = &mut body.skin {
+            skin.hold(angles);
+            self.moves += 1;
+        }
+    }
+
+    /// The angles that the `i`th robot's model is held at now, by name:
+    /// empty when none are.
+    pub fn held_body_of(&self, i: usize) -> BTreeMap<String, f64> {
+        let held = self.body_skin(i).map(Skin::held);
+        held.cloned().unwrap_or_default()
+    }
+
+    /// Whether the joints of the `i`th robot's model are where they are
+    /// held: see `hold_body_of`.
+    pub(crate) fn body_arrived_of(&self, i: usize) -> bool {
+        self.body_skin(i).is_none_or(Skin::arrived)
+    }
+
+    /// The thing that the `i`th robot's last `Step::Find` found, by its
+    /// name, and where its middle is: x, y and z. None before one did, and
+    /// while it looks again.
+    pub fn found_of(&self, i: usize) -> Option<(String, [f64; 3])> {
+        self.bodies.get(i)?.found.clone()
     }
 
     /// The physical shapes of the scene, or of a robot, that are drawn as

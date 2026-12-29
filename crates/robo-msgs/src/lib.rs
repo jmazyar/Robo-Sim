@@ -603,6 +603,15 @@ pub enum Step {
     /// Turns on the spot until its camera sees a thing with this name, such
     /// as "crate", or until it has turned a full circle.
     Find(Words),
+    /// Goes to this many metres in front of the thing with this name that
+    /// its camera sees, such as the one that a `Find` just found, and faces
+    /// it.
+    Approach(Words, f64),
+    /// The robot's 3D model takes the body pose of this name, one of its
+    /// skin's `poses`: its joints, such as a humanoid's arms and legs, go to
+    /// the angles saved for it. Only the model moves: the robot's physics
+    /// keeps its shape. A real robot is not moved by it.
+    Body(Words),
     /// A walking robot sits down, and stays still until it stands up again.
     /// Other robots go on at once.
     Sit,
@@ -623,6 +632,7 @@ impl Step {
             Step::Go(p) | Step::Line(p) => Some(p),
             Step::Grip(_) | Step::UseTool(_) => None,
             Step::Wait(_) | Step::Say(_) | Step::Find(_) => None,
+            Step::Approach(..) | Step::Body(_) => None,
             Step::Sit | Step::Stand | Step::Pose(_) | Step::Photo(_) => None,
         }
     }

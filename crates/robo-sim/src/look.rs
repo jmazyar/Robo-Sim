@@ -36,6 +36,17 @@ pub struct Look {
 /// back: about 84° from straight on.
 const GRAZING: f32 = 0.1;
 
+/// A thing with a name that a camera sees: see `Simulation::seen_of`.
+pub(crate) struct SeenThing {
+    /// Its own name, such as "Crate 2".
+    pub name: String,
+    /// Its middle, in the world: x, y and z.
+    pub at: [f64; 3],
+    /// How far it reaches from its middle along the floor, at most, in
+    /// metres.
+    pub reach: f32,
+}
+
 /// What a thermal camera sees.
 #[derive(Clone, Debug, Default)]
 pub struct Heat {
@@ -212,8 +223,20 @@ impl Simulation {
 
     /// The same, for a camera on the `i`th robot. Other robots can hide it.
     pub fn sees_of(&self, i: usize, camera: &Camera, words: &str) -> bool {
+        self.seen_of(i, camera, words).is_some()
+    }
+
+    /// Where the nearest thing called `words` is that a camera on the `i`th
+    /// robot sees now, as `sees_of` sees it: the middle of it, x, y and z.
+    pub fn seen_at_of(&self, i: usize, camera: &Camera, words: &str) -> Option<[f64; 3]> {
+        self.seen_of(i, camera, words).map(|s| s.at)
+    }
+
+    /// The nearest thing called `words` that a camera on the `i`th robot
+    /// sees now, as `sees_of` sees it.
+    pub(crate) fn seen_of(&self, i: usize, camera: &Camera, words: &str) -> Option<SeenThing> {
         if self.is_live_of(i, camera) {
-            return false;
+            return None;
         }
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024) as f32);
         let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
@@ -227,8 +250,8 @@ impl Simulation {
         let wanted = |id: ColliderHandle| self.names.get(&id).is_some_and(|n| is_called(n, words));
         (self.names.iter())
             .filter(|(_, name)| is_called(name, words))
-            .filter_map(|(id, _)| self.world.colliders.get(*id))
-            .any(|c| {
+            .filter_map(|(id, name)| Some((name, self.world.colliders.get(*id)?)))
+            .filter_map(|(name, c)| {
                 let to = c.position().translation - origin;
                 // x ahead, y left, z up.
                 let seen = back * to;
@@ -238,11 +261,18 @@ impl Simulation {
                     || seen.z.abs() > high * seen.x
                     || far > range
                 {
-                    return false;
+                    return None;
                 }
                 let ray = Ray::new(origin, to / far);
                 let hit = query.cast_ray_and_get_normal(&ray, far, true);
-                hit.is_some_and(|(id, _)| wanted(id))
+                let shown = hit.is_some_and(|(id, _)| wanted(id));
+                shown.then_some((far, name, c))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, name, c)| SeenThing {
+                name: name.clone(),
+                at: c.position().translation.to_array().map(f64::from),
+                reach: c.compute_aabb().half_extents().with_z(0.0).length(),
             })
     }
 

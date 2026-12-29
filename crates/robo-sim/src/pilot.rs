@@ -54,6 +54,8 @@ enum Own {
     Wait(f64),
     /// Until a walking robot has sat down or stood up.
     Posture,
+    /// Until the joints of the robot's 3D model are in their body pose.
+    Body,
     /// Turns until the camera sees it, or until it has turned `turned`
     /// radians, a full circle, or `until`, a simulated time, has come.
     /// `yaw`: its heading when it looked last.
@@ -67,6 +69,14 @@ enum Own {
 
 /// How fast a robot turns while it looks for something, in rad/s.
 const LOOK_TURN: f64 = 0.4;
+
+/// How much room a robot keeps to a thing that it goes to, at least, in
+/// metres: between the thing's edge and the robot's, and between their
+/// middles.
+const APPROACH_ROOM: f64 = 0.15;
+const NEAREST_APPROACH: f64 = 0.3;
+/// The farthest from a thing that a robot goes to it, in metres.
+const FARTHEST_APPROACH: f64 = 100.0;
 
 /// The brain thinks at 20 Hz.
 const THINK_EVERY: u64 = 12;
@@ -145,7 +155,7 @@ impl Pilot {
         match self.goal {
             None => false,
             Some(Step::Wait(_) | Step::Say(_) | Step::Find(_)) => self.own.is_none(),
-            Some(Step::Sit | Step::Stand | Step::Photo(_)) => self.own.is_none(),
+            Some(Step::Sit | Step::Stand | Step::Photo(_) | Step::Body(_)) => self.own.is_none(),
             Some(_) => self.brain.state() == State::Reached,
         }
     }
@@ -171,11 +181,13 @@ impl Pilot {
     }
 
     /// Starts to look around for `words`, or says why it cannot.
-    fn find(&mut self, sim: &Simulation, words: Words) {
+    fn find(&mut self, sim: &mut Simulation, words: Words) {
         if matches!(sim.bodies[self.robot].robot, Robot::Arm(_)) {
             self.fail(format!("an arm cannot turn around to look for '{words}'"));
             return;
         }
+        // What it found before is forgotten.
+        sim.bodies[self.robot].found = None;
         let now = sim.time();
         self.own = Some(Own::Find {
             words,
@@ -187,6 +199,69 @@ impl Pilot {
         });
     }
 
+    /// Starts to go `distance` metres in front of the nearest thing called
+    /// `words` that its camera sees now, facing it, as with `Step::Go`, or
+    /// says why it cannot.
+    fn approach(&mut self, sim: &Simulation, words: Words, distance: f64) {
+        let i = self.robot;
+        let flies = match sim.bodies[i].robot {
+            Robot::Arm(_) => {
+                self.fail(format!("an arm cannot go to '{words}'"));
+                return;
+            }
+            Robot::Drone(_) => true,
+            _ => false,
+        };
+        let Some(seen) = sim.seen_of(i, &self.camera, words.as_str()) else {
+            self.fail(format!("does not see '{words}'"));
+            return;
+        };
+        // The thing as seen from where the robot is, turned to where the
+        // brain thinks it is, whose map the goal is on.
+        let truth = sim.pose_of(i);
+        let mine = self.brain.pose().unwrap_or(truth);
+        let (sin, cos) = (mine.yaw() - truth.yaw()).sin_cos();
+        let [dx, dy] = [0, 1].map(|k| seen.at[k] - truth.position[k]);
+        let (dx, dy) = (cos * dx - sin * dy, sin * dx + cos * dy);
+        let heading = match dx.hypot(dy) > 1e-6 {
+            true => dy.atan2(dx),
+            false => mine.yaw(),
+        };
+        // Never so near that it would touch it.
+        let room = f64::from(sim.bodies[i].radius + seen.reach) + APPROACH_ROOM;
+        let room = room.max(NEAREST_APPROACH);
+        let gap = distance.max(room).min(FARTHEST_APPROACH);
+        let [x, y, z] = mine.position;
+        let (sin, cos) = heading.sin_cos();
+        let at = [
+            x + dx - cos * gap,
+            y + dy - sin * gap,
+            if flies { z } else { 0.0 },
+        ];
+        self.brain.set_goal(Pose::facing(at, heading));
+    }
+
+    /// The robot's 3D model takes its body pose `name`, or it says why it
+    /// cannot.
+    fn body(&mut self, sim: &mut Simulation, name: Words) {
+        let i = self.robot;
+        if matches!(sim.bodies[i].robot, Robot::Arm(_)) {
+            self.fail(format!("an arm takes arm poses, not body poses such as '{name}'"));
+            return;
+        }
+        let Some(skin) = &sim.bodies[i].skin else {
+            self.fail("this robot has no 3D model to pose".into());
+            return;
+        };
+        let Some(angles) = skin.body_pose(name.as_str()) else {
+            self.fail(format!("this robot has no body pose named '{name}'"));
+            return;
+        };
+        let angles = angles.clone();
+        sim.hold_body_of(i, Some(angles));
+        self.own = Some(Own::Body);
+    }
+
     /// Ends the step it does, and drops the rest.
     fn fail(&mut self, why: String) {
         self.failed = Some(why);
@@ -195,7 +270,7 @@ impl Pilot {
 
     /// Carries on with what it does by itself. Returns how to drive, when it
     /// drives rather than the brain.
-    fn carry_on(&mut self, sim: &Simulation, now: f64) -> Option<Twist> {
+    fn carry_on(&mut self, sim: &mut Simulation, now: f64) -> Option<Twist> {
         match self.own? {
             Own::Wait(until) => {
                 if now >= until {
@@ -209,13 +284,20 @@ impl Pilot {
                 }
                 None
             }
+            Own::Body => {
+                if sim.body_arrived_of(self.robot) {
+                    self.own = None;
+                }
+                None
+            }
             Own::Find {
                 words,
                 turned,
                 yaw,
                 until,
             } => {
-                if sim.sees_of(self.robot, &self.camera, words.as_str()) {
+                if let Some(seen) = sim.seen_of(self.robot, &self.camera, words.as_str()) {
+                    sim.bodies[self.robot].found = Some((seen.name, seen.at));
                     self.own = None;
                     return Some(Twist::default());
                 }
@@ -260,7 +342,7 @@ impl Pilot {
             // A walking robot that sits stands up before it goes anywhere,
             // or turns to look around.
             let drives = match step {
-                Step::Go(_) | Step::Find(_) => true,
+                Step::Go(_) | Step::Find(_) | Step::Approach(..) => true,
                 Step::Line(_) => armless,
                 _ => false,
             };
@@ -279,6 +361,8 @@ impl Pilot {
                 Step::Wait(seconds) => self.own = Some(Own::Wait(sim.time() + seconds)),
                 Step::Say(words) => self.said.push(words),
                 Step::Find(words) => self.find(sim, words),
+                Step::Approach(words, distance) => self.approach(sim, words, distance),
+                Step::Body(name) => self.body(sim, name),
                 Step::Sit => self.sit(sim, true),
                 Step::Stand => self.sit(sim, false),
                 Step::Pose(name) => self.pose(name),

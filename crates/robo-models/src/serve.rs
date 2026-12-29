@@ -141,6 +141,19 @@ enum Request {
     Pose {
         name: String,
     },
+    /// Goes `distance` metres in front of the thing called `thing` that the
+    /// camera sees, such as the one that a `find` found, and faces it, as a
+    /// step. Only in a simulation: a real robot needs a detector for it.
+    Approach {
+        thing: String,
+        #[serde(default = "metre")]
+        distance: f64,
+    },
+    /// The robot's 3D model takes its body pose called `name`, one of its
+    /// skin's `poses`, as a step. A real robot is not moved by it.
+    Body {
+        name: String,
+    },
     /// Pictures of these cameras, by name, now, in the answer's `photos`; of
     /// every connected camera without names. The answer's `captures` is the
     /// folder to save them in, or null if that is not known.
@@ -163,6 +176,14 @@ fn slow() -> f64 {
 fn two() -> f32 {
     2.0
 }
+
+fn metre() -> f64 {
+    1.0
+}
+
+/// Said when a program gives a real robot a body pose, which it does not take.
+const NO_BODY: &str = "A body pose is shown only in the simulation: Robo-Sim does not move a \
+                       real robot's joints.";
 
 /// A simulation, or a real robot.
 enum Run {
@@ -331,6 +352,44 @@ fn pose_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
         bail!("the arm has no pose '{name}'; its poses are {names}");
     }
     Ok(Step::Pose(robo_msgs::Words::new(name)?))
+}
+
+/// The step that goes `distance` metres in front of the thing called
+/// `thing`, or why it cannot.
+fn approach_step(thing: &str, distance: f64) -> anyhow::Result<Step> {
+    ensure!(
+        (0.1..=20.0).contains(&distance),
+        "distance must be between 0.1 and 20 m"
+    );
+    let words = robo_msgs::Words::new(thing.trim())
+        .context("thing must name what to go to, such as \"printer\"")?;
+    Ok(Step::Approach(words, distance))
+}
+
+/// The 3D model of a wheeled, flying or walking robot: none for an arm.
+fn skin_of(robot: &RobotConfig) -> Option<&robo_msgs::Skin> {
+    match &robot.kind {
+        RobotKind::Mobile(m) => Some(&m.skin),
+        RobotKind::Drone(d) => Some(&d.skin),
+        RobotKind::Legged(l) => Some(&l.skin),
+        RobotKind::Arm(_) => None,
+    }
+}
+
+/// The step that turns the robot's 3D model to its body pose called `name`,
+/// or why it cannot.
+fn body_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
+    let name = name.trim();
+    let Some(skin) = skin_of(robot) else {
+        bail!("an arm has no body poses: robot.pose moves it to one of its poses");
+    };
+    if !skin.poses.contains_key(name) {
+        let names: Vec<&str> = skin.poses.keys().map(String::as_str).collect();
+        ensure!(!names.is_empty(), "this robot has no body poses yet");
+        let names = names.join(", ");
+        bail!("this robot has no body pose '{name}'; its body poses are {names}");
+    }
+    Ok(Step::Body(robo_msgs::Words::new(name)?))
 }
 
 /// How many steps the `i`th robot has yet to do, with the one it does now.
@@ -1027,6 +1086,15 @@ impl Guest {
         }
     }
 
+    /// Adds a body pose to the 3D model of the `robot`th robot, such as one
+    /// that the app just saved, so that the program can use it by its name.
+    pub fn add_body_pose(&mut self, robot: usize, name: &str, angles: BTreeMap<String, f64>) {
+        let seat = self.seats.get_mut(robot);
+        if let Some(skin) = seat.and_then(|s| s.robot.skin_mut()) {
+            skin.poses.insert(name.to_owned(), angles);
+        }
+    }
+
     /// Tells the program to save its photos in the `captures` folder of
     /// this data folder.
     pub fn save_photos_in(&mut self, data: &Path) {
@@ -1392,6 +1460,14 @@ impl Seat {
                 let step = pose_step(&self.robot, &name)?;
                 self.queue(runner, step);
             }
+            Request::Approach { thing, distance } => {
+                let step = approach_step(&thing, distance)?;
+                self.queue(runner, step);
+            }
+            Request::Body { name } => {
+                let step = body_step(&self.robot, &name)?;
+                self.queue(runner, step);
+            }
             Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
             Request::Photo { .. } | Request::State => {}
         }
@@ -1737,6 +1813,19 @@ impl Seat {
             Request::Pose { name: pose } => {
                 let step = pose_step(&self.robot, &pose)?;
                 self.real_later(body, name, step)?;
+            }
+            Request::Approach { thing, distance } => {
+                approach_step(&thing, distance)?;
+                let why = format!(
+                    "a real robot needs a detector to go to '{thing}': find it first, such as \
+                     with robot.find(\"{thing}\", robosim.Yolo()), and then go there"
+                );
+                bail!(why);
+            }
+            // Nothing moves: the program hears so.
+            Request::Body { name: pose } => {
+                body_step(&self.robot, &pose)?;
+                self.note = Some(NO_BODY.to_owned());
             }
             Request::State => {}
         }
@@ -2852,6 +2941,39 @@ name = "crate"
             panic!("pose waited");
         };
         assert!(reply.contains(r#""ok":true"#), "{reply}");
+    }
+
+    /// A program has a robot go in front of a thing, and its 3D model take a
+    /// body pose, such as one that the app saved meanwhile: both as steps.
+    #[test]
+    fn a_program_in_the_app_approaches_things_and_takes_body_poses() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
+        let mut seen = Sensors::default();
+        let mut ask = |g: &mut Guest, line: &str| match g.answer(&mut runner, &mut seen, line) {
+            Answer::Now(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
+            Answer::After(_) => panic!("{line} waited"),
+        };
+        let go = ask(&mut guest, r#"{"do":"approach","thing":"printer"}"#);
+        assert_eq!(go["state"]["steps"], 1, "{go}");
+        let far = r#"{"do":"approach","thing":"printer","distance":50}"#;
+        let far = ask(&mut guest, far);
+        let error = far["error"].as_str().unwrap_or_default();
+        assert!(error.contains("between 0.1 and 20 m"), "{far}");
+        let wave = r#"{"do":"body","name":"wave"}"#;
+        let reply = ask(&mut guest, wave);
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("no body poses yet"), "{reply}");
+        let angles = BTreeMap::from([("joint_1".to_owned(), 0.5)]);
+        guest.add_body_pose(0, "wave", angles);
+        let reply = ask(&mut guest, wave);
+        assert_eq!(reply["state"]["steps"], 2, "{reply}");
+        let reply = ask(&mut guest, r#"{"do":"body","name":"bow"}"#);
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("its body poses are wave"), "{reply}");
     }
 
     #[test]

@@ -716,7 +716,7 @@ fn pose_key(name: &str) -> Result<String, &'static str> {
 
 /// The table of the robot file that the arm is in: an arm robot's, or the
 /// arm that a wheeled or walking robot carries.
-fn arm_table(kind: &RobotKind) -> Option<&'static str> {
+pub(crate) fn arm_table(kind: &RobotKind) -> Option<&'static str> {
     match kind {
         RobotKind::Arm(_) => Some("type.arm"),
         RobotKind::Mobile(m) if m.arm.is_some() => Some("type.mobile.arm"),
@@ -744,7 +744,7 @@ fn angle_text(v: f64) -> String {
 /// runs now, simulated or real: it knows the pose at once, with no new
 /// start. True if it took the pose. Another robot whose file is shared gets
 /// a copy of its own first.
-fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) -> bool {
+pub(crate) fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) -> bool {
     let Some(table) = arm_table(&session.cfg.kind) else {
         return false;
     };
@@ -778,7 +778,7 @@ fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) ->
 }
 
 /// Where the tool's tip is at joint angles `q`, and how it is turned.
-fn pose(chain: &Chain, q: &[f64]) -> Pose {
+pub(crate) fn pose(chain: &Chain, q: &[f64]) -> Pose {
     let tool = chain.tool(q);
     let at = tool.translation.vector;
     let turn = tool.rotation.coords;

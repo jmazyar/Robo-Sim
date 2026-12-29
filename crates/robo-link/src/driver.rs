@@ -52,6 +52,9 @@ const POSTURE_TIMEOUT: f64 = 10.0;
 /// Said when a walking robot cannot be told to sit or stand.
 const NO_SITTING: &str = "This robot cannot be told to sit or stand through its connection, so \
                           that step was skipped.";
+/// Said when a real robot comes to a body pose, which it does not take.
+const NO_BODY: &str = "A body pose is shown only in the simulation: Robo-Sim does not move a \
+                       real robot's joints.";
 
 /// Turns and shifts positions from the robot's own origin, which is often where
 /// it was switched on, to the one of the scene.
@@ -645,7 +648,7 @@ impl Work {
                 }
                 let reached = match self.goal {
                     Some(Step::Wait(_)) => now >= self.waits_until,
-                    Some(Step::Say(_) | Step::Photo(_)) => true,
+                    Some(Step::Say(_) | Step::Photo(_) | Step::Body(_)) => true,
                     Some(Step::Sit | Step::Stand) => self.posture.is_none(),
                     _ if self.elsewhere() => self.navigation == Some(Navigation::Reached),
                     _ => self.brain.state() == State::Reached,
@@ -900,6 +903,17 @@ impl Work {
                 crate::lock(&self.shared).report.error = Some(why);
                 return false;
             }
+            Step::Approach(words, metres) => {
+                let why = format!(
+                    "A real robot needs a detector to go to '{words}'. A program can: find it, \
+                     such as with robot.find(\"{words}\", robosim.Yolo()), and then go \
+                     {metres} m in front of it."
+                );
+                self.fail(&why);
+                crate::lock(&self.shared).report.error = Some(why);
+                return false;
+            }
+            Step::Body(_) => crate::lock(&self.shared).report.notice = Some(NO_BODY.into()),
         }
         true
     }
@@ -1476,6 +1490,12 @@ mod tests {
         assert_eq!(roles(true, true, true).mover(&up), by_moveit);
         assert_eq!(roles(true, false, true).mover(&up), Some(Mover::App));
         for step in [Step::Sit, Step::Stand, Step::Photo(Cameras::all())] {
+            assert_eq!(roles(true, true, true).mover(&step), None);
+        }
+        // Neither the app nor Nav2 takes a real robot to a thing, nor moves
+        // its joints to a body pose.
+        let printer = Words::new("printer").unwrap();
+        for step in [Step::Approach(printer, 1.0), Step::Body(up)] {
             assert_eq!(roles(true, true, true).mover(&step), None);
         }
     }

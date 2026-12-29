@@ -1177,6 +1177,12 @@ impl Menus<'_, '_> {
             let moves = egui::Checkbox::new(&mut self.show.arm, "Move the arm");
             let moves = ui.add_enabled(has_arm, moves).on_hover_text(ARM);
             moves.on_disabled_hover_text(NO_ARM);
+            // Any robot with joints: of its 3D model, or of its arm.
+            let why_not = crate::body::why_not(&self.session.cfg);
+            if tip(ui, why_not, "Poses…", crate::body::MENU_TIP) {
+                self.show.body = true;
+                front(ui, crate::body::TITLE);
+            }
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;

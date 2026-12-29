@@ -86,12 +86,15 @@ robot.arm.grip(True)
 
 A walking robot sits down with `robot.sit()` and stands up again with `robot.stand()`; other robots do nothing. Driving, or any goal, stands it up first. `robot.arm.pose("up")`, or `robot.pose("up")`, moves the arm to a pose by its name: `"home"`, or one saved in the robot file under `poses` (see [Add a robot](add-a-robot.md#an-arm-on-a-robot)), such as with **Save this pose…** in the app's arm window. `robot.photo("front", "hand")` takes a picture with each of these cameras now and saves it as a PNG in the `captures` folder of `Robo-Sim Data`, named after the time and the camera; `robot.photo()` uses every camera. It returns the paths of the files. Each call steps until it is done, unless `wait=False`.
 
+`robot.body_pose("wave")` turns the joints of the robot's 3D model, such as a humanoid's arms and legs, to a body pose saved by that name: in the app, or in the robot file under `skin.poses`, such as `[type.legged.skin.poses.wave]` with one angle in radians per joint. Only the picture of the robot moves, in the simulation: Robo-Sim never moves a real robot's joints, so on a real robot it only says so.
+
 ```python
 robot.navigate_to("Shelf")
 robot.sit()
 robot.arm.pose("up")
 paths = robot.photo("hand")
 robot.stand()
+robot.body_pose("wave")
 ```
 
 ## Several robots
@@ -135,6 +138,13 @@ A robot can have [several sensors of one kind](add-a-robot.md#several-sensors-of
 ## Finding, speaking, and listening
 
 `robosim.find(sim, "crate")` looks for a thing and goes to it: the robot turns around and looks, then looks from the scene's places, and stops in front of what it found. It returns the thing, or None. With a colour-only camera, it sees the thing but cannot tell how far it is, so the robot stays where it is. Give it a detector on a real robot, as for `see`: `robosim.find(sim, "crate", robosim.Colors({"crate": (194, 148, 92)}))`. `places=False` only looks where the robot stands. `robot.find("crate")` only turns on the spot until the camera sees one, and returns it without going there, or None after a full turn, as a **find** step does. [AI](ai.md#finding-things) says more.
+
+`robot.approach("printer", distance=2.0)` then goes to 2 metres in front of the printer that the camera sees, and faces it, as an **approach** step does. Without `distance`, it stops 1 metre away. On a real robot, give it a detector: `robot.approach("printer", detector=robosim.Yolo())` finds the printer first, then goes there.
+
+```python
+if robot.find("printer"):
+    robot.approach("printer", distance=2.0)
+```
 
 `robosim_missions.run(sim, "find and photograph the crate")` does a whole mission from plain words: it plans the steps, finds the thing, takes photos from a few sides, and writes a report. See [AI missions](missions.md).
 

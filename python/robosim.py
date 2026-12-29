@@ -19,8 +19,10 @@ goes there. `robosim.find(sim, "crate")` looks for a thing and goes to it.
 `robot.say(text)` speaks, and `robot.listen()` hears what is said.
 `robot.plot("speed", value)` draws a number in the app's Graphs window.
 `robot.sit()` and `robot.stand()` let a walking robot sit down and stand up,
-`robot.arm.pose("up")` moves an arm to a pose saved in its robot file, and
-`robot.photo("front")` saves a picture of a camera as a PNG file.
+`robot.arm.pose("up")` moves an arm to a pose saved in its robot file,
+`robot.approach("printer")` goes in front of a thing that the camera sees,
+`robot.body_pose("wave")` turns the robot's 3D model to a saved body pose,
+and `robot.photo("front")` saves a picture of a camera as a PNG file.
 
 `robot.arm` moves an arm: an arm robot's, or the arm that a wheeled or
 legged robot carries, such as a robot dog with an arm on its back. The robot
@@ -861,6 +863,48 @@ class Robot:
         self._ask("pose", name=str(name))
         if wait:
             self._finish(f"the pose {name!r}")
+
+    def approach(self, thing, distance=1.0, detector=None, wait=True):
+        """Goes to `distance` metres in front of the thing called `thing`
+        that the camera sees, such as "printer", and faces it: often right
+        after `find` found it.
+
+            if robot.find("printer"):
+                robot.approach("printer", distance=2.0)
+
+        `distance` is from 0.1 to 20 metres. Steps until it is there, unless
+        wait=False. A real robot needs a detector, as for `see`: it then
+        finds the thing first, and goes there."""
+        thing = _without_article(str(thing))
+        if self.real:
+            if detector is None:
+                raise RoboSimError(
+                    "a real robot needs a detector to go to a thing, such as "
+                    f'robot.approach("{thing}", detector=robosim.Yolo())'
+                )
+            found = self.find(thing, detector)
+            if found is None:
+                raise RoboSimError(f"found no '{thing}'")
+            self.go_to(found, stop=distance)
+        else:
+            self._ask("approach", thing=thing, distance=float(distance))
+        if wait:
+            self._finish(f"going to the {thing}")
+
+    def body_pose(self, name, wait=True):
+        """The robot's 3D model takes a body pose by its name, such as
+        "wave": its joints, such as a humanoid's arms and legs, turn to the
+        angles saved for it. The app saves them, or the robot file has
+        them:
+
+            [type.legged.skin.poses.wave]
+            right_shoulder = -1.5   # an angle in radians for each joint
+
+        Only the 3D model moves, in the simulation: a real robot's joints are
+        not moved. Steps until it is done, unless wait=False."""
+        self._ask("body", name=str(name))
+        if wait:
+            self._finish(f"the body pose {name!r}")
 
     def _finish(self, what, timeout=60.0):
         """Steps until the robot has done the steps that it was given, such

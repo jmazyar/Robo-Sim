@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
-use urdf_rs::Geometry;
+use urdf_rs::{Geometry, JointType};
 
 struct Part {
     link: usize,
@@ -34,6 +34,31 @@ struct Leg {
 /// The angles of the joints asked for, how far the body sank, and the
 /// angles that the legs were bent to for them.
 type Bent = (Vec<f64>, f64, Vec<f64>);
+
+/// How long the joints take to go to a body pose far away, in seconds. To
+/// one nearby they take less, down to a fifth of it.
+const EASE: f32 = 0.8;
+
+/// A moving joint of a robot's 3D model, where it is now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyJoint {
+    pub name: String,
+    /// Where the joint is, in the world, x/y/z in metres (z up).
+    pub at: [f32; 3],
+    /// The axis it turns about, in the world, unit length.
+    pub axis: [f32; 3],
+    /// Its angle now, in rad, and its limits from the model if it has them.
+    pub angle: f64,
+    pub limits: Option<[f64; 2]>,
+}
+
+/// How a joint of the skeleton moves: its axis in its child link, and its
+/// limits, if the model gives them.
+#[derive(Clone, Copy)]
+struct Hinge {
+    axis: Vector3<f64>,
+    limits: Option<[f64; 2]>,
+}
 
 /// How many times the legs are bent closer to where the feet should be.
 const BEND_ROUNDS: usize = 12;
@@ -61,6 +86,23 @@ pub(crate) struct Skin {
     /// The legs bent last: a robot that sits still needs them again and
     /// again.
     bent: Mutex<Option<Bent>>,
+    /// How each joint moves, by its place in the skeleton: None for a fixed
+    /// one.
+    hinges: Vec<Option<Hinge>>,
+    /// Body poses by their names: the angles of some joints, by name.
+    poses: BTreeMap<String, BTreeMap<String, f64>>,
+    /// The angles that the joints are held at instead of their rest, by
+    /// name.
+    held: BTreeMap<String, f64>,
+    /// The angle of each joint as it is shown now, without the steps, by its
+    /// place in the skeleton; where it began to move from; and where it goes.
+    shown: Vec<f64>,
+    from: Vec<f64>,
+    goal: Vec<f64>,
+    /// How far the joints are on their way to `goal`, from 0 to 1, and how
+    /// much of the way they go in a second.
+    way: f32,
+    pace: f32,
 }
 
 const LIGHT: [f32; 3] = [0.85, 0.87, 0.90];
@@ -80,6 +122,7 @@ impl Skin {
         let mut out = Self {
             origin: Vector::from(skin.origin.map(|v| v as f32)),
             posture: skin.pose.clone(),
+            poses: skin.poses.clone(),
             gait,
             top_speed: speed as f32,
             ..Self::load(model)?
@@ -87,6 +130,10 @@ impl Skin {
         if matches!(cfg.kind, RobotKind::Legged(_)) {
             out.legs = out.find_legs();
         }
+        out.hold(None);
+        out.shown.clone_from(&out.goal);
+        out.from.clone_from(&out.goal);
+        out.way = 1.0;
         Ok(Some(out))
     }
 
@@ -180,6 +227,8 @@ impl Skin {
             }
         }
         let skeleton = Skeleton::new(robot)?;
+        let hinges = hinges(robot, &skeleton);
+        let rest = vec![0.0; hinges.len()];
         Ok(Self {
             quick: !clashes(robot),
             skeleton,
@@ -193,7 +242,71 @@ impl Skin {
             last: None,
             legs: Vec::new(),
             bent: Mutex::new(None),
+            hinges,
+            poses: BTreeMap::new(),
+            held: BTreeMap::new(),
+            shown: rest.clone(),
+            from: rest.clone(),
+            goal: rest,
+            way: 1.0,
+            pace: 1.0,
         })
+    }
+
+    /// The body pose with this name, if the model has one.
+    pub fn body_pose(&self, name: &str) -> Option<&BTreeMap<String, f64>> {
+        self.poses.get(name)
+    }
+
+    /// Holds the joints at `angles`, by name, the others at rest; with none,
+    /// all at rest. They go there in up to `EASE` seconds, as it animates.
+    pub fn hold(&mut self, angles: Option<BTreeMap<String, f64>>) {
+        self.held = angles.unwrap_or_default();
+        let goal: Vec<f64> = (self.skeleton.names().zip(&self.hinges))
+            .map(|(name, hinge)| {
+                let angle = self.held.get(name).copied().filter(|a| a.is_finite());
+                let angle = angle.unwrap_or_else(|| self.rest(name));
+                match hinge.and_then(|h| h.limits) {
+                    Some([low, high]) => angle.clamp(low, high),
+                    None => angle,
+                }
+            })
+            .collect();
+        let far = (self.shown.iter().zip(&goal))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let far = far as f32;
+        self.from.clone_from(&self.shown);
+        self.goal = goal;
+        self.way = if far > 0.0 { 0.0 } else { 1.0 };
+        self.pace = 1.0 / (EASE * far.clamp(0.2, 1.0));
+    }
+
+    /// The angles held now, by name: empty when none are.
+    pub fn held(&self) -> &BTreeMap<String, f64> {
+        &self.held
+    }
+
+    /// Whether the joints are where they are held, or at rest.
+    pub fn arrived(&self) -> bool {
+        self.way >= 1.0
+    }
+
+    /// Moves the joints on their way to where they are held. Returns whether
+    /// they moved.
+    fn ease(&mut self, dt: f32) -> bool {
+        if self.way >= 1.0 || dt <= 0.0 {
+            return false;
+        }
+        self.way = (self.way + dt * self.pace).min(1.0);
+        let t = f64::from(self.way);
+        // Slow at the start and at the end.
+        let share = t * t * (3.0 - 2.0 * t);
+        let ways = self.from.iter().zip(&self.goal);
+        for (now, (from, goal)) in self.shown.iter_mut().zip(ways) {
+            *now = from + (goal - from) * share;
+        }
+        true
     }
 
     pub fn visuals(&self) -> impl Iterator<Item = Visual> + '_ {
@@ -213,21 +326,54 @@ impl Skin {
     /// `height` is that of `body` above the floor when it stands, and `sunk`
     /// how much lower it is now, as when it sits: the legs bend for it.
     pub fn pose(&self, body: &Pose, height: f32, sunk: f32) -> Vec<Pose> {
-        let root = *body * Pose::from_translation(self.origin - Vector::Z * height);
-        let angles: Vec<f64> = (self.skeleton.names())
-            .map(|name| {
-                let rest = self.rest(name);
+        let angles = self.angles(sunk);
+        self.place(&self.links(body, height, &angles))
+    }
+
+    /// The moving joints, where they are now, with the body as `pose` has
+    /// it.
+    pub fn joints(&self, body: &Pose, height: f32, sunk: f32) -> Vec<BodyJoint> {
+        let angles = self.angles(sunk);
+        let links = self.links(body, height, &angles);
+        let steps = self.skeleton.names().zip(self.skeleton.joints());
+        (steps.zip(&self.hinges).zip(&angles))
+            .filter_map(|(((name, (_, child, _)), hinge), &angle)| {
+                let hinge = (*hinge)?;
+                let link = links[child];
+                let axis = hinge.axis.cast::<f32>();
+                let axis = link.rotation * Vector::new(axis.x, axis.y, axis.z);
+                Some(BodyJoint {
+                    name: name.to_owned(),
+                    at: link.translation.to_array(),
+                    axis: axis.normalize_or_zero().to_array(),
+                    angle,
+                    limits: hinge.limits,
+                })
+            })
+            .collect()
+    }
+
+    /// The angle of every joint, by its place in the skeleton, as they are
+    /// drawn: where they are shown, the steps, and the legs bent for `sunk`.
+    fn angles(&self, sunk: f32) -> Vec<f64> {
+        let angles: Vec<f64> = (self.skeleton.names().zip(&self.shown))
+            .map(|(name, &shown)| {
                 let Some(j) = self.gait.joints.iter().find(|j| j.name == name) else {
-                    return rest;
+                    return shown;
                 };
                 let (sin, cos) = (std::f64::consts::TAU * (self.phase + j.phase)).sin_cos();
                 // The leg is in the air while it moves forward.
-                rest + f64::from(self.effort) * (j.swing * sin + j.lift * cos.max(0.0))
+                shown + f64::from(self.effort) * (j.swing * sin + j.lift * cos.max(0.0))
             })
             .collect();
-        let angles = self.crouch(angles, f64::from(sunk));
+        self.crouch(angles, f64::from(sunk))
+    }
+
+    /// Where every link is in the world, with the joints at `angles`.
+    fn links(&self, body: &Pose, height: f32, angles: &[f64]) -> Vec<Pose> {
+        let root = *body * Pose::from_translation(self.origin - Vector::Z * height);
         let links = self.skeleton.poses_by(|i| angles[i]);
-        let links: Vec<Pose> = links
+        links
             .iter()
             .map(|l| {
                 let t = l.translation.vector.cast::<f32>();
@@ -237,8 +383,7 @@ impl Skin {
                     Rotation::from_xyzw(q.x, q.y, q.z, q.w),
                 )
             })
-            .collect();
-        self.place(&links)
+            .collect()
     }
 
     /// Bends the legs so that the feet stay where they were while the body
@@ -305,13 +450,15 @@ impl Skin {
         at.translation.vector
     }
 
-    /// Steps as fast as the body moves. Returns whether the legs may have
+    /// Steps as fast as the body moves, and turns the joints on their way to
+    /// where they are held. Returns whether the legs or the joints may have
     /// moved where they are seen.
     pub fn animate(&mut self, body: &Pose, dt: f32) -> bool {
         // Less effort than this moves the legs too little to be seen.
         const SEEN: f32 = 1e-3;
+        let eased = self.ease(dt);
         if self.gait.period <= 0.0 || dt <= 0.0 {
-            return false;
+            return eased;
         }
         let was = self.effort;
         // Sitting down or getting up takes no steps.
@@ -330,8 +477,30 @@ impl Skin {
             self.effort += (effort - self.effort) * (1.0 - (-dt / 0.15).exp());
             self.phase = (self.phase + f64::from(dt) / self.gait.period).fract();
         }
-        was > SEEN || self.effort > SEEN
+        eased || was > SEEN || self.effort > SEEN
     }
+}
+
+/// How each joint of `skeleton`, made from `robot`, moves, by its place in
+/// the skeleton: None for one that does not.
+fn hinges(robot: &urdf_rs::Robot, skeleton: &Skeleton) -> Vec<Option<Hinge>> {
+    let steps = skeleton.names().zip(skeleton.joints());
+    steps
+        .map(|(name, (_, child, moves))| {
+            let child = &robot.links.get(child)?.name;
+            let same = |j: &&urdf_rs::Joint| j.name == name && j.child.link == *child;
+            let joint = robot.joints.iter().find(same)?;
+            let axis = Vector3::from(joint.axis.xyz.0).try_normalize(1e-9)?;
+            let limits = match joint.joint_type {
+                JointType::Revolute | JointType::Prismatic => {
+                    let (low, high) = (joint.limit.lower, joint.limit.upper);
+                    (low < high).then_some([low, high])
+                }
+                _ => None,
+            };
+            moves.then_some(Hinge { axis, limits })
+        })
+        .collect()
 }
 
 /// Whether two joints of `robot` have the same name or the same child

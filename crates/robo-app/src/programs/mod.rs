@@ -6,7 +6,7 @@ mod link;
 mod python;
 
 pub use link::{CHAT_PORT, Chats, serve_chats};
-pub(crate) use link::{add_pose, stopped};
+pub(crate) use link::{add_body_pose, add_pose, stopped};
 pub(crate) use python::{computer_python, install, python, python_path};
 
 use self::link::{Link, new_guest};

@@ -137,6 +137,12 @@ impl Connection {
         }
     }
 
+    /// Whether the maker's own commands can make the robot sit down and
+    /// stand up through this connection.
+    pub fn sits(self) -> bool {
+        matches!(self, Connection::Unitree)
+    }
+
     /// The port of `example`, where the robot's side usually waits. None
     /// for Universal Robots, whose ports are fixed.
     pub fn port(self) -> Option<u16> {
@@ -817,6 +823,10 @@ pub struct Skin {
     pub origin: [f64; 3],
     /// Joint angles, by name. All others are 0.
     pub pose: BTreeMap<String, f64>,
+    /// Body poses by their names, `[...skin.poses.wave]`: each the angles of
+    /// some joints, by name, which a `Body` step turns them to. Joints that
+    /// a pose leaves out keep their angles of `pose`.
+    pub poses: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
 /// How the legs swing in the 3D view. It has no effect on the motion.
