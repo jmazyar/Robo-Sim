@@ -151,9 +151,7 @@ impl Link {
     /// simulated: the speed that it sends. None when it does not, such as
     /// once it went quiet, or somebody stopped the robot or took it over.
     pub(super) fn driven(&self, robot: usize) -> Option<Twist> {
-        if self.stream.is_none() {
-            return None;
-        }
+        self.stream.as_ref()?;
         match self.real {
             true => self.guest.manual_of(robot),
             false => self.driving.get(robot).copied().flatten(),
@@ -1005,7 +1003,9 @@ mod tests {
 
     #[test]
     fn what_moves_a_robot_is_known() {
-        assert!(moves(r#"{"do": "drive", "linear": [0.1, 0, 0], "turn": 0}"#));
+        assert!(moves(
+            r#"{"do": "drive", "linear": [0.1, 0, 0], "turn": 0}"#
+        ));
         assert!(moves(r#"{"do": "go", "to": [1, 1, 0], "robot": "amr"}"#));
         assert!(moves(r#"{"do": "tool_on"}"#));
         assert!(!moves(r#"{"do": "state"}"#));

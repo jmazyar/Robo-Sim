@@ -115,7 +115,11 @@ fn click_to_add(
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
-    (keys, egui, mut files): (Res<ButtonInput<KeyCode>>, Res<EguiWantsInput>, ResMut<Files>),
+    (keys, egui, mut files): (
+        Res<ButtonInput<KeyCode>>,
+        Res<EguiWantsInput>,
+        ResMut<Files>,
+    ),
 ) {
     if options.add_robot.is_none() {
         return;

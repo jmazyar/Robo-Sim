@@ -1329,10 +1329,20 @@ mod tests {
         assert!(!forget_robot(&mut all, "hall", "amr 2"));
         // A renamed sensor keeps its source.
         let mut all = start.clone();
-        assert!(rename_sensor(&mut all, "amr", Kind::Camera, ["front", "rear"]));
+        assert!(rename_sensor(
+            &mut all,
+            "amr",
+            Kind::Camera,
+            ["front", "rear"]
+        ));
         assert_eq!(all[&key("amr", Kind::Camera, "rear")], webcam);
         assert!(!all.contains_key(&key("amr", Kind::Camera, "front")));
-        assert!(!rename_sensor(&mut all, "amr", Kind::Scanner, ["front", "rear"]));
+        assert!(!rename_sensor(
+            &mut all,
+            "amr",
+            Kind::Scanner,
+            ["front", "rear"]
+        ));
     }
 
     #[test]
