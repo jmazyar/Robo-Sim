@@ -170,9 +170,10 @@ struct Wanted {
     size: [usize; 2],
 }
 
-/// One source, and the sensors that it feeds: a camera chosen for several
-/// sensors, of one robot or of several, is opened once, and each of them
-/// gets the same pictures. A topic feeds one sensor.
+/// One source, and the sensors that it feeds: a network camera chosen for
+/// several sensors, of one robot or of several, is opened once, and each of
+/// them gets the same pictures. A webcam, on a cable, and a topic feed one
+/// sensor.
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
     kind: Kind,
@@ -197,9 +198,11 @@ impl Job {
     }
 }
 
-/// The sources that `wanted` needs. A camera, which only one program can
-/// open, is opened once for all the sensors that want it. A topic is
-/// listened to for each sensor, at its own robot's address.
+/// The sources that `wanted` needs. A network camera, which only one
+/// program can open, is opened once for all the sensors that want it. A
+/// webcam is on the cable of one robot: it feeds the first sensor that wants
+/// it, and the others keep their simulated one. A topic is listened to for
+/// each sensor, at its own robot's address.
 fn jobs(wanted: Vec<Wanted>) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     for w in wanted {
@@ -207,6 +210,9 @@ fn jobs(wanted: Vec<Wanted>) -> Vec<Job> {
             Source::Topic { .. } => None,
             _ => (jobs.iter_mut()).find(|j| j.kind == w.kind && j.source == w.source),
         };
+        if same.is_some() && matches!(w.source, Source::Webcam { .. }) {
+            continue;
+        }
         match same {
             Some(job) => {
                 job.size = [0, 1].map(|k| job.size[k].max(w.size[k]));
@@ -658,12 +664,36 @@ impl Choosing<'_> {
         let sensors = &self.running(kind, name)?.job.sensors;
         let others: Vec<String> = (sensors.iter())
             .filter(|(r, n)| (*r, n.as_str()) != (robot, name))
-            .map(|(r, n)| match self.sources.names.get(*r) {
-                Some(owner) if self.sources.names.len() > 1 => format!("'{n}' of {owner}"),
-                _ => format!("'{n}'"),
-            })
+            .map(|sensor| self.sensor_name(sensor))
             .collect();
         (!others.is_empty()).then(|| others.join(", "))
+    }
+
+    /// A sensor by its name, and its robot's if the scene has several, such
+    /// as "'front' of amr 2".
+    fn sensor_name(&self, (robot, name): &(usize, String)) -> String {
+        match self.sources.names.get(*robot) {
+            Some(owner) if self.sources.names.len() > 1 => format!("'{name}' of {owner}"),
+            _ => format!("'{name}'"),
+        }
+    }
+
+    /// Why a webcam chosen for this sensor feeds it not: another sensor has
+    /// it, as a webcam is on the cable of one robot.
+    fn taken(&self, kind: Kind, name: &str) -> Option<String> {
+        let source = self.chosen(kind, name);
+        if !matches!(source, Source::Webcam { .. }) || self.running(kind, name).is_some() {
+            return None;
+        }
+        let same = |r: &&Running| r.job.kind == kind && r.job.source == source;
+        let owner = self.sources.running.iter().find(same)?.job.sensors.first()?;
+        Some(format!(
+            "{} is the live feed of {} already. A camera on a cable is on one robot: \
+             choose another camera, or a phone or network camera, which several sensors \
+             can share.",
+            source.short(),
+            self.sensor_name(owner)
+        ))
     }
 }
 
@@ -676,8 +706,10 @@ pub fn badge(ui: &mut egui::Ui, choosing: &Choosing<'_>, kind: Kind, name: &str)
     }
     let status = choosing.status(kind, name).unwrap_or_default();
     let fresh = fresh(&status);
+    let taken = choosing.taken(kind, name);
     let (colour, tip) = match status.problem {
         _ if fresh => (ui.visuals().selection.bg_fill, ABOUT.to_owned()),
+        _ if taken.is_some() => (ui.visuals().warn_fg_color, taken.unwrap_or_default()),
         Some(problem) => (ui.visuals().error_fg_color, problem),
         None => (ui.visuals().warn_fg_color, waiting(kind).to_owned()),
     };
@@ -772,7 +804,9 @@ fn choose_one(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: 
     if given {
         ui.ctx().data_mut(|d| d.remove::<Source>(id));
     }
-    if now != Source::Simulated {
+    if let Some(taken) = choosing.taken(kind, name) {
+        ui.colored_label(ui.visuals().warn_fg_color, taken);
+    } else if now != Source::Simulated {
         status_line(ui, choosing, kind, name);
         if let Some(others) = choosing.shared(kind, name) {
             let text = format!(
@@ -1122,8 +1156,9 @@ mod tests {
         let third = wanted(&cfg, 2, &keys[2], &chosen);
         assert_eq!(third.len(), 1);
         assert_eq!((third[0].robot, &third[0].source), (2, &topic));
-        // One webcam for two robots is opened once, for both; topics are
-        // listened to for each sensor.
+        // A webcam, on a cable, feeds the first robot that wants it; a
+        // network camera is opened once, for both; topics are listened to
+        // for each sensor.
         let webcam = |robot: usize, size: [usize; 2]| Wanted {
             robot,
             kind: Kind::Camera,
@@ -1138,21 +1173,31 @@ mod tests {
             source: topic.clone(),
             size: [0, 0],
         };
+        let phone = |robot: usize, size: [usize; 2]| Wanted {
+            source: Source::Network {
+                url: "http://phone:8080/video".into(),
+            },
+            ..webcam(robot, size)
+        };
         let all = vec![
             webcam(0, [320, 240]),
             scan(1),
             webcam(2, [640, 200]),
             scan(2),
+            phone(1, [320, 240]),
+            phone(2, [640, 200]),
         ];
         let jobs = jobs(all);
-        assert_eq!(jobs.len(), 3);
-        let shared = &jobs[0];
+        assert_eq!(jobs.len(), 4);
+        let cable = &jobs[0];
+        assert_eq!(cable.size, [320, 240]);
+        assert!(cable.feeds(0, Kind::Camera, camera));
+        assert!(!cable.feeds(2, Kind::Camera, camera));
+        let shared = &jobs[3];
         assert_eq!(shared.size, [640, 240]);
         let fed: Vec<usize> = shared.sensors.iter().map(|(r, _)| *r).collect();
-        assert_eq!(fed, [0, 2]);
-        assert!(shared.feeds(2, Kind::Camera, camera));
-        assert!(!shared.feeds(1, Kind::Camera, camera));
-        assert!(jobs[1..].iter().all(|j| j.sensors.len() == 1));
+        assert_eq!(fed, [1, 2]);
+        assert!(jobs[..3].iter().all(|j| j.sensors.len() == 1));
         Ok(())
     }
 
