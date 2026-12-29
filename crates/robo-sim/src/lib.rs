@@ -694,11 +694,11 @@ impl Simulation {
             if rot.length_squared() > 0.5 && p.iter().all(|v| v.is_finite()) {
                 let rot = rot.normalize();
                 let at = Vector::from(p) + rot * Vector::new(0.0, 0.0, height);
-                let moved =
+                let shift =
                     Pose::from_parts(at, rot) * self.world.bodies[base].position().inverse();
                 for body in robot.bodies(&self.world) {
                     let body = &mut self.world.bodies[body];
-                    let mut pose = moved * *body.position();
+                    let mut pose = shift * *body.position();
                     // Rounding errors would grow with every message.
                     pose.rotation = pose.rotation.normalize();
                     body.set_position(pose, true);

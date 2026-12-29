@@ -320,8 +320,7 @@ impl ArmBody {
     /// The walls that a thing at `at` stands or leans on.
     fn supports(&self, at: &Pose, shape: &SharedShape) -> Vec<usize> {
         let on = |w: &Wall| {
-            query::distance(at, &**shape, &w.at, &*w.shape)
-                .is_ok_and(|d| d.distance < 0.005)
+            query::distance(at, &**shape, &w.at, &*w.shape).is_ok_and(|d| d.distance < 0.005)
         };
         (self.walls.iter().enumerate())
             .filter(|(_, w)| on(w))

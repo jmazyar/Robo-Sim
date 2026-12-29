@@ -555,7 +555,10 @@ mod tests {
         let near = NearWalls::of(&map);
         let mut seed = 3;
         for _ in 0..20000 {
-            let p = [10.0 * random(&mut seed) - 5.0, 8.0 * random(&mut seed) - 4.0];
+            let p = [
+                10.0 * random(&mut seed) - 5.0,
+                8.0 * random(&mut seed) - 4.0,
+            ];
             assert_eq!(near.distance(p), looking(p), "{p:?}");
         }
     }
