@@ -46,6 +46,18 @@ struct Held {
     radius: f32,
     /// The walls that it stood or leaned on when it was taken.
     supports: Vec<usize>,
+    /// Its place among the loose obstacles of the scene, if the scene is
+    /// still the one that it was taken from.
+    id: Option<usize>,
+}
+
+/// A loose thing that the gripper put down away from where the scene has it.
+struct Placed {
+    /// Its place among the loose obstacles of the scene.
+    id: usize,
+    /// Where it stands, in the frame that the scene is in.
+    at: Pose,
+    shape: SharedShape,
 }
 
 /// The poses that every check works out, kept from check to check, so that
@@ -92,8 +104,13 @@ pub struct ArmBody {
     /// finger: they keep `FINGER_MARGIN` from obstacles.
     fingers: Vec<bool>,
     walls: Vec<Wall>,
-    /// Things that the gripper can take, which are not in the way.
-    loose: Vec<Wall>,
+    /// Things that the gripper can take, which are not in the way, each
+    /// with its place among the loose obstacles of the scene, if it has one.
+    loose: Vec<(Option<usize>, Wall)>,
+    /// Loose things that the gripper moved, and where they stand now.
+    placed: Vec<Placed>,
+    /// Where the arm's base is in the frame that the scene is in.
+    frame: Pose,
     /// The link that the tool is on.
     tool_link: usize,
     held: Option<Held>,
@@ -212,6 +229,8 @@ impl ArmBody {
             fingers,
             walls: Vec::new(),
             loose: Vec::new(),
+            placed: Vec::new(),
+            frame: Pose::IDENTITY,
             tool_link: (robot.links.iter())
                 .position(|l| l.name == tool_link)
                 .unwrap_or_default(),
@@ -241,11 +260,32 @@ impl ArmBody {
         Ok(body)
     }
 
+    /// A new scene, from the arm's base. What the gripper holds, it keeps.
     pub fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
+        self.set_scene(obstacles, &Isometry3::identity(), true, None);
+    }
+
+    /// The scene, from the arm's base, which is at `frame` in the scene's
+    /// frame. `new`: the scene is another one, rather than the same one seen
+    /// from where the base stands now, so that what the gripper moved is
+    /// where the scene has it. What the gripper holds, it keeps; with the
+    /// joints at `q` it learns what that stands on now.
+    pub fn set_scene(
+        &mut self,
+        obstacles: &[Obstacle],
+        frame: &Isometry3<f64>,
+        new: bool,
+        q: Option<&[f64]>,
+    ) {
+        if new {
+            self.placed.clear();
+            if let Some(held) = &mut self.held {
+                held.id = None;
+            }
+        }
+        self.frame = pose(frame);
         let (loose, fixed): (Vec<_>, Vec<_>) = obstacles.iter().partition(|o| o.loose);
         self.walls = fixed.into_iter().filter_map(obstacle).collect();
-        self.loose = loose.into_iter().filter_map(obstacle).collect();
-        self.held = None;
         // The plane that the arm stands on.
         let floor = Pose::from_translation(Vector::new(0.0, 0.0, -0.5));
         self.walls.push(wall(
@@ -253,6 +293,40 @@ impl ArmBody {
             SharedShape::cuboid(5.0, 5.0, 0.5),
             FLOOR_MARGIN,
         ));
+        let held_id = self.held.as_ref().and_then(|h| h.id);
+        let moved = |id: usize| held_id == Some(id) || self.placed.iter().any(|p| p.id == id);
+        let mut things: Vec<_> = (loose.into_iter().enumerate())
+            .filter(|(id, _)| !moved(*id))
+            .filter_map(|(id, o)| Some((Some(id), obstacle(o)?)))
+            .collect();
+        let back = self.frame.inverse();
+        things.extend((self.placed.iter()).map(|p| {
+            let at = back * p.at;
+            (Some(p.id), wall(at, p.shape.clone(), MARGIN))
+        }));
+        self.loose = things;
+        let supports = match (&self.held, q) {
+            (Some(held), Some(q)) => {
+                let at = self.links(q)[self.tool_link] * held.at;
+                self.supports(&at, &held.shape)
+            }
+            _ => Vec::new(),
+        };
+        if let Some(held) = &mut self.held {
+            held.supports = supports;
+        }
+    }
+
+    /// The walls that a thing at `at` stands or leans on.
+    fn supports(&self, at: &Pose, shape: &SharedShape) -> Vec<usize> {
+        let on = |w: &Wall| {
+            query::distance(at, &**shape, &w.at, &*w.shape)
+                .is_ok_and(|d| d.distance < 0.005)
+        };
+        (self.walls.iter().enumerate())
+            .filter(|(_, w)| on(w))
+            .map(|(n, _)| n)
+            .collect()
     }
 
     /// Where every link is, for the joints of the arm's chain.
@@ -270,21 +344,17 @@ impl ArmBody {
             query::distance(&tip, &dot, &w.at, &*w.shape).map_or(f32::INFINITY, |d| d.distance)
         };
         let nearest = (self.loose.iter().enumerate())
-            .map(|(i, w)| (i, gap(w)))
+            .map(|(i, (_, w))| (i, gap(w)))
             .filter(|(_, gap)| *gap < GRASP)
             .min_by(|a, b| a.1.total_cmp(&b.1));
         let Some((i, _)) = nearest else {
             return;
         };
-        let thing = self.loose.remove(i);
-        let on = |w: &Wall| {
-            query::distance(&thing.at, &*thing.shape, &w.at, &*w.shape)
-                .is_ok_and(|d| d.distance < 0.005)
-        };
-        let supports = (self.walls.iter().enumerate())
-            .filter(|(_, w)| on(w))
-            .map(|(n, _)| n)
-            .collect();
+        let (id, thing) = self.loose.remove(i);
+        if let Some(id) = id {
+            self.placed.retain(|p| p.id != id);
+        }
+        let supports = self.supports(&thing.at, &thing.shape);
         let sphere = thing.shape.compute_local_bounding_sphere();
         self.held = Some(Held {
             at: self.links(q)[self.tool_link].inverse() * thing.at,
@@ -292,6 +362,7 @@ impl ArmBody {
             radius: sphere.radius,
             shape: thing.shape,
             supports,
+            id,
         });
     }
 
@@ -300,7 +371,14 @@ impl ArmBody {
     pub fn release(&mut self, q: &[f64]) {
         if let Some(held) = self.held.take() {
             let at = self.links(q)[self.tool_link] * held.at;
-            self.loose.push(wall(at, held.shape, MARGIN));
+            if let Some(id) = held.id {
+                self.placed.push(Placed {
+                    id,
+                    at: self.frame * at,
+                    shape: held.shape.clone(),
+                });
+            }
+            self.loose.push((held.id, wall(at, held.shape, MARGIN)));
         }
     }
 
@@ -575,6 +653,50 @@ mod tests {
         let mut closed = closed.unwrap();
         closed.set_obstacles(&[wall]);
         assert!(closed.is_free(&up));
+    }
+
+    #[test]
+    fn what_it_holds_stays_held_when_the_base_moves() {
+        let (arm, chain) = arm6();
+        let q = vec![0.0; chain.limits.len()];
+        let tip: [f64; 3] = chain.tool(&q).translation.vector.into();
+        // A small box at the tool point, as the scene has it from where the
+        // arm's base stands first.
+        let scene = |base_x: f64| {
+            [Obstacle {
+                position: [tip[0] - base_x, tip[1], tip[2]],
+                yaw: 0.0,
+                shape: ObstacleShape::Box([0.03, 0.03, 0.03]),
+                loose: true,
+            }]
+        };
+        let near = |at: Vector, to: [f64; 3]| {
+            let to = Vector::from(to.map(|v| v as f32));
+            (at - to).length() < 1e-3
+        };
+        let mut body = ArmBody::of(&arm, &chain).unwrap();
+        body.set_obstacles(&scene(0.0));
+        body.hold(&q, tip);
+        assert!(body.held.is_some() && body.loose.is_empty());
+        // The base drove 0.5 m ahead; the scene has the box where it was.
+        let moved = Isometry3::translation(0.5, 0.0, 0.0);
+        body.set_scene(&scene(0.5), &moved, false, Some(&q[..]));
+        assert!(body.held.is_some(), "it still holds the box");
+        assert!(body.loose.is_empty(), "the box is not back where it was");
+        // Put down, it is at the tool point, not where it was taken.
+        body.release(&q);
+        assert_eq!(body.loose.len(), 1);
+        assert!(near(body.loose[0].1.center, tip));
+        // And it stays there in the world as the base drives on.
+        let further = Isometry3::translation(0.8, 0.0, 0.0);
+        body.set_scene(&scene(0.8), &further, false, Some(&q[..]));
+        assert_eq!(body.loose.len(), 1);
+        let there = [tip[0] - 0.3, tip[1], tip[2]];
+        assert!(near(body.loose[0].1.center, there));
+        // A new scene says where things are again.
+        body.set_scene(&scene(0.0), &Isometry3::identity(), true, Some(&q[..]));
+        assert_eq!(body.loose.len(), 1);
+        assert!(near(body.loose[0].1.center, tip));
     }
 
     #[test]

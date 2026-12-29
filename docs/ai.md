@@ -270,7 +270,7 @@ set DEEPSEEK_API_KEY=sk-...             # Windows
 | `lmstudio` | [LM Studio](https://lmstudio.ai), on your own computer | free | no key |
 | `custom` | any other service that speaks OpenAI's API, with `--base-url` | — | `ROBO_SIM_AI_KEY`, if it needs one |
 
-`custom` has its own variable, `ROBO_SIM_AI_KEY`, so that an OpenAI key is never sent to another company's server. Only when `--base-url` is OpenAI's own address (`https://api.openai.com/v1`) does it fall back to `OPENAI_API_KEY`.
+`custom` has its own variable, `ROBO_SIM_AI_KEY`, so that an OpenAI key is never sent to another company's server. Only when `--base-url` is OpenAI's own address (`https://api.openai.com/v1`) does it fall back to `OPENAI_API_KEY`. In the same way, a named service sent to another address with `--base-url` gets only `ROBO_SIM_AI_KEY`, never its own key.
 
 Each service has a model it uses unless you choose another with `--model`. Models come and go, so ask the service which it has now:
 

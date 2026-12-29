@@ -305,11 +305,15 @@ impl Skin {
         at.translation.vector
     }
 
-    /// Steps as fast as the body moves.
-    pub fn animate(&mut self, body: &Pose, dt: f32) {
+    /// Steps as fast as the body moves. Returns whether the legs may have
+    /// moved where they are seen.
+    pub fn animate(&mut self, body: &Pose, dt: f32) -> bool {
+        // Less effort than this moves the legs too little to be seen.
+        const SEEN: f32 = 1e-3;
         if self.gait.period <= 0.0 || dt <= 0.0 {
-            return;
+            return false;
         }
+        let was = self.effort;
         // Sitting down or getting up takes no steps.
         let at = body.translation;
         let now = (Vector::new(at.x, at.y, 0.0), body.rotation * Vector::X);
@@ -326,6 +330,7 @@ impl Skin {
             self.effort += (effort - self.effort) * (1.0 - (-dt / 0.15).exp());
             self.phase = (self.phase + f64::from(dt) / self.gait.period).fract();
         }
+        was > SEEN || self.effort > SEEN
     }
 }
 

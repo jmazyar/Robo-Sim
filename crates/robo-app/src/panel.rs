@@ -1117,7 +1117,7 @@ impl Menus<'_, '_> {
             .on_disabled_hover_text(free.unwrap_or_default());
             ui.separator();
             if item(ui, None, "Stop the robot", "Space", STOP) {
-                self.session.stop();
+                self.session.stop_now();
             }
         });
         ui.menu_button("Program", |ui| {
@@ -1668,16 +1668,22 @@ fn controls(
     editing: bool,
     can_undo: bool,
 ) -> bool {
+    // With several real robots, it stops them all, as Space does.
+    let all = session.stops_all();
+    let hint = match all {
+        true => "Stops every connected robot. Space does the same.",
+        false => "Space",
+    };
     let stop = egui::Button::new(
-        RichText::new("STOP")
+        RichText::new(if all { "STOP ALL" } else { "STOP" })
             .strong()
             .size(18.0)
             .color(Color32::WHITE),
     )
     .fill(Color32::from_rgb(190, 40, 40))
     .min_size(egui::vec2(ui.available_width(), 38.0));
-    if ui.add(stop).on_hover_text("Space").clicked() {
-        session.stop();
+    if ui.add(stop).on_hover_text(hint).clicked() {
+        session.stop_now();
     }
     if session.can_land() && ui.button("Land").clicked() {
         session.land();

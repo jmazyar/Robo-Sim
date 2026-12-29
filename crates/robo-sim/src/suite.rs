@@ -121,7 +121,7 @@ impl Expect {
     /// Where the thing is on the floor, or all the things with its name.
     fn spots(&self, sim: &Simulation) -> Vec<[f64; 2]> {
         if self.thing.eq_ignore_ascii_case("robot") {
-            let [x, y, _] = sim.truth().pose.position;
+            let [x, y, _] = sim.pose_of(0).position;
             return vec![[x, y]];
         }
         sim.found(&self.thing)
@@ -710,7 +710,7 @@ impl Suite {
         let mut joints = None;
         let mut touching = false;
         let mut lost = false;
-        let mut at = run.sim.truth().pose.position;
+        let mut at = run.sim.pose_of(0).position;
         // How many goals of each other robot were checked.
         let mut checked = vec![0; self.others.len()];
         'goals: for (i, goal) in self.goals.iter().enumerate() {
@@ -725,12 +725,12 @@ impl Suite {
                 joints = run.step()?.and_then(|s| s.joints).or(joints);
                 if carried && run.lead.carry.is_none() {
                     // Carried, not driven.
-                    at = run.sim.truth().pose.position;
+                    at = run.sim.pose_of(0).position;
                 }
                 let touches = touched(&run.sim);
                 out.collisions += u32::from(touches && !touching);
                 touching = touches;
-                let now = run.sim.truth().pose.position;
+                let now = run.sim.pose_of(0).position;
                 out.distance += distance(now, at);
                 at = now;
                 let off = |p: Pose| (p.position[0] - now[0]).hypot(p.position[1] - now[1]);
@@ -854,7 +854,7 @@ impl Suite {
             let (Goal::At(goal) | Goal::Facing { at: goal, .. }) = other.goals[taken - 1] else {
                 continue;
             };
-            let at = run.sim.truth_of(i).pose.position;
+            let at = run.sim.pose_of(i).position;
             // An arm's goals are from its base, which its brain knows best.
             let reached = match run.sim.bodies[i].robot {
                 Robot::Arm(_) => continue,

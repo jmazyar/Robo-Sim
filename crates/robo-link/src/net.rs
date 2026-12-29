@@ -4,7 +4,7 @@
 use crate::ur::{RTDE_PORT, SCRIPT_PORT};
 use anyhow::anyhow;
 use robo_msgs::Connection;
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -300,7 +300,8 @@ pub fn ur_dashboard(robot: Ipv4Addr, wait: Duration) -> Option<String> {
     let stream = TcpStream::connect_timeout(&to, wait).ok()?;
     stream.set_read_timeout(Some(wait)).ok()?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).ok()?;
+    // Something else on that port might never end its line.
+    BufReader::new(stream.take(256)).read_line(&mut line).ok()?;
     Some(line.trim().to_owned())
 }
 

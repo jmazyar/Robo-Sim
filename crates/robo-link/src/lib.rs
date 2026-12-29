@@ -32,7 +32,7 @@ pub use topics::{Listened, Measured, SensorTopic, sensor_topics};
 use anyhow::Context;
 use robo_msgs::{
     Command, Connection, JointState, NavPath, OccupancyGrid, PoseStamped,
-    PoseWithCovarianceStamped, RobotConfig, Sensors,
+    PoseWithCovarianceStamped, RobotConfig, Sensors, Twist,
 };
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::Receiver;
@@ -96,6 +96,12 @@ pub trait RobotLink: Send + Sync {
     /// Called about 20 times per second for velocities, and once for each
     /// trajectory. Never waits long.
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()>;
+    /// Stops the robot, as the last thing before the connection ends. Unlike
+    /// a velocity of 0 by `send`, which is dropped on a busy network because
+    /// the next one follows soon, no other follows this one: it must arrive.
+    fn send_stop(&mut self) -> anyhow::Result<()> {
+        self.send(&Command::Velocity(Twist::default()))
+    }
     /// The robot's own map, when a new one has arrived. Large: only sent
     /// when it changes.
     fn robot_map(&mut self) -> Option<robo_msgs::OccupancyGrid> {

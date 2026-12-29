@@ -228,7 +228,7 @@ What is different from a simulation:
 
 - `sim.step(seconds)` waits until the time has really passed.
 - The robot moves only when your program tells it to, at `speed` times its speed limits. Start low.
-- It stops by itself when no command and no `step` comes for two seconds, such as when the program ends or fails. Keep the emergency stop at hand all the same.
+- It stops by itself when no command and no `step` comes for two seconds, such as when the program ends, fails or hangs. So does a robot that a program in the app drives, and STOP in the app ends its `drive`. Keep the emergency stop at hand all the same.
 - `robot.position` is where the robot believes it is, counted from where it was switched on, or on its own map. Nobody knows where it really is.
 - Arms move with `move_tool`, which avoids obstacles, and not with `move_joints`. Faults cannot be added, and `reset` does not exist.
 - A real arm changes tools only when its robot file says `changer = "manual"`. `robot.use_tool(name)` then asks you to fit the tool by hand and press Enter.

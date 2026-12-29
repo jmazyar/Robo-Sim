@@ -1,7 +1,7 @@
 //! Steps that the runner does by itself, rather than the brain: waiting,
 //! saying something and looking around for a thing.
 
-use robo_msgs::{RobotConfig, Step, Words};
+use robo_msgs::{RobotConfig, Step, ToolName, Words};
 use robo_sim::scene::{BoxItem, Surface};
 use robo_sim::suite::{Goal, Pass, Suite, Vary};
 use robo_sim::{Faults, Runner, Scene};
@@ -124,4 +124,23 @@ fn suites_wait_say_and_find() {
     };
     let out = wrong.run(&cfg, &scene, 1).unwrap();
     assert_eq!(out.problem.as_deref(), Some("goal 1: found no 'piano'"));
+}
+
+/// A step for an arm fails at once on a robot without one, and so does one
+/// that the arm cannot do, rather than wait for ever. The steps after it are
+/// dropped.
+#[test]
+fn arm_steps_that_cannot_be_done_fail() {
+    let (cfg, scene) = amr_and_crate();
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    run_steps(&mut run, vec![Step::Grip(true), Step::Wait(1.0)], 10.0);
+    assert_eq!(run.lead.failed.as_deref(), Some("this robot has no arm"));
+    assert!(run.lead.goals.is_empty());
+
+    let (cfg, scene) = load("arm6", "workcell");
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let laser = Step::UseTool(ToolName::new("laser").unwrap());
+    run_steps(&mut run, vec![laser, Step::Wait(1.0)], 10.0);
+    let why = run.lead.failed.take().unwrap_or_default();
+    assert!(why.starts_with("this arm has no tool 'laser'"), "{why}");
 }

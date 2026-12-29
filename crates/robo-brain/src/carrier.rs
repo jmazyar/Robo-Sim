@@ -43,6 +43,8 @@ pub struct Carrier {
     /// base was when the arm was told of it last.
     obstacles: Vec<Obstacle>,
     told_at: Option<Isometry3<f64>>,
+    /// The arm has not been told of `obstacles` yet.
+    fresh: bool,
 }
 
 impl Carrier {
@@ -60,6 +62,7 @@ impl Carrier {
             unplaced: false,
             obstacles: Vec::new(),
             told_at: None,
+            fresh: false,
         })
     }
 
@@ -87,8 +90,10 @@ impl Carrier {
             far > MOVED || t.rotation.angle_to(&base.rotation) > MOVED
         });
         if moved {
-            let around = self.obstacles.iter().map(|o| on_arm(&base, o));
-            self.arm.set_obstacles(&around.collect::<Vec<_>>());
+            // What the arm holds or moved, it keeps, unless the scene is new.
+            let around: Vec<_> = self.obstacles.iter().map(|o| on_arm(&base, o)).collect();
+            let new = std::mem::take(&mut self.fresh);
+            self.arm.set_scene(&around, &base, new);
             self.told_at = Some(base);
         }
         Some(base)
@@ -168,6 +173,7 @@ impl Brain for Carrier {
         self.base.set_obstacles(obstacles);
         self.obstacles = obstacles.to_vec();
         self.told_at = None;
+        self.fresh = true;
     }
 
     fn set_keep_out(&mut self, areas: &[[f64; 4]]) {

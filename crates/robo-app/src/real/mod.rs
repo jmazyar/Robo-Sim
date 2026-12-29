@@ -41,7 +41,7 @@ const STOP_HELP: &str = "Stops the robot at once: driving, the mission and the a
                          the same.";
 
 const STOP_ALL_HELP: &str = "Stops every connected robot at once: driving, the missions and the \
-                             arms. Space and the panel's STOP stop the chosen robot only.";
+                             arms. Space and the panel's STOP do the same.";
 
 const ANOTHER: &str = "Connects one more robot, beside those connected, through the same \
                        steps. Each gets a brain and a picture of its own in the view, and the \
@@ -372,7 +372,7 @@ pub fn window(
 /// A big red button that stops the real robot, as Space does: its driving,
 /// its mission and its arm. With several robots, it stops them all.
 fn stop(ui: &mut egui::Ui, session: &mut Session) {
-    let all = session.names.len() > 1;
+    let all = session.stops_all();
     let (label, help) = match all {
         true => ("STOP ALL", STOP_ALL_HELP),
         false => ("STOP", STOP_HELP),
@@ -385,11 +385,7 @@ fn stop(ui: &mut egui::Ui, session: &mut Session) {
         .fill(Color32::from_rgb(190, 40, 40))
         .min_size(egui::vec2(ui.available_width(), 34.0));
     if ui.add(button).on_hover_text(help).clicked() {
-        if all {
-            session.stop_all();
-        } else {
-            session.stop();
-        }
+        session.stop_now();
     }
     ui.add_space(4.0);
 }

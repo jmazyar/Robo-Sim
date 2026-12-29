@@ -164,7 +164,8 @@ fn add_here(
 ) -> anyhow::Result<String> {
     let mut scene = Scene::load(&options.scene)?;
     let id = crate::library::id(file);
-    let name = free_name(&scene, &id);
+    let taken = |name: &str| name.eq_ignore_ascii_case(MAIN) || scene.robot(name).is_some();
+    let name = free_name(&id, taken);
     let start = [spot[0], spot[1], 0.0];
     let other = SceneRobot {
         name: name.clone(),
@@ -186,9 +187,8 @@ fn add_here(
 }
 
 /// A name for another robot of `id`, such as "amr", or "amr 2" when that is
-/// taken.
-fn free_name(scene: &Scene, id: &str) -> String {
-    let taken = |name: &str| name.eq_ignore_ascii_case(MAIN) || scene.robot(name).is_some();
+/// `taken`.
+pub(crate) fn free_name(id: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut name = id.to_owned();
     let mut n = 1;
     while taken(&name) {

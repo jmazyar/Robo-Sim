@@ -1184,8 +1184,8 @@ fn pictures(
     let all = cfg.cameras();
     let first = robo_msgs::first_connected(all).map(|c| c.name.as_str());
     let mut shots = Vec::new();
-    for i in chosen {
-        let camera = &all[i];
+    for k in chosen {
+        let camera = &all[k];
         let is_first = first == Some(camera.name.as_str());
         shots.extend(shot(session, i, camera, is_first, problem));
     }
@@ -1203,7 +1203,7 @@ fn shot(
     problem: &mut Option<String>,
 ) -> Option<(String, Shot)> {
     let name = camera.name.clone();
-    let Some(robot) = session.real_robot() else {
+    let Some(robot) = session.real_robot_of(i) else {
         let look = session.look_of(i, camera);
         let shot = Shot {
             width: look.width,

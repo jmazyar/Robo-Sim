@@ -461,7 +461,8 @@ impl Session {
             anyhow::bail!("connect to the first robot first");
         };
         twin.add_robot(&member.cfg, spot)?;
-        let name = free_name(&self.names, &crate::library::id(robot));
+        let taken = |name: &str| self.names.iter().any(|n| n.eq_ignore_ascii_case(name));
+        let name = crate::crew::free_name(&crate::library::id(robot), taken);
         self.enlist(&name, member)?;
         if let Mode::Real { links, .. } = &mut self.mode {
             links.push(link);
@@ -744,11 +745,7 @@ impl Session {
         }
         // The one driven by hand stops: the drive pad leaves it.
         self.manual(None);
-        let mut crew = std::mem::take(&mut self.crew);
-        self.trade(&mut crew[self.chosen]);
-        self.trade(&mut crew[i]);
-        self.crew = crew;
-        self.chosen = i;
+        self.swap_in(i);
         // As it measured while another one was chosen.
         self.odom.clone_from(&self.seen.odom);
         self.scan.clone_from(&self.seen.scan);
@@ -772,18 +769,20 @@ impl Session {
         if i == was || i >= self.crew.len() {
             return f(self);
         }
+        self.swap_in(i);
+        let out = f(self);
+        self.swap_in(was);
+        out
+    }
+
+    /// Puts the chosen robot's fields back in its crew entry, and the `i`th
+    /// robot's in their place: then the `i`th one is chosen.
+    fn swap_in(&mut self, i: usize) {
         let mut crew = std::mem::take(&mut self.crew);
-        self.trade(&mut crew[was]);
+        self.trade(&mut crew[self.chosen]);
         self.trade(&mut crew[i]);
         self.crew = crew;
         self.chosen = i;
-        let out = f(self);
-        let mut crew = std::mem::take(&mut self.crew);
-        self.trade(&mut crew[i]);
-        self.trade(&mut crew[was]);
-        self.crew = crew;
-        self.chosen = was;
-        out
     }
 
     /// The number of the robot called `name`, if there is one.
@@ -954,6 +953,14 @@ impl Session {
     /// None in the simulation.
     pub fn real_robot(&self) -> Option<&RealRobot> {
         self.link().map(|link| &link.about)
+    }
+
+    /// What is known of the `i`th real robot. None in the simulation.
+    pub fn real_robot_of(&self, i: usize) -> Option<&RealRobot> {
+        match &self.mode {
+            Mode::Real { links, .. } => links.get(i).map(|link| &link.about),
+            Mode::Simulated { .. } => None,
+        }
     }
 
     /// Whether the chosen robot is a virtual one, to practise with.
@@ -1495,6 +1502,22 @@ impl Session {
         }
     }
 
+    /// Whether Space and the STOP buttons stop every robot: when several
+    /// real robots are connected.
+    pub fn stops_all(&self) -> bool {
+        matches!(&self.mode, Mode::Real { links, .. } if links.len() > 1)
+    }
+
+    /// What Space and the STOP buttons do: they stop the chosen robot, or
+    /// every robot when several real ones are connected.
+    pub fn stop_now(&mut self) {
+        if self.stops_all() {
+            self.stop_all();
+        } else {
+            self.stop();
+        }
+    }
+
     /// Stops every robot, as `stop` does the chosen one.
     pub fn stop_all(&mut self) {
         self.stop();
@@ -1664,72 +1687,69 @@ impl Session {
             }
             Mode::Real { links, twin, .. } => {
                 let chosen = self.chosen;
-                // The robots not chosen, which go on with what they were
-                // told: each one's fields are its own.
-                for (i, link) in links.iter_mut().enumerate() {
-                    if i == chosen {
-                        continue;
-                    }
-                    let name = self.names.get(i).map_or(MAIN, String::as_str);
+                let mut sensors = Sensors::default();
+                // The others first, so that what the chosen one says is
+                // shown last.
+                let order = (0..links.len()).filter(|&i| i != chosen).chain([chosen]);
+                for i in order {
+                    let link = &mut links[i];
                     let mut report = link.driver.poll();
                     twin.mirror_of(i, &report.sensors);
                     keep(&mut link.about, &mut report);
-                    link.photos.append(&mut report.photos);
                     self.said.append(&mut report.said);
-                    if let Some(member) = self.crew.get_mut(i) {
-                        member.goal = match &report.goal {
-                            Some(step) => step.pose().copied().or(member.goal),
-                            None => None,
-                        };
-                        member.view = report.view;
-                        member.seen.update(report.sensors);
+                    // A step that goes somewhere is the new goal; another,
+                    // such as gripping, keeps it.
+                    let step = report.goal.as_ref();
+                    let goal = |was: Option<Pose>| step.and_then(|s| s.pose().copied().or(was));
+                    // The chosen robot's fields are the session's, each
+                    // other one's are its own.
+                    let mine = i == chosen;
+                    if mine {
+                        self.goal = goal(self.goal);
+                        self.view = report.view;
+                        self.photos.append(&mut report.photos);
+                        sensors = report.sensors;
+                    } else {
+                        link.photos.append(&mut report.photos);
+                        if let Some(member) = self.crew.get_mut(i) {
+                            member.goal = goal(member.goal);
+                            member.view = report.view;
+                            member.seen.update(report.sensors);
+                        }
                     }
+                    let name = self.names.get(i).map_or(MAIN, String::as_str);
+                    // What the chosen robot says needs no name.
+                    let named = |text: String| match mine {
+                        true => text,
+                        false => format!("{name}: {text}"),
+                    };
                     if let Some(file) = report.saved {
-                        let text = format!("{name}: the map was saved as {}", file.display());
-                        self.notice = Some(text);
+                        let text = format!("The map was saved as {}", file.display());
+                        self.notice = Some(named(text));
                     }
                     if let Some(e) = report.error {
-                        self.error = Some(format!("{name}: {e}"));
+                        self.error = Some(named(e));
                     }
+                    // The driver ends the steps when one fails, and says why
+                    // once. Every robot's failure counts in `failed`, which a
+                    // route of its own watches. Only the chosen one's pops up
+                    // and counts in `failures` too, for a running program
+                    // that drives it: another one's is a notice.
                     if let Some(why) = report.failed {
-                        let text = crate::programs::stopped(&why);
-                        self.notice = Some(format!("{name}: {text}"));
+                        let text = named(crate::programs::stopped(&why));
+                        if mine {
+                            self.failures = self.failures.wrapping_add(1);
+                            self.error = Some(text);
+                        } else {
+                            self.notice = Some(text);
+                        }
                         count(&mut self.failed, i, why);
                     }
                     if let Some(notice) = report.notice {
-                        self.notice = Some(format!("{name}: {notice}"));
+                        self.notice = Some(named(notice));
                     }
                 }
-                let link = &mut links[chosen];
-                let mut report = link.driver.poll();
-                twin.mirror_of(chosen, &report.sensors);
                 twin.animate(dt as f32);
-                keep(&mut link.about, &mut report);
-                self.view = report.view;
-                // A step that goes somewhere is the new goal; another, such
-                // as gripping, keeps it.
-                self.goal = match &report.goal {
-                    Some(step) => step.pose().copied().or(self.goal),
-                    None => None,
-                };
-                self.said.extend(report.said);
-                self.photos.extend(report.photos);
-                if let Some(file) = report.saved {
-                    self.notice = Some(format!("The map was saved as {}", file.display()));
-                }
-                if report.error.is_some() {
-                    self.error = report.error;
-                }
-                // The driver ends the steps when one fails, and says why
-                // once: a route and a running program hear of it.
-                if let Some(why) = report.failed {
-                    self.failures = self.failures.wrapping_add(1);
-                    self.error = Some(crate::programs::stopped(&why));
-                    count(&mut self.failed, chosen, why);
-                }
-                if report.notice.is_some() {
-                    self.notice = report.notice;
-                }
                 // With several, one that falls silent is said by its name,
                 // and the others go on.
                 if links.len() > 1 {
@@ -1748,7 +1768,7 @@ impl Session {
                         }
                     }
                 }
-                Ok(report.sensors)
+                Ok(sensors)
             }
         };
         match result {
@@ -1916,19 +1936,6 @@ fn spot_for(scene: &Scene, k: usize) -> [f32; 3] {
     let (s, c) = heading.to_radians().sin_cos();
     let d = k as f32;
     [x - s * d, y + c * d, heading]
-}
-
-/// A name for another robot of `id`, such as "amr", or "amr 2" when one of
-/// `names` is that already.
-fn free_name(names: &[String], id: &str) -> String {
-    let taken = |name: &str| names.iter().any(|n| n.eq_ignore_ascii_case(name));
-    let mut name = id.to_owned();
-    let mut n = 1;
-    while taken(&name) {
-        n += 1;
-        name = format!("{id} {n}");
-    }
-    name
 }
 
 /// Keeps what `report` tells about a real robot in `about`, the sound that it

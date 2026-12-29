@@ -1,7 +1,7 @@
 //! The Check page: whether the robot sends what the app needs, and its
 //! topics to choose from.
 
-use super::connect::{listen, troubleshoot};
+use super::connect::{reconnect, troubleshoot};
 use super::{check, step};
 use crate::Options;
 use crate::files::write_atomic;
@@ -13,6 +13,7 @@ use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Offer;
 use robo_msgs::{RobotConfig, RobotKind, SensorKind, Topics, first_connected};
+use std::path::Path;
 
 /// Something that the robot must send.
 struct Need {
@@ -79,8 +80,8 @@ pub(super) fn inspect(
     options: &mut Mut<'_, Options>,
     files: &mut Files,
 ) {
-    let real = session.real_robot().cloned();
-    let Some(real) = real else {
+    // Borrowed, not copied: it holds every topic that the robot offers.
+    let Some(real) = session.real_robot() else {
         step(ui, 3, "Check what the robot sends", false);
         ui.weak("After connecting.");
         return;
@@ -118,7 +119,7 @@ pub(super) fn inspect(
             }
         }
     }
-    if let Some(topic) = own_position(&session.cfg, &real) {
+    if let Some(topic) = own_position(&session.cfg, real) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "The robot knows where it is on its own map ('{topic}'). That is better than its odometry."
@@ -128,7 +129,7 @@ pub(super) fn inspect(
             }
         });
     }
-    if let Some(topic) = own_map(&session.cfg, &real) {
+    if let Some(topic) = own_map(&session.cfg, real) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "The robot has a map of its own ('{topic}'). With it, the app shows the robot's map and plans on it."
@@ -138,7 +139,7 @@ pub(super) fn inspect(
             }
         });
     }
-    if let Some((key, value, text)) = wrong_command(&session.cfg, &real) {
+    if let Some((key, value, text)) = wrong_command(&session.cfg, real) {
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(orange(), text);
             if ui.small_button("Use it").clicked() {
@@ -146,7 +147,7 @@ pub(super) fn inspect(
             }
         });
     }
-    for (key, what, topic) in new_sensors(&session.cfg, &real) {
+    for (key, what, topic) in new_sensors(&session.cfg, real) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "The robot has {what} ('{topic}'), which the app can show."
@@ -158,7 +159,7 @@ pub(super) fn inspect(
     }
     // Only ROS 2 robots say which topics they have.
     if !real.offers.is_empty() {
-        change.extend(topics(ui, &session.cfg, &real));
+        change.extend(topics(ui, &session.cfg, real));
     }
     if let Some(n) = sees_itself(session) {
         check(
@@ -184,16 +185,20 @@ pub(super) fn inspect(
             "The red laser points must match what is really around the robot: walls in front must be in front."
         });
     } else if real.silence.is_none() {
-        troubleshoot(ui, session.cfg.connection, &real);
+        troubleshoot(ui, session.cfg.connection, real);
     }
     if !change.is_empty() {
-        let mut changed = Ok(());
-        for (key, value) in &change {
-            changed = changed.and_then(|()| change_topic(options, key, value));
-        }
+        // The chosen robot's own file, which may be another robot's.
+        let file = crate::crew::own_file(session, options);
+        let changed = file.and_then(|file| {
+            for (key, value) in &change {
+                change_topic(&file, key, value)?;
+            }
+            Ok(())
+        });
         match changed {
             Ok(()) => {
-                listen(session, options);
+                reconnect(session, options);
                 files.0.refresh();
             }
             Err(e) => session.error = Some(format!("{e:#}")),
@@ -484,8 +489,9 @@ fn others(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) {
     }
 }
 
-fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(&options.robot)?;
+/// Writes `value` for `key` under `[topics]` of the robot file `file`.
+fn change_topic(file: &Path, key: &str, value: &str) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(file)?;
     let text = match range_index(key) {
         // One topic in the list of all the range sensors' topics.
         Some(i) => {
@@ -496,7 +502,7 @@ fn change_topic(options: &Options, key: &str, value: &str) -> anyhow::Result<()>
         }
         None => Topics::change(&text, key, value)?,
     };
-    write_atomic(&options.robot, text)?;
+    write_atomic(file, text)?;
     Ok(())
 }
 

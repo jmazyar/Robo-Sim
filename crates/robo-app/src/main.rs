@@ -648,9 +648,9 @@ fn keys(
     egui: Res<EguiWantsInput>,
 ) {
     // Stopping works even while a button has the keyboard, but in a text box
-    // Space is a space.
+    // Space is a space. With several real robots, it stops them all.
     if keys.just_pressed(KeyCode::Space) && !show.typing {
-        session.stop();
+        session.stop_now();
     }
     let held = keys.any_pressed(MODIFIERS);
     if egui.wants_any_keyboard_input() || editor.open || held {

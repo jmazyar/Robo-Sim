@@ -7,11 +7,13 @@ use crate::particles::Particles;
 use crate::{Found, GridMap, SENSOR_TIMEOUT};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{LaserScan, Localization, MapMethod, Odometry, Pose};
-use std::cell::Cell;
 
 /// What it says while it cannot tell where it stands.
 const UNSURE: &str = "It cannot tell where it stands on the map yet. Turn it a little, or put \
                       it at the start of the scene.";
+/// How far a reading of nothing at all within an endless reach shows free
+/// space on the map, in metres.
+const FREE_REACH: f64 = 20.0;
 
 impl Navigator {
     pub(super) fn add_scan_to_map(&mut self, scan: &LaserScan, now: f64) {
@@ -19,22 +21,21 @@ impl Navigator {
             return;
         };
         // A scanner that turns measures each ray at another time, from where
-        // the robot was then. Rays measured at the same time, as those of
-        // simulated scanners are, need only one search.
+        // the robot was then.
         let t = scan.header.stamp.secs();
         let odoms = &self.odoms;
-        let last: Cell<Option<(u64, Option<usize>)>> = Cell::new(None);
+        // The nearest in time: they come in the order of time, so it is the
+        // last before `when` or the first after.
         let at = |when: f64| {
-            let found = match last.get() {
-                Some((was, found)) if was == when.to_bits() => found,
-                _ => {
-                    let off = |i: usize| (odoms[i].header.stamp.secs() - when).abs();
-                    let found = (0..odoms.len()).min_by(|&a, &b| off(a).total_cmp(&off(b)));
-                    last.set(Some((when.to_bits(), found)));
-                    found
-                }
+            let after = odoms.partition_point(|o| o.header.stamp.secs() < when);
+            let off = |i: usize| (odoms[i].header.stamp.secs() - when).abs();
+            let i = match after {
+                0 => 0,
+                a if a == odoms.len() => a - 1,
+                a if off(a) < off(a - 1) => a,
+                a => a - 1,
             };
-            found.and_then(|i| odoms.get(i))
+            odoms.get(i)
         };
         let Some(odom) = at(t) else {
             return;
@@ -48,7 +49,7 @@ impl Navigator {
             let level = UnitQuaternion::from_euler_angles(0.0, 0.0, measured.yaw());
             let start = flat(&measured);
             let points: Vec<_> = (scan.timed_rays())
-                .filter(|ray| ray.3)
+                .filter(|ray| ray.3 && ray.2.is_finite())
                 .map(|(after, a, r, _)| {
                     let p = Vector3::new(r * a.cos(), r * a.sin(), 0.0);
                     let p = (level.inverse() * (tilt * (p + mount))).xy();
@@ -96,9 +97,7 @@ impl Navigator {
                         self.reason = None;
                     }
                     Found::Unsure => {
-                        self.reason = Some(
-                            "It cannot tell where it stands on the map yet. Turn it a little, or put it at the start of the scene.".into(),
-                        );
+                        self.reason = Some(UNSURE.into());
                         return;
                     }
                 }
@@ -138,6 +137,12 @@ impl Navigator {
         let pose = self.corrected(&measured);
         let rays: Vec<_> = (scan.timed_rays())
             .map(|(after, angle, range, hit)| {
+                // Nothing within an endless reach.
+                let (range, hit) = if range.is_finite() {
+                    (range, hit)
+                } else {
+                    (FREE_REACH, false)
+                };
                 let then = at(t + after).map_or(pose, |o| self.corrected(&o.pose));
                 let rot = rotation(&then);
                 let sensor = Vector3::from(then.position) + rot * mount;
@@ -194,8 +199,12 @@ impl Navigator {
             if r.max_range <= 0.0 || unknown || s.tilt.abs() > LEVEL {
                 continue;
             }
-            let hit = r.range <= r.max_range;
-            let reach = f64::from(r.range.min(r.max_range));
+            // An endless reading within an endless reach saw nothing.
+            let hit = r.range.is_finite() && r.range <= r.max_range;
+            let reach = match f64::from(r.range.min(r.max_range)) {
+                v if v.is_finite() => v,
+                _ => FREE_REACH,
+            };
             let half = f64::from(r.field_of_view) / 2.0;
             let at = Point2::new(s.position[0], s.position[1]);
             for k in -2..=2 {

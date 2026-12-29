@@ -1048,7 +1048,8 @@ impl Work {
             self.robot.cancel_navigation();
         }
         if self.moving {
-            let _ = self.robot.send(&Command::Velocity(Twist::default()));
+            // The connection ends right after, so it must arrive.
+            let _ = self.robot.send_stop();
         }
     }
 

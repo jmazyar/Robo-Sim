@@ -35,6 +35,14 @@ pub(crate) struct Link {
     counted_at: Mutex<Instant>,
 }
 
+impl Drop for Link {
+    /// Ends the connection explicitly, after what was sent last, such as the
+    /// final stop: as `zenoh_answers` closes its session too.
+    fn drop(&mut self) {
+        let _ = self.session.close().wait();
+    }
+}
+
 /// Keeps the newest message only: old measurements are worth nothing.
 pub(crate) struct Latest<T>(Arc<Mutex<Option<T>>>);
 
@@ -1072,15 +1080,30 @@ impl RobotLink for ToRobot {
     fn send(&mut self, cmd: &Command) -> anyhow::Result<()> {
         match cmd {
             // A lost velocity is replaced 50 ms later; a late one is harmful.
-            Command::Velocity(t) if self.topics.cmd_vel_stamped => {
-                let header = Header::new(now(), "base_link");
-                let msg = TwistStamped { header, twist: *t };
-                self.link.publish(&self.topics.cmd_vel, &msg, false)
-            }
-            Command::Velocity(t) => self.link.publish(&self.topics.cmd_vel, t, false),
+            Command::Velocity(t) => self.velocity(t, false),
             // The arm's, also of the arm that a wheeled or walking robot
             // carries, on the same connection.
             _ => self.arm.send(&self.link, cmd),
+        }
+    }
+
+    fn send_stop(&mut self) -> anyhow::Result<()> {
+        // Nothing replaces the last one.
+        self.velocity(&robo_msgs::Twist::default(), true)
+    }
+}
+
+impl ToRobot {
+    /// Sends a velocity. `must_arrive` waits for a busy network instead of
+    /// dropping it.
+    fn velocity(&self, t: &robo_msgs::Twist, must_arrive: bool) -> anyhow::Result<()> {
+        let topic = &self.topics.cmd_vel;
+        if self.topics.cmd_vel_stamped {
+            let header = Header::new(now(), "base_link");
+            let msg = TwistStamped { header, twist: *t };
+            self.link.publish(topic, &msg, must_arrive)
+        } else {
+            self.link.publish(topic, t, must_arrive)
         }
     }
 }

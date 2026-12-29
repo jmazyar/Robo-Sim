@@ -36,6 +36,15 @@ pub struct Chain {
 
 type Jacobian = OMatrix<f64, U6, Dyn>;
 
+/// How many starting points `Chain::solve` tries at most.
+const ATTEMPTS: usize = 60;
+/// `Chain::solve` stops once this many starting points in a row found
+/// nothing nearer than the best so far.
+const PATIENCE: usize = 20;
+/// Joint values this close to where the search began, in rad, are taken at
+/// once.
+const NEAR: f64 = 0.05;
+
 impl Chain {
     /// To the tool point of the tool fitted at start-up.
     pub fn of(arm: &Arm) -> anyhow::Result<Self> {
@@ -199,7 +208,9 @@ impl Chain {
     }
 
     /// Joint values that bring the tool to `goal`, as close to `from` as can be
-    /// found, or `None` if the goal cannot be reached.
+    /// found, or `None` if the goal cannot be reached. It searches from `from`
+    /// and from random points, until `PATIENCE` of them in a row find nothing
+    /// nearer.
     pub fn solve(
         &self,
         goal: &Pose,
@@ -221,7 +232,13 @@ impl Chain {
             (seed >> 33) as f64 / (1u64 << 31) as f64
         };
         let mut best: Option<Vec<f64>> = None;
-        for attempt in 0..60 {
+        // Attempts in a row since the best was found.
+        let mut dry = 0;
+        for attempt in 0..ATTEMPTS {
+            if best.is_some() && dry >= PATIENCE {
+                break;
+            }
+            dry += 1;
             let start: Vec<f64> = if attempt == 0 {
                 from.to_vec()
             } else {
@@ -237,7 +254,13 @@ impl Chain {
                 && ok(&q)
                 && best.as_ref().is_none_or(|b| distance(&q) < distance(b))
             {
+                // Found from `from` itself and hardly away from it: no other
+                // can be nearer by more than that.
+                if attempt == 0 && distance(&q) < NEAR {
+                    return Some(q);
+                }
                 best = Some(q);
+                dry = 0;
             }
         }
         best

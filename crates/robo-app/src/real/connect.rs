@@ -486,3 +486,60 @@ pub(super) fn listen(session: &mut Session, options: &mut Options) {
         Err(e) => session.error = Some(format!("{e:#}")),
     }
 }
+
+/// Connects every real robot again, each as it was connected, such as after
+/// a robot file changed: a virtual one as a virtual one, the others beside
+/// the first one where they stood. The robot that was chosen is chosen again.
+pub(super) fn reconnect(session: &mut Session, options: &mut Options) {
+    let all = session.connections();
+    let Some((first, others)) = all.split_first() else {
+        listen(session, options);
+        return;
+    };
+    let chosen = session.chosen();
+    // Two connections at once would both wait on the same port.
+    restart(session, options);
+    let scene = match options.scene() {
+        Ok(scene) => scene,
+        Err(e) => {
+            session.error = Some(format!("{e:#}"));
+            return;
+        }
+    };
+    let new = match first.practice {
+        true => Session::practise(&first.file, &scene),
+        false => Session::listen(&first.file, &scene, &first.address, options.at_start),
+    };
+    match new {
+        Ok(new) => take_over(session, new, options),
+        Err(e) => {
+            session.error = Some(format!("{e:#}"));
+            return;
+        }
+    }
+    let mut again = 0;
+    let mut failed = Vec::new();
+    for (j, other) in others.iter().enumerate() {
+        // A virtual one has no address.
+        let address = (!other.practice).then_some(&other.address);
+        let (at_start, spot) = (options.at_start, other.spot);
+        match session.connect_another(&other.file, &scene, address, at_start, spot) {
+            // Those after one that failed have lower numbers now.
+            Ok(_) if j + 1 == chosen => again = session.chosen(),
+            Ok(_) => {}
+            Err(e) => {
+                let name = crate::library::label(&other.file);
+                failed.push(format!("{name}: {e:#}."));
+            }
+        }
+    }
+    session.choose(again);
+    if !failed.is_empty() {
+        session.error = Some(format!(
+            "{} of the {} robots were not connected again. {}",
+            failed.len(),
+            all.len(),
+            failed.join(" ")
+        ));
+    }
+}

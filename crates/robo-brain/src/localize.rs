@@ -92,8 +92,8 @@ pub fn contradicts(map: &GridMap, points: &[Vector2<f64>], at: Isometry2<f64>) -
     let (mut free, mut known) = (0, 0);
     for p in points {
         let on_map = (at * Point2::from(*p)).coords;
-        match map.surface(on_map) {
-            Some((wall, _)) if (wall - on_map).norm() < NEW => known += 1,
+        match map.nearest_wall(on_map) {
+            Some((_, wall)) if (wall - on_map).norm() < NEW => known += 1,
             _ if map.is_free([on_map.x, on_map.y]) => {
                 free += 1;
                 known += 1;

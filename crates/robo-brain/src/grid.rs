@@ -77,17 +77,33 @@ impl NoWay {
 /// the large arrays are not made anew every time; `touched` are the cells to
 /// set back, and `open` the cells to visit next.
 ///
-/// `cost_map` keeps here what walls cost, in `walls`, for the map's version
-/// and the radius in `walls_of`, and the stamps for that radius in `rings`.
+/// `cost_map` keeps here what walls cost, in `walls`, and the stamps for
+/// each radius, in `rings`: for up to `KEPT` of each, the last used first,
+/// so that several robots thinking on one thread do not push each other's
+/// out. It fills `spare` with the costs, and `give_back` returns it.
 #[derive(Default)]
 struct Scratch {
     best: Vec<u32>,
     parent: Vec<u32>,
     touched: Vec<u32>,
     open: BinaryHeap<Reverse<(u32, u32, Cell)>>,
-    walls: Vec<u8>,
-    walls_of: Option<(u64, u64)>,
-    rings: Option<Rings>,
+    walls: Vec<WallCosts>,
+    rings: Vec<Rings>,
+    spare: Vec<u8>,
+}
+
+/// How many maps and radii `Scratch` keeps the costs of walls for: as many
+/// as robots that may think on one thread.
+const KEPT: usize = 8;
+
+/// What the walls of one version of a map cost, for one radius.
+struct WallCosts {
+    /// `GridMap::id` of the map.
+    map: u64,
+    version: u64,
+    /// The bits of the radius.
+    radius: u64,
+    cost: Vec<u8>,
 }
 
 /// What a wall costs the cells around it, as `ring` gives it.
@@ -121,6 +137,8 @@ impl Rings {
 /// Versions of maps: every change to where walls are takes the next one, so
 /// that two maps with the same version have the same walls.
 static VERSIONS: AtomicU64 = AtomicU64::new(0);
+/// Every new map takes the next one, for `GridMap::id`.
+static IDS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
@@ -158,6 +176,10 @@ pub struct GridMap {
     pub(crate) walls: HashMap<Cell, (Vector2<f64>, u32)>,
     /// Changes with every change to the walls that `cost_map` counts.
     version: u64,
+    /// The same, and also whenever a wall moves within its cell.
+    fine: u64,
+    /// Which map this is, or which one it was copied from.
+    id: u64,
 }
 
 impl GridMap {
@@ -172,12 +194,22 @@ impl GridMap {
             moving: Vec::new(),
             walls: HashMap::new(),
             version: VERSIONS.fetch_add(1, Ordering::Relaxed),
+            fine: VERSIONS.fetch_add(1, Ordering::Relaxed),
+            id: IDS.fetch_add(1, Ordering::Relaxed),
         }
     }
 
     /// Call this after walls changed, or where they are in their cells.
     pub(crate) fn changed(&mut self) {
         self.version = VERSIONS.fetch_add(1, Ordering::Relaxed);
+        self.fine = self.version;
+    }
+
+    /// Like `version`, and it also changes whenever a wall moves within its
+    /// cell: two maps with the same one have the same walls, to the
+    /// millimetre.
+    pub(crate) fn fine(&self) -> u64 {
+        self.fine
     }
 
     /// Changes whenever the walls do, and no two maps share one: two maps
@@ -229,7 +261,11 @@ impl GridMap {
     }
 
     /// Adds one laser ray: free space up to `to`, and a wall there if it hit.
+    /// A ray with no end, or no start, says nothing.
     pub fn add_ray(&mut self, from: [f64; 2], to: [f64; 2], hit: bool) {
+        if !from.iter().chain(&to).all(|v| v.is_finite()) {
+            return;
+        }
         let end = self.cell(to);
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
         let steps = (dx.hypot(dy) / (CELL * 0.7)).ceil().max(1.0) as usize;
@@ -267,6 +303,7 @@ impl GridMap {
             if *hits < WALL_HITS {
                 *hits += 1;
                 *mean += (Vector2::from(to) - *mean) / f64::from(*hits);
+                self.fine = VERSIONS.fetch_add(1, Ordering::Relaxed);
             }
             self.add(c, HIT);
             // Whatever is there now counts at once.
@@ -313,7 +350,7 @@ impl GridMap {
     }
 
     /// The known wall nearest to `p`: its cell, and where in it the wall is.
-    fn nearest_wall(&self, p: Vector2<f64>) -> Option<(Cell, Vector2<f64>)> {
+    pub(crate) fn nearest_wall(&self, p: Vector2<f64>) -> Option<(Cell, Vector2<f64>)> {
         Self::cells_near(self.cell(p.into())?)
             .filter_map(|c| self.known(c))
             .min_by(|a, b| (a.1 - p).norm().total_cmp(&(b.1 - p).norm()))
@@ -367,7 +404,7 @@ impl GridMap {
         }
     }
 
-    fn occupied_cells(&self) -> impl Iterator<Item = Cell> + '_ {
+    pub(crate) fn occupied_cells(&self) -> impl Iterator<Item = Cell> + '_ {
         self.rows.clone().flat_map(|y| {
             let row = self.cells[y * N..][..N].iter().enumerate();
             row.filter(|(_, c)| **c >= OCCUPIED)
@@ -420,6 +457,7 @@ impl GridMap {
         }
         let cost = self.cost_map(way, start);
         if cost[goal.1 * N + goal.0] == u8::MAX {
+            give_back(cost);
             return Err(NoWay::TooClose);
         }
         Ok((start, goal, cost))
@@ -446,7 +484,7 @@ impl GridMap {
             let (dx, dy) = (x.abs_diff(goal.0) as u32, y.abs_diff(goal.1) as u32);
             10 * dx.max(dy) + 4 * dx.min(dy)
         };
-        SCRATCH.with_borrow_mut(|scratch| {
+        let found = SCRATCH.with_borrow_mut(|scratch| {
             let Scratch {
                 best,
                 parent,
@@ -536,7 +574,9 @@ impl GridMap {
                 }
             }
             Err(NoWay::Closed)
-        })
+        });
+        give_back(cost);
+        found
     }
 
     /// What the straight way from cell `a` to cell `b` costs, in the units
@@ -611,27 +651,50 @@ impl GridMap {
     /// while the map's walls and the radius stay the same.
     fn cost_map(&self, way: &Way, start: Cell) -> Vec<u8> {
         let (radius, keep_out) = (way.radius, way.keep_out);
+        let bits = radius.to_bits();
         let mut cost = SCRATCH.with_borrow_mut(|scratch| {
             let Scratch {
                 walls,
-                walls_of,
                 rings,
+                spare,
                 ..
             } = scratch;
-            if rings.as_ref().map(|r| r.radius.to_bits()) != Some(radius.to_bits()) {
-                *rings = Some(Rings::new(radius));
-            }
-            let rings = rings.get_or_insert_with(|| Rings::new(radius));
-            let of = (self.version, radius.to_bits());
-            if *walls_of != Some(of) {
-                walls.clear();
-                walls.resize(N * N, 0);
-                for cell in self.occupied_cells() {
-                    apply(walls, cell, &rings.walls[self.part(cell)]);
+            // The last used comes first.
+            match rings.iter().position(|r| r.radius.to_bits() == bits) {
+                Some(i) => rings[..=i].rotate_right(1),
+                None => {
+                    rings.truncate(KEPT - 1);
+                    rings.insert(0, Rings::new(radius));
                 }
-                *walls_of = Some(of);
             }
-            let mut cost = walls.clone();
+            let rings = &rings[0];
+            let of = (self.version, bits);
+            match walls.iter().position(|w| (w.version, w.radius) == of) {
+                Some(i) => walls[..=i].rotate_right(1),
+                None => {
+                    // What this map's walls cost before they changed, or the
+                    // costs used longest ago, make room.
+                    let old = (walls.iter())
+                        .position(|w| (w.map, w.radius) == (self.id, bits))
+                        .or_else(|| (walls.len() >= KEPT).then_some(KEPT - 1));
+                    let mut kept = old.map(|i| walls.remove(i).cost).unwrap_or_default();
+                    kept.clear();
+                    kept.resize(N * N, 0);
+                    for cell in self.occupied_cells() {
+                        apply(&mut kept, cell, &rings.walls[self.part(cell)]);
+                    }
+                    let costs = WallCosts {
+                        map: self.id,
+                        version: self.version,
+                        radius: bits,
+                        cost: kept,
+                    };
+                    walls.insert(0, costs);
+                }
+            }
+            let mut cost = std::mem::take(spare);
+            cost.clear();
+            cost.extend_from_slice(&walls[0].cost);
             self.add_people(&mut cost, &rings.people);
             // Areas to keep out of are walls, unless the robot is in one
             // already: then it may cross it on its way out, though not for
@@ -712,6 +775,11 @@ impl GridMap {
             }
         }
     }
+}
+
+/// Returns what `cost_map` gave, to be filled again next time.
+pub(crate) fn give_back(cost: Vec<u8>) {
+    SCRATCH.with_borrow_mut(|scratch| scratch.spare = cost);
 }
 
 /// Raises the cells around `cell` to what `stamp` says they cost, where it
@@ -877,10 +945,55 @@ mod tests {
                 others: &[],
             };
             let kept = map.cost_map(&way, start);
-            SCRATCH.with_borrow_mut(|s| s.walls_of = None);
+            SCRATCH.with_borrow_mut(|s| s.walls.clear());
             let fresh = map.cost_map(&way, start);
             assert!(kept == fresh, "round {round}");
         }
+    }
+
+    #[test]
+    fn keeps_the_costs_of_walls_of_several_maps() {
+        let mut a = GridMap::around([0.0, 0.0]);
+        let mut b = GridMap::around([0.0, 0.0]);
+        wall(&mut a, 2.0, -5..5);
+        wall(&mut b, -2.0, -5..5);
+        let way = Way {
+            from: [0.0, 0.0],
+            to: [3.0, 3.0],
+            radius: 0.3,
+            current: &[],
+            keep_out: &[],
+            others: &[],
+        };
+        let start = a.cell([0.0, 0.0]).unwrap();
+        for _ in 0..3 {
+            give_back(a.cost_map(&way, start));
+            give_back(b.cost_map(&way, start));
+            let kept: Vec<u64> = SCRATCH.with_borrow(|s| {
+                let versions = s.walls.iter().map(|w| w.version);
+                versions.collect()
+            });
+            assert!(kept.contains(&a.version()) && kept.contains(&b.version()));
+        }
+        // A map that changed takes the place of what it was.
+        a.block([1.0, 1.0]);
+        give_back(a.cost_map(&way, start));
+        let of_a = SCRATCH.with_borrow(|s| {
+            let mine = s.walls.iter().filter(|w| w.map == a.id);
+            mine.count()
+        });
+        assert_eq!(of_a, 1);
+    }
+
+    #[test]
+    fn rays_without_an_end_change_nothing() {
+        let mut map = GridMap::around([0.0, 0.0]);
+        let version = map.version();
+        map.add_ray([0.0, 0.0], [f64::INFINITY, 0.0], true);
+        map.add_ray([0.0, 0.0], [f64::NAN, 1.0], false);
+        map.add_ray([f64::NEG_INFINITY, 0.0], [1.0, 0.0], true);
+        assert_eq!(map.version(), version);
+        assert_eq!(map.occupied().count(), 0);
     }
 
     #[test]

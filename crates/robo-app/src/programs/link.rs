@@ -25,6 +25,8 @@ const CHAT_BUSY: &str = "{\"ok\": false, \"error\": \"Another AI chat uses Robo-
 const STOPPED: &str = "The mission stopped: ";
 const CHATS_REAL: &str = "A real robot is connected, so AI chats no longer drive here. Run \
                           robosim_mcp.py --real for it: see docs/chat-apps.md.";
+/// The answer to a request for a robot that the simulation does not have.
+const NOT_HERE: &str = "{\"ok\": false, \"error\": \"That robot is not in this simulation.\"}";
 
 /// The running program's connection to the app.
 pub(super) struct Link {
@@ -45,6 +47,10 @@ pub(super) struct Link {
     /// The failed steps of each robot that the program was told of, by its
     /// number, as [`Session::failures_of`] counts.
     failures: Vec<u32>,
+    /// What each real robot was given to do by the user, by its number, as
+    /// [`Session::orders_of`] counts: when that changes, somebody stopped it
+    /// or took it over, and the program's driving by hand ends.
+    orders: Vec<u32>,
 }
 
 impl Link {
@@ -68,6 +74,7 @@ impl Link {
             generation: session.generation,
             real: session.is_real(),
             failures: Vec::new(),
+            orders: Vec::new(),
         };
         link.skip_failures(session);
         Ok(link)
@@ -155,6 +162,8 @@ impl Link {
         };
         if let Some(until) = self.until {
             let Some((runner, seen)) = session.for_program_of(self.guest.asked()) else {
+                self.until = None;
+                let _ = writeln!(stream, "{NOT_HERE}");
                 return;
             };
             if runner.sim.time() < until {
@@ -176,7 +185,8 @@ impl Link {
                 }
             };
             let Some((runner, seen)) = session.for_program_of(robot) else {
-                return;
+                let _ = writeln!(stream, "{NOT_HERE}");
+                continue;
             };
             match self.guest.answer(runner, seen, &line) {
                 Answer::Now(reply) => {
@@ -195,15 +205,7 @@ impl Link {
     /// The same for real robots: each line goes to the robot that it names,
     /// as long as that one is heard, and a step waits as long in real time.
     fn serve_real(&mut self, session: &Session) {
-        // Driving by hand goes on only while it is sent again and again.
-        for i in 0..session.names.len() {
-            if let Some(twist) = self.guest.manual_of(i)
-                && let Some(body) = session.body_of(i)
-                && !body.lost
-            {
-                body.driver.manual(twist);
-            }
-        }
+        self.drive_by_hand(session);
         let Some(stream) = &mut self.stream else {
             return;
         };
@@ -236,6 +238,34 @@ impl Link {
                     self.until = Some(now + seconds);
                     return;
                 }
+            }
+        }
+    }
+
+    /// Drives each real robot by hand as the program asks, as long as it
+    /// asks: a real robot goes on only while that is sent again and again.
+    /// It ends when the robot is not heard, when somebody stops it or gives
+    /// it something else to do, and when the program asks nothing for 2 s
+    /// without a step to wait for, as when it hangs: the robot stops then.
+    fn drive_by_hand(&mut self, session: &Session) {
+        let robots = session.names.len();
+        self.orders.resize(robots, 0);
+        for (i, told) in self.orders.iter_mut().enumerate() {
+            let orders = session.orders_of(i);
+            let body = session.body_of(i);
+            let lost = body.as_ref().is_none_or(|b| b.lost);
+            // Not the old twist again once it is heard again.
+            if std::mem::replace(told, orders) != orders || lost {
+                self.guest.forget_manual(i);
+            }
+            let Some(body) = body else {
+                continue;
+            };
+            if self.guest.neglects(i) {
+                self.guest.forget_manual(i);
+                body.driver.stop();
+            } else if let Some(twist) = self.guest.manual_of(i) {
+                body.driver.manual(twist);
             }
         }
     }

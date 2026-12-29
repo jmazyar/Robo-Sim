@@ -106,7 +106,11 @@ while IFS= read -r file; do
     crates/robo-link/src/unitree.rs) add_test unitree ;;
     crates/robo-link/src/mav.rs) add_test px4 ;;
     crates/robo-link/src/json.rs) add_test json serial ;;
+    # What every connection goes through.
+    crates/robo-link/src/driver.rs | crates/robo-link/src/lib.rs) add_test json serial ur unitree px4 ros2 ;;
     crates/robo-link/* | crates/robo-msgs/*) add_test ros2 ;;
+    # The brain and the simulation that programs drive.
+    crates/robo-sim/* | crates/robo-brain/*) add_test python ;;
     crates/robo-models/src/export/*) add_test simulators ;;
     crates/robo-models/src/serve.rs) add_test python ;;
     # How robots are read and converted.

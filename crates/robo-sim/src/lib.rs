@@ -343,7 +343,13 @@ impl Simulation {
     /// Whether the robot left the scene, and was put back at its start, since
     /// this was called last. Tell the user: `LEFT_SCENE`.
     pub fn take_rescued(&mut self) -> bool {
-        std::mem::take(&mut self.bodies[0].rescued)
+        self.take_rescued_of(0)
+    }
+
+    /// The same, for the `i`th robot. False for a robot that is not there.
+    pub fn take_rescued_of(&mut self, i: usize) -> bool {
+        let body = self.bodies.get_mut(i);
+        body.is_some_and(|b| std::mem::take(&mut b.rescued))
     }
 
     /// Whether the `i`th robot is out of the scene: below the floor, past its
@@ -373,6 +379,8 @@ impl Simulation {
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         body.velocity = Vector::ZERO;
+        // Commands on their way were for where it was.
+        body.sent.clear();
         body.rescued = true;
         self.moves += 1;
     }
@@ -676,6 +684,8 @@ impl Simulation {
             return;
         };
         let robot = &mut body.robot;
+        // Counts in `moves` only if the real robot said where it is.
+        let mut moved = false;
         if let Some(odom) = &measured.odom {
             let (base, height) = robot.base();
             let p = odom.pose.position.map(|v| v as f32);
@@ -693,10 +703,15 @@ impl Simulation {
                     pose.rotation = pose.rotation.normalize();
                     body.set_position(pose, true);
                 }
+                moved = true;
             }
         }
         if let (Some(joints), Some(arm)) = (&measured.joints, robot.arm_mut()) {
             arm.show(&mut self.world, joints);
+            moved = true;
+        }
+        if !moved {
+            return;
         }
         self.world
             .bodies
@@ -994,13 +1009,17 @@ impl Simulation {
     }
 
     /// Moves the legs. `step` does this by itself; call it after `mirror`.
+    /// Counts in `moves` only if legs moved.
     pub fn animate(&mut self, dt: f32) {
-        self.moves += 1;
+        let mut moved = false;
         for body in &mut self.bodies {
             let (base, _) = body.robot.base();
             if let Some(skin) = &mut body.skin {
-                skin.animate(self.world.bodies[base].position(), dt);
+                moved |= skin.animate(self.world.bodies[base].position(), dt);
             }
+        }
+        if moved {
+            self.moves += 1;
         }
     }
 

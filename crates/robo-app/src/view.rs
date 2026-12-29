@@ -360,9 +360,9 @@ pub fn move_shapes(
     }
     let sim = session.sim();
     // Nothing moved since the shapes were placed, and they were not made
-    // again. A real robot's twin is placed in every frame.
+    // again. A real robot's twin counts a move whenever it follows the robot.
     let now = (session.generation, sim.moves());
-    if *placed == Some(now) && !shapes.is_changed() && !session.is_real() {
+    if *placed == Some(now) && !shapes.is_changed() {
         return;
     }
     let poses = sim.poses();

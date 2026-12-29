@@ -3,8 +3,10 @@
 
 use crate::robots::Robot;
 use crate::{Carry, Noise, STEPS_PER_SECOND, Scene, Simulation, give_truth};
-use robo_brain::{Brain, State, make_brain};
-use robo_msgs::{Camera, Cameras, Command, RobotConfig, RobotKind, Sensors, Step, Twist, Words};
+use robo_brain::{Brain, NO_ARM, State, make_brain};
+use robo_msgs::{
+    Camera, Cameras, Command, Pose, RobotConfig, RobotKind, Sensors, Step, Twist, Words,
+};
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 
@@ -40,6 +42,9 @@ pub struct Pilot {
     own: Option<Own>,
     /// What `Step::Find` looks with.
     camera: Camera,
+    /// Where the robot really was when its sensors measured, for `truth`
+    /// while they arrive late: what arrives is told where it was then.
+    history: VecDeque<(f64, Pose)>,
 }
 
 /// A step that the pilot does by itself, rather than the brain.
@@ -70,6 +75,15 @@ const THINK_EVERY: u64 = 12;
 /// second.
 const OTHERS_EVERY: u64 = STEPS_PER_SECOND as u64 / 2;
 
+/// `why` as the pilot's own reasons are: from a small letter, without a
+/// full stop.
+fn reason(why: &str) -> String {
+    let why = why.trim_end_matches('.');
+    let mut letters = why.chars();
+    let first = letters.next().map(|c| c.to_ascii_lowercase());
+    first.into_iter().chain(letters).collect()
+}
+
 /// A brain made for `cfg`, which knows what is in the way in `scene`.
 fn brain_for(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Box<dyn Brain>> {
     let mut brain = make_brain(cfg)?;
@@ -95,6 +109,7 @@ impl Pilot {
             failed: None,
             own: None,
             camera: cfg.camera().0,
+            history: VecDeque::new(),
         }
     }
 
@@ -151,12 +166,7 @@ impl Pilot {
     /// Sends the arm to its pose with this name, or says why it cannot.
     fn pose(&mut self, name: Words) {
         if let Err(why) = self.brain.go_to_pose(name.as_str()) {
-            // As the pilot's own reasons are: from a small letter, without
-            // a full stop.
-            let why = why.trim_end_matches('.');
-            let mut letters = why.chars();
-            let first = letters.next().map(|c| c.to_ascii_lowercase());
-            self.fail(first.into_iter().chain(letters).collect());
+            self.fail(reason(&why));
         }
     }
 
@@ -170,7 +180,7 @@ impl Pilot {
         self.own = Some(Own::Find {
             words,
             turned: 0.0,
-            yaw: sim.truth_of(self.robot).pose.yaw(),
+            yaw: sim.pose_of(self.robot).yaw(),
             // Three times as long as a full circle takes, for when something
             // holds it.
             until: now + 3.0 * std::f64::consts::TAU / LOOK_TURN,
@@ -217,7 +227,7 @@ impl Pilot {
                     self.fail(format!("could not turn around to look for '{words}'"));
                     return Some(Twist::default());
                 }
-                let heading = sim.truth_of(self.robot).pose.yaw();
+                let heading = sim.pose_of(self.robot).yaw();
                 let by = heading - yaw;
                 self.own = Some(Own::Find {
                     words,
@@ -246,11 +256,12 @@ impl Pilot {
             Some(_) => self.done(),
         };
         if ready && let Some(mut step) = self.goals.pop_front() {
+            let armless = sim.bodies[i].robot.arm().is_none();
             // A walking robot that sits stands up before it goes anywhere,
             // or turns to look around.
             let drives = match step {
                 Step::Go(_) | Step::Find(_) => true,
-                Step::Line(_) => sim.bodies[i].robot.arm().is_none(),
+                Step::Line(_) => armless,
                 _ => false,
             };
             if drives && sim.sitting_of(i) {
@@ -262,6 +273,7 @@ impl Pilot {
             match step {
                 Step::Go(pose) => self.brain.set_goal(pose),
                 Step::Line(pose) => self.brain.set_line(pose),
+                Step::Grip(_) | Step::UseTool(_) if armless => self.fail(reason(NO_ARM)),
                 Step::Grip(close) => self.brain.grip(close),
                 Step::UseTool(name) => self.brain.use_tool(name),
                 Step::Wait(seconds) => self.own = Some(Own::Wait(sim.time() + seconds)),
@@ -288,14 +300,35 @@ impl Pilot {
         if let Some(carry) = self.carry.take_if(|c| now >= c.at) {
             self.carry_away(sim, carry);
         }
+        let delay = sim.bodies[i].sensors.faults.delay;
+        if self.truth && delay > 0.0 {
+            if sensors.is_some() {
+                self.history.push_back((now, sim.pose_of(i)));
+            }
+            // What never arrives, such as in an outage, is forgotten.
+            let since = now - delay - 1.0;
+            while self.history.front().is_some_and(|(t, _)| *t < since) {
+                self.history.pop_front();
+            }
+        } else {
+            self.history.clear();
+        }
         if (self.tell || self.truth)
             && let Some(s) = &mut sensors
             && let Some(odom) = &s.odom
         {
             // As RViz's 2D Pose Estimate tells a real robot's navigation. The
-            // true position, every time.
+            // true position, every time: where it was when the odometry was
+            // measured, which may have come late.
             let header = odom.header.clone();
-            let pose = sim.truth_of(i).pose;
+            let since = header.stamp.secs() - 1e-6;
+            while self.history.front().is_some_and(|(t, _)| *t < since) {
+                self.history.pop_front();
+            }
+            let pose = match self.history.front() {
+                Some((t, pose)) if *t < since + 2e-6 => *pose,
+                _ => sim.pose_of(i),
+            };
             s.located = Some(robo_msgs::PoseStamped { header, pose });
             self.tell = false;
         }
@@ -317,6 +350,19 @@ impl Pilot {
                 sim.command_to(i, &cmd)?;
             }
         }
+        // A step of the arm alone that the brain gave up on ends the steps: an
+        // arm that is blocked stays so until it is told something else.
+        let arm_only = match self.goal {
+            Some(Step::Grip(_) | Step::UseTool(_) | Step::Pose(_)) => true,
+            Some(Step::Line(_)) => sim.bodies[i].robot.arm().is_some(),
+            _ => false,
+        };
+        if arm_only
+            && self.brain.state() == State::Blocked
+            && let Some(why) = self.brain.reason().map(reason)
+        {
+            self.fail(why);
+        }
         Ok(sensors)
     }
 
@@ -327,7 +373,7 @@ impl Pilot {
         if !sim.has_room_of(i, at, sim.bodies[i].radius + 0.05, false) {
             return false;
         }
-        let pose = sim.truth_of(i).pose;
+        let pose = sim.pose_of(i);
         let from = pose.position.map(|v| v as f32);
         let turn = yaw - pose.yaw() as f32;
         sim.carry_of(i, [at[0] - from[0], at[1] - from[1]], turn);
@@ -344,7 +390,7 @@ impl Pilot {
             mut random,
             ..
         } = carry;
-        let at = sim.truth_of(i).pose.position.map(|v| v as f32);
+        let at = sim.pose_of(i).position.map(|v| v as f32);
         let from = [at[0], at[1]];
         let size = sim.bodies[i].radius + 0.1;
         let free = |p| sim.has_room_of(i, p, size, false);

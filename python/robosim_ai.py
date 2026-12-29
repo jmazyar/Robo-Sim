@@ -570,14 +570,17 @@ def _openai_client(provider="openai", base_url=None):
     url = base_url or entry["base_url"]
     if not url:
         raise ValueError(f"{entry['label']} needs its address: --base-url URL")
-    env = entry["key_env"]
+    # A service's key goes only to its own address: another address gets
+    # only the key meant for it, in ROBO_SIM_AI_KEY.
+    own = not base_url or base_url == entry["base_url"]
+    own = own or (provider == "openai" and _is_openai(url))
+    env = entry["key_env"] if own else PROVIDERS["custom"]["key_env"]
     key = os.environ.get(env) if env else None
     if not key and provider == "custom" and _is_openai(url):
         # A custom address that is OpenAI's own may use OpenAI's key.
         key = os.environ.get(PROVIDERS["openai"]["key_env"])
     # Services on your own computer want a key, but not a real one.
-    elsewhere = base_url and base_url != entry["base_url"]
-    if not key and (provider in _KEY_OPTIONAL or elsewhere):
+    if not key and (provider in _KEY_OPTIONAL or not own):
         key = "none"
     if not key:
         raise RuntimeError(

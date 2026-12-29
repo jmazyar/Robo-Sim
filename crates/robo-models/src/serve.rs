@@ -12,7 +12,7 @@ use robo_msgs::{
     Camera, Command, JointTrajectory, JointTrajectoryPoint, LaserScan, Pose, RobotConfig,
     RobotKind, SensorKind, Sensors, Step, Time, Twist,
 };
-use robo_sim::scene::{MAIN, Place};
+use robo_sim::scene::MAIN;
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -936,6 +936,14 @@ const NOT_IN_APP: &str = "a program in the app cannot use a real robot's cameras
 /// Why a request does not go to a real robot that is not heard.
 const NOT_HEARD: &str = "is not heard, so nothing but stop is sent to it until it is heard again";
 
+/// A real robot that a program in the app drives by hand stops when the
+/// program asked nothing for this long, in seconds, and waits for no step:
+/// as one that robo-serve drives does.
+const UNASKED: f64 = 2.0;
+
+/// The scene of a real robot without one: no places, no zones.
+const NO_SCENE: &str = "name = \"none\"\nfloor = [1.0, 1.0]\n";
+
 fn done(state: Value) -> String {
     json!({"ok": true, "state": state}).to_string()
 }
@@ -955,6 +963,11 @@ pub struct Guest {
     names: Vec<String>,
     /// The robot that the last request was for.
     asked: usize,
+    /// When the program last asked something of a real robot, or its step
+    /// ended.
+    asked_at: Instant,
+    /// Whether the program waits for a step of a real robot to end.
+    waiting: bool,
 }
 
 impl Guest {
@@ -963,6 +976,8 @@ impl Guest {
             seats: vec![Seat::new(0, robot, scene)?],
             names: vec![MAIN.to_owned()],
             asked: 0,
+            asked_at: Instant::now(),
+            waiting: false,
         })
     }
 
@@ -1055,12 +1070,17 @@ impl Guest {
     /// see [`Guest::robot_for`], or None if it is not connected. An
     /// [`Answer::After`] waits that long in real time.
     pub fn answer_real(&mut self, body: Option<&Body<'_>>, line: &str) -> Answer {
-        (self.respond_real(body, line)).unwrap_or_else(|e| Answer::Now(failed(&e)))
+        self.asked_at = Instant::now();
+        let answer = self.respond_real(body, line);
+        let answer = answer.unwrap_or_else(|e| Answer::Now(failed(&e)));
+        self.waiting = matches!(answer, Answer::After(_));
+        answer
     }
 
     /// The answer once the time that [`Answer::After`] said has passed, for
     /// the real robot of [`Guest::asked`].
-    pub fn reply_real(&self, body: Option<&Body<'_>>) -> String {
+    pub fn reply_real(&mut self, body: Option<&Body<'_>>) -> String {
+        (self.asked_at, self.waiting) = (Instant::now(), false);
         let name = &self.names[self.asked];
         let state = match body {
             Some(body) if body.lost => Err(anyhow::anyhow!("'{name}' {NOT_HEARD}")),
@@ -1072,9 +1092,32 @@ impl Guest {
 
     /// How the program drives the `robot`th real robot by hand, if it does:
     /// the caller sends it again and again, as a real robot needs, while
-    /// the robot is heard.
+    /// the robot is heard. None once the program asked nothing for 2 s
+    /// without a step to wait for: see [`Guest::neglects`].
     pub fn manual_of(&self, robot: usize) -> Option<Twist> {
-        self.seats.get(robot)?.manual
+        self.seats.get(robot)?.manual.filter(|_| self.attended())
+    }
+
+    /// Whether the program drives the `robot`th real robot by hand, but
+    /// asked nothing for 2 s and waits for no step, as when it hangs: the
+    /// caller stops the robot then, and forgets the twist.
+    pub fn neglects(&self, robot: usize) -> bool {
+        let manual = self.seats.get(robot).is_some_and(|s| s.manual.is_some());
+        manual && !self.attended()
+    }
+
+    /// Forgets how the program drove the `robot`th real robot by hand, such
+    /// as when somebody stopped it, or it was not heard: it does not go on
+    /// until the program drives it again.
+    pub fn forget_manual(&mut self, robot: usize) {
+        if let Some(seat) = self.seats.get_mut(robot) {
+            seat.manual = None;
+        }
+    }
+
+    /// Whether the program asked something lately, or waits for a step.
+    fn attended(&self) -> bool {
+        self.waiting || self.asked_at.elapsed().as_secs_f64() < UNASKED
     }
 
     fn respond_real(&mut self, body: Option<&Body<'_>>, line: &str) -> anyhow::Result<Answer> {
@@ -1664,27 +1707,22 @@ fn allowed(body: &Body<'_>, name: &str) -> anyhow::Result<()> {
 
 /// A real robot, which its brain drives on a thread of its own.
 struct Real {
+    /// What a program is told of it, and how it drives it by hand: as for a
+    /// program in the app.
+    seat: Seat,
     driver: Driver,
-    robot: RobotConfig,
     /// With the speed limits to keep.
     slow: RobotConfig,
-    /// Of its arm: its own, or the one it carries.
-    chain: Option<Chain>,
-    links: Option<Links>,
     /// Whether the robot may move: from the first command that moves it.
     driving: bool,
-    manual: Option<Twist>,
     seen: Sensors,
     report: Report,
     /// What the microphone heard: since `hear` began, or the last minute.
     heard: Option<Audio>,
     /// The last thing that went wrong, until the next request.
     error: Option<String>,
-    /// For the answer to the last request, such as that `drive` was limited.
-    note: Option<String>,
     start: Instant,
-    /// The scene's, if one was given.
-    places: Vec<Place>,
+    /// The scene's zones to keep out of, if one was given.
     keep_out: Vec<[f64; 4]>,
 }
 
@@ -1696,7 +1734,11 @@ impl Real {
         speed: f64,
         scene: Option<Scene>,
     ) -> anyhow::Result<Self> {
-        let (keep_out, places) = scene.map(|s| (s.keep_out(), s.places)).unwrap_or_default();
+        let scene = match scene {
+            Some(scene) => scene,
+            None => Scene::parse(NO_SCENE)?,
+        };
+        let keep_out = scene.keep_out();
         ensure!(
             speed > 0.0 && speed <= 1.0,
             "speed must be above 0 and at most 1"
@@ -1704,23 +1746,17 @@ impl Real {
         let robot = RobotConfig::load(find_robot(data, robot)?)?;
         let mut slow = robot.clone();
         slow.slow_down(speed);
-        let chain = robot.arm().map(Chain::of).transpose()?;
-        let links = Links::of(&robot)?;
+        let seat = Seat::new(0, robot, scene)?;
         let mut real = Self {
-            driver: Driver::listen(&robot, address, None)?,
-            robot,
+            driver: Driver::listen(&seat.robot, address, None)?,
+            seat,
             slow,
-            chain,
-            links,
             driving: false,
-            manual: None,
             seen: Sensors::default(),
             report: Report::default(),
             heard: None,
             error: None,
-            note: None,
             start: Instant::now(),
-            places,
             keep_out,
         };
         // Until the robot has said something.
@@ -1738,12 +1774,16 @@ impl Real {
     fn wait(&mut self, seconds: f64) {
         let end = Instant::now() + Duration::from_secs_f64(seconds);
         loop {
-            if let Some(twist) = self.manual {
+            if let Some(twist) = self.seat.manual {
                 self.driver.manual(twist);
             }
             let mut report = self.driver.poll();
             self.seen.update(std::mem::take(&mut report.sensors));
             self.error = report.error.take().or(self.error.take());
+            // Told until a request gives the robot new steps.
+            if let Some(why) = report.failed.take() {
+                self.seat.failed = Some(why);
+            }
             if let Some(sound) = report.sound.take() {
                 Audio::gather(&mut self.heard, sound);
             }
@@ -1773,71 +1813,18 @@ impl Real {
 
     fn answer(&mut self, request: Request) -> anyhow::Result<()> {
         self.error = None;
-        self.note = None;
+        self.seat.note = None;
         match request {
             Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
-            Request::Step { seconds } => {
-                ensure!(
-                    (0.0..=3600.0).contains(&seconds),
-                    "seconds must be between 0 and 3600"
-                );
-                self.wait(seconds);
-            }
-            Request::Go {
-                to,
-                heading,
-                down,
-                straight,
-            } => {
-                let goal = goal(to, heading, down)?;
-                self.allow_moving();
-                self.manual = None;
-                let step = if straight {
-                    Step::Line(goal)
-                } else {
-                    Step::Go(goal)
-                };
-                self.driver.go(vec![step]);
-            }
             Request::Drive { linear, turn } => {
                 // The driver keeps to the same limits.
                 let (twist, note) = drive(&self.slow, linear, turn)?;
                 self.allow_moving();
-                self.manual = Some(twist);
-                self.note = note;
+                self.seat.manual = Some(twist);
+                self.seat.note = note;
             }
-            Request::Joints { .. } => {
-                bail!("a real arm moves its tool with go, so that it avoids obstacles")
-            }
-            Request::Grip { close } => {
-                ensure!(self.chain.is_some(), "this robot has no arm");
-                self.allow_moving();
-                self.driver.go_later(Step::Grip(close));
-            }
-            Request::ToolOn => self.turn_tool(true)?,
-            Request::ToolOff => self.turn_tool(false)?,
-            Request::UseTool { name, fitted } => {
-                let tool = tool_of(&self.robot, &name)?;
-                let changer = self.robot.arm().is_some_and(|a| a.changer.is_some());
-                ensure!(changer, robo_msgs::NO_CHANGER);
-                ensure!(
-                    fitted,
-                    "fit the {name} by hand first, then say so: robot.use_tool asks for it"
-                );
-                if let Some(chain) = &mut self.chain {
-                    chain.set_tool(&tool);
-                }
-                self.allow_moving();
-                let name = robo_msgs::ToolName::new(&name)?;
-                self.driver.go_later(Step::UseTool(name));
-            }
-            Request::Stop => {
-                self.manual = None;
-                self.driver.stop();
-            }
-            Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
-            Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
-            Request::Look { .. } | Request::Feel { .. } | Request::State => {}
+            // Answered with the state.
+            Request::Look { .. } | Request::Feel { .. } | Request::Photo { .. } => {}
             Request::Say { text } => {
                 if self.report.speaker {
                     self.driver.say(text);
@@ -1854,37 +1841,27 @@ impl Real {
             }
             // Only the app draws them.
             Request::Plot { values } => check_plot(&values)?,
-            Request::Sit => self.later(Step::Sit),
-            Request::Stand => self.later(Step::Stand),
-            Request::Pose { name } => {
-                let step = pose_step(&self.robot, &name)?;
-                self.later(step);
+            // The rest as for a program in the app.
+            request => {
+                if moves(&request) {
+                    self.allow_moving();
+                }
+                let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
+                let body = real_body(driver, seen, report, self.driving, self.start);
+                let wait = self.seat.act_real(&body, request, MAIN)?;
+                if let Some(seconds) = wait {
+                    self.wait(seconds);
+                }
             }
-            Request::Photo { .. } => {}
         }
         // Commands go out at once.
         self.wait(0.0);
         Ok(())
     }
 
-    /// Gives the robot a step to do after those it has.
-    fn later(&mut self, step: Step) {
-        self.allow_moving();
-        self.manual = None;
-        self.driver.go_later(step);
-    }
-
-    /// Turns the arm's tool on or off.
-    fn turn_tool(&mut self, on: bool) -> anyhow::Result<()> {
-        ensure!(self.chain.is_some(), "this robot has no arm");
-        self.allow_moving();
-        self.driver.go_later(Step::Grip(on));
-        Ok(())
-    }
-
     /// The camera's newest picture, with the depth camera's if it is as large.
     fn picture(&self, name: Option<&str>) -> anyhow::Result<Value> {
-        let robot = &self.robot;
+        let robot = &self.seat.robot;
         let (camera, first) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
         let shown = match first {
             true => self.report.picture.as_ref(),
@@ -1904,7 +1881,7 @@ impl Real {
         // Only for the first camera, if it measures depth.
         let depth = depth.filter(|_| first && camera.depth);
         let depth = depth.map(|d| d.as_slice());
-        let (links, chain) = (self.links.as_ref(), self.chain.as_ref());
+        let (links, chain) = (self.seat.links.as_ref(), self.seat.chain.as_ref());
         let placed = place(links, chain, &camera, &self.seen);
         Ok(picture(size, &shown.rgba, depth, &placed))
     }
@@ -1912,8 +1889,9 @@ impl Real {
     /// The thermal camera's newest picture. Real thermal cameras send
     /// pictures, in which how warm each pixel is is not known.
     fn thermal(&self, name: Option<&str>) -> anyhow::Result<Value> {
-        let usual = thermal_camera(&self.robot);
-        let (camera, first) = pick(self.robot.thermals(), usual, "thermal camera", name)?;
+        let robot = &self.seat.robot;
+        let usual = thermal_camera(robot);
+        let (camera, first) = pick(robot.thermals(), usual, "thermal camera", name)?;
         let shown = match first {
             true => self.report.thermal.as_ref(),
             false => self.report.thermals.get(&camera.name),
@@ -1928,7 +1906,7 @@ impl Real {
             ),
         };
         let size = [shown.width, shown.height];
-        let (links, chain) = (self.links.as_ref(), self.chain.as_ref());
+        let (links, chain) = (self.seat.links.as_ref(), self.seat.chain.as_ref());
         let placed = place(links, chain, &camera, &self.seen);
         let mut out = picture(size, &shown.rgba, None, &placed);
         out["celsius"] = Value::Null;
@@ -1941,7 +1919,7 @@ impl Real {
         let every = names.is_empty();
         let mut photos = Vec::new();
         let mut missing = None;
-        for name in photo_cameras(&self.robot, names)? {
+        for name in photo_cameras(&self.seat.robot, names)? {
             match self.picture(name.as_deref()) {
                 Ok(mut photo) => {
                     photo["depth"] = Value::Null;
@@ -1957,51 +1935,55 @@ impl Real {
         Ok(json!(photos))
     }
 
+    /// As for a program in the app, with what went wrong last.
     fn state(&self) -> Value {
-        let view = &self.report.view;
-        let estimate = (view.pose.as_ref())
-            .map(|p| json!({"position": p.position.map(round), "heading": round(p.yaw())}));
-        // The best it knows: its estimate, or else its odometry.
-        let known = view.pose.or(self.seen.odom.as_ref().map(|o| o.pose));
-        let base = arm_base(&self.robot, known);
-        let [odom, scan, joints, tool, imu, ranges] =
-            readings(&self.seen, self.chain.as_ref(), base);
-        // Those still to do, with the one it does now. An arm robot keeps
-        // its last step as its goal once it is done.
-        let fixed = matches!(self.robot.kind, RobotKind::Arm(_));
-        let kept = fixed && self.report.later.is_empty() && view.state != State::Moving;
-        let now = self.report.goal.is_some() && !kept;
-        let steps = self.report.later.len() + usize::from(now);
-        let mut state = json!({
-            "robot": self.robot.name,
-            "arm": arm_kind(&self.robot),
-            "real": true,
-            "time": self.start.elapsed().as_secs_f64(),
-            "status": status(view.state, self.manual.is_some()),
-            "reason": view.reason,
-            "position": known.map(|p| p.position.map(round)),
-            "heading": known.map(|p| round(p.yaw())),
-            "estimate": estimate,
-            "odom": odom,
-            "scan": scan,
-            "joints": joints,
-            "tool": tool,
-            "imu": imu,
-            "ranges": ranges,
-            "touching": false,
-            "silence": self.report.silence,
-            "error": self.error,
-            "driving": self.driving,
-            "places": self.places,
-            "steps": steps,
-        });
-        add_sensors(&self.robot, &self.seen, &mut state);
-        add_tools(&self.robot, view.tool, &mut state);
-        if let Some(note) = &self.note {
-            state["note"] = json!(note);
-        }
+        let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
+        let body = real_body(driver, seen, report, self.driving, self.start);
+        let mut state = self.seat.real_state(&body, &[MAIN.to_owned()]);
+        state["error"] = json!(self.error);
         state
     }
+}
+
+/// What a [`Seat`] needs to know of a real robot that robo-serve drives
+/// itself, as the app tells it of its own.
+fn real_body<'a>(
+    driver: &'a Driver,
+    seen: &'a Sensors,
+    report: &'a Report,
+    driving: bool,
+    start: Instant,
+) -> Body<'a> {
+    Body {
+        driver,
+        seen,
+        view: &report.view,
+        later: report.later.len(),
+        now: report.goal.is_some(),
+        driving,
+        silence: report.silence,
+        // Every request goes to it, heard or not.
+        lost: false,
+        speaker: report.speaker,
+        time: start.elapsed().as_secs_f64(),
+    }
+}
+
+/// Whether a request gives a real robot something to do: robo-serve lets
+/// it move first.
+fn moves(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Go { .. }
+            | Request::Drive { .. }
+            | Request::Grip { .. }
+            | Request::ToolOn
+            | Request::ToolOff
+            | Request::UseTool { .. }
+            | Request::Sit
+            | Request::Stand
+            | Request::Pose { .. }
+    )
 }
 
 /// An arm's tool, by name.
@@ -2795,5 +2777,54 @@ name = "crate"
         let unknown = r#"{"do":"stop","robot":"nobody"}"#;
         let why = guest.robot_for(unknown).unwrap_err();
         assert!(why.contains("Robots: main, helper."), "{why}");
+    }
+
+    /// A program in the app that drives a real robot by hand, then asks
+    /// nothing, as when it hangs: the app stops the robot after 2 s, but
+    /// not while the program waits for a step.
+    #[test]
+    fn driving_by_hand_ends_when_the_program_asks_nothing() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
+        guest.seats[0].manual = Some(Twist::default());
+        assert!(guest.manual_of(0).is_some());
+        assert!(!guest.neglects(0));
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(3));
+        guest.asked_at = long_ago.unwrap();
+        guest.waiting = true;
+        assert!(guest.manual_of(0).is_some(), "a step goes on");
+        guest.waiting = false;
+        assert!(guest.manual_of(0).is_none());
+        assert!(guest.neglects(0));
+        guest.forget_manual(0);
+        assert!(!guest.neglects(0));
+    }
+
+    /// robo-serve tells why a real robot's step failed, until it gives the
+    /// next step.
+    #[test]
+    fn a_real_robot_tells_why_a_step_failed() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let (_robot, _, address) = robo_link::Practice::start(&cfg, &scene).unwrap();
+        let address = Address {
+            connect: address.connect,
+            listen: None,
+            namespace: address.namespace,
+        };
+        let connected = Real::connect(Path::new(root), "amr", &address, 1.0, None);
+        let mut real = connected.unwrap();
+        let state = real.state();
+        assert!(state["failed"].is_null(), "{state}");
+        assert_eq!(state["robots"], json!(["main"]));
+        real.seat.failed = Some("found no 'piano'".to_owned());
+        assert_eq!(real.state()["failed"], "found no 'piano'");
+        real.answer(Request::Sit).unwrap();
+        let state = real.state();
+        assert!(state["failed"].is_null(), "{state}");
+        assert_eq!(state["driving"], true);
     }
 }

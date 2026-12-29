@@ -5,9 +5,11 @@
 //! much worse than they used to, some guesses start anew at random free
 //! places, so that a robot that was carried away finds itself again.
 
-use crate::grid::{CELL, GridMap, N, OCCUPIED};
+use crate::grid::{CELL, GridMap, N};
 use nalgebra::{Isometry2, Point2, Vector2};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::ops::Range;
 
 /// How many guesses it keeps once it knows roughly where it is.
 const COUNT: usize = 300;
@@ -58,6 +60,8 @@ pub struct Particles {
     /// before they are looked up again.
     free: Vec<[f64; 2]>,
     stale: u32,
+    /// The walls near every cell of the map that they were last weighed on.
+    near: Option<NearWalls>,
 }
 
 impl Particles {
@@ -72,6 +76,7 @@ impl Particles {
             fast: 0.0,
             free: Vec::new(),
             stale: 0,
+            near: None,
         }
     }
 
@@ -132,8 +137,30 @@ impl Particles {
     /// guesses are.
     pub fn estimate(&self) -> Isometry2<f64> {
         let close = |a: &[f64; 4], b: &[f64; 4]| (a[0] - b[0]).hypot(a[1] - b[1]) < TOGETHER;
-        let crowd = |a: &[f64; 4]| self.all.iter().filter(|b| close(a, b)).count();
-        // Every guess is compared with every other: few enough once settled.
+        // Guesses by squares as wide as `TOGETHER`: those close to a guess
+        // are in its square or the eight around it.
+        let square = |p: &[f64; 4]| {
+            let side = |v: f64| (v / TOGETHER).floor() as i64;
+            (side(p[0]), side(p[1]))
+        };
+        let mut squares: HashMap<(i64, i64), Vec<&[f64; 4]>> = HashMap::new();
+        for p in &self.all {
+            squares.entry(square(p)).or_default().push(p);
+        }
+        let crowd = |a: &[f64; 4]| {
+            let (x, y) = square(a);
+            let mut count = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let at = (x.saturating_add(dx), y.saturating_add(dy));
+                    if let Some(near) = squares.get(&at) {
+                        count += near.iter().filter(|b| close(a, b)).count();
+                    }
+                }
+            }
+            count
+        };
+        // Only some guesses are counted around, while they are many.
         let step = self.all.len() / COUNT + 1;
         let Some(centre) = (self.all.iter()).step_by(step).max_by_key(|a| crowd(a)) else {
             return Isometry2::identity();
@@ -213,12 +240,16 @@ impl Particles {
             return false;
         }
         let n = few.len() as f64;
+        if self.near.as_ref().is_some_and(|near| near.of != map.fine()) {
+            self.near = None;
+        }
+        let near = self.near.get_or_insert_with(|| NearWalls::of(map));
         let fits = |p: &[f64; 4]| -> f64 {
             let at = Isometry2::new(Vector2::new(p[0], p[1]), p[2]);
             (few.iter())
                 .map(|q| {
                     let w = at * Point2::from(**q);
-                    let d = nearest_wall(map, [w.x, w.y]);
+                    let d = near.distance([w.x, w.y]);
                     let near = (-0.5 * (d / SIGMA).powi(2)).exp();
                     (STRAY + (1.0 - STRAY) * near).ln()
                 })
@@ -336,26 +367,102 @@ fn free_places(map: &GridMap) -> Vec<[f64; 2]> {
     out
 }
 
-/// How far `p` is from the middle of the nearest wall within two cells, in
-/// metres: infinite if none is that close.
-fn nearest_wall(map: &GridMap, p: [f64; 2]) -> f64 {
-    let Some((cx, cy)) = map.cell(p) else {
-        return f64::INFINITY;
-    };
-    let mut nearest = f64::INFINITY;
-    for y in cy.saturating_sub(2)..(cy + 3).min(N) {
-        for x in cx.saturating_sub(2)..(cx + 3).min(N) {
-            if map.cells[y * N + x] >= OCCUPIED {
-                // Where the wall is within its cell, if that is known.
-                let [wx, wy] = match map.walls.get(&(x, y)) {
-                    Some((mean, _)) => [mean.x, mean.y],
-                    None => map.center((x, y)),
-                };
-                nearest = nearest.min((wx - p[0]).hypot(wy - p[1]));
+/// The walls within two cells of every cell of a map, worked out once for
+/// each version of it, so that weighing looks up one cell per point instead
+/// of 25. Walls that cannot be the nearest from anywhere in the cell are
+/// left out.
+struct NearWalls {
+    /// `GridMap::fine` of the map.
+    of: u64,
+    origin: [f64; 2],
+    /// The cells that have walls near.
+    x: Range<usize>,
+    y: Range<usize>,
+    /// Where in `walls` the walls of each cell begin, row by row, and where
+    /// the last ones end.
+    starts: Vec<u32>,
+    walls: Vec<[f64; 2]>,
+}
+
+impl NearWalls {
+    fn of(map: &GridMap) -> Self {
+        // Where each wall is within its cell, if that is known.
+        let walls: Vec<((usize, usize), [f64; 2])> = map
+            .occupied_cells()
+            .map(|c| match map.walls.get(&c) {
+                Some((mean, _)) => (c, [mean.x, mean.y]),
+                None => (c, map.center(c)),
+            })
+            .collect();
+        let low = |v: usize| v.saturating_sub(2);
+        let high = |v: usize| (v + 3).min(N);
+        let x0 = walls.iter().map(|w| low(w.0.0)).min().unwrap_or(0);
+        let x1 = walls.iter().map(|w| high(w.0.0)).max().unwrap_or(0);
+        let y0 = walls.iter().map(|w| low(w.0.1)).min().unwrap_or(0);
+        let y1 = walls.iter().map(|w| high(w.0.1)).max().unwrap_or(0);
+        let width = x1 - x0;
+        // Every wall in each cell within two of its own.
+        let mut pairs: Vec<(u32, [f64; 2])> = Vec::with_capacity(25 * walls.len());
+        for &((cx, cy), at) in &walls {
+            for y in low(cy)..high(cy) {
+                for x in low(cx)..high(cx) {
+                    pairs.push((((y - y0) * width + x - x0) as u32, at));
+                }
             }
         }
+        pairs.sort_by_key(|pair| pair.0);
+        let cells = width * (y1 - y0);
+        let mut starts = Vec::with_capacity(cells + 1);
+        let mut kept: Vec<[f64; 2]> = Vec::new();
+        // From anywhere in a cell, a wall is at most this much nearer or
+        // farther than from its middle: half the cell's diagonal.
+        let half = CELL * std::f64::consts::FRAC_1_SQRT_2;
+        let mut next = 0;
+        for i in 0..cells {
+            starts.push(kept.len() as u32);
+            let end = next + pairs[next..].partition_point(|pair| pair.0 as usize == i);
+            let middle = map.center((x0 + i % width, y0 + i / width));
+            let from_middle = |w: &[f64; 2]| (w[0] - middle[0]).hypot(w[1] - middle[1]);
+            let these = &pairs[next..end];
+            let least = these
+                .iter()
+                .map(|pair| from_middle(&pair.1))
+                .fold(f64::INFINITY, f64::min);
+            kept.extend(
+                these
+                    .iter()
+                    .filter(|pair| from_middle(&pair.1) <= least + 2.0 * half + 1e-9)
+                    .map(|pair| pair.1),
+            );
+            next = end;
+        }
+        starts.push(kept.len() as u32);
+        Self {
+            of: map.fine(),
+            origin: map.origin,
+            x: x0..x1,
+            y: y0..y1,
+            starts,
+            walls: kept,
+        }
     }
-    nearest
+
+    /// How far `p` is from the nearest wall within two cells, in metres, as
+    /// the map knows where walls are within their cells: infinite if none is
+    /// that close.
+    fn distance(&self, p: [f64; 2]) -> f64 {
+        let x = (p[0] - self.origin[0]) / CELL;
+        let y = (p[1] - self.origin[1]) / CELL;
+        let inside = |v: f64, r: &Range<usize>| (r.start as f64..r.end as f64).contains(&v);
+        if !inside(x, &self.x) || !inside(y, &self.y) {
+            return f64::INFINITY;
+        }
+        let i = (y as usize - self.y.start) * self.x.len() + x as usize - self.x.start;
+        let walls = &self.walls[self.starts[i] as usize..self.starts[i + 1] as usize];
+        (walls.iter())
+            .map(|[wx, wy]| (wx - p[0]).hypot(wy - p[1]))
+            .fold(f64::INFINITY, f64::min)
+    }
 }
 
 fn wrap(angle: f64) -> f64 {
@@ -409,6 +516,84 @@ mod tests {
         assert!(off < 0.08, "{off} m off");
         assert!(turned < 0.05, "{turned} rad off");
         assert!((cloud.all().iter().map(|p| p[3]).sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    /// A random number generator that is the same every run.
+    fn random(seed: &mut u64) -> f64 {
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*seed >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn the_walls_near_each_cell_are_those_found_by_looking_around() {
+        let mut map = GridMap::around([0.0, 0.0]);
+        for p in room(&Isometry2::identity()) {
+            map.add_ray([0.0, 0.0], p.into(), true);
+        }
+        map.block([0.5, 0.5]);
+        // Every cell within two of `p`, as weighing looked them up before.
+        let looking = |p: [f64; 2]| {
+            let Some((cx, cy)) = map.cell(p) else {
+                return f64::INFINITY;
+            };
+            let mut nearest = f64::INFINITY;
+            for y in cy.saturating_sub(2)..(cy + 3).min(N) {
+                for x in cx.saturating_sub(2)..(cx + 3).min(N) {
+                    if map.cells[y * N + x] >= crate::grid::OCCUPIED {
+                        let [wx, wy] = match map.walls.get(&(x, y)) {
+                            Some((mean, _)) => [mean.x, mean.y],
+                            None => map.center((x, y)),
+                        };
+                        nearest = nearest.min((wx - p[0]).hypot(wy - p[1]));
+                    }
+                }
+            }
+            nearest
+        };
+        let near = NearWalls::of(&map);
+        let mut seed = 3;
+        for _ in 0..20000 {
+            let p = [10.0 * random(&mut seed) - 5.0, 8.0 * random(&mut seed) - 4.0];
+            assert_eq!(near.distance(p), looking(p), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn the_estimate_is_where_most_guesses_are() {
+        // Each guess counted around against every other, as it was before.
+        let by_all = |all: &[[f64; 4]]| {
+            let close = |a: &[f64; 4], b: &[f64; 4]| (a[0] - b[0]).hypot(a[1] - b[1]) < TOGETHER;
+            let crowd = |a: &[f64; 4]| all.iter().filter(|b| close(a, b)).count();
+            let step = all.len() / COUNT + 1;
+            let centre = all.iter().step_by(step).max_by_key(|a| crowd(a)).unwrap();
+            let (mut x, mut y, mut cos, mut sin, mut weight) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for p in all.iter().filter(|p| close(centre, p)) {
+                x += p[3] * p[0];
+                y += p[3] * p[1];
+                cos += p[3] * p[2].cos();
+                sin += p[3] * p[2].sin();
+                weight += p[3];
+            }
+            Isometry2::new(Vector2::new(x / weight, y / weight), sin.atan2(cos))
+        };
+        let mut seed = 11;
+        for count in [5, 40, 300, 900] {
+            let mut cloud = Particles::empty();
+            for i in 0..count {
+                // Three places, the first with the most guesses.
+                let at = [[1.0, -2.0], [-3.0, 0.4], [0.2, 2.6]][i % 5 % 3];
+                let spread = 0.6 * random(&mut seed);
+                let x = at[0] + spread * (random(&mut seed) - 0.5);
+                let y = at[1] + spread * (random(&mut seed) - 0.5);
+                let guess = [x, y, random(&mut seed) - 0.5, random(&mut seed)];
+                cloud.all.push(guess);
+            }
+            let (fast, slow) = (cloud.estimate(), by_all(&cloud.all));
+            assert_eq!(fast.translation.vector, slow.translation.vector, "{count}");
+            assert_eq!(fast.rotation.angle(), slow.rotation.angle(), "{count}");
+        }
     }
 
     #[test]

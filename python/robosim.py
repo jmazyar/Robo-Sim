@@ -1407,10 +1407,15 @@ class _Program:
             ) from None
         if not line:
             raise RoboSimError(f"{self._other} has quit")
-        answer = json.loads(line)
-        if not answer["ok"]:
-            raise RoboSimError(answer["error"])
-        state = answer["state"]
+        try:
+            answer = json.loads(line)
+            if not answer["ok"]:
+                raise RoboSimError(answer["error"])
+            state = answer["state"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise RoboSimError(
+                f"{self._other} sent an answer that is not understood"
+            ) from e
         # `start` and `connect` name a robot file; other requests may name
         # one of the scene's robots.
         starts = what in ("start", "connect")

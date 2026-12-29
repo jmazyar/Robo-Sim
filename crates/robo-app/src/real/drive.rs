@@ -1,7 +1,7 @@
 //! The Drive page: who does what, the robot's SLAM, and the first short
 //! moves by hand.
 
-use super::connect::listen;
+use super::connect::reconnect;
 use super::{RealWindow, Try, check, step};
 use crate::Options;
 use crate::files::write_atomic;
@@ -479,21 +479,25 @@ fn arm_table(kind: &RobotKind) -> &'static str {
     }
 }
 
-/// Writes `values` into `table` of the robot file, which is then read again.
+/// Writes `values` into `table` of the chosen robot's file, which may be
+/// another robot's, and connects every robot again.
 fn change_robot_file(
     session: &mut Session,
     options: &mut Options,
     table: &str,
     values: &[(&str, &str)],
 ) {
-    let changed = values.iter().try_for_each(|(key, value)| {
-        let text = std::fs::read_to_string(&options.robot)?;
-        let text = RobotConfig::change(&text, table, key, &format!("{value:?}"))?;
-        write_atomic(&options.robot, text)?;
-        anyhow::Ok(())
+    let file = crate::crew::own_file(session, options);
+    let changed = file.and_then(|file| {
+        values.iter().try_for_each(|(key, value)| {
+            let text = std::fs::read_to_string(&file)?;
+            let text = RobotConfig::change(&text, table, key, &format!("{value:?}"))?;
+            write_atomic(&file, text)?;
+            anyhow::Ok(())
+        })
     });
     match changed {
-        Ok(()) => listen(session, options),
+        Ok(()) => reconnect(session, options),
         Err(e) => session.error = Some(format!("{e:#}")),
     }
 }

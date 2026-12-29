@@ -5,7 +5,7 @@ use crate::kinematics::Chain;
 use crate::planner::{self, blend};
 use crate::{Brain, SENSOR_TIMEOUT, State};
 use anyhow::ensure;
-use nalgebra::{Quaternion, UnitQuaternion};
+use nalgebra::{Isometry3, Quaternion, UnitQuaternion};
 use robo_msgs::{
     Arm, Command, Fitted, JointState, JointTrajectory, JointTrajectoryPoint, Obstacle, Pose,
     Sensors, Time, Tool, ToolKind, ToolName,
@@ -123,6 +123,14 @@ impl ArmBrain {
     pub fn with(mut self, planner: robo_msgs::ArmPlanner) -> Self {
         self.planner = planner;
         self
+    }
+
+    /// The scene, from the arm's base, which is at `frame` in the scene's
+    /// frame. `new`: another scene, rather than the same one seen from where
+    /// the base stands now. What the gripper holds, it keeps.
+    pub fn set_scene(&mut self, obstacles: &[Obstacle], frame: &Isometry3<f64>, new: bool) {
+        let q = self.joints.as_deref();
+        self.body.set_scene(obstacles, frame, new, q);
     }
 
     /// Where a motion from `from` begins: it may have stopped a little
@@ -515,7 +523,8 @@ impl Brain for ArmBrain {
     }
 
     fn set_obstacles(&mut self, obstacles: &[Obstacle]) {
-        self.body.set_obstacles(obstacles);
+        let frame = Isometry3::identity();
+        self.set_scene(obstacles, &frame, true);
     }
 
     fn grip(&mut self, close: bool) {

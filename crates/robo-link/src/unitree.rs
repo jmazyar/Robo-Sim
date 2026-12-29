@@ -192,6 +192,16 @@ fn height(s: &SportModeState) -> Option<f64> {
     (h.is_finite() && h > 0.0).then_some(h)
 }
 
+impl Unitree {
+    /// Sends a velocity request. `must_arrive` waits for a busy network
+    /// instead of dropping it.
+    fn velocity(&mut self, t: &Twist, must_arrive: bool) -> anyhow::Result<()> {
+        self.sent += 1;
+        let msg = request(self.model, self.sent, t);
+        self.link.publish(self.model.requests(), &msg, must_arrive)
+    }
+}
+
 impl RobotLink for Unitree {
     fn sensors(&mut self) -> Sensors {
         let state = self.state.take();
@@ -214,9 +224,12 @@ impl RobotLink for Unitree {
                 None => anyhow::bail!("a walking robot without an arm only understands velocities"),
             };
         };
-        self.sent += 1;
-        let msg = request(self.model, self.sent, t);
-        self.link.publish(self.model.requests(), &msg, false)
+        self.velocity(t, false)
+    }
+
+    fn send_stop(&mut self) -> anyhow::Result<()> {
+        // Nothing replaces the last one.
+        self.velocity(&Twist::default(), true)
     }
 
     fn sit(&mut self, sit: bool) -> anyhow::Result<bool> {
@@ -224,7 +237,8 @@ impl RobotLink for Unitree {
             return Ok(false);
         };
         self.sent += 1;
-        self.link.publish(self.model.requests(), &msg, false)?;
+        // Sent once, unlike velocities: it must arrive.
+        self.link.publish(self.model.requests(), &msg, true)?;
         Ok(true)
     }
 
