@@ -173,6 +173,9 @@ pub struct Options {
     maps: PathBuf,
     /// Where the real robot was connected last.
     address: Address,
+    /// The other real robots of the project that was opened, which Connect
+    /// all connects beside the first one.
+    others: Vec<projects::OtherRobot>,
     /// Move the camera to the robot.
     look: bool,
     /// The next click in the view tells the real robot where it stands.
@@ -375,6 +378,7 @@ fn main() -> anyhow::Result<()> {
         find: false,
         maps: library.maps_folder(),
         address: Address::default(),
+        others: Vec::new(),
         look: args.close_up,
         place_robot: false,
         add_robot: None,

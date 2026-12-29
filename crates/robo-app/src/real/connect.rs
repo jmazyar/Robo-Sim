@@ -209,7 +209,11 @@ const REPLAY: &str = "Plays a ROS 2 recording of a robot, a bag, as if the robot
                       connected now. Nothing is sent to any robot.";
 
 const NAMESPACE_HELP: &str = "Leave empty unless the robot's topics start with a name, like \
-                              /robot1/odom: then robot1.";
+                              /robot1/odom: then robot1. Each robot connected beside the first \
+                              has a namespace of its own.";
+
+const CONNECT_ALL: &str = "Connects this robot, then the other robots that the project keeps, \
+                           each with its own address, namespace and place.";
 
 pub(super) fn connect(
     ui: &mut egui::Ui,
@@ -243,6 +247,7 @@ pub(super) fn connect(
     let (file, cfg) = match &this.another {
         Some(Another {
             robot: Some((file, cfg)),
+            ..
         }) => (file.as_path(), cfg),
         Some(_) => {
             ui.weak("Choose the other robot first, on page 1.");
@@ -271,12 +276,17 @@ pub(super) fn connect(
         Connection::Mavlink | Connection::Ur | Connection::Json
     );
     let net = &mut this.net;
+    // The first robot's namespace is the setting's; another one has its own.
+    let namespace = match &mut this.another {
+        Some(another) => &mut another.namespace,
+        None => &mut settings.namespace,
+    };
     let mut changed = false;
     egui::Grid::new("real").show(ui, |ui| {
         changed |= net.rows(ui, connection, address, recent);
         if zenoh {
             ui.label("Namespace").on_hover_text(NAMESPACE_HELP);
-            let field = egui::TextEdit::singleline(&mut settings.namespace).hint_text("none");
+            let field = egui::TextEdit::singleline(namespace).hint_text("none");
             let response = ui.add_sized([260.0, 20.0], field);
             text_menu::menu(&response, true);
             changed |= response.on_hover_text(NAMESPACE_HELP).lost_focus();
@@ -286,6 +296,7 @@ pub(super) fn connect(
     changed |= net.advanced(ui, connection, address);
     changed |= net.tools(ui, connection, address);
     let saved = address.trim().to_owned();
+    let namespace = namespace.trim().to_owned();
     // Through the chosen network adapter.
     let address = net.to_use(connection, &saved);
     if changed {
@@ -294,24 +305,34 @@ pub(super) fn connect(
     }
     ui.horizontal(|ui| {
         let simple = !address.is_empty() || zenoh;
-        if ui
+        let one = ui
             .add_enabled(simple, egui::Button::new("Connect"))
             .on_disabled_hover_text("Enter the robot's address first.")
-            .clicked()
-        {
+            .clicked();
+        // An opened project's other robots too.
+        let mut all = false;
+        if !adding && !options.others.is_empty() {
+            let text = format!("Connect all {}", options.others.len() + 1);
+            let button = ui.add_enabled(simple, egui::Button::new(text));
+            all = button.on_hover_text(CONNECT_ALL).clicked();
+        }
+        if one || all {
             let robot = crate::library::id(&file);
             files.1.remember_address(&robot, &saved);
             files.0.save_settings(&files.1);
             let address = Address {
                 connect: (!address.is_empty()).then_some(address),
                 listen: None,
-                namespace: files.1.namespace.clone(),
+                namespace,
             };
             if adding {
                 connect_another(this, session, options, &file, Some(&address));
             } else {
                 options.address = address;
                 listen(session, options);
+            }
+            if all {
+                connect_others(session, options);
             }
             this.result = None;
         }
@@ -355,9 +376,9 @@ fn connect_another(
     file: &Path,
     address: Option<&Address>,
 ) {
-    let added = options.scene().and_then(|s| {
-        session.connect_another(file, &s, address, options.at_start)
-    });
+    let added = options
+        .scene()
+        .and_then(|s| session.connect_another(file, &s, address, options.at_start, None));
     match added {
         Ok(name) => {
             let text = format!(
@@ -369,6 +390,54 @@ fn connect_another(
             this.page = 2;
         }
         Err(e) => session.error = Some(format!("The robot was not connected: {e:#}")),
+    }
+}
+
+/// Connects the other robots that the opened project keeps, each with its
+/// own address, namespace and place, beside the first one just connected.
+/// Says which ones were not connected, and why. The first one is chosen
+/// again.
+fn connect_others(session: &mut Session, options: &Options) {
+    if !session.is_real() {
+        return;
+    }
+    let scene = match options.scene() {
+        Ok(scene) => scene,
+        Err(e) => {
+            session.error = Some(format!("The other robots were not connected: {e:#}"));
+            return;
+        }
+    };
+    let mut failed = Vec::new();
+    for other in &options.others {
+        let typed = other.address.trim().to_owned();
+        let address = Address {
+            connect: (!typed.is_empty()).then_some(typed),
+            listen: None,
+            namespace: other.namespace.trim().to_owned(),
+        };
+        // A virtual one has no address.
+        let address = (!other.practice).then_some(&address);
+        let (at_start, spot) = (options.at_start, Some(other.start));
+        let added = session.connect_another(&other.robot, &scene, address, at_start, spot);
+        if let Err(e) = added {
+            let name = crate::library::label(&other.robot);
+            failed.push(format!("{name}: {e:#}."));
+        }
+    }
+    session.choose(0);
+    let all = options.others.len() + 1;
+    if failed.is_empty() {
+        session.notice = Some(format!(
+            "All {all} robots are connected. The Robot list chooses which one the panel and \
+             the drive pad act on."
+        ));
+    } else {
+        session.error = Some(format!(
+            "{} of the {all} robots were not connected. {}",
+            failed.len(),
+            failed.join(" ")
+        ));
     }
 }
 

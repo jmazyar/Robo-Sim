@@ -49,10 +49,11 @@ const ANOTHER: &str = "Connects one more robot, beside those connected, through 
                        on. Up to 8.";
 
 /// Another robot to connect beside those connected: its robot file, and
-/// what the file says, once it is chosen.
+/// what the file says, once it is chosen, and its ROS 2 namespace.
 #[derive(Default)]
 struct Another {
     robot: Option<(PathBuf, RobotConfig)>,
+    namespace: String,
 }
 
 struct Testing {

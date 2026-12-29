@@ -40,6 +40,8 @@ pub(super) struct Link {
     /// The simulation that it drives, as [`Session::generation`] counts: a
     /// higher one is another simulation.
     pub(super) generation: u32,
+    /// It drives real robots, not a simulation.
+    pub(super) real: bool,
     /// The failed steps of each robot that the program was told of, by its
     /// number, as [`Session::failures_of`] counts.
     failures: Vec<u32>,
@@ -64,6 +66,7 @@ impl Link {
             until: None,
             closed: Arc::default(),
             generation: session.generation,
+            real: session.is_real(),
             failures: Vec::new(),
         };
         link.skip_failures(session);
@@ -117,10 +120,17 @@ impl Link {
 
     /// Draws what the program plotted in the Graphs window.
     pub(super) fn plot(&mut self, session: &mut Session) {
-        let Some((runner, _)) = session.for_program() else {
-            return;
+        let time = if session.is_real() {
+            let Some(body) = session.body_of(0) else {
+                return;
+            };
+            body.time
+        } else {
+            let Some((runner, _)) = session.for_program() else {
+                return;
+            };
+            runner.sim.time()
         };
-        let time = runner.sim.time();
         if let Some(values) = self.guest.take_plots() {
             session.from_program.add_more(time, values);
         }
@@ -133,13 +143,16 @@ impl Link {
         if self.stream.is_none() {
             self.accept();
         }
+        if held || self.stream.is_none() {
+            return;
+        }
+        if session.is_real() {
+            self.serve_real(session);
+            return;
+        }
         let Some(stream) = &mut self.stream else {
             return;
         };
-        // A real robot's lines wait.
-        if held || session.is_real() {
-            return;
-        }
         if let Some(until) = self.until {
             let Some((runner, seen)) = session.for_program_of(self.guest.asked()) else {
                 return;
@@ -171,6 +184,56 @@ impl Link {
                 }
                 Answer::After(seconds) => {
                     self.until = Some(runner.sim.time() + seconds);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Link {
+    /// The same for real robots: each line goes to the robot that it names,
+    /// as long as that one is heard, and a step waits as long in real time.
+    fn serve_real(&mut self, session: &Session) {
+        // Driving by hand goes on only while it is sent again and again.
+        for i in 0..session.names.len() {
+            if let Some(twist) = self.guest.manual_of(i)
+                && let Some(body) = session.body_of(i)
+                && !body.lost
+            {
+                body.driver.manual(twist);
+            }
+        }
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        if let Some(until) = self.until {
+            let body = session.body_of(self.guest.asked());
+            if body.as_ref().is_some_and(|b| b.time < until) {
+                return;
+            }
+            self.until = None;
+            let _ = writeln!(stream, "{}", self.guest.reply_real(body.as_ref()));
+        }
+        loop {
+            let Some(line) = locked(&self.lines).pop_front() else {
+                return;
+            };
+            let robot = match self.guest.robot_for(&line) {
+                Ok(robot) => robot,
+                Err(reply) => {
+                    let _ = writeln!(stream, "{reply}");
+                    continue;
+                }
+            };
+            let body = session.body_of(robot);
+            match self.guest.answer_real(body.as_ref(), &line) {
+                Answer::Now(reply) => {
+                    let _ = writeln!(stream, "{reply}");
+                }
+                Answer::After(seconds) => {
+                    let now = body.as_ref().map_or(0.0, |b| b.time);
+                    self.until = Some(now + seconds);
                     return;
                 }
             }
@@ -348,6 +411,109 @@ pub fn serve_chats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use robo_sim::Scene;
+    use serde_json::{Value, json};
+    use std::sync::mpsc::Receiver;
+    use std::time::{Duration, Instant};
+
+    /// A program's end of the connection: what it sends, and the answers
+    /// that came.
+    struct Program {
+        stream: TcpStream,
+        answers: Receiver<String>,
+    }
+
+    /// Asks what `line` asks, as a program does, and lets the app answer, as
+    /// each frame does, until the answer comes.
+    fn ask(link: &mut Link, session: &mut Session, program: &mut Program, line: &str) -> Value {
+        writeln!(program.stream, "{line}").unwrap();
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(40), "{line}");
+            std::thread::sleep(Duration::from_millis(20));
+            session.advance(0.02);
+            link.serve(session, false);
+            if let Ok(answer) = program.answers.try_recv() {
+                return serde_json::from_str(&answer).unwrap();
+            }
+        }
+    }
+
+    /// Where the state says that the robot is: x and y.
+    fn at(state: &Value) -> [f64; 2] {
+        let xy = |i: usize| state["position"][i].as_f64().unwrap_or(f64::NAN);
+        [xy(0), xy(1)]
+    }
+
+    #[test]
+    fn a_program_drives_real_robots_by_name() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene = Scene::load(root.join("scenes/empty.toml"))?;
+        let amr = root.join("robots/amr.toml");
+        let mut session = Session::practise(&amr, &scene)?;
+        session.connect_another(&amr, &scene, None, true, None)?;
+        // Each is let move, as the Drive page does for the chosen one.
+        session.drive(&scene, 0.5, true, None, false)?;
+        session.choose(0);
+        session.drive(&scene, 0.5, true, None, false)?;
+        let start = Instant::now();
+        let ready = |s: &Session, i: usize| s.body_of(i).is_some_and(|b| b.driving && !b.lost);
+        while !(ready(&session, 0) && ready(&session, 1)) {
+            assert!(start.elapsed() < Duration::from_secs(40), "too slow");
+            std::thread::sleep(Duration::from_millis(20));
+            session.advance(0.02);
+        }
+        let mut guest = Guest::new(session.cfg_of(0).clone(), scene.clone())?;
+        guest.add_robot("amr", session.cfg_of(1).clone())?;
+        let mut link = Link::new(guest, &session)?;
+        let stream = TcpStream::connect(("127.0.0.1", link.port()?))?;
+        let (send, answers) = std::sync::mpsc::channel();
+        let reader = stream.try_clone()?;
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut program = Program { stream, answers };
+        let (link, session, program) = (&mut link, &mut session, &mut program);
+
+        let of_amr = r#"{"do": "state", "robot": "amr"}"#;
+        let state = ask(link, session, program, of_amr);
+        assert_eq!(state["ok"], true, "{state}");
+        assert_eq!(state["state"]["real"], true);
+        assert_eq!(state["state"]["robots"], json!(["main", "amr"]));
+        // A goal for the second moves only the second.
+        let go = r#"{"do": "go", "to": [1.0, 1.0, 0.0], "robot": "amr"}"#;
+        assert_eq!(ask(link, session, program, go)["ok"], true);
+        let step = r#"{"do": "step", "seconds": 0.1}"#;
+        let mut there = false;
+        for _ in 0..200 {
+            // A step waits as long in real time.
+            let first = ask(link, session, program, step);
+            let [x, y] = at(&first["state"]);
+            let moved = x.hypot(y) > 0.15;
+            assert!(!moved, "the first moved: {first}");
+            let second = ask(link, session, program, of_amr);
+            let [x, y] = at(&second["state"]);
+            if (x - 1.0).hypot(y - 1.0) < 0.3 {
+                there = true;
+                break;
+            }
+        }
+        assert!(there, "the second did not get there");
+        let stop = r#"{"do": "stop", "robot": "amr"}"#;
+        assert_eq!(ask(link, session, program, stop)["ok"], true);
+        // What only a simulation does is refused plainly.
+        let carry = ask(link, session, program, r#"{"do": "carry"}"#);
+        assert_eq!(carry["ok"], false);
+        let why = carry["error"].as_str().unwrap_or_default();
+        assert!(why.contains("simulated"), "{why}");
+        let nobody = r#"{"do": "state", "robot": "nobody"}"#;
+        assert_eq!(ask(link, session, program, nobody)["ok"], false);
+        Ok(())
+    }
 
     #[test]
     fn the_app_says_why_a_step_failed() {

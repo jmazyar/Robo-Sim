@@ -11,6 +11,7 @@ use robo_link::{
     Address, Cloud, Costmap, Driver, Frames, Offer, Picture, Practice, Report, SlamOrder, Terms,
     Traffic,
 };
+use robo_models::serve::Body;
 use robo_msgs::{
     Arm, Camera, Cameras, Imu, LaserScan, Lidar3d, Odometry, Pose, RobotConfig, RobotKind, Sensors,
     Step, Twist, Words,
@@ -96,6 +97,18 @@ impl Link {
             lost: false,
         }
     }
+}
+
+/// How a real robot was connected, to connect it again.
+pub struct Connected {
+    /// Its robot file.
+    pub file: PathBuf,
+    pub address: Address,
+    /// Where it stands in the scene when it starts: x and y in metres, and
+    /// its heading in degrees. None for the first one.
+    pub spot: Option<[f32; 3]>,
+    /// It is a virtual one.
+    pub practice: bool,
 }
 
 /// What is known about the real robot.
@@ -393,8 +406,9 @@ impl Session {
 
     /// Connects to another real robot, made from the file `robot`, beside
     /// those connected already, and chooses it. Without `address`, it is a
-    /// virtual one. It stands where the scene's next robot starts, or else a
-    /// metre to the left of the one before, if `at_start`. Nothing moves
+    /// virtual one. It stands at `spot`, x and y in metres and its heading in
+    /// degrees, if `at_start`; without a spot, where the scene's next robot
+    /// starts, or else a metre to the left of the one before. Nothing moves
     /// before `drive`. Returns its name, such as "amr 2".
     pub fn connect_another(
         &mut self,
@@ -402,6 +416,7 @@ impl Session {
         scene: &Scene,
         address: Option<&Address>,
         at_start: bool,
+        spot: Option<[f32; 3]>,
     ) -> anyhow::Result<String> {
         anyhow::ensure!(self.is_real(), "connect to the first robot first");
         let k = self.names.len();
@@ -410,7 +425,7 @@ impl Session {
             "up to {MOST_ROBOTS} robots can be connected"
         );
         let cfg = RobotConfig::load(robot)?;
-        let spot = spot_for(scene, k);
+        let spot = spot.unwrap_or_else(|| spot_for(scene, k));
         let (link, cfg) = match address {
             Some(address) => {
                 cfg.navigation.check_real()?;
@@ -480,6 +495,51 @@ impl Session {
             Mode::Real { links, .. } => links.get(i).map(|link| link.file.as_path()),
             Mode::Simulated { .. } => None,
         }
+    }
+
+    /// How each real robot was connected, the first one first. Empty in the
+    /// simulation.
+    pub fn connections(&self) -> Vec<Connected> {
+        let Mode::Real { links, .. } = &self.mode else {
+            return Vec::new();
+        };
+        let connected = links.iter().map(|link| Connected {
+            file: link.file.clone(),
+            address: link.address.clone(),
+            spot: link.spot,
+            practice: link.practice.is_some(),
+        });
+        connected.collect()
+    }
+
+    /// The `i`th real robot, for a program that drives it: its driver, and
+    /// what is known of it. None in the simulation.
+    pub fn body_of(&self, i: usize) -> Option<Body<'_>> {
+        let Mode::Real { links, start, .. } = &self.mode else {
+            return None;
+        };
+        let link = links.get(i)?;
+        let (seen, view, goal) = match i == self.chosen {
+            true => (&self.seen, &self.view, self.goal),
+            false => {
+                let member = self.crew.get(i)?;
+                (&member.seen, &member.view, member.goal)
+            }
+        };
+        let about = &link.about;
+        let silent = about.silence.is_none_or(|s| s > LOST_AFTER);
+        Some(Body {
+            driver: &link.driver,
+            seen,
+            view,
+            later: about.steps_left,
+            now: goal.is_some() || about.doing,
+            driving: about.driving,
+            silence: about.silence,
+            lost: link.lost || silent,
+            speaker: about.speaker,
+            time: start.elapsed().as_secs_f64(),
+        })
     }
 
     /// Whether nothing was heard from the `i`th real robot for a while, while
@@ -2173,7 +2233,7 @@ mod tests {
         let scene = Scene::load(root.join("scenes/empty.toml"))?;
         let amr = root.join("robots/amr.toml");
         let mut session = Session::practise(&amr, &scene)?;
-        let name = session.connect_another(&amr, &scene, None, true)?;
+        let name = session.connect_another(&amr, &scene, None, true, None)?;
         assert_eq!(session.names, ["main", "amr"]);
         assert_eq!((name.as_str(), session.chosen()), ("amr", 1));
         assert_eq!(session.sim().robots(), 2);
@@ -2204,6 +2264,8 @@ mod tests {
             links[1].practice = None;
         }
         poll_until(&mut session, |s| s.lost_of(1));
+        // A program's requests no longer go to it.
+        assert!(session.body_of(1).is_some_and(|b| b.lost));
         let told = session.error.clone().unwrap_or_default();
         assert!(told.starts_with("amr lost its connection"), "{told}");
         session.choose(0);

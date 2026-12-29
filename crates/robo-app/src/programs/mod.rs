@@ -141,10 +141,14 @@ const ABOUT: &str = "A Python program drives the robot here, as it would drive t
                      Python setup…).";
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
-const REAL: &str = "Programs run in the simulation. Disconnect the real robot first.";
+const REAL: &str = "The AI drives only in the simulation. Disconnect the real robot first.";
+/// What Run does while real robots are connected.
+const REAL_RUN: &str = "Run drives the real robots: each robot that the program names, once it \
+                        may drive. Keep the emergency stop at hand.";
 /// Why a program that ran was stopped.
 const AGAIN: &str = "The simulation started again, so the program was stopped.";
 const REAL_NOW: &str = "A real robot was connected, so the program was stopped.";
+const CHANGED: &str = "The real robots changed, so the program was stopped, and so were they.";
 const CHECK_SETUP: &str = "Says what this computer has for programs: Python, the AI, and \
                            listening and speaking. Nothing is installed.";
 /// The Python that checks the setup. It prints what is missing, and how to
@@ -586,7 +590,7 @@ impl Programs {
                     ui.weak("It runs.");
                 }
             } else {
-                let can = !real && !self.code.trim().is_empty();
+                let can = !self.code.trim().is_empty();
                 let run = ui.add_enabled(can, egui::Button::new("Run"));
                 if run.on_hover_text(RUN).clicked() {
                     todo = Some(Todo::Run);
@@ -604,7 +608,7 @@ impl Programs {
                     }
                 }
                 if real {
-                    ui.weak(REAL);
+                    ui.weak(REAL_RUN);
                 }
             }
         });
@@ -880,7 +884,6 @@ impl Programs {
         session: &mut Session,
         options: &Options,
     ) -> anyhow::Result<()> {
-        ensure!(!session.is_real(), REAL);
         let file = self.save(folder)?;
         let path = file.display().to_string();
         self.launch(folder, session, options, &[path.as_str()], false, false)?;
@@ -899,7 +902,8 @@ impl Programs {
         pilot: bool,
         mission: bool,
     ) -> anyhow::Result<()> {
-        ensure!(!session.is_real(), REAL);
+        // A program of one's own may drive real robots; the AI does not.
+        ensure!(!session.is_real() || !(pilot || mission), REAL);
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
         let link = Link::new(guest, session)?;
@@ -938,7 +942,7 @@ impl Programs {
             if job.mission {
                 session.paused = false;
             }
-            session.stop();
+            session.stop_all();
         }
         self.say(why);
     }
@@ -1153,13 +1157,20 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
     let Some(job) = &mut programs.job else {
         return;
     };
-    // A program drives one simulation. When that started again, or a real
-    // robot took its place, it has nothing left to drive, and what is shown
-    // now is left as it is.
-    let gone = |link: &Link| link.generation != session.generation || session.is_real();
+    // A program drives one simulation, or the real robots connected when it
+    // started. When that changed, it has nothing left to drive: a simulation
+    // is left as it is, and real robots stop.
+    let real = session.is_real();
+    let gone = |link: &Link| link.generation != session.generation || link.real != real;
+    let drove_real = job.link.as_ref().is_some_and(|link| link.real);
     if job.link.as_ref().is_some_and(gone) {
-        let why = if session.is_real() { REAL_NOW } else { AGAIN };
-        programs.end(None, why);
+        let why = match (drove_real, real) {
+            (true, _) => CHANGED,
+            (false, true) => REAL_NOW,
+            (false, false) => AGAIN,
+        };
+        let session: &mut Session = &mut session;
+        programs.end(drove_real.then_some(session), why);
         return;
     }
     if let Some(link) = &mut job.link {

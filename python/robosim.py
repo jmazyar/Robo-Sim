@@ -1291,7 +1291,8 @@ class _Program:
     @property
     def robots(self):
         """Every robot of the scene by its name: "main" is `robot`, then
-        those that the scene adds. A real robot is only "main". Each takes
+        those that the scene adds, or the real robots that the app has
+        connected; a Connection's robot is only "main". Each takes
         the same commands as `robot`, and runs on its own:
 
             helper = sim.robots["helper"]

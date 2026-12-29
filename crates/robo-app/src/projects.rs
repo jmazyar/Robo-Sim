@@ -56,6 +56,52 @@ struct Project {
     /// The routes of the scene's other robots, by their names.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     routes: BTreeMap<String, RoutePlan>,
+    /// The real robots connected beside the first one, which Connect all
+    /// connects again. Older projects have none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    others: Vec<OtherRobot>,
+}
+
+/// A real robot connected beside the first one, as a project keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct OtherRobot {
+    /// Its robot file, from the data folder if it is inside it.
+    pub robot: PathBuf,
+    /// Where it answers. Empty: look on the local network.
+    pub address: String,
+    /// Its ROS 2 namespace.
+    pub namespace: String,
+    /// Where it stands in the scene when it starts: x and y in metres, and
+    /// its heading in degrees.
+    pub start: [f32; 3],
+    /// It is a virtual one, to practise with.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub practice: bool,
+}
+
+/// The real robots connected beside the first one now, to keep in a project,
+/// with their files from the data folder. Without real robots connected,
+/// those of the project that was opened.
+fn others_now(session: &Session, options: &Options, data: &Path) -> Vec<OtherRobot> {
+    if !session.is_real() {
+        return options.others.clone();
+    }
+    let others = session.connections().into_iter().skip(1).map(|c| {
+        // A virtual one is started anew, with an address of its own.
+        let (address, namespace) = match c.practice {
+            true => (String::new(), String::new()),
+            false => (c.address.connect.unwrap_or_default(), c.address.namespace),
+        };
+        OtherRobot {
+            robot: inside(&c.file, data),
+            address,
+            namespace,
+            start: c.spot.unwrap_or_default(),
+            practice: c.practice,
+        }
+    });
+    others.collect()
 }
 
 /// A patrol as older projects kept it: the stops by name, in order, those
@@ -260,7 +306,12 @@ pub fn window(
     if let Some(ask) = show.project.take() {
         match (ask, projects.file.clone()) {
             (Ask::Save, Some(file)) => {
-                let saved = save(&file, &options, &mut files, &mut programs, &route);
+                let now = Now {
+                    options: &options,
+                    session: &session,
+                    route: &route,
+                };
+                let saved = save(&file, &now, &mut files, &mut programs);
                 report(saved, &file, &mut session, "saved");
             }
             _ => projects.browser = Some(browser(ask, &projects, &data, &files)),
@@ -297,7 +348,12 @@ pub fn window(
         browse::remember(&mut files.1.recent_folders, folder.to_owned());
     }
     if saving {
-        let saved = save(&file, &options, &mut files, &mut programs, &route);
+        let now = Now {
+            options: &options,
+            session: &session,
+            route: &route,
+        };
+        let saved = save(&file, &now, &mut files, &mut programs);
         if saved.is_ok() {
             projects.file = Some(file.clone());
         }
@@ -370,15 +426,21 @@ fn report(done: anyhow::Result<()>, file: &Path, session: &mut Session, what: &s
     }
 }
 
-/// Writes the project in `file`, with the route. The program is saved first
-/// if it changed.
-fn save(
-    file: &Path,
-    options: &Options,
-    files: &mut Files,
-    programs: &mut Programs,
-    route: &Route,
-) -> anyhow::Result<()> {
+/// What a project keeps of what is open now.
+struct Now<'a> {
+    options: &'a Options,
+    session: &'a Session,
+    route: &'a Route,
+}
+
+/// Writes the project in `file`, with the route and the real robots
+/// connected beside the first one. The program is saved first if it changed.
+fn save(file: &Path, now: &Now, files: &mut Files, programs: &mut Programs) -> anyhow::Result<()> {
+    let Now {
+        options,
+        session,
+        route,
+    } = *now;
     anyhow::ensure!(
         options.edited.is_none(),
         "the scene has changes: save or discard them in the scene editor first"
@@ -398,6 +460,7 @@ fn save(
         steps: Vec::new(),
         route: route.plan_of(MAIN).cloned().unwrap_or_default(),
         routes: route.other_plans(),
+        others: others_now(session, options, &data),
     };
     let text = toml::to_string(&project)?;
     if let Some(parent) = file.parent() {
@@ -436,6 +499,13 @@ fn open_project(
         files.1.addresses.insert(id, project.address.clone());
     }
     files.1.namespace = project.namespace.clone();
+    // Its other real robots, which Connect all connects.
+    options.others = (project.others.iter())
+        .map(|other| OtherRobot {
+            robot: data.join(&other.robot),
+            ..other.clone()
+        })
+        .collect();
     programs.open_project(&project.program, &project.task, &data);
     let (plan, left_out) = if project.route.is_empty() {
         old_route(project.patrol.as_ref(), &steps, session.is_arm())
@@ -471,9 +541,49 @@ mod tests {
             steps: Vec::new(),
             route: RoutePlan::from_patrol(&["Kitchen".into()], &[], 2.0, 3, false),
             routes: BTreeMap::from([("helper".into(), helper)]),
+            others: Vec::new(),
         };
         let text = toml::to_string(&project)?;
         assert_eq!(toml::from_str::<Project>(&text)?, project);
+        // Without other real robots, nothing is written of them.
+        assert!(!text.contains("others"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_project_keeps_every_real_robot() -> anyhow::Result<()> {
+        let project = Project {
+            robot: "robots/amr.toml".into(),
+            scene: "scenes/home.toml".into(),
+            address: "tcp/192.168.1.20:7447".into(),
+            namespace: "robot1".into(),
+            others: vec![
+                OtherRobot {
+                    robot: "robots/amr.toml".into(),
+                    address: "tcp/192.168.1.21:7447".into(),
+                    namespace: "robot2".into(),
+                    start: [0.0, 1.0, 90.0],
+                    practice: false,
+                },
+                OtherRobot {
+                    robot: "robots/arm6.toml".into(),
+                    start: [2.0, 0.0, 0.0],
+                    practice: true,
+                    ..OtherRobot::default()
+                },
+            ],
+            ..Project::default()
+        };
+        let text = toml::to_string(&project)?;
+        assert_eq!(toml::from_str::<Project>(&text)?, project);
+        assert!(text.contains("robot2"), "{text}");
+        // Only a virtual one says so.
+        assert_eq!(text.matches("practice").count(), 1, "{text}");
+        // An older project, without them, opens as before.
+        let older = "robot = \"robots/amr.toml\"\naddress = \"tcp/192.168.1.20:7447\"\n";
+        let older = toml::from_str::<Project>(older)?;
+        assert!(older.others.is_empty());
+        assert_eq!(older.address, "tcp/192.168.1.20:7447");
         Ok(())
     }
 

@@ -106,7 +106,9 @@ while sim.step() and not (sim.robot.reached and helper.reached):
     pass
 ```
 
-Each robot has its own sensors, events and arm. A program in another language adds `"robot": "helper"` to a request; without it, the request is for the first robot. A name that the scene does not have gets an answer such as `There is no robot called 'x' in this scene. Robots: main, helper.` A real robot has only `"main"`.
+Each robot has its own sensors, events and arm. A program in another language adds `"robot": "helper"` to a request; without it, the request is for the first robot. A name that the scene does not have gets an answer such as `There is no robot called 'x' in this scene. Robots: main, helper.`
+
+The same works with real robots. Run the program in the app's Program window while several real robots are connected, and `sim.robots` holds each by the name that the app shows, such as `"main"` and `"amr 2"`. A request goes only to a robot that is connected and heard, and makes it move only once it may drive, on its Drive page; `stop` stops that one, and when the program ends every robot stops. `sim.step(seconds)` waits until the time has really passed. `carry`, `set_faults`, `move_joints`, and, in the app, cameras and the microphone, answer with an error that says why. `robosim.Connection`, beside `robosim.py`, connects to one real robot, called `"main"`.
 
 ## Seeing, and one program for both places
 
