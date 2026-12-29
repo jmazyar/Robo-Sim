@@ -461,6 +461,9 @@ struct Values {
     /// The robot's file, and when it was changed, as read.
     path: PathBuf,
     modified: Option<SystemTime>,
+    /// The file's text as read, which `before` comes from: changes are
+    /// checked against it without reading the file in every frame of a drag.
+    text: String,
     before: RobotConfig,
     now: RobotConfig,
     wrong: Wrong,
@@ -517,12 +520,10 @@ impl Working {
 impl Values {
     /// Finds whether values changed, and those that the robot's file cannot
     /// have.
-    fn check(&mut self, path: &Path) {
+    fn check(&mut self) {
         self.edited = entries(&self.before) != entries(&self.now);
         let adding = self.adding.as_deref();
-        let checked = std::fs::read_to_string(path)
-            .map_err(|e| Wrong::from([(String::new(), e.to_string())]))
-            .and_then(|text| apply(&text, &self.before, &self.now, adding));
+        let checked = apply(&self.text, &self.before, &self.now, adding);
         self.wrong = checked.err().unwrap_or_default();
     }
 }
@@ -534,6 +535,7 @@ fn read(path: &Path, modified: Option<SystemTime>) -> anyhow::Result<Values> {
     Ok(Values {
         path: path.to_path_buf(),
         modified,
+        text,
         before: cfg.clone(),
         now: cfg,
         wrong: Wrong::new(),
@@ -614,7 +616,7 @@ fn contents(
     let arms = &mut state.arms;
     changed |= carried(ui, v, arms, robots, &robot, angles, &slides);
     if changed {
-        v.check(&robot);
+        v.check();
     }
     ui.add_space(4.0);
     ui.weak(SENSORS);
@@ -646,7 +648,7 @@ fn contents(
     }
     if redo && let Some(undone) = v.undone.take() {
         v.now = undone;
-        v.check(&robot);
+        v.check();
     }
     if save {
         // Another robot whose file is shared gets a copy of its own first.

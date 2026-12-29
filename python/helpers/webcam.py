@@ -18,6 +18,7 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 # OpenCV's own warnings, such as for a camera number that is not there,
@@ -129,6 +130,22 @@ def snapshot(source):
     return cv2.imdecode(numpy.frombuffer(data, dtype=numpy.uint8), cv2.IMREAD_COLOR)
 
 
+def shown(source):
+    """The address without a user name and password, to show."""
+    if source.isdigit():
+        return f"camera {source}"
+    try:
+        parts = urllib.parse.urlsplit(source)
+    except ValueError:
+        return "the camera"
+    if parts.username is None and parts.password is None:
+        return source
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urllib.parse.urlunsplit(parts._replace(netloc=host))
+
+
 def capture(source, width, height, fps):
     width, height = max(1, width), max(1, height)
     every = 1.0 / min(FASTEST, max(SLOWEST, fps))
@@ -137,7 +154,7 @@ def capture(source, width, height, fps):
     if not snapshots:
         camera = open_camera(source)
         if not camera.isOpened():
-            what = f"camera {source}" if source.isdigit() else source
+            what = shown(source)
             problem(f"Could not open {what}. Is it there, and not used by another program?")
             sys.exit(1)
         if source.isdigit():
@@ -168,11 +185,11 @@ def capture(source, width, height, fps):
                     ok = frame is not None
             except Exception as e:  # noqa: BLE001 - a network camera can fail in many ways
                 ok, frame = False, None
-                problem(f"No picture from {source}: {e}")
+                problem(f"No picture from {shown(source)}: {e}")
             if not ok or frame is None:
                 failures += 1
                 if failures == 20:
-                    problem(f"No pictures come from {source}.")
+                    problem(f"No pictures come from {shown(source)}.")
                 time.sleep(0.1)
                 continue
             failures = 0

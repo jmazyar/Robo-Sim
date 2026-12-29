@@ -1911,6 +1911,9 @@ struct Real {
     /// The last thing that went wrong, until the next request.
     error: Option<String>,
     start: Instant,
+    /// When the program last asked something, or a step that it waited for
+    /// ended: a speed it drives with is not sent again after [`UNASKED`].
+    asked_at: Instant,
     /// The scene's zones to keep out of, if one was given.
     keep_out: Vec<[f64; 4]>,
 }
@@ -1946,6 +1949,7 @@ impl Real {
             heard: None,
             error: None,
             start: Instant::now(),
+            asked_at: Instant::now(),
             keep_out,
         };
         // Until the robot has said something.
@@ -2003,6 +2007,12 @@ impl Real {
     fn answer(&mut self, request: Request) -> anyhow::Result<()> {
         self.error = None;
         self.seat.note = None;
+        // A speed that the program stopped asking for, as when it slept or
+        // hung, is not sent again: the driver stopped the robot meanwhile.
+        if self.asked_at.elapsed().as_secs_f64() >= UNASKED {
+            self.seat.manual = None;
+        }
+        self.asked_at = Instant::now();
         match request {
             Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
             Request::Drive { linear, turn } => {
@@ -2045,6 +2055,8 @@ impl Real {
                 }
             }
         }
+        // A step or `hear` that it waited for counts as asking until its end.
+        self.asked_at = Instant::now();
         // Commands go out at once.
         self.wait(0.0);
         Ok(())
@@ -2994,5 +3006,33 @@ name = "crate"
         let state = real.state();
         assert!(state["failed"].is_null(), "{state}");
         assert_eq!(state["driving"], true);
+    }
+
+    /// robo-serve sends a real robot's speed again only while the program
+    /// keeps asking: not after it asked nothing for 2 s, as when it slept.
+    #[test]
+    fn a_real_robot_forgets_a_speed_that_is_not_asked_for() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let (_robot, _, address) = robo_link::Practice::start(&cfg, &scene).unwrap();
+        let address = Address {
+            connect: address.connect,
+            listen: None,
+            namespace: address.namespace,
+        };
+        let connected = Real::connect(Path::new(root), "amr", &address, 1.0, None);
+        let mut real = connected.unwrap();
+        let ahead = Request::Drive {
+            linear: [0.1, 0.0, 0.0],
+            turn: 0.0,
+        };
+        real.answer(ahead).unwrap();
+        real.answer(Request::State).unwrap();
+        assert!(real.seat.manual.is_some(), "asked lately");
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(3));
+        real.asked_at = long_ago.unwrap();
+        real.answer(Request::State).unwrap();
+        assert!(real.seat.manual.is_none());
     }
 }

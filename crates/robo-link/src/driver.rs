@@ -31,6 +31,10 @@ const UNASKED: &str = "No request came for 2 s: the app or the program did not r
 const UNHEARD: f64 = 2.0;
 /// Said then.
 const UNHEARD_WHY: &str = "Nothing was heard from the robot, so its mission was ended.";
+/// Said when an order to move comes then: the robot is not given it, as it
+/// might not hear a stop after it either.
+const UNHEARD_ORDER: &str = "Nothing is heard from the robot, so it was not given the order. \
+                             Check its connection.";
 const NO_ANSWER: &str = "no answer came. Check that the chosen SLAM package runs on the robot";
 /// How long the robot's SLAM has to answer, such as after saving its map.
 const SLAM_ANSWER: Duration = Duration::from_secs(30);
@@ -286,6 +290,8 @@ impl Driver {
             manual: None,
             limits: None,
             moving: false,
+            heard_at: None,
+            holds: false,
             nav2_drives: false,
             moveit_moves: false,
             changes_tools: false,
@@ -454,6 +460,12 @@ struct Work {
     limits: Option<limits::Limits>,
     /// Whether the last velocity was not zero.
     moving: bool,
+    /// When anything was last heard from the robot, on the clock of
+    /// `start`. None if never.
+    heard_at: Option<f64>,
+    /// Whether the brain was told to stop since it last thought: then its
+    /// next thought holds an arm that was moving where it is.
+    holds: bool,
     /// Who does what, as the robot file says.
     nav2_drives: bool,
     moveit_moves: bool,
@@ -484,13 +496,13 @@ impl Work {
     fn run(mut self) {
         let mut next = Instant::now();
         let mut counts = [0u32; 4];
-        let (mut counted_at, mut heard_at) = (0.0, None);
+        let mut counted_at = 0.0;
         // Whether scans changed the map since it was shown, and when it was.
         let (mut map_changed, mut map_shown) = (false, f64::NEG_INFINITY);
         for tick in 0u64.. {
             let now = self.start.elapsed().as_secs_f64();
             if matches!(self.take_orders(now), Next::End) {
-                return self.halt();
+                return self.halt(None);
             }
             let mut seen = self.robot.sensors();
             let mut error_from_map = None;
@@ -504,7 +516,7 @@ impl Work {
                 *n += u32::from(a);
             }
             if arrived.contains(&true) {
-                heard_at = Some(now);
+                self.heard_at = Some(now);
             }
             let new_frames = self.take_frames(tick);
             if self.position == Position::Tf {
@@ -577,12 +589,14 @@ impl Work {
                     self.stop();
                     error = Some(UNASKED.into());
                 }
-                let silent = heard_at.is_none_or(|t| now - t > UNHEARD);
-                if silent && self.goal.is_some() {
+                if self.unheard(now) && self.goal.is_some() {
                     self.fail(UNHEARD_WHY);
                     error = Some(UNHEARD_WHY.into());
                 }
                 let mut command = self.brain.think(now);
+                // An arm's hold, which must go even if the program ends now.
+                let holds = std::mem::take(&mut self.holds) && self.goal.is_none();
+                let hold = holds.then(|| command.clone()).flatten();
                 if self.nav2_drives {
                     command = with_nav2(command, self.moving, self.carries_arm);
                 }
@@ -597,7 +611,7 @@ impl Work {
                 match self.take_orders(now) {
                     Next::GoOn => {}
                     Next::Stopped => command = None,
-                    Next::End => return self.halt(),
+                    Next::End => return self.halt(hold),
                 }
                 command = self.posture_first(command, now, &mut error);
                 if let Some(command) = command {
@@ -654,7 +668,8 @@ impl Work {
             if show_map {
                 (map_changed, map_shown) = (false, now);
             }
-            self.report(seen, error, new_rates, heard_at.map(|t| now - t), show_map);
+            let silence = self.heard_at.map(|t| now - t);
+            self.report(seen, error, new_rates, silence, show_map);
             next = (next + Duration::from_millis(10)).max(Instant::now());
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
@@ -714,11 +729,16 @@ impl Work {
                     }
                 }
                 Ok(Order::Manual(twist)) if self.driving && !self.arm => {
-                    if self.goal.is_some() {
-                        self.stop();
-                    }
-                    if let Some(limits) = self.limits {
-                        self.manual = Some((limits.clamp(&twist), now));
+                    // Standing still always goes through.
+                    if self.unheard(now) && twist != Twist::default() {
+                        crate::lock(&self.shared).report.error = Some(UNHEARD_ORDER.into());
+                    } else {
+                        if self.goal.is_some() {
+                            self.stop();
+                        }
+                        if let Some(limits) = self.limits {
+                            self.manual = Some((limits.clamp(&twist), now));
+                        }
                     }
                 }
                 Ok(Order::Go(_) | Order::Later(_) | Order::Manual(_)) => {}
@@ -793,6 +813,12 @@ impl Work {
     }
 
     fn begin(&mut self, mut step: Step) {
+        // A robot that is not heard might not hear a stop either.
+        if self.unheard(self.start.elapsed().as_secs_f64()) {
+            crate::lock(&self.shared).report.error = Some(UNHEARD_ORDER.into());
+            self.fail(UNHEARD_ORDER);
+            return;
+        }
         // A walking robot that sits stands up before it goes anywhere.
         let drives = match step {
             Step::Go(_) => true,
@@ -1039,6 +1065,7 @@ impl Work {
         self.later.clear();
         self.manual = None;
         self.brain.cancel();
+        self.holds = true;
         if self.navigation.take().is_some() {
             self.robot.cancel_navigation();
         }
@@ -1068,10 +1095,35 @@ impl Work {
         self.map_topic.clone_from(&cfg.topics.map);
     }
 
+    /// Whether nothing was heard from the robot for a while, or ever.
+    fn unheard(&self, now: f64) -> bool {
+        self.heard_at.is_none_or(|t| now - t > UNHEARD)
+    }
+
     /// The last thing it does. Robots also stop by themselves, but later.
-    fn halt(mut self) {
+    /// `hold`: what the brain thought right after it was told to stop, which
+    /// was not sent yet.
+    fn halt(mut self, hold: Option<Command>) {
         if self.navigation.is_some() {
             self.robot.cancel_navigation();
+        }
+        // An arm stops where it is rather than finish its motion: the brain
+        // holds it at its first thought after it was told to stop. Told
+        // twice, it forgets, so not again if no step began since.
+        if self.driving {
+            let trajectory = |c: &Command| matches!(c, Command::Trajectory(_));
+            let mut hold = hold.filter(trajectory);
+            if hold.is_none() {
+                if !self.holds || self.goal.is_some() {
+                    self.brain.cancel();
+                }
+                let now = self.start.elapsed().as_secs_f64();
+                hold = self.brain.think(now).filter(trajectory);
+            }
+            // Trajectories are sent as ones that must arrive.
+            if let Some(hold) = hold {
+                let _ = self.robot.send(&hold);
+            }
         }
         if self.moving {
             // The connection ends right after, so it must arrive.

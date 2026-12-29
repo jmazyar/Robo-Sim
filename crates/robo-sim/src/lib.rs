@@ -275,7 +275,7 @@ impl Simulation {
             }
         }
         body.sensors.faults = self.bodies[0].sensors.faults;
-        body.reseed(self.seed.wrapping_add(i as u64));
+        body.reseed(robot_seed(self.seed, i));
         self.palette.extend(self.colors[first..].iter().copied());
         self.bodies.push(body);
         self.world
@@ -307,13 +307,17 @@ impl Simulation {
     pub fn set_seed(&mut self, seed: u64) {
         self.seed = seed;
         for (i, body) in self.bodies.iter_mut().enumerate() {
-            body.reseed(seed.wrapping_add(i as u64));
+            body.reseed(robot_seed(seed, i));
         }
     }
 
     /// What the sensors of every robot do wrong from now on.
     pub fn set_faults(&mut self, faults: Faults) {
         for body in &mut self.bodies {
+            // Commands on their way were sent with the delay of before.
+            if body.sensors.faults.command_delay != faults.command_delay {
+                body.sent.clear();
+            }
             body.sensors.faults = faults;
         }
         // A smooth floor: the floor's grip decides, not the wheels'.
@@ -382,8 +386,9 @@ impl Simulation {
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         body.velocity = Vector::ZERO;
-        // Commands on their way were for where it was.
+        // Commands on their way, and the last one, were for where it was.
         body.sent.clear();
+        body.robot.halt();
         body.rescued = true;
         self.moves += 1;
     }
@@ -501,6 +506,8 @@ impl Simulation {
         // The robot's own delay, and a fault's on top.
         let delay = body.motors.response_delay + body.sensors.faults.command_delay;
         if delay > 0.0 {
+            // A command that it cannot take fails now, as without a delay.
+            body.robot.check(&cmd)?;
             body.sent.push_back((now + delay, cmd));
             return Ok(());
         }
@@ -530,11 +537,16 @@ impl Simulation {
     fn step_world(&mut self) {
         let now = self.time();
         for body in &mut self.bodies {
+            // Commands that arrive while the connection is cut off are lost.
+            let lost = body.sensors.cut_off(now);
             while body.sent.front().is_some_and(|(due, _)| *due <= now + 1e-9)
                 && let Some((_, cmd)) = body.sent.pop_front()
             {
-                // A late command that the robot does not understand is dropped.
-                let _ = body.robot.command(&cmd, now);
+                // It was checked when it was sent, but an arm's tool may have
+                // changed since: then it is dropped.
+                if !lost {
+                    let _ = body.robot.command(&cmd, now);
+                }
             }
             body.robot
                 .actuate(&mut self.world, now, body.motors.speed_up);
@@ -670,6 +682,9 @@ impl Simulation {
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         body.sensors.carried(moved);
+        // As after a rescue: it sets off slowly, on new commands only.
+        body.sent.clear();
+        body.robot.halt();
         self.moves += 1;
     }
 
@@ -1204,6 +1219,12 @@ impl Simulation {
 }
 
 /// A pose as a position, and a rotation as x, y, z, w.
+/// The seed of the `i`th robot's noise: `seed` for the first. Neighbouring
+/// seeds do not share robots' noise, as with `seed + i` they would.
+fn robot_seed(seed: u64, i: usize) -> u64 {
+    seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
 /// `cmd` as motors that answer as `motors` say carry it out: a velocity
 /// goes farther or less far, and turns more or less, than told.
 fn answered(motors: &Motors, cmd: &Command) -> Command {

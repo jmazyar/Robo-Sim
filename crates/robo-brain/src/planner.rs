@@ -59,16 +59,26 @@ impl Tree {
     }
 }
 
-/// `q` itself, or joint values very close to it.
-pub fn nearest_free(q: &[f64], free: impl Fn(&[f64]) -> bool) -> Option<Joints> {
+/// `q` itself, or joint values very close to it, no farther beyond `limits`
+/// than `q` already is.
+pub fn nearest_free(
+    q: &[f64],
+    limits: &[JointLimit],
+    free: impl Fn(&[f64]) -> bool,
+) -> Option<Joints> {
     if free(q) {
         return Some(q.to_vec());
     }
     for step in [0.01, 0.02, 0.04, 0.08] {
-        for i in 0..q.len() {
+        for (i, (&v, l)) in q.iter().zip(limits).enumerate() {
             for side in [step, -step] {
+                let moved = (v + side).clamp(l.min.min(v), l.max.max(v));
+                if moved == v {
+                    // At its limit already: no other way to try on this side.
+                    continue;
+                }
                 let mut near = q.to_vec();
-                near[i] += side;
+                near[i] = moved;
                 if free(&near) {
                     return Some(near);
                 }
@@ -398,6 +408,17 @@ mod tests {
             max: 3.0,
             speed: 1.0,
         })
+    }
+
+    #[test]
+    fn a_nearby_start_stays_within_the_limits() {
+        // Only beyond the upper limit of the first joint would be free.
+        let beyond = |q: &[f64]| q[0] > 3.0;
+        assert_eq!(nearest_free(&[2.95, 0.0], &limits(), beyond), None);
+        // At the limit is free: it goes no farther.
+        let at_limit = |q: &[f64]| q[0] >= 3.0;
+        let near = nearest_free(&[2.95, 0.0], &limits(), at_limit);
+        assert_eq!(near, Some(vec![3.0, 0.0]));
     }
 
     #[test]

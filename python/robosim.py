@@ -1412,6 +1412,8 @@ class _Program:
                 f"{self._other} did not answer within {wait:g} seconds, so it was ended"
             ) from None
         if not line:
+            # Nothing more comes: later calls must not wait for an answer.
+            self.close()
             raise RoboSimError(f"{self._other} has quit")
         try:
             answer = json.loads(line)

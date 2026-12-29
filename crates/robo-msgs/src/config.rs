@@ -1946,9 +1946,14 @@ impl RobotConfig {
                 l.rays
             );
             ensure!(
-                l.noise >= 0.0,
+                l.noise.is_finite() && l.noise >= 0.0,
                 "{at}.noise is {}; it must not be below 0",
                 l.noise
+            );
+            ensure!(
+                l.min_range.is_finite() && l.min_range >= 0.0,
+                "{at}.min_range is {}; it must not be below 0",
+                l.min_range
             );
             ensure!(
                 l.fov > 0.0 && l.fov <= 360.0,

@@ -137,7 +137,7 @@ impl ArmBrain {
     /// closer to something than planned, and then it backs off first.
     fn start_from(&self, from: &[f64]) -> Result<Vec<f64>, String> {
         let free = |q: &[f64]| self.body.is_free(q);
-        let Some(start) = planner::nearest_free(from, free) else {
+        let Some(start) = planner::nearest_free(from, &self.chain.limits, free) else {
             let contact = self.body.contact(from, 1.0).unwrap_or_default();
             return Err(format!("Too close already: {contact}."));
         };
@@ -579,7 +579,9 @@ impl Brain for ArmBrain {
         self.grip = None;
         self.switch = None;
         self.gripping = None;
-        self.stop = self.motion.take().is_some();
+        // A hold that a stop asked for stays asked for: a second cancel
+        // before the next think must not lose it.
+        self.stop |= self.motion.take().is_some();
         self.state = State::Idle;
     }
 

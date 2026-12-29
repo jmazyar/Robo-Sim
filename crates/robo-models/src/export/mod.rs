@@ -206,7 +206,9 @@ impl<'a> Export<'a> {
         let mut first = Self::member(cfg, start, scene)?;
         first.things = things(scene, warnings);
         // Names that no other robot may have, as models and files.
-        let mut taken = BTreeSet::from(["robot", "scene", "floor", "world"].map(String::from));
+        // "sun" is the light of Isaac Sim's scene, at /World/sun.
+        let names = ["robot", "scene", "floor", "world", "sun"];
+        let mut taken = BTreeSet::from(names.map(String::from));
         taken.insert(first.name.clone());
         taken.extend(first.things.iter().map(|t| t.name.clone()));
         for (i, o) in others.iter().enumerate() {

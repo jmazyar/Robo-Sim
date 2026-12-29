@@ -57,6 +57,9 @@ const REAL_MISSIONS: &str = "On a real robot, a mission drives the first robot. 
                              places and come back work.";
 const TAKEN_BACK: &str = "The AI may no longer drive the real robots, so the mission was stopped, \
                           and so were they.";
+const STOPPED_BY_HAND: &str = "A robot that the mission moved was stopped or taken over, so the \
+                               mission was stopped, and so were the robots. The AI may no longer \
+                               drive the real robots: tick the switch again to let it.";
 const OTHER: &str = "The Program window runs something now. Stop it there first.";
 const RUNNING: &str = "A mission runs now. Stop it first.";
 const NO_TASK: &str = "Say what the robot is to do first, in the box above.";
@@ -884,6 +887,19 @@ pub fn serve(
             missions.ended(true);
         }
         missions.said = TAKEN_BACK.to_owned();
+    }
+    // The Program window stopped the mission on real robots, and why.
+    if let Some(by_hand) = programs.mission_ended() {
+        programs.forget_mission_ended();
+        if missions.started {
+            missions.ended(true);
+            missions.read_for = None;
+        }
+        let why = match by_hand {
+            true => STOPPED_BY_HAND,
+            false => TAKEN_BACK,
+        };
+        missions.said = why.to_owned();
     }
     if missions.started && !programs.on_mission() {
         missions.ended(false);

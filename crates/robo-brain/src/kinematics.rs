@@ -134,7 +134,9 @@ impl Chain {
         Ok(Self { joints, limits })
     }
 
-    /// The pose of every joint, and of the tool as the last element.
+    /// The pose of every joint, and of the tool as the last element. A
+    /// moving joint that `q` has no value for stands at 0, as in the
+    /// simulation.
     pub fn frames(&self, q: &[f64]) -> Vec<Isometry3<f64>> {
         let mut at = Isometry3::identity();
         let mut q = q.iter();
@@ -142,7 +144,7 @@ impl Chain {
         for j in &self.joints {
             at *= j.origin;
             if let Some(d) = &j.drive {
-                let v = *q.next().expect("one value per moving joint");
+                let v = q.next().copied().unwrap_or(0.0);
                 at *= if d.slides {
                     Isometry3::from_parts((d.axis.into_inner() * v).into(), Default::default())
                 } else {
@@ -511,6 +513,13 @@ mod tests {
             assert_eq!(chain.len(), link);
             assert_eq!(skeleton.pose_along(&chain, value), *pose);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_joint_without_a_value_stands_at_zero() -> anyhow::Result<()> {
+        let chain = arm("-1", "1")?;
+        assert_eq!(chain.tool(&[]), chain.tool(&[0.0]));
         Ok(())
     }
 

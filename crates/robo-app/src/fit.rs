@@ -419,6 +419,9 @@ struct Window<'a> {
     scanning: bool,
     kept: &'a mut Kept,
     change: Option<Change>,
+    /// A sensor renamed by the change: its live source follows it once the
+    /// robot's file is written.
+    renamed: Option<(sources::Kind, String, String)>,
     /// Where cameras, scanners and the IMU take their measurements from.
     live: Choosing<'a>,
     /// The sensor whose row is under the mouse, and one whose row is open.
@@ -481,6 +484,7 @@ fn contents(
         scanning: scanning(cfg),
         kept,
         change: None,
+        renamed: None,
         live,
         pointed: None,
         opened: None,
@@ -500,13 +504,17 @@ fn contents(
             ui.weak(REAL);
         });
     w.kept.lit = w.pointed.or(w.opened);
-    if let Some(change) = w.change {
-        commit(session, options, w.kept, change);
+    if let Some(change) = w.change
+        && commit(session, options, w.kept, change)
+        && let Some((kind, old, new)) = w.renamed
+    {
+        w.live.renamed(kind, &old, &new);
     }
 }
 
-/// Writes a change into the robot's file and starts the robot again.
-fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Change) {
+/// Writes a change into the robot's file and starts the robot again. False
+/// when the file could not be written.
+fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Change) -> bool {
     let key = change.key;
     let before = now_text(&session.cfg, key);
     let table = table(&session.cfg);
@@ -519,7 +527,7 @@ fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Cha
         Ok(robot) => robot,
         Err(e) => {
             session.error = Some(format!("The robot's file was not changed: {e:#}"));
-            return;
+            return false;
         }
     };
     kept.robot.clone_from(&robot);
@@ -543,6 +551,7 @@ fn commit(session: &mut Session, options: &Options, kept: &mut Kept, change: Cha
     }
     (kept.naming, kept.moving, kept.open) = (None, None, change.open);
     restart_keeping_notice(session, options);
+    true
 }
 
 /// Moves sensor `i` of `key` to `place` in the robot's file and starts the
@@ -641,7 +650,7 @@ fn rows<T: Fitted>(ui: &mut egui::Ui, w: &mut Window<'_>, key: &'static str, all
         if let Some(edit) = row(ui, w, key, all, i) {
             // A renamed sensor keeps its live source.
             if let (Edit::Name(new), Some(live)) = (&edit, live_kind(key)) {
-                w.live.renamed(live, all[i].name(), new);
+                w.renamed = Some((live, all[i].name().to_owned(), new.clone()));
             }
             w.change = Some(edited(all, key, i, edit));
         }

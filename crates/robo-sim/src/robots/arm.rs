@@ -324,6 +324,13 @@ impl ArmSim {
     }
 
     pub(super) fn follow(&mut self, t: &JointTrajectory, now: f64) -> anyhow::Result<()> {
+        self.run = Some((now, self.plan(t)?));
+        Ok(())
+    }
+
+    /// The points that the joints go through for `t`, from where they aim
+    /// now, or why it cannot be followed.
+    pub(super) fn plan(&self, t: &JointTrajectory) -> anyhow::Result<Vec<TimedJoints>> {
         let mut points = vec![(
             0.0,
             self.joints.iter().map(|j| j.target).collect::<Vec<_>>(),
@@ -352,29 +359,38 @@ impl ArmSim {
             }
             points.push((time, q));
         }
-        self.run = Some((now, points));
-        Ok(())
+        Ok(points)
     }
 
     /// Turns the tool on if `on`, otherwise off: closes the gripper or opens
     /// it, and so on.
     pub(super) fn grip(&mut self, on: bool) -> anyhow::Result<()> {
+        self.can_grip()?;
+        self.hand.order = Some(on);
+        Ok(())
+    }
+
+    /// Whether the tool fitted now can be turned on and off.
+    pub(super) fn can_grip(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.hand.tools[self.hand.fitted].kind != ToolKind::None,
             "this arm has no gripper in its robot file"
         );
-        self.hand.order = Some(on);
         Ok(())
     }
 
     /// Fits another tool at the next physics step: at once, as no real arm
     /// can.
     pub(super) fn use_tool(&mut self, name: ToolName) -> anyhow::Result<()> {
-        let tools = &self.hand.tools;
-        let i = (tools.iter().position(|t| t.name == name.as_str()))
-            .with_context(|| format!("this arm has no tool '{name}'"))?;
-        self.hand.switch = Some(i);
+        self.hand.switch = Some(self.tool_index(name)?);
         Ok(())
+    }
+
+    /// Which of its tools is called `name`.
+    pub(super) fn tool_index(&self, name: ToolName) -> anyhow::Result<usize> {
+        let tools = &self.hand.tools;
+        (tools.iter().position(|t| t.name == name.as_str()))
+            .with_context(|| format!("this arm has no tool '{name}'"))
     }
 
     /// The tool fitted now, whether it is on, and where it is.

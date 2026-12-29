@@ -299,6 +299,12 @@ fn arm_of(cfg: &RobotConfig) -> anyhow::Result<ArmOf> {
     let mut info = None;
     if let Some(a) = cfg.arm() {
         let chain = Chain::of(a)?;
+        anyhow::ensure!(
+            a.home.len() == chain.limits.len(),
+            "'home' has {} values, but the arm has {} joints",
+            a.home.len(),
+            chain.limits.len()
+        );
         let tool = chain.tool(&a.home).translation.vector.into();
         moving = (chain.limits.iter().zip(chain.moving()))
             .map(|(limit, (_, slides))| (limit.name.clone(), slides))

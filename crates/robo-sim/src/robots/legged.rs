@@ -155,6 +155,12 @@ impl LeggedSim {
         let [vx, vy] = ramp(&mut self.going, [vx, vy], speed_up);
         push(&mut world.bodies[self.body], vx, vy, cmd.angular[2] as f32);
     }
+
+    /// Forgets its command and how fast it was told to walk.
+    pub(super) fn halt(&mut self) {
+        self.cmd = (Twist::default(), f64::NEG_INFINITY);
+        self.going = [0.0; 2];
+    }
 }
 
 #[cfg(test)]

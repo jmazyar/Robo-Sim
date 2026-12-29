@@ -1099,6 +1099,15 @@ fn ask(
     };
     match options.scene() {
         Ok(mut scene) => {
+            // A stop finds its place by name: two places of one name would
+            // send the robot to the older one.
+            let taken = |p: &Place| p.name.trim().eq_ignore_ascii_case(&name);
+            if scene.places.iter().any(taken) || session.places.iter().any(taken) {
+                let text = format!("There is a place named '{name}' already: choose another name.");
+                session.error = Some(text);
+                route.naming = Some((i, name));
+                return;
+            }
             scene.places.push(place);
             // The editor shows it as a change, to save.
             options.set_edited(Some(scene));
@@ -1131,7 +1140,8 @@ fn take_photos_of(route: &mut Route, session: &mut Session, i: usize, data: &Pat
     let mut folder = None;
     let robot = match i {
         0 => String::new(),
-        _ => format!("{} ", session.names[i]),
+        // Cleaned as the rest of the name: a file name takes no '/' or ':'.
+        _ => format!("{} ", photo_name(None, &session.names[i], "")),
     };
     let run = match i == session.chosen() {
         true => route.run.as_mut(),

@@ -146,6 +146,12 @@ impl ArmBody {
         tool_link: &str,
         fixed: &[(String, f64)],
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            home.len() == chain.limits.len(),
+            "'home' has {} values, but the arm has {} joints",
+            home.len(),
+            chain.limits.len()
+        );
         let robot = urdf_rs::read_file(urdf)?;
         let skeleton = Skeleton::new(&robot)?;
         let folder = urdf.parent().unwrap_or(Path::new("."));
@@ -328,9 +334,19 @@ impl ArmBody {
             .collect()
     }
 
+    /// Where joint `i` of the URDF stands with the joints of the arm's chain
+    /// at `q`: one that `q` has no value for stands at 0, as in the
+    /// simulation.
+    fn joint(&self, q: &[f64], i: usize) -> f64 {
+        match self.slots[i] {
+            Some(j) => q.get(j).copied().unwrap_or(0.0),
+            None => self.rest[i],
+        }
+    }
+
     /// Where every link is, for the joints of the arm's chain.
     fn links(&self, q: &[f64]) -> Vec<Pose> {
-        let value = |i: usize| self.slots[i].map_or(self.rest[i], |j| q[j]);
+        let value = |i: usize| self.joint(q, i);
         self.skeleton.poses_by(value).iter().map(pose).collect()
     }
 
@@ -462,7 +478,7 @@ impl ArmBody {
     /// What `contact_with` names: the first thing found that the arm touches.
     fn find(&self, q: &[f64], margin: f32, floor: bool) -> Option<Hit> {
         SCRATCH.with_borrow_mut(|scratch| {
-            let value = |i: usize| self.slots[i].map_or(self.rest[i], |j| q[j]);
+            let value = |i: usize| self.joint(q, i);
             self.skeleton.poses_into(value, &mut scratch.frames);
             scratch.links.clear();
             scratch.links.extend(scratch.frames.iter().map(pose));

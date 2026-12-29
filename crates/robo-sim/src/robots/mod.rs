@@ -41,6 +41,9 @@ pub(crate) fn is_robot(mark: u128) -> bool {
     mark % NEXT_ROBOT == ROBOT
 }
 
+/// What a robot says to a command that it does not understand.
+const UNKNOWN: &str = "this robot does not understand that kind of command";
+
 /// Like real drivers, robots stop when no command came for this long.
 const COMMAND_TIMEOUT: f64 = 0.5;
 
@@ -67,7 +70,7 @@ impl Robot {
                 Command::Trajectory(t) => arm.follow(t, now)?,
                 Command::Gripper(close) => arm.grip(*close)?,
                 Command::UseTool(name) => arm.use_tool(*name)?,
-                _ => bail!("this robot does not understand that kind of command"),
+                _ => bail!(UNKNOWN),
             }
             return Ok(());
         }
@@ -75,9 +78,43 @@ impl Robot {
             (Robot::Mobile(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
             (Robot::Legged(r), Command::Velocity(t)) => r.cmd = (finite(t)?, now),
             (Robot::Drone(r), Command::Velocity(t)) => r.cmd = Some((finite(t)?, now)),
-            _ => bail!("this robot does not understand that kind of command"),
+            _ => bail!(UNKNOWN),
         }
         Ok(())
+    }
+
+    /// Whether the robot would take `cmd` now, with the same error as
+    /// `command` if not, but without taking it: for commands that arrive
+    /// later.
+    pub fn check(&self, cmd: &Command) -> anyhow::Result<()> {
+        if !matches!(cmd, Command::Velocity(_))
+            && let Some(arm) = self.arm()
+        {
+            return match cmd {
+                Command::Trajectory(t) => arm.plan(t).map(drop),
+                Command::Gripper(_) => arm.can_grip(),
+                Command::UseTool(name) => arm.tool_index(*name).map(drop),
+                _ => bail!(UNKNOWN),
+            };
+        }
+        match (self, cmd) {
+            (Robot::Mobile(_) | Robot::Legged(_) | Robot::Drone(_), Command::Velocity(t)) => {
+                finite(t).map(drop)
+            }
+            _ => bail!(UNKNOWN),
+        }
+    }
+
+    /// Forgets the command it was given and how fast it was told to go, as
+    /// after it was picked up and put down: it sets off slowly again.
+    pub fn halt(&mut self) {
+        match self {
+            Robot::Mobile(r) => r.halt(),
+            Robot::Drone(r) => r.halt(),
+            Robot::Legged(r) => r.halt(),
+            // Its joints keep their aim.
+            Robot::Arm(_) => {}
+        }
     }
 
     /// Applies the motors. Runs before every physics step. `speed_up` is
@@ -199,15 +236,18 @@ fn fresh(cmd: &(Twist, f64), now: f64) -> Twist {
 }
 
 /// Brings `going`, the velocity that the robot is told to reach now, in m/s,
-/// towards `want` and returns it. While it speeds up in about the same
-/// direction, it gets there no faster than `speed_up`, in m/s per second;
-/// it slows down, stops and turns back at once, as the wheels of a robot on
-/// two driven wheels do. With `speed_up` 0 it is `want` at once, so the
-/// robot speeds up as fast as its kind always did.
+/// towards `want` and returns it. While it speeds up, it gets there no faster
+/// than `speed_up`, in m/s per second; it slows down at once. Told to go
+/// back, or sideways, it stops at once and speeds up from there, as the
+/// wheels of a robot on two driven wheels do. With `speed_up` 0 it is `want`
+/// at once, so the robot speeds up as fast as its kind always did.
 fn ramp<const N: usize>(going: &mut [f32; N], want: [f32; N], speed_up: f64) -> [f32; N] {
-    let gap: [f32; N] = std::array::from_fn(|i| want[i] - going[i]);
     let along: f32 = want.iter().zip(going.iter()).map(|(a, b)| a * b).sum();
-    let faster = length(&want) > length(going) && along >= 0.0;
+    if along <= 0.0 {
+        *going = [0.0; N];
+    }
+    let gap: [f32; N] = std::array::from_fn(|i| want[i] - going[i]);
+    let faster = length(&want) > length(going);
     let most = speed_up as f32 / STEPS_PER_SECOND as f32;
     if speed_up > 0.0 && faster && length(&gap) > most {
         let share = most / length(&gap);
@@ -253,7 +293,8 @@ mod tests {
         }
     }
 
-    /// It speeds up no faster than `speed_up`, and slows down at once.
+    /// It speeds up no faster than `speed_up`, and slows down at once. Told
+    /// to go back, it stops at once and speeds up again from there.
     #[test]
     fn it_speeds_up_slowly_and_slows_down_at_once() {
         let step = 2.0 / STEPS_PER_SECOND as f32;
@@ -267,6 +308,7 @@ mod tests {
         }
         assert_eq!(going, [0.3, 0.4]);
         assert_eq!(ramp(&mut going, [0.1, 0.0], 2.0), [0.1, 0.0]);
-        assert_eq!(ramp(&mut going, [-0.5, 0.0], 2.0), [-0.5, 0.0]);
+        let told = ramp(&mut going, [-0.5, 0.0], 2.0);
+        assert!((told[0] + step).abs() < 1e-6 && told[1] == 0.0, "{told:?}");
     }
 }

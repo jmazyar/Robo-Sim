@@ -165,4 +165,11 @@ impl DroneSim {
         }
         body.add_torque(up * reaction, true);
     }
+
+    /// Forgets its command and how fast it was told to fly. Motors that run
+    /// keep running: it hovers.
+    pub(super) fn halt(&mut self) {
+        self.cmd = self.cmd.map(|_| (Twist::default(), f64::NEG_INFINITY));
+        self.going = [0.0; 3];
+    }
 }

@@ -116,6 +116,13 @@ fn listens_first_and_then_drives_to_the_same_places() {
     assert!(error.contains("Nothing was heard"), "{error}");
     assert!(failed.is_some_and(|why| why.contains("Nothing was heard")));
     assert!(driver.poll().goal.is_none());
+    // Nor is it given new steps then: they fail at once.
+    driver.go(vec![Step::Go(Pose::at([8.0, 0.0, 0.0]))]);
+    std::thread::sleep(Duration::from_millis(500));
+    let report = driver.poll();
+    assert!(report.goal.is_none());
+    let failed = report.failed.unwrap_or_default();
+    assert!(failed.contains("not given the order"), "{failed}");
 }
 
 /// Two virtual robots at once, each with a driver of its own, as the app

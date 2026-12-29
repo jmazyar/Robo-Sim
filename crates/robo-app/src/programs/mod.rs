@@ -154,6 +154,12 @@ const REAL_RUN: &str = "Run drives the real robots: each robot that the program 
 const AGAIN: &str = "The simulation started again, so the program was stopped.";
 const REAL_NOW: &str = "A real robot was connected, so the program was stopped.";
 const CHANGED: &str = "The real robots changed, so the program was stopped, and so were they.";
+const BY_HAND: &str = "A robot that the program moved was stopped or taken over, so the program \
+                       was stopped, and so were the robots.";
+const AI_BY_HAND: &str = "A robot that the AI moved was stopped or taken over, so the AI stopped, \
+                          and so did the robots. The AI may no longer drive the real robots: \
+                          tick the switch again to let it.";
+const LEFT: &str = "The program closed its connection to the app, so the robots stopped.";
 const CHECK_SETUP: &str = "Says what this computer has for programs: Python, the AI, and \
                            listening and speaking. Nothing is installed.";
 /// The Python that checks the setup. It prints what is missing, and how to
@@ -241,6 +247,10 @@ pub struct Programs {
     /// The program in colour, as last laid out: for a dark look or not, with
     /// the error in this line. It is laid out again only when one changes.
     coloured: Option<Coloured>,
+    /// Why the app stopped the AI mission that drove real robots, until the
+    /// AI missions window took it: true when somebody stopped a robot that
+    /// it moved, or took it over, false when the AI's leave was taken back.
+    mission_ended: Option<bool>,
 }
 
 /// See `Programs::coloured`.
@@ -1150,6 +1160,17 @@ impl Programs {
         self.job.as_ref().is_some_and(|j| j.mission)
     }
 
+    /// Why the app stopped the AI mission on real robots, if it did: see
+    /// `Programs::mission_ended`.
+    pub fn mission_ended(&self) -> Option<bool> {
+        self.mission_ended
+    }
+
+    /// Takes why the mission was stopped as told.
+    pub fn forget_mission_ended(&mut self) {
+        self.mission_ended = None;
+    }
+
     /// Runs `python -m robosim_missions` with `args`: with the robot in the
     /// view if `live`, or on its own, as tests do, with its own simulations.
     pub fn mission(
@@ -1202,8 +1223,9 @@ impl Programs {
 }
 
 /// Answers the running program, and notices when Python is done. The AI
-/// stops driving real robots once it may no longer.
-pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, ai: Res<Ai>) {
+/// stops driving real robots once it may no longer, and a program that
+/// drives real robots stops once somebody stopped one that it moved.
+pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut ai: ResMut<Ai>) {
     let programs = &mut *programs;
     let Some(job) = &mut programs.job else {
         return;
@@ -1224,12 +1246,39 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, ai: R
         programs.end(drove_real.then_some(session), why);
         return;
     }
-    if job.pilot && drove_real && !ai.leave.given(&session) {
+    // The AI drives, or carries out a mission, with the user's leave.
+    let ai_drives = job.pilot || job.mission;
+    if ai_drives && drove_real && !ai.leave.given(&session) {
+        if job.mission {
+            programs.mission_ended = Some(false);
+        }
         let session: &mut Session = &mut session;
         programs.end(Some(session), TAKEN_BACK);
         return;
     }
+    // STOP wins: once somebody stopped a real robot that the program moved,
+    // or took it over, the program ends before it may move one again.
+    let link = job.link.as_ref();
+    if link.is_some_and(|link| link.stopped_by_hand(&session)) {
+        let why = match ai_drives {
+            true => AI_BY_HAND,
+            false => BY_HAND,
+        };
+        if ai_drives {
+            ai.leave.take_back();
+        }
+        if job.mission {
+            programs.mission_ended = Some(true);
+        }
+        let session: &mut Session = &mut session;
+        programs.end(Some(session), why);
+        return;
+    }
     if let Some(link) = &mut job.link {
+        // A program that closed its connection drives nothing any more.
+        if link.left(&mut session) {
+            say(&programs.output, LEFT.to_owned());
+        }
         // A mission is held while the simulation is paused.
         let held = job.mission && session.paused;
         link.serve(&mut session, held);

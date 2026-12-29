@@ -86,7 +86,7 @@ pub fn pad(
         });
     show.pad = open;
     if held.stop {
-        session.stop();
+        session.stop_now();
     }
     let moving = [held.ahead, held.left, held.turn, held.up];
     if moving.iter().any(|v| *v != 0.0) {

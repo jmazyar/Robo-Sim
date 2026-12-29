@@ -87,6 +87,10 @@ pub(super) struct Link {
     /// [`Session::orders_of`] counts: when that changes, somebody stopped it
     /// or took it over, and the program's driving by hand ends.
     orders: Vec<u32>,
+    /// The real robots that the program gave something to do, by their
+    /// number, with their [`Session::orders_of`] then: when that changes,
+    /// somebody stopped one or took it over, and the program ends.
+    moved: Vec<Option<u32>>,
     /// How the program drives each simulated robot by hand, by its number,
     /// as long as that robot is driven so: see [`Link::driven`].
     driving: Vec<Option<Twist>>,
@@ -119,6 +123,7 @@ impl Link {
             real: session.is_real(),
             failures: Vec::new(),
             orders: Vec::new(),
+            moved: Vec::new(),
             driving: Vec::new(),
         };
         link.skip_failures(session);
@@ -163,6 +168,51 @@ impl Link {
     pub(super) fn goal(&self, robot: usize) -> Option<(u32, [f64; 3], [f64; 4])> {
         self.stream.as_ref()?;
         self.guest.goal_of(robot)
+    }
+
+    /// Whether somebody stopped a real robot that the program moved, or gave
+    /// it something else to do, since the program moved it.
+    pub(super) fn stopped_by_hand(&self, session: &Session) -> bool {
+        for (i, then) in self.moved.iter().enumerate() {
+            if then.is_some_and(|o| o != session.orders_of(i)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the program moved the `robot`th real robot.
+    fn has_moved(&self, robot: usize) -> bool {
+        self.moved.get(robot).is_some_and(Option::is_some)
+    }
+
+    /// Once the program closed its connection: it drives nothing any more,
+    /// so the real robots that it moved stop, and a step that it waited for
+    /// is not answered. True when such robots stopped just now.
+    pub(super) fn left(&mut self, session: &Session) -> bool {
+        if self.stream.is_none() || !self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.stream = None;
+        locked(&self.lines).clear();
+        // It waits for no step any more, so it is not taken as attentive.
+        if self.until.take().is_some() && self.real {
+            let _ = self.guest.reply_real(None);
+        }
+        for i in 0..session.names.len() {
+            self.guest.forget_manual(i);
+        }
+        self.driving.fill(None);
+        let mut stopped = false;
+        for (i, then) in self.moved.iter_mut().enumerate() {
+            if then.take().is_some()
+                && let Some(body) = session.body_of(i)
+            {
+                body.driver.stop();
+                stopped = true;
+            }
+        }
+        stopped
     }
 
     /// Forgets how the program drove a simulated robot by hand once that
@@ -343,6 +393,13 @@ impl Link {
                     continue;
                 }
             };
+            // Which robots it moves, with what each was given to do then.
+            if let Some(then) = self.moved.get_mut(robot)
+                && then.is_none()
+                && moves(&line)
+            {
+                *then = Some(session.orders_of(robot));
+            }
             let body = session.body_of(robot);
             match self.guest.answer_real(body.as_ref(), &line) {
                 Answer::Now(reply) => {
@@ -365,6 +422,7 @@ impl Link {
     fn drive_by_hand(&mut self, session: &Session) {
         let robots = session.names.len();
         self.orders.resize(robots, 0);
+        self.moved.resize(robots, None);
         for (i, told) in self.orders.iter_mut().enumerate() {
             let orders = session.orders_of(i);
             let body = session.body_of(i);
@@ -634,6 +692,8 @@ impl Chats {
         }
         self.link = None;
         self.moved.clear();
+        // Chat apps drive the real robots again only once the switch is on.
+        self.leave.take_back();
     }
 
     /// Ends the chat app's connection. It connects again when it next uses a
@@ -734,6 +794,21 @@ pub fn serve_chats(
         // What fails is the program's, and so is the driving.
         link.skip_failures(&session);
         link.driving.fill(None);
+        // Nobody watches the chat while the program runs: the real robots
+        // that it moved stop, but for those that the program drives now.
+        if chats.moved.iter().any(Option::is_some) {
+            let program = programs.job.as_ref().and_then(|job| job.link.as_ref());
+            for (i, then) in chats.moved.iter_mut().enumerate() {
+                if then.take().is_none() {
+                    continue;
+                }
+                link.guest.forget_manual(i);
+                let taken = program.is_some_and(|p| p.has_moved(i));
+                if !taken && let Some(body) = session.body_of(i) {
+                    body.driver.stop();
+                }
+            }
+        }
         return;
     }
     if session.is_real() {

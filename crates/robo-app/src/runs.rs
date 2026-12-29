@@ -669,7 +669,7 @@ impl Runs {
         if to == from {
             return;
         }
-        if to.exists() {
+        if taken(from, &to) {
             self.message = format!("There is a run named \"{}\" already.", stem(&to));
             return;
         }
@@ -1633,6 +1633,22 @@ fn safe(name: &str) -> String {
         "" => "run".to_owned(),
         name => name.to_owned(),
     }
+}
+
+/// Whether another run has the file `to` already. When only the letters'
+/// case changes, Windows and macOS find the run's own file under the new
+/// name: then only a file named exactly so is another run.
+fn taken(from: &Path, to: &Path) -> bool {
+    if !to.as_os_str().eq_ignore_ascii_case(from.as_os_str()) {
+        return to.exists();
+    }
+    let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
+        return false;
+    };
+    let Ok(mut all) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    all.any(|e| e.is_ok_and(|e| e.file_name().as_os_str() == name))
 }
 
 /// A run's name: its file's, without ".json".

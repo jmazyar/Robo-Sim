@@ -5,7 +5,7 @@
 //! much worse than they used to, some guesses start anew at random free
 //! places, so that a robot that was carried away finds itself again.
 
-use crate::grid::{CELL, GridMap, N};
+use crate::grid::{CELL, GridMap, N, OCCUPIED};
 use nalgebra::{Isometry2, Point2, Vector2};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -44,6 +44,9 @@ const MOST_FRESH: f64 = 0.5;
 const SETTLED: f64 = 0.25;
 /// Guesses this close together count as one place, in metres.
 const TOGETHER: f64 = 0.5;
+/// The walls near the guesses are worked out this much farther around them
+/// than the scan reaches, in metres.
+const SPARE: f64 = 1.0;
 
 pub struct Particles {
     /// x, y, heading and weight.
@@ -60,7 +63,8 @@ pub struct Particles {
     /// before they are looked up again.
     free: Vec<[f64; 2]>,
     stale: u32,
-    /// The walls near every cell of the map that they were last weighed on.
+    /// The walls near every cell around the guesses, on the map that they
+    /// were last weighed on.
     near: Option<NearWalls>,
 }
 
@@ -240,10 +244,18 @@ impl Particles {
             return false;
         }
         let n = few.len() as f64;
-        if self.near.as_ref().is_some_and(|near| near.of != map.fine()) {
+        // Every point lands within this many metres of some guess, and one
+        // cell more for rounding.
+        let reach = few.iter().map(|q| q.norm()).fold(0.0, f64::max) + CELL;
+        let area = reachable(&self.all, map, reach);
+        let stale = |near: &NearWalls| near.of != map.fine() || !near.covers(&area);
+        if self.near.as_ref().is_some_and(stale) {
             self.near = None;
         }
-        let near = self.near.get_or_insert_with(|| NearWalls::of(map));
+        // Worked out for a little more, so that it lasts while the guesses
+        // move on a map that does not change.
+        let room = reachable(&self.all, map, reach + SPARE);
+        let near = self.near.get_or_insert_with(|| NearWalls::of(map, room));
         let fits = |p: &[f64; 4]| -> f64 {
             let at = Isometry2::new(Vector2::new(p[0], p[1]), p[2]);
             (few.iter())
@@ -367,13 +379,28 @@ fn free_places(map: &GridMap) -> Vec<[f64; 2]> {
     out
 }
 
-/// The walls within two cells of every cell of a map, worked out once for
-/// each version of it, so that weighing looks up one cell per point instead
-/// of 25. Walls that cannot be the nearest from anywhere in the cell are
-/// left out.
+/// The cells, x and y, that a point at most `reach` metres from a guess can
+/// be in.
+fn reachable(all: &[[f64; 4]], map: &GridMap, reach: f64) -> [Range<usize>; 2] {
+    let span = |i: usize| {
+        let low = all.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
+        let high = all.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max);
+        let cell = |v: f64| ((v - map.origin[i]) / CELL).floor().clamp(0.0, N as f64) as usize;
+        cell(low - reach)..(cell(high + reach) + 1).min(N)
+    };
+    [span(0), span(1)]
+}
+
+/// The walls within two cells of every cell of a part of a map, worked out
+/// once for each version of it, so that weighing looks up one cell per point
+/// instead of 25. Walls that cannot be the nearest from anywhere in the cell
+/// are left out. Only the part where the scan's points can land is worked
+/// out, so that it takes no longer on a bigger map.
 struct NearWalls {
     /// `GridMap::fine` of the map.
     of: u64,
+    /// The cells, x and y, that it was worked out for.
+    area: [Range<usize>; 2],
     origin: [f64; 2],
     /// The cells that have walls near.
     x: Range<usize>,
@@ -385,27 +412,36 @@ struct NearWalls {
 }
 
 impl NearWalls {
-    fn of(map: &GridMap) -> Self {
-        // Where each wall is within its cell, if that is known.
-        let walls: Vec<((usize, usize), [f64; 2])> = map
-            .occupied_cells()
+    /// For the cells in `area`, x and y.
+    fn of(map: &GridMap, area: [Range<usize>; 2]) -> Self {
+        let low = |v: usize| v.saturating_sub(2);
+        let high = |v: usize| (v + 3).min(N);
+        // The walls within two cells of `area`, and where each is within its
+        // cell, if that is known.
+        let around = |r: &Range<usize>| low(r.start)..(r.end + 2).min(N);
+        let (wx, wy) = (around(&area[0]), around(&area[1]));
+        let rows = wy.start.max(map.rows.start)..wy.end.min(map.rows.end);
+        let walls: Vec<((usize, usize), [f64; 2])> = rows
+            .flat_map(|y| wx.clone().map(move |x| (x, y)))
+            .filter(|&(x, y)| map.cells[y * N + x] >= OCCUPIED)
             .map(|c| match map.walls.get(&c) {
                 Some((mean, _)) => (c, [mean.x, mean.y]),
                 None => (c, map.center(c)),
             })
             .collect();
-        let low = |v: usize| v.saturating_sub(2);
-        let high = |v: usize| (v + 3).min(N);
         let x0 = walls.iter().map(|w| low(w.0.0)).min().unwrap_or(0);
         let x1 = walls.iter().map(|w| high(w.0.0)).max().unwrap_or(0);
         let y0 = walls.iter().map(|w| low(w.0.1)).min().unwrap_or(0);
         let y1 = walls.iter().map(|w| high(w.0.1)).max().unwrap_or(0);
+        // Only the cells of `area`.
+        let (x0, y0) = (x0.max(area[0].start), y0.max(area[1].start));
+        let (x1, y1) = (x1.min(area[0].end).max(x0), y1.min(area[1].end).max(y0));
         let width = x1 - x0;
         // Every wall in each cell within two of its own.
         let mut pairs: Vec<(u32, [f64; 2])> = Vec::with_capacity(25 * walls.len());
         for &((cx, cy), at) in &walls {
-            for y in low(cy)..high(cy) {
-                for x in low(cx)..high(cx) {
+            for y in low(cy).max(y0)..high(cy).min(y1) {
+                for x in low(cx).max(x0)..high(cx).min(x1) {
                     pairs.push((((y - y0) * width + x - x0) as u32, at));
                 }
             }
@@ -439,12 +475,19 @@ impl NearWalls {
         starts.push(kept.len() as u32);
         Self {
             of: map.fine(),
+            area,
             origin: map.origin,
             x: x0..x1,
             y: y0..y1,
             starts,
             walls: kept,
         }
+    }
+
+    /// Whether it was worked out for every cell of `area`.
+    fn covers(&self, area: &[Range<usize>; 2]) -> bool {
+        let within = |a: &Range<usize>, b: &Range<usize>| b.start <= a.start && a.end <= b.end;
+        within(&area[0], &self.area[0]) && within(&area[1], &self.area[1])
     }
 
     /// How far `p` is from the nearest wall within two cells, in metres, as
@@ -552,7 +595,10 @@ mod tests {
             }
             nearest
         };
-        let near = NearWalls::of(&map);
+        let near = NearWalls::of(&map, [0..N, 0..N]);
+        // Worked out only where a scan of 2 m from a guess near a wall lands.
+        let guess = [3.5, 2.0];
+        let part = NearWalls::of(&map, reachable(&[[3.5, 2.0, 0.0, 1.0]], &map, 2.0));
         let mut seed = 3;
         for _ in 0..20000 {
             let p = [
@@ -560,6 +606,9 @@ mod tests {
                 8.0 * random(&mut seed) - 4.0,
             ];
             assert_eq!(near.distance(p), looking(p), "{p:?}");
+            if (p[0] - guess[0]).hypot(p[1] - guess[1]) <= 2.0 {
+                assert_eq!(part.distance(p), looking(p), "{p:?}");
+            }
         }
     }
 

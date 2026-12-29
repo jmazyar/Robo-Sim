@@ -708,7 +708,9 @@ impl Suite {
             ensure!(!e.spots(&run.sim).is_empty(), "nothing is called '{thing}'");
         }
         let mut joints = None;
-        let mut touching = false;
+        // Whether each robot touched something, and which one began to last.
+        let mut touching = vec![false; run.sim.robots()];
+        let mut toucher = 0;
         let mut lost = false;
         let mut at = run.sim.pose_of(0).position;
         // How many goals of each other robot were checked.
@@ -727,9 +729,10 @@ impl Suite {
                     // Carried, not driven.
                     at = run.sim.pose_of(0).position;
                 }
-                let touches = touched(&run.sim);
-                out.collisions += u32::from(touches && !touching);
-                touching = touches;
+                if let Some(who) = began_touching(&run.sim, &mut touching) {
+                    out.collisions += 1;
+                    toucher = who;
+                }
                 let now = run.sim.pose_of(0).position;
                 out.distance += distance(now, at);
                 at = now;
@@ -738,7 +741,7 @@ impl Suite {
                 out.lost += u32::from(wrong && !lost);
                 lost = wrong;
                 if out.collisions > self.pass.max_collisions {
-                    out.problem = Some("touched something".into());
+                    out.problem = Some(self.touch_problem(toucher));
                     break 'goals;
                 }
                 if let Some(why) = broken(&expect, &run.sim, false) {
@@ -805,11 +808,12 @@ impl Suite {
                 break;
             }
             run.step()?;
-            let touches = touched(&run.sim);
-            out.collisions += u32::from(touches && !touching);
-            touching = touches;
+            if let Some(who) = began_touching(&run.sim, &mut touching) {
+                out.collisions += 1;
+                toucher = who;
+            }
             let why = if out.collisions > self.pass.max_collisions {
-                Some("touched something".into())
+                Some(self.touch_problem(toucher))
             } else if let Some(why) = broken(&expect, &run.sim, false) {
                 Some(why)
             } else {
@@ -869,6 +873,14 @@ impl Suite {
             }
         }
         None
+    }
+
+    /// The problem when the `i`th robot touched something once too often.
+    fn touch_problem(&self, i: usize) -> String {
+        match i.checked_sub(1).and_then(|k| self.others.get(k)) {
+            Some(other) => format!("robot '{}' touched something", other.name.trim()),
+            None => "touched something".into(),
+        }
     }
 
     /// Which other robot did not reach its goals in time, and why.
@@ -999,9 +1011,19 @@ fn check_goals(goals: &[Goal], who: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether any robot touches something, such as another robot.
-fn touched(sim: &Simulation) -> bool {
-    (0..sim.robots()).any(|i| sim.robot_touches_obstacle_of(i))
+/// Notes in `touching` whether each robot touches something now, such as
+/// another robot, and returns the first robot that began to since the last
+/// step, if any. Robots that bump into each other count once.
+fn began_touching(sim: &Simulation, touching: &mut [bool]) -> Option<usize> {
+    let mut first = None;
+    for (i, was) in touching.iter_mut().enumerate() {
+        let touches = sim.robot_touches_obstacle_of(i);
+        if touches && !*was && first.is_none() {
+            first = Some(i);
+        }
+        *was = touches;
+    }
+    first
 }
 
 fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {

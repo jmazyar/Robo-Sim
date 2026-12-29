@@ -254,7 +254,7 @@ impl Voice {
         match understand(text, &names, &self.things) {
             Heard::Nothing => "I heard nothing. Speak after you choose Speak.".to_owned(),
             Heard::Stop => {
-                session.stop();
+                session.stop_now();
                 "Stopping.".to_owned()
             }
             Heard::Place(i) => {
