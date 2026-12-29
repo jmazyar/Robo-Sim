@@ -579,7 +579,7 @@ fn main() -> anyhow::Result<()> {
                 // Not while another tab hides the 3D view.
                 view::draw_kept.run_if(view::shown),
                 (view::draw_overlays, missions::draw, mount::draw, body::draw).run_if(view::shown),
-                editor::outline.run_if(view::shown),
+                (editor::outline, route::mark_finds).run_if(view::shown),
             )
                 .chain(),
         )
@@ -594,7 +594,7 @@ fn main() -> anyhow::Result<()> {
                 // taken by them.
                 shortcuts,
                 panel::panel,
-                (view::name_marks, mount::names, body::names),
+                (view::name_marks, mount::names, body::names, route::name_finds),
                 shop::finish,
                 importer::window,
                 real::window,

@@ -10,8 +10,10 @@ use crate::library::Angles;
 use crate::panel::Files;
 use crate::session::Session;
 use crate::theme::{green, orange, red};
+use crate::view::to_bevy;
 use bevy::prelude::*;
-use bevy_egui::egui;
+use bevy::window::PrimaryWindow;
+use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, FontId, RichText, Stroke};
 use robo_brain::{CELL, State};
 use robo_msgs::{Camera, Cameras, Pose, RobotConfig, RobotKind, Skin, Step, ToolName, Words};
@@ -19,6 +21,7 @@ use robo_sim::scene::{MAIN, Place};
 use robo_sim::suite::{Goal, Hand, MAX_WAIT, Posture};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -94,6 +97,14 @@ const PATH: Color32 = Color32::from_rgb(51, 242, 128);
 const PLACE: Color32 = Color32::from_rgb(90, 166, 255);
 const ROBOT: Color32 = Color32::from_rgb(255, 150, 40);
 const SPOT: Color32 = Color32::from_rgb(255, 196, 60);
+
+/// The mark on a thing that a route found, in the 3D view: a ring on the
+/// floor around it, this wide in metres, and an arrow down to it from
+/// above, with its name over the arrow.
+const FOUND_RING: f32 = 0.5;
+const ARROW_FROM: f32 = 0.9;
+const ARROW_TO: f32 = 0.3;
+const FOUND: [u8; 3] = [51, 255, 102];
 
 /// What the robot does at a stop, after it arrives.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -909,6 +920,15 @@ impl Route {
         }
     }
 
+    /// The robots, by their numbers, whose route found a thing in the run
+    /// that goes on, or in the last one: the 3D view marks what they found.
+    pub fn finders(&self) -> impl Iterator<Item = usize> + '_ {
+        let mine = finder(self.run.as_ref(), self.last.as_ref(), &self.plan);
+        let others = (self.others.values())
+            .map(|own| finder(own.run.as_ref(), own.last.as_ref(), &own.plan));
+        std::iter::once(mine).chain(others).flatten()
+    }
+
     /// Starts the route from its first stop.
     fn start(&mut self, session: &mut Session, data: &Path) {
         self.last = None;
@@ -952,6 +972,16 @@ impl Route {
         } else {
             self.ended = Some(NOT_SENT.into());
         }
+    }
+}
+
+/// The robot whose route found a thing in the run that goes on, or in the
+/// last one while the route is still the one that ran.
+fn finder(run: Option<&Run>, last: Option<&Board>, plan: &RoutePlan) -> Option<usize> {
+    match (run, last) {
+        (Some(run), _) => run.board.found,
+        (None, Some(board)) if board.stops == plan.stops => board.found,
+        _ => None,
     }
 }
 
@@ -1028,6 +1058,8 @@ impl Run {
     fn follow(&mut self, session: &mut Session, dt: f64) -> Option<String> {
         if session.generation != self.generation {
             self.board.fail("the simulation started again");
+            // What it found was in the simulation before.
+            self.board.found = None;
             return Some(RESTARTED.into());
         }
         if session.failures_of(self.robot) != self.failures {
@@ -1091,7 +1123,10 @@ impl Run {
         }
         for k in self.board.at..now {
             let found = match self.steps[k].1 {
-                Step::Find(thing) => Some(self.found(thing, session)),
+                Step::Find(thing) => {
+                    self.board.found = Some(self.robot);
+                    Some(self.found(thing, session))
+                }
                 _ => None,
             };
             self.board.done(k, found);
@@ -1222,6 +1257,9 @@ struct Board {
     at: usize,
     /// The step being done changed: the box scrolls to it.
     scroll: bool,
+    /// The robot, by its number, once a Find of this run was done: the 3D
+    /// view marks what it found until the route starts again or changes.
+    found: Option<usize>,
 }
 
 impl Board {
@@ -1250,6 +1288,7 @@ impl Board {
             lines,
             at: 0,
             scroll: true,
+            found: None,
         };
         board.restart(1, rounds);
         board
@@ -1358,6 +1397,92 @@ pub fn follow(
             own.last = own.run.take().map(|run| run.board);
         }
     }
+}
+
+/// A ring on the floor around each thing that a route found, in the run
+/// that goes on or the last one, and an arrow down to it. Only in the
+/// simulation: a real robot's finds are not known here.
+pub fn mark_finds(route: Res<Route>, session: Res<Session>, mut gizmos: Gizmos) {
+    if session.is_real() {
+        return;
+    }
+    let flat = Quat::from_rotation_x(FRAC_PI_2);
+    let several = session.names.len() > 1;
+    for i in route.finders() {
+        let Some((_, [x, y, z])) = session.sim().found_of(i) else {
+            continue;
+        };
+        let [r, g, b] = found_colour(i, several);
+        let colour = Color::srgb_u8(r, g, b);
+        let [x, y, z] = [x, y, z].map(|v| v as f32);
+        let floor = to_bevy() * Vec3::new(x, y, 0.02);
+        gizmos.circle(Isometry3d::new(floor, flat), FOUND_RING, colour);
+        let from = to_bevy() * Vec3::new(x, y, z + ARROW_FROM);
+        let to = to_bevy() * Vec3::new(x, y, z + ARROW_TO);
+        gizmos.arrow(from, to, colour).with_tip_length(0.15);
+    }
+}
+
+/// The colour of a robot's find: its own colour while there are several
+/// robots, as its ring and way have, else a bright green.
+fn found_colour(i: usize, several: bool) -> [u8; 3] {
+    let colours = &crate::crew::COLORS;
+    match several {
+        true => colours[i % colours.len()],
+        false => FOUND,
+    }
+}
+
+/// The name of each thing that a route found, over its arrow: "printer,
+/// found by amr 2" while there are several robots.
+pub fn name_finds(
+    mut contexts: EguiContexts,
+    route: Res<Route>,
+    session: Res<Session>,
+    camera: Single<(&bevy::prelude::Camera, &GlobalTransform), With<Camera3d>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+) -> Result {
+    if session.is_real() || route.finders().next().is_none() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let (camera, at) = *camera;
+    // While another tab hides the view, it draws nothing.
+    if !camera.is_active {
+        return Ok(());
+    }
+    let Some(shown) = camera.logical_viewport_rect() else {
+        return Ok(());
+    };
+    // From the window's pixels to egui's points.
+    let scale = window.scale_factor() / ctx.pixels_per_point();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let font = FontId::proportional(13.0);
+    let bottom = Align2::CENTER_BOTTOM;
+    let several = session.names.len() > 1;
+    for i in route.finders() {
+        let Some((name, [x, y, z])) = session.sim().found_of(i) else {
+            continue;
+        };
+        let [x, y, z] = [x, y, z].map(|v| v as f32);
+        let spot = to_bevy() * Vec3::new(x, y, z + ARROW_FROM + 0.05);
+        let Ok(spot) = camera.world_to_viewport(at, spot) else {
+            continue;
+        };
+        if !shown.contains(spot) {
+            continue;
+        }
+        let spot = egui::pos2(spot.x * scale, spot.y * scale);
+        let text = match session.names.get(i).filter(|_| several) {
+            Some(robot) => format!("{name}, found by {robot}"),
+            None => name,
+        };
+        let below = spot + egui::vec2(1.0, 1.0);
+        painter.text(below, bottom, &text, font.clone(), Color32::BLACK);
+        let [r, g, b] = found_colour(i, several);
+        painter.text(spot, bottom, text, font.clone(), Color32::from_rgb(r, g, b));
+    }
+    Ok(())
 }
 
 /// Opens the scene editor: to mark a place, or with the place that a spot
@@ -2652,6 +2777,29 @@ mod tests {
         assert_eq!(board.title, "Steps of round 2 of 2");
         assert_eq!(board.lines[1].shown, "• Sit down");
         assert_eq!((board.at, board.lines[0].progress), (0, Progress::Now));
+    }
+
+    #[test]
+    fn what_a_route_found_is_marked_until_it_starts_again_or_changes() {
+        let places = [place("Kitchen", [5.0, 5.0, 0.0], None)];
+        let steps = round_steps(&route(), &places, &dog()).unwrap();
+        let plan = RoutePlan {
+            stops: route(),
+            ..RoutePlan::default()
+        };
+        let mut board = Board::new(&steps, &stop_names(&route()), route(), Some(1));
+        assert_eq!(finder(None, Some(&board), &plan), None, "nothing found yet");
+        board.found = Some(2);
+        assert_eq!(finder(None, Some(&board), &plan), Some(2));
+        // A new round keeps it, until the next Find.
+        board.restart(2, None);
+        assert_eq!(finder(None, Some(&board), &plan), Some(2));
+        assert_eq!(finder(None, None, &plan), None, "started again");
+        let changed = RoutePlan {
+            stops: route()[..2].to_vec(),
+            ..RoutePlan::default()
+        };
+        assert_eq!(finder(None, Some(&board), &changed), None, "another route");
     }
 
     #[test]

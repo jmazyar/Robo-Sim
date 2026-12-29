@@ -1,6 +1,6 @@
 //! Poses: the joints of a robot's 3D model, and of its arm, turned with
-//! sliders, or the model's with the mouse on handles in the 3D view, and
-//! saved with a name in the robot's file. A route's step can then take the
+//! sliders or with the mouse on handles in the 3D view, and saved with a
+//! name in the robot's file. A route's step can then take the
 //! pose. A body pose moves only the model: the simulated body keeps its
 //! shape. Poses are made on the simulated robot: a real robot is not moved
 //! from here.
@@ -37,7 +37,7 @@ const NO_JOINTS_HERE: &str = "This robot is drawn as a simple shape, without a 3
 const ABOUT: &str = "Turn the joints with the sliders, or drag the dots on the robot in the 3D \
                      view. A body pose moves only the 3D model: the simulated body keeps its \
                      shape. Save a pose with a name, and a route's step can take it.";
-const ARM_ABOUT: &str = "The arm moves when you let go of a slider.";
+const ARM_ABOUT: &str = "The arm moves when you let go of a slider or of a dot in the 3D view.";
 const REAL: &str = "Poses are made on the simulated robot. Make them in the simulation: a real \
                     robot is not moved from this window.";
 const NO_JOINTS: &str = "Its 3D model has no joints that turn.";
@@ -53,7 +53,10 @@ const WAITS: &str = "It moves once the app drives the robot.";
 
 /// What the mouse is told it can do with a handle.
 const HINT: &str = "Drag to turn it";
+const SLIDE_HINT: &str = "Drag to move it";
 const DRAG_KEYS: &str = "Esc: cancel";
+/// The same for a joint of the arm, which moves once the mouse lets go.
+const ARM_DRAG_KEYS: &str = "Let go: the arm moves. Esc: cancel";
 
 /// How near the mouse must be to a handle to take it, in pixels.
 const GRAB: f32 = 14.0;
@@ -65,6 +68,12 @@ const NEAR_CENTRE: f32 = 8.0;
 const SIDE_ON: f32 = 0.3;
 /// How far a joint turns per point the mouse moves up or down, in radians.
 const TURN_PER_POINT: f64 = 0.01;
+/// How far along its axis the way a sliding joint goes on the screen is
+/// measured, in metres.
+const SLIDE_PROBE: f32 = 0.1;
+/// How far a sliding joint whose axis points at the camera goes per point
+/// the mouse moves up or down, in metres.
+const SLIDE_PER_POINT: f64 = 0.002;
 /// The tallest a list of joints gets before it scrolls, in points.
 const JOINTS_HEIGHT: f32 = 320.0;
 /// How long the model takes to get to a pose, in seconds: while the
@@ -81,9 +90,12 @@ pub struct Posing {
     of: (usize, u32),
     /// The angles held now, by name, in radians: the others rest.
     angles: BTreeMap<String, f64>,
-    /// The handle under the mouse, by its place in `joints`.
-    hover: Option<usize>,
+    /// The handle under the mouse: of the model or of the arm, and its
+    /// place in `joints` or in the arm's.
+    hover: Option<(Part, usize)>,
     drag: Option<Turn>,
+    /// The arm's joints, if the robot has an arm.
+    arm: ArmDots,
     /// The window was open in the last frame, for a simulated robot.
     open: bool,
     /// How long the model still eases to its pose while the simulation is
@@ -91,12 +103,61 @@ pub struct Posing {
     ease: f32,
 }
 
+impl Posing {
+    /// The model's joints, or the arm's.
+    fn joints_of(&self, part: Part) -> &[BodyJoint] {
+        match part {
+            Part::Body => &self.joints,
+            Part::Arm => &self.arm.joints,
+        }
+    }
+
+    /// The model's joints and the arm's, each with what it is of.
+    fn parts(&self) -> [(Part, &[BodyJoint]); 2] {
+        [
+            (Part::Body, self.joints.as_slice()),
+            (Part::Arm, self.arm.joints.as_slice()),
+        ]
+    }
+
+    /// Whether a joint slides instead of turning: one of the arm's can.
+    fn slides(&self, part: Part, k: usize) -> bool {
+        part == Part::Arm && self.arm.axes.get(k).is_some_and(|a| a.1)
+    }
+}
+
+/// The arm's joints for the handles in the 3D view, while the window is
+/// open.
+#[derive(Default)]
+struct ArmDots {
+    /// The arm's kinematics, if they could be read, for the robot and the
+    /// simulation, and the arm's model, that they are for.
+    chain: Option<((usize, u32), PathBuf, Option<Chain>)>,
+    /// For each joint that moves, in the order of the chain's limits: which
+    /// of its frames it is, whether it slides, and the way it turns or
+    /// slides in that frame.
+    axes: Vec<(usize, bool, Vec3)>,
+    /// The joints that move, where the 3D view drew them last, with the
+    /// angles they had then.
+    joints: Vec<BodyJoint>,
+    /// The same angles, in the order of the chain's limits.
+    q: Vec<f64>,
+    /// The simulation's count of moves that `joints` are for: while it stays
+    /// the same, neither the arm nor the robot moved.
+    moves: Option<u64>,
+}
+
 /// A handle being dragged.
 struct Turn {
-    /// The joint, by its place in `joints`, and its name.
+    /// The joint: of the model or of the arm, its place in `joints` or in
+    /// the arm's, and its name.
+    part: Part,
     k: usize,
     name: String,
-    /// Its angle before, if it was held, for Esc.
+    /// Whether it slides instead of turning: an arm's joint can.
+    slides: bool,
+    /// Its angle before, if it was held, for Esc. An arm's angle when the
+    /// drag began.
     before: Option<f64>,
     angle: f64,
     limits: [f64; 2],
@@ -119,9 +180,6 @@ pub struct Asked {
     naming: Option<(Part, String)>,
     /// The pose to delete, while Delete waits for an answer.
     deleting: Option<(Part, String)>,
-    /// The arm's kinematics, if they could be read, for the robot and the
-    /// simulation, and the arm's model, that they are for.
-    chain: Option<((usize, u32), PathBuf, Option<Chain>)>,
     /// The arm's joint angles while a slider is dragged.
     arm_angles: Option<Vec<f64>>,
 }
@@ -246,16 +304,20 @@ pub fn window(
             let fresh = |(known, urdf, _): &((usize, u32), PathBuf, Option<Chain>)| {
                 *known == of && *urdf == arm.urdf
             };
-            if !asked.chain.as_ref().is_some_and(fresh) {
+            if !posing.arm.chain.as_ref().is_some_and(fresh) {
                 let chain = Chain::of(arm).ok();
-                asked.chain = Some((of, arm.urdf.clone(), chain));
+                posing.arm = ArmDots {
+                    axes: chain.as_ref().map(axes_of).unwrap_or_default(),
+                    chain: Some((of, arm.urdf.clone(), chain)),
+                    ..ArmDots::default()
+                };
                 asked.arm_angles = None;
             }
         }
-        None if asked.chain.is_some() => asked.chain = None,
+        None if posing.arm.chain.is_some() => posing.arm = ArmDots::default(),
         None => {}
     }
-    let chain = asked.chain.take();
+    let chain = posing.arm.chain.take();
     let arm_chain = chain.as_ref().and_then(|(_, _, c)| c.as_ref());
     let moves = session.can_move();
     let ctx = contexts.ctx_mut()?;
@@ -329,8 +391,37 @@ pub fn window(
         }
         None => {}
     }
-    asked.chain = chain;
+    posing.arm.chain = chain;
     Ok(())
+}
+
+/// For each of the chain's joints that move, in the order of its limits:
+/// which of its frames it is, whether it slides, and the way it turns or
+/// slides in that frame, found by moving it a little from 0.
+fn axes_of(chain: &Chain) -> Vec<(usize, bool, Vec3)> {
+    let zero = vec![0.0; chain.limits.len()];
+    let still = chain.frames(&zero);
+    let nudge = 0.1;
+    (chain.moving().into_iter().enumerate())
+        .map(|(k, (frame, slides))| {
+            let mut q = zero.clone();
+            q[k] = nudge;
+            let moved = chain.frames(&q);
+            let way = match (still.get(frame), moved.get(frame)) {
+                (Some(from), Some(to)) => {
+                    let d = from.inverse() * to;
+                    let v = if slides {
+                        d.translation.vector
+                    } else {
+                        d.rotation.scaled_axis()
+                    };
+                    Vec3::new(v.x as f32, v.y as f32, v.z as f32)
+                }
+                _ => Vec3::Z,
+            };
+            (frame, slides, way.normalize_or(Vec3::Z))
+        })
+        .collect()
 }
 
 /// Keeps what the window knows for the robot chosen now, in the simulation
@@ -514,11 +605,15 @@ fn arm_part(
 /// starts.
 fn arm_now(chain: &Chain, home: &[f64], joints: &[(String, f64)]) -> Vec<f64> {
     (chain.limits.iter().enumerate())
-        .map(|(i, limit)| {
-            let known = joints.iter().find(|(n, _)| *n == limit.name);
-            known.map_or_else(|| home.get(i).copied().unwrap_or(0.0), |(_, q)| *q)
-        })
+        .map(|(k, limit)| arm_angle(&limit.name, k, home, joints))
         .collect()
+}
+
+/// The angle of the arm's `k`th joint, called `name`, as the simulation
+/// measures it, else as it starts.
+fn arm_angle(name: &str, k: usize, home: &[f64], joints: &[(String, f64)]) -> f64 {
+    let known = joints.iter().find(|(n, _)| *n == name);
+    known.map_or_else(|| home.get(k).copied().unwrap_or(0.0), |(_, q)| *q)
 }
 
 /// One saved pose: its name, Show, and Delete, which asks first. Whether
@@ -753,9 +848,11 @@ fn handles(show: &Show, session: &Session, posing: &Posing) -> bool {
     show.body && posing.open && posing.of == of && !session.is_real()
 }
 
-/// While the window is open: a dot on each joint of the model, brighter with
-/// a ring around its axis for the one under the mouse or dragged. Where the
-/// joints are is taken here, after the robot moved, once a frame.
+/// While the window is open: a dot on each joint of the model and of the
+/// arm, brighter with a ring around its axis, or a line along it for a joint
+/// that slides, for the one under the mouse or dragged. Where the joints are
+/// is taken here, after the robot moved, once a frame; the arm's only when
+/// it or the robot moved.
 pub fn draw(
     session: Res<Session>,
     show: Res<Show>,
@@ -766,46 +863,139 @@ pub fn draw(
         return;
     }
     posing.joints = session.sim().body_joints_of(session.chosen());
-    let dragged = posing.drag.as_ref().map(|d| d.k);
-    for (k, joint) in posing.joints.iter().enumerate() {
-        let strong = posing.hover == Some(k) || dragged == Some(k);
-        let spot = to_bevy() * Vec3::from(joint.at);
-        if !strong {
-            gizmos.sphere(spot, 0.02, Color::srgb(1.0, 1.0, 1.0));
-            continue;
+    place_arm(&session, &mut posing.arm);
+    let hover = posing.hover;
+    let dragged = posing.drag.as_ref().map(|d| (d.part, d.k));
+    for (part, joints) in posing.parts() {
+        for (k, joint) in joints.iter().enumerate() {
+            let strong = hover == Some((part, k)) || dragged == Some((part, k));
+            let spot = to_bevy() * Vec3::from(joint.at);
+            if !strong {
+                let color = match part {
+                    Part::Body => Color::srgb(1.0, 1.0, 1.0),
+                    Part::Arm => Color::srgb(0.6, 0.85, 1.0),
+                };
+                gizmos.sphere(spot, 0.02, color);
+                continue;
+            }
+            let color = Color::srgb(1.0, 0.75, 0.2);
+            gizmos.sphere(spot, 0.035, color);
+            let axis = (to_bevy() * Vec3::from(joint.axis)).normalize_or(Vec3::Z);
+            if posing.slides(part, k) {
+                gizmos.line(spot - axis * 0.08, spot + axis * 0.08, color);
+            } else {
+                let turn = Quat::from_rotation_arc(Vec3::Z, axis);
+                gizmos.circle(Isometry3d::new(spot, turn), 0.08, color);
+            }
         }
-        let color = Color::srgb(1.0, 0.75, 0.2);
-        gizmos.sphere(spot, 0.035, color);
-        let axis = (to_bevy() * Vec3::from(joint.axis)).normalize_or(Vec3::Z);
-        let turn = Quat::from_rotation_arc(Vec3::Z, axis);
-        gizmos.circle(Isometry3d::new(spot, turn), 0.08, color);
     }
 }
 
-/// The handle nearest to `cursor` on the screen, if one is near enough.
+/// Finds where the arm's joints that move are in the world, as the
+/// simulation has the arm now: only when the simulation moved since, the
+/// arm or the robot that carries it.
+fn place_arm(session: &Session, dots: &mut ArmDots) {
+    let Some((_, _, Some(chain))) = &dots.chain else {
+        return;
+    };
+    let Some(arm) = session.cfg.arm() else {
+        return;
+    };
+    let moves = session.sim().moves();
+    if dots.moves == Some(moves) || dots.axes.len() != chain.limits.len() {
+        return;
+    }
+    dots.moves = Some(moves);
+    if dots.joints.len() != chain.limits.len() {
+        dots.joints = (chain.limits.iter())
+            .map(|limit| BodyJoint {
+                name: limit.name.clone(),
+                at: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 0.0,
+                limits: Some([limit.min, limit.max]),
+            })
+            .collect();
+    }
+    dots.q.clear();
+    for (k, limit) in chain.limits.iter().enumerate() {
+        dots.q.push(arm_angle(&limit.name, k, &arm.home, &session.joints));
+    }
+    let frames = chain.frames(&dots.q);
+    let (base, turn) = arm_base(session, session.chosen());
+    let all = dots.joints.iter_mut().zip(&dots.axes).zip(&dots.q);
+    for ((joint, (frame, _, way)), angle) in all {
+        let Some(f) = frames.get(*frame) else {
+            continue;
+        };
+        let v = f.translation.vector;
+        let r = f.rotation;
+        let here = turn * Quat::from_xyzw(r.i as f32, r.j as f32, r.k as f32, r.w as f32);
+        let spot = base + turn * Vec3::new(v.x as f32, v.y as f32, v.z as f32);
+        joint.at = spot.to_array();
+        joint.axis = (here * *way).normalize_or(Vec3::Z).to_array();
+        joint.angle = *angle;
+    }
+}
+
+/// Where the base of the `i`th robot's arm is in the world, z up, and how it
+/// is turned: an arm robot's own base, or the mount of the arm that a robot
+/// carries, as the simulation bolts it on.
+fn arm_base(session: &Session, i: usize) -> (Vec3, Quat) {
+    let pose = session.sim().pose_of(i);
+    let [x, y, z, w] = pose.orientation.map(|v| v as f32);
+    let turn = Quat::from_xyzw(x, y, z, w).normalize();
+    let at = Vec3::from(pose.position.map(|v| v as f32));
+    let Some(arm) = session.cfg.carried_arm() else {
+        return (at, turn);
+    };
+    let mount = Vec3::from(arm.mount.map(|v| v as f32));
+    let yaw = Quat::from_rotation_z(arm.mount_yaw.to_radians() as f32);
+    (at + turn * mount, turn * yaw)
+}
+
+/// Moves the arm as its slider does: the dragged joint to its new angle, the
+/// others where they are.
+fn arm_to(session: &mut Session, dots: &ArmDots, turn: &Turn) {
+    let Some((_, _, Some(chain))) = &dots.chain else {
+        return;
+    };
+    if dots.q.len() != chain.limits.len() || turn.k >= dots.q.len() {
+        return;
+    }
+    let mut q = dots.q.clone();
+    q[turn.k] = turn.angle;
+    session.move_tool_to(crate::arm::pose(chain, &q));
+}
+
+/// The handle nearest to `cursor` on the screen, if one is near enough, of
+/// the model or of the arm.
 fn nearest(
-    joints: &[BodyJoint],
+    parts: [(Part, &[BodyJoint]); 2],
     camera: &Camera,
     at: &GlobalTransform,
     cursor: Vec2,
-) -> Option<usize> {
-    let mut best: Option<(f32, usize)> = None;
-    for (k, joint) in joints.iter().enumerate() {
-        let spot = to_bevy() * Vec3::from(joint.at);
-        let Ok(spot) = camera.world_to_viewport(at, spot) else {
-            continue;
-        };
-        let away = spot.distance(cursor);
-        if away < GRAB && best.is_none_or(|(b, _)| away < b) {
-            best = Some((away, k));
+) -> Option<(Part, usize)> {
+    let mut best: Option<(f32, Part, usize)> = None;
+    for (part, joints) in parts {
+        for (k, joint) in joints.iter().enumerate() {
+            let spot = to_bevy() * Vec3::from(joint.at);
+            let Ok(spot) = camera.world_to_viewport(at, spot) else {
+                continue;
+            };
+            let away = spot.distance(cursor);
+            if away < GRAB && best.is_none_or(|(b, ..)| away < b) {
+                best = Some((away, part, k));
+            }
         }
     }
-    best.map(|(_, k)| k)
+    best.map(|(_, part, k)| (part, k))
 }
 
 /// While the window is open: a left drag on a joint's handle turns that
 /// joint, around it on the screen, or up and down when its axis lies across
-/// the view, within its limits. The model takes it at once. Esc puts it
+/// the view, within its limits; a sliding joint of the arm along its axis.
+/// The model takes it at once, the arm when the mouse lets go. Esc puts it
 /// back. Runs before [`crate::view::click_goal`] and
 /// [`crate::view::move_camera`]: the press on a handle is taken from them,
 /// so that it neither sends the robot nor turns the view.
@@ -832,25 +1022,32 @@ pub fn drag(
     let i = session.chosen();
     if let Some(mut turn) = posing.drag.take() {
         if keys.just_pressed(KeyCode::Escape) {
-            match turn.before {
-                Some(angle) => posing.angles.insert(turn.name, angle),
-                None => posing.angles.remove(&turn.name),
-            };
-            hold_all(&mut session, i, &mut posing);
+            // The arm was not sent anywhere yet: it stays.
+            if turn.part == Part::Body {
+                match turn.before {
+                    Some(angle) => posing.angles.insert(turn.name, angle),
+                    None => posing.angles.remove(&turn.name),
+                };
+                hold_all(&mut session, i, &mut posing);
+            }
             return;
         }
-        // Let go: the pose stays.
+        // Let go: the pose stays, and the arm moves to it.
         if !buttons.pressed(MouseButton::Left) {
+            if turn.part == Part::Arm && turn.before != Some(turn.angle) {
+                arm_to(&mut session, &posing.arm, &turn);
+            }
             return;
         }
-        let joint = posing.joints.get(turn.k).filter(|j| j.name == turn.name);
+        let joint = posing.joints_of(turn.part).get(turn.k);
+        let joint = joint.filter(|j| j.name == turn.name);
         let (Some(joint), Some(cursor)) = (joint, cursor) else {
             posing.drag = Some(turn);
             return;
         };
         let was = turn.angle;
         steer(&mut turn, joint, (camera, at), cursor);
-        if turn.angle != was {
+        if turn.angle != was && turn.part == Part::Body {
             posing.angles.insert(turn.name.clone(), turn.angle);
             hold_all(&mut session, i, &mut posing);
         }
@@ -859,13 +1056,13 @@ pub fn drag(
     }
     let over = over_view(camera, &window, &egui) && !seen.has_mouse();
     let hover = match cursor {
-        Some(c) if over => nearest(&posing.joints, camera, at, c),
+        Some(c) if over => nearest(posing.parts(), camera, at, c),
         _ => None,
     };
     if posing.hover != hover {
         posing.hover = hover;
     }
-    let (Some(k), Some(cursor)) = (hover, cursor) else {
+    let (Some((part, k)), Some(cursor)) = (hover, cursor) else {
         return;
     };
     if !buttons.just_pressed(MouseButton::Left) || keys.any_pressed(COMMAND) {
@@ -873,15 +1070,26 @@ pub fn drag(
     }
     // Neither a click on the floor nor a turn of the view.
     buttons.clear_just_pressed(MouseButton::Left);
-    let joint = &posing.joints[k];
-    let before = posing.angles.get(&joint.name).copied();
-    let skin = skin_of(&session.cfg);
-    let limits = limits_of(joint);
-    let angle = before.unwrap_or_else(|| rest(skin, &joint.name));
+    let joint = &posing.joints_of(part)[k];
+    let (before, angle, limits) = match part {
+        Part::Body => {
+            let before = posing.angles.get(&joint.name).copied();
+            let skin = skin_of(&session.cfg);
+            let angle = before.unwrap_or_else(|| rest(skin, &joint.name));
+            (before, angle, limits_of(joint))
+        }
+        Part::Arm => {
+            let limits = joint.limits.unwrap_or([joint.angle; 2]);
+            let angle = joint.angle.clamp(limits[0], limits[1]);
+            (Some(angle), angle, limits)
+        }
+    };
     let sweep = sweep_of(joint, (camera, at), cursor);
     let turn = Turn {
+        part,
         k,
         name: joint.name.clone(),
+        slides: posing.slides(part, k),
         before,
         angle: angle.clamp(limits[0], limits[1]),
         limits,
@@ -906,7 +1114,7 @@ fn sweep_of(
 /// Turns the dragged joint as the mouse moved to `cursor`: as far as the
 /// mouse went round it, the way the joint turns as seen from the camera.
 /// When its axis lies across the view, up turns it one way and down the
-/// other.
+/// other. A sliding joint goes as far along its axis as the mouse did.
 fn steer(
     turn: &mut Turn,
     joint: &BodyJoint,
@@ -918,7 +1126,9 @@ fn steer(
     // screen as its angle grows.
     let facing = axis.dot(*at.forward());
     let sweep = sweep_of(joint, (camera, at), cursor);
-    let step = if facing.abs() > SIDE_ON {
+    let step = if turn.slides {
+        slide(joint, (camera, at), cursor - turn.last)
+    } else if facing.abs() > SIDE_ON {
         match (sweep, turn.sweep) {
             (Some(now), Some(was)) => f64::from(wrap(now - was) * facing.signum()),
             _ => 0.0,
@@ -931,13 +1141,31 @@ fn steer(
     turn.angle = (turn.angle + step).clamp(lo, hi);
 }
 
+/// How far a sliding joint goes, in metres, as the mouse moved by `moved` on
+/// the screen: as far along its axis as the mouse went, or up and down when
+/// the axis points at the camera.
+fn slide(joint: &BodyJoint, (camera, at): (&Camera, &GlobalTransform), moved: Vec2) -> f64 {
+    let from = to_bevy() * Vec3::from(joint.at);
+    let to = from + to_bevy() * Vec3::from(joint.axis) * SLIDE_PROBE;
+    let start = camera.world_to_viewport(at, from);
+    let end = camera.world_to_viewport(at, to);
+    let (Ok(start), Ok(end)) = (start, end) else {
+        return 0.0;
+    };
+    let along = end - start;
+    if along.length() < NEAR_CENTRE {
+        return -f64::from(moved.y) * SLIDE_PER_POINT;
+    }
+    f64::from(moved.dot(along) / along.length_squared() * SLIDE_PROBE)
+}
+
 /// An angle between -π and π.
 fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
 
 /// The name and angle of the joint under the mouse, or dragged, beside it
-/// in the 3D view.
+/// in the 3D view: in metres for a joint that slides.
 pub fn names(
     mut contexts: EguiContexts,
     session: Res<Session>,
@@ -949,8 +1177,11 @@ pub fn names(
     if !handles(&show, &session, &posing) {
         return Ok(());
     }
-    let dragged = posing.drag.as_ref().map(|d| d.k);
-    let Some(joint) = dragged.or(posing.hover).and_then(|k| posing.joints.get(k)) else {
+    let dragged = posing.drag.as_ref().map(|d| (d.part, d.k));
+    let Some((part, k)) = dragged.or(posing.hover) else {
+        return Ok(());
+    };
+    let Some(joint) = posing.joints_of(part).get(k) else {
         return Ok(());
     };
     let (camera, at) = *camera;
@@ -972,12 +1203,29 @@ pub fn names(
     // From the window's pixels to egui's points.
     let scale = window.scale_factor() / ctx.pixels_per_point();
     let spot = egui::pos2(spot.x * scale, spot.y * scale);
-    let skin = skin_of(&session.cfg);
-    let angle = posing.angles.get(&joint.name).copied();
-    let angle = angle.unwrap_or_else(|| rest(skin, &joint.name));
-    let degrees = angle.to_degrees();
-    let keys = if dragged.is_some() { DRAG_KEYS } else { HINT };
-    let text = format!("{}  {degrees:.0}°\n{keys}", joint.name);
+    let angle = match part {
+        Part::Body => {
+            let skin = skin_of(&session.cfg);
+            let angle = posing.angles.get(&joint.name).copied();
+            angle.unwrap_or_else(|| rest(skin, &joint.name))
+        }
+        // The arm moves once the mouse lets go: till then, where it is
+        // dragged to.
+        Part::Arm => posing.drag.as_ref().map_or(joint.angle, |d| d.angle),
+    };
+    let slides = posing.slides(part, k);
+    let value = if slides {
+        format!("{angle:.3} m")
+    } else {
+        format!("{:.0}°", angle.to_degrees())
+    };
+    let keys = match (dragged, part) {
+        (None, _) if slides => SLIDE_HINT,
+        (None, _) => HINT,
+        (Some(_), Part::Body) => DRAG_KEYS,
+        (Some(_), Part::Arm) => ARM_DRAG_KEYS,
+    };
+    let text = format!("{}  {value}\n{keys}", joint.name);
     let painter = ctx.layer_painter(egui::LayerId::background());
     let font = egui::FontId::proportional(12.0);
     let bottom = egui::Align2::CENTER_BOTTOM;

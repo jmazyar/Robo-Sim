@@ -53,7 +53,7 @@ const NAME_ABOVE: f32 = 1.0;
 const RING: f32 = 0.45;
 
 /// Each robot's colour, for its name, its ring and its way, by its number.
-const COLORS: [[u8; 3]; MOST_ROBOTS] = [
+pub(crate) const COLORS: [[u8; 3]; MOST_ROBOTS] = [
     [120, 240, 160],
     [255, 170, 60],
     [110, 180, 255],
