@@ -280,7 +280,7 @@ pub fn drop_file(
             // A 3D model goes into the scene, through its wizard.
             Dropped::Model => {
                 if !editor.open && !session.is_real() {
-                    editor.add_model(&mut session, &mut options);
+                    editor.add_model(&mut session, &options);
                 }
                 if editor.open {
                     editor.drop_model(path_buf.clone());

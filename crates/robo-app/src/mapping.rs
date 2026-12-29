@@ -266,7 +266,7 @@ fn use_it(ui: &mut egui::Ui, reach: &mut Reach<'_>) {
     let can_edit = !session.is_real() && !reach.editor.open;
     let button = ui.add_enabled(can_edit, egui::Button::new("Scene editor"));
     if button.on_disabled_hover_text(EDIT_LATER).clicked() {
-        reach.editor.start(session, &mut reach.options);
+        reach.editor.start(session, &reach.options);
     }
     if !session.places.is_empty() {
         let text = format!("This scene has {} places.", session.places.len());

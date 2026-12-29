@@ -334,7 +334,7 @@ pub fn panel(
                 };
                 match switched {
                     Ok(()) => {
-                        editor.start(&mut session, &mut options);
+                        editor.start(&mut session, &options);
                         show.scenes = false;
                     }
                     Err(e) => session.error = Some(format!("{e:#}")),
@@ -386,7 +386,7 @@ pub fn panel(
                     session.error = Some(format!("{e:#}"));
                 }
             }
-            Some(Start::Edit) => editor.start(&mut session, &mut options),
+            Some(Start::Edit) => editor.start(&mut session, &options),
             Some(Start::Program) => {
                 show.program = true;
                 crate::dock::bring_to_front(ctx, "Program");

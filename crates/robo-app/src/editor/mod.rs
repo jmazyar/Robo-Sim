@@ -135,7 +135,7 @@ impl Default for Editor {
 }
 
 impl Editor {
-    pub fn start(&mut self, session: &mut Session, options: &mut Options) {
+    pub fn start(&mut self, session: &mut Session, options: &Options) {
         match options.scene() {
             Ok(scene) => {
                 let id = crate::library::id(&options.scene);
@@ -163,7 +163,7 @@ impl Editor {
     }
 
     /// Opens the editor and the wizard that adds a 3D model to the scene.
-    pub fn add_model(&mut self, session: &mut Session, options: &mut Options) {
+    pub fn add_model(&mut self, session: &mut Session, options: &Options) {
         if !self.open {
             self.start(session, options);
         }
@@ -236,7 +236,8 @@ impl Editor {
         session.paused = true;
     }
 
-    fn undo(&mut self, session: &mut Session, options: &mut Options) {
+    /// The options count as changed only when there is something to undo.
+    fn undo(&mut self, session: &mut Session, options: &mut Mut<'_, Options>) {
         if let Some(before) = self.undo.pop() {
             self.shown = Some(before.clone());
             self.changed = self.shown != self.saved;
@@ -358,7 +359,7 @@ pub fn keys(
         KeyCode::SuperRight,
     ]);
     if control && keys.just_pressed(KeyCode::KeyZ) {
-        editor.undo(&mut session, &mut options);
+        editor.undo(&mut session, &mut options.reborrow());
         return;
     }
     let Some(item) = editor.selected else {
@@ -593,7 +594,7 @@ pub fn window(
                 }
                 let undo = egui::Button::new("Undo");
                 if ui.add_enabled(!editor.undo.is_empty(), undo).clicked() {
-                    editor.undo(&mut session, &mut options);
+                    editor.undo(&mut session, &mut options.reborrow());
                     if let Some(shown) = &editor.shown {
                         scene = shown.clone();
                     }

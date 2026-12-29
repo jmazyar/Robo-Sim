@@ -407,7 +407,7 @@ fn main() -> anyhow::Result<()> {
     }
     let mut editor = Editor::default();
     if args.edit {
-        editor.start(&mut session, &mut options);
+        editor.start(&mut session, &options);
     }
     let mut updater = Updater::default();
     if settings.check_for_updates && update::enabled() && args.screenshot.is_none() {
@@ -904,24 +904,29 @@ fn save_power(
     mut settings: ResMut<WinitSettings>,
     terminal: Res<terminal::Terminal>,
     python: Res<pyenv::PythonSetup>,
+    mut last: Local<Option<(Duration, Duration)>>,
 ) {
     let second = |part: f64| Duration::from_secs_f64(1.0 / part);
     // A chat app waits for every answer: it is answered quickly.
     let working = programs.busy() || ai.busy() || chats.listens();
     let working = working || terminal.busy() || python.busy();
-    let (focused, unfocused) = if session.is_moving() || programs.runs() || chats.connected() {
-        (UpdateMode::reactive_low_power(second(60.0)), second(30.0))
+    let rates = if session.is_moving() || programs.runs() || chats.connected() {
+        (second(60.0), second(30.0))
     } else if session.is_lively() {
-        (UpdateMode::reactive_low_power(second(30.0)), second(15.0))
+        (second(30.0), second(15.0))
     } else if !session.paused && !session.rests() {
-        (UpdateMode::reactive_low_power(second(15.0)), second(15.0))
+        (second(15.0), second(15.0))
     } else if shop.busy() || real.busy() || updater.busy() || working {
-        (UpdateMode::reactive_low_power(second(10.0)), second(5.0))
+        (second(10.0), second(5.0))
     } else {
-        (UpdateMode::reactive_low_power(second(1.0)), second(1.0))
+        (second(1.0), second(1.0))
     };
-    settings.focused_mode = focused;
-    settings.unfocused_mode = UpdateMode::reactive_low_power(unfocused);
+    // Written only when the pace changes, not in every frame.
+    if *last != Some(rates) {
+        *last = Some(rates);
+        settings.focused_mode = UpdateMode::reactive_low_power(rates.0);
+        settings.unfocused_mode = UpdateMode::reactive_low_power(rates.1);
+    }
 }
 
 /// Waits for everything to be loaded, takes the picture, and quits.
