@@ -268,6 +268,46 @@ fn motors_matched_to_a_real_robot() {
     assert!(start < 0.6 * quick, "{start} m, not less than {quick} m");
 }
 
+/// `speed_up` also slows the start of robots that drive on omni wheels, walk
+/// or fly, and 0 leaves each as quick as it always was.
+#[test]
+fn every_robot_that_moves_speeds_up_as_its_motors_say() {
+    let (_, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    let dog = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.3, 0.4]\nmass = 15.0\n\
+               max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n";
+    // Ahead on the floor, and up in the air.
+    let robots = [
+        (load("agv_omni", "empty").0, [0.5, 0.0, 0.0], 0),
+        (RobotConfig::parse(dog).unwrap(), [0.5, 0.0, 0.0], 0),
+        (load("quadcopter", "empty").0, [0.0, 0.0, 0.5], 2),
+    ];
+    for (cfg, linear, axis) in robots {
+        let moved = |speed_up: f64| {
+            let mut cfg = cfg.clone();
+            cfg.motors.speed_up = speed_up;
+            let mut sim = Simulation::new(&cfg, &scene).unwrap();
+            let from = position(&sim)[axis];
+            drive(&mut sim, linear, 0.0, 0.6);
+            position(&sim)[axis] - from
+        };
+        let name = &cfg.name;
+        let usual = moved(0.0);
+        assert!(usual > 0.1, "{name} moved only {usual} m");
+        let slowly = moved(0.5);
+        assert!(
+            slowly < 0.6 * usual,
+            "{name}: {slowly} m, not less than {usual} m"
+        );
+        // Quicker than it can speed up anyway changes little.
+        let quickly = moved(50.0);
+        assert!(
+            (quickly - usual).abs() < 0.1 * usual,
+            "{name}: {quickly} m, not {usual} m"
+        );
+    }
+}
+
 /// While the connection is broken, nothing arrives in either direction.
 #[test]
 fn a_broken_connection_loses_everything() {

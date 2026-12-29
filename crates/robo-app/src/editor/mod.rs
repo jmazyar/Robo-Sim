@@ -661,6 +661,8 @@ pub fn window(
                 editor.message = match save(&scene, &file) {
                     Ok(()) => {
                         done = true;
+                        let saved = editor.saved.as_ref();
+                        keep_sources(&mut files, saved, &scene, [&options.scene, &file]);
                         options.scene = file;
                         files.0.refresh();
                         editor.looked = None;
@@ -705,6 +707,20 @@ pub fn window(
         editor.close(&mut session, &mut options);
     }
     Ok(())
+}
+
+/// Keeps the live sources of the scene's other robots with them as the
+/// scene `scene`, `saved` as it was opened or last saved, is saved from the
+/// file `from` to `to`: under its own name, or another one.
+fn keep_sources(files: &mut Files, saved: Option<&Scene>, scene: &Scene, [from, to]: [&Path; 2]) {
+    let names = |s: &Scene| s.robots.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let after = names(scene);
+    let before = saved.map_or_else(|| after.clone(), names);
+    let ids = (crate::library::id(from), crate::library::id(to));
+    let all = &mut files.1.live_sources;
+    if crate::sources::scene_saved(all, (&ids.0, &ids.1), &before, &after) {
+        files.0.save_settings(&files.1);
+    }
 }
 
 /// Whether egui got anything in this frame that a widget acts on: a click,

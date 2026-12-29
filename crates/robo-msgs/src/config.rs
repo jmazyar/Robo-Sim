@@ -44,8 +44,12 @@ pub struct RobotConfig {
 pub struct Motors {
     /// Seconds from a command until the motors carry it out.
     pub response_delay: f64,
-    /// How fast the wheels of a robot on two driven wheels speed up, in m/s
-    /// per second. 0 for the usual, 3.
+    /// How fast a robot that drives, walks or flies speeds up, in m/s per
+    /// second. 0 for the usual of its kind: 3 for the wheels of a robot on
+    /// two driven wheels, else as fast as its grip, or a drone's rotors,
+    /// allow. On two driven wheels each wheel speeds up so, which also slows
+    /// how fast it starts to turn; other robots turn as they always did.
+    /// Arms do not use it.
     pub speed_up: f64,
     /// How far it goes for each metre it is told: 1.1 goes 10 % farther.
     pub speed_scale: f64,

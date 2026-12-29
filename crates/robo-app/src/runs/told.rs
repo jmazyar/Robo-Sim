@@ -93,8 +93,8 @@ pub enum Told {
     /// To go to this pose, given another way, such as by a route or a
     /// program: x, y and z, and the rotation as x, y, z and w.
     Go([f64; 3], [f64; 4]),
-    /// To drive by hand at this speed: ahead, sideways and up in m/s, and
-    /// turning in rad/s. None when it was let go.
+    /// To drive at this speed, by hand or by a program: ahead, sideways and
+    /// up in m/s, and turning in rad/s. None when it was let go.
     Drive(Option<[f64; 4]>),
     Stop,
 }
@@ -109,7 +109,7 @@ impl Told {
             Told::Go([x, y, z], _) => format!("Sent to x {x:.2}, y {y:.2}, z {z:.2}"),
             Told::Drive(Some([ahead, aside, up, turn])) => {
                 let ahead = ahead.hypot(*aside).hypot(*up);
-                format!("Driven by hand: {ahead:.2} m/s, turning {turn:.2} rad/s")
+                format!("Driven at {ahead:.2} m/s, turning {turn:.2} rad/s")
             }
             Told::Drive(None) => "Let go".to_owned(),
             Told::Stop => "Stopped".to_owned(),
@@ -123,7 +123,7 @@ pub struct Seen<'a> {
     pub orders: u32,
     pub goal: Option<Pose>,
     pub mission: &'a [Goal],
-    /// How fast it is driven by hand, if it is.
+    /// How fast it is driven, by hand or by a program, if it is.
     pub drive: Option<[f64; 4]>,
 }
 
@@ -167,7 +167,7 @@ impl Listener {
     /// What the robot was told since it was last seen, if anything.
     pub fn hear(&mut self, seen: &Seen) -> Option<Told> {
         if seen.drive.is_some() {
-            // Driven by hand: only another speed is news.
+            // Driven: only another speed is news.
             let changed = seen.drive != self.drive;
             self.orders = seen.orders;
             self.goal = seen.goal;

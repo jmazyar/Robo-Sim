@@ -15,7 +15,7 @@ const NEAR: [f32; 2] = [0.3, 0.05];
 const UNSURE: f32 = 0.3;
 /// Seconds after a new speed until the robot should have it.
 const SETTLE: f64 = 1.0;
-/// Driven by hand slower than this, in m/s, it may well stand.
+/// Driven slower than this, in m/s, it may well stand.
 const SLOW: f64 = 0.05;
 /// How many times each kind of trouble is listed at most.
 const MOST: usize = 4;
@@ -188,7 +188,7 @@ fn measured(f: &Frame) -> Option<f64> {
     Some(f64::from(ahead.hypot(aside)))
 }
 
-/// Driven by hand, its wheels or feet measured much less than it was told.
+/// Driven at a set speed, its wheels or feet measured much less than it was told.
 fn held(tape: &Tape, out: &mut Vec<Reason>) {
     let frames = &tape.frames;
     // When it was last told another speed.

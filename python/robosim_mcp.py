@@ -15,9 +15,11 @@ Robo-Sim" is on in its AI settings.
     python robosim_mcp.py --app 127.0.0.1:47447 another address of the app
     python robosim_mcp.py --setup cursor --json the settings only, on one line
 
-Inside the app, chats drive only the simulation. To give a chat a real robot,
-the server connects to it straight, as `python program.py --real` does, at
-0.2 of the robot's speed limits unless --speed says otherwise:
+Through the app, a chat drives the real robots connected there too, once
+"Let chat apps drive the real robots" is on in its AI settings: only those let
+drive, at their safe speed. Or the server connects to a real robot straight,
+as `python program.py --real` does, at 0.2 of the robot's speed limits unless
+--speed says otherwise:
 
     python robosim_mcp.py --real tcp/192.168.1.20:7447 --robot unitree_go2
     python robosim_mcp.py --setup vscode --real tcp/192.168.1.20:7447 --robot unitree_go2
@@ -489,6 +491,25 @@ def _text(value):
     return json.dumps(_round(value), ensure_ascii=False)
 
 
+#: What the app says of a real robot that it does not hear now.
+_NOT_HEARD = "is not heard"
+
+
+def _only_simulated(sim):
+    """Refuses plainly, on the app's real robots, what only a simulation does,
+    such as a reset, also from run_python."""
+
+    def refusing(what):
+        def refused(*_args, **_kwargs):
+            raise robosim.RoboSimError(f"A real robot cannot be {what}: only a simulation.")
+
+        return refused
+
+    sim.reset = refusing("reset")
+    sim.set_faults = refusing("given sensor faults")
+    sim.carry = refusing("carried away")
+
+
 def _is_lost(error):
     """Whether an error means that the connection to the app is gone."""
     if isinstance(error, (OSError, EOFError)):
@@ -546,12 +567,15 @@ class Server:
         before = os.environ.get("ROBO_SIM_APP")
         os.environ["ROBO_SIM_APP"] = self.app
         try:
-            return robosim.Simulation(answer_timeout=60)
+            sim = robosim.Simulation(answer_timeout=60)
         finally:
             if before is None:
                 del os.environ["ROBO_SIM_APP"]
             else:
                 os.environ["ROBO_SIM_APP"] = before
+        if sim.robot.real:
+            _only_simulated(sim)
+        return sim
 
     def _connect_to_robot(self):
         # Without ROBO_SIM_APP, robosim starts robo-serve or the app's
@@ -582,18 +606,26 @@ class Server:
         if self.sim is None:
             try:
                 self.sim = self._connect_with()
+            except robosim.RoboSimError as e:
+                # The app answered, but would not: such as real robots that
+                # chats may not drive yet.
+                if self.real is None and not _is_lost(e):
+                    raise ToolError(f"{self.target} says: {e}") from None
+                raise ToolError(f"Could not reach {self.target} ({e}). {self._how()}") from None
             except Exception as e:
-                if self.real is None:
-                    how = HOW_TO_TURN_ON
-                else:
-                    how = (
-                        "Check that the robot is on and can be reached from this computer, "
-                        "and that Robo-Sim is found: set ROBO_SIM to the app, or pass --program."
-                    )
-                raise ToolError(f"Could not reach {self.target} ({e}). {how}") from None
+                raise ToolError(f"Could not reach {self.target} ({e}). {self._how()}") from None
             self._record_plots(self.sim)
             log(f"Connected to {self.target}.")
         return self.sim
+
+    def _how(self):
+        """What to check when the app or the robot cannot be reached."""
+        if self.real is None:
+            return HOW_TO_TURN_ON
+        return (
+            "Check that the robot is on and can be reached from this computer, "
+            "and that Robo-Sim is found: set ROBO_SIM to the app, or pass --program."
+        )
 
     def disconnect(self):
         sim, self.sim = self.sim, None
@@ -772,6 +804,11 @@ class Server:
                 return _failed(
                     f"The connection to {self.target} was lost ({e}). Call the tool again "
                     "to connect again."
+                )
+            if isinstance(e, robosim.RoboSimError) and _NOT_HEARD in str(e):
+                return _failed(
+                    f"{e}. The robot may have lost its connection: check it in the app, keep "
+                    "the emergency stop at hand, and call the tool again once it is heard."
                 )
             return _failed(f"{type(e).__name__}: {e}")
         failed = False

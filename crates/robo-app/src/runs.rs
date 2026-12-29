@@ -5,8 +5,9 @@
 //!
 //! A run keeps what the robot was told too: a run of a real robot can be
 //! tried again in the simulation, beside its ghost. A run that went wrong
-//! can be looked through for why, and a run driven by hand shows how the
-//! real robot answers, to make the simulation answer the same.
+//! can be looked through for why, and a run in which it was driven at set
+//! speeds, by hand or by a program, shows how the real robot answers, to
+//! make the simulation answer the same.
 
 mod calibrate;
 mod diagnose;
@@ -17,7 +18,7 @@ use crate::files::{locked, write_atomic};
 use crate::library::Graphics;
 use crate::lighter::simplify;
 use crate::panel::Files;
-use crate::programs::Programs;
+use crate::programs::{Chats, Programs};
 use crate::session::Session;
 use crate::theme::{orange, red};
 use crate::view::{MOST_TRIANGLES, mesh, to_bevy};
@@ -29,7 +30,7 @@ use calibrate::{Estimate, Match};
 use diagnose::Reason;
 use egui::{Color32, RichText, Stroke};
 use robo_brain::State;
-use robo_msgs::Motors;
+use robo_msgs::{Motors, Twist};
 use robo_sim::scene::MAIN;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
@@ -85,21 +86,22 @@ const TRY: &str = "The simulated robot starts where the real one started, in the
                    run. To try it in another scene, open that scene first.";
 const WHY: &str = "Looks through the recording for what explains it, such as standing still, \
                    a lost connection or touching something. Click a time to go there.";
-const MEASURE: &str = "From the moments that the robot was driven by hand: how long it took to \
-                       answer, how fast it sped up, and whether it went farther or turned more \
-                       than it was told.";
+const MEASURE: &str = "From the moments that the robot was driven at set speeds: how long it \
+                       took to answer, how quickly it sped up, and whether it went farther or \
+                       turned more than it was told.";
 const USE: &str = "Writes these numbers into the chosen robot's file, under [motors], and \
                    starts the simulation again, so that the simulated robot answers the same. \
                    Robot → Faults still work on top of them.";
 const SIMULATED_RUN: &str = "This is a run of the simulation: a run of a real robot shows how \
                              that robot answers.";
-const BY_PROGRAM: &str = "Only driving by hand is measured: the drive pad, the arrow keys or a \
-                          button. When a Python program drove the robot, the app did not see \
-                          the speeds it asked for, so such a run cannot be matched.";
-const MATCHED: &str = "Saved in the robot's file. The simulation started again, and the robot \
-                       answers as measured now.";
-const MATCHED_REAL: &str = "Saved in the robot's file. The simulation uses it the next time it \
-                            starts.";
+const DRIVEN: &str = "Driving by hand and by a program both count: the drive pad, the arrow \
+                      keys, a button, a Python program, the AI or a chat app. Goals and routes \
+                      are not measured.";
+const MATCHED: &str = "Saved in the robot's file. The simulation started again, and every \
+                       robot that uses this file answers as measured now.";
+const MATCHED_REAL: &str = "Saved in the robot's file. The real robot goes on as it is: the \
+                            simulated robot answers as measured when you switch back to the \
+                            simulation.";
 const RESTARTED: &str = "Recording ended, as the run started again.";
 const TOO_LONG: &str = "Recording ended, as runs are 30 minutes long at most.";
 const OTHER_ROBOT: &str = "Recording ended, as another robot was chosen.";
@@ -520,7 +522,7 @@ impl Runs {
     }
 
     /// Starts recording, at `now` on the live clock. `drive` is how fast the
-    /// robot is driven by hand now, if it is.
+    /// robot is driven now, by hand or by a program, if it is.
     fn start(&mut self, session: &Session, now: f64, auto: bool, drive: Option<[f64; 4]>) {
         let chosen = session.chosen();
         let shapes = session.sim().robot_shapes_of(chosen).len();
@@ -680,12 +682,13 @@ fn record(
     mut runs: ResMut<Runs>,
     session: Res<Session>,
     programs: Res<Programs>,
+    chats: Res<Chats>,
     files: Res<Files>,
 ) {
     let runs = &mut *runs;
     let data = files.0.folder();
     let session = &*session;
-    let drive = driven(session);
+    let drive = driven(session, &programs, &chats);
     let now = runs.clock(session);
     // Another session: started again, another robot or scene, or a real
     // robot.
@@ -764,8 +767,8 @@ fn record(
     recorder.add(now, frame);
 }
 
-/// What can be seen now of what the chosen robot is told, driven by hand
-/// at `drive`.
+/// What can be seen now of what the chosen robot is told, driven at
+/// `drive`.
 fn seen(session: &Session, drive: Option<[f64; 4]>) -> Seen<'_> {
     Seen {
         orders: session.orders,
@@ -775,11 +778,21 @@ fn seen(session: &Session, drive: Option<[f64; 4]>) -> Seen<'_> {
     }
 }
 
-/// How fast the chosen robot is driven by hand now, if it is: ahead,
-/// sideways and up in m/s, and turning in rad/s.
-fn driven(session: &Session) -> Option<[f64; 4]> {
-    let t = session.by_hand()?;
-    Some([t.linear[0], t.linear[1], t.linear[2], t.angular[2]])
+/// How fast the chosen robot is told to drive now, if it is: by hand, or
+/// else by a program or a chat app. Ahead, sideways and up in m/s, and
+/// turning in rad/s.
+fn driven(session: &Session, programs: &Programs, chats: &Chats) -> Option<[f64; 4]> {
+    let robot = session.chosen();
+    let t = session
+        .by_hand()
+        .or_else(|| programs.driven_by_program(robot))
+        .or_else(|| chats.driven(robot))?;
+    Some(speeds_of(t))
+}
+
+/// How fast `t` drives: ahead, sideways and up in m/s, and turning in rad/s.
+fn speeds_of(t: Twist) -> [f64; 4] {
+    [t.linear[0], t.linear[1], t.linear[2], t.angular[2]]
 }
 
 /// The robot now, as a frame of `tape`. The names of values and joints that
@@ -1037,10 +1050,11 @@ pub fn tab(
     mut session: ResMut<Session>,
     options: Res<Options>,
     files: Res<Files>,
+    (programs, chats): (Res<Programs>, Res<Chats>),
 ) {
     let runs = &mut *runs;
     let data = files.0.folder();
-    let drive = driven(&session);
+    let drive = driven(&session, &programs, &chats);
     recording(ui, runs, &session, data, drive);
     ui.separator();
     if !runs.listed {
@@ -1063,11 +1077,17 @@ pub fn tab(
             runs.end_try(data, "The try was stopped.");
         }
         Some(Ask::Match(motors)) => {
-            // Another robot whose file is shared gets a copy of its own first.
-            let file = crate::crew::own_file(&mut session, &options);
+            // Into the file that the chosen robot is made from: every robot
+            // made from it answers the same, as they are the same kind. A
+            // real robot's is the file that it was connected with.
+            let real = session.real_file_of(session.chosen());
+            let file = match real {
+                Some(file) => Ok(file.to_owned()),
+                None => crate::crew::file_of(&session, &options),
+            };
             match file.and_then(|file| calibrate::write(&file, &motors)) {
-                // A real robot keeps going as it is: only the simulation
-                // starts again.
+                // A real robot keeps going as it is. Back in the simulation,
+                // which reads the robot files again, it applies.
                 Ok(()) if session.is_real() => runs.message = MATCHED_REAL.into(),
                 Ok(()) => {
                     crate::properties::restart_keeping_notice(&mut session, &options);
@@ -1355,8 +1375,8 @@ fn why(ui: &mut egui::Ui, runs: &mut Runs, tape: &Tape, id: u64) {
         });
 }
 
-/// How the robot answered while it was driven by hand, and those numbers
-/// for the simulation.
+/// How the robot answered while it was driven at set speeds, by hand or by
+/// a program, and those numbers for the simulation.
 fn matching(
     ui: &mut egui::Ui,
     runs: &mut Runs,
@@ -1371,7 +1391,7 @@ fn matching(
     egui::CollapsingHeader::new("Match the simulation to this robot")
         .id_salt("run match")
         .show(ui, |ui| {
-            ui.weak(BY_PROGRAM);
+            ui.weak(DRIVEN);
             let measure = ui.button("📏 Measure how it answers");
             if measure.on_hover_text(MEASURE).clicked() {
                 runs.matched = Some((id, calibrate::measure(tape)));

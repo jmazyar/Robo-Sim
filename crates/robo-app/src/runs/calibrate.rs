@@ -1,7 +1,9 @@
 //! Matching the simulation to a real robot, from a run in which it was
-//! driven by hand: how long it takes to answer, how fast it speeds up, and
-//! whether it goes farther or turns more than it is told. The numbers go
-//! into `[motors]` of the robot's file, which the simulation reads.
+//! driven at set speeds, by hand or by a program: how long it takes to
+//! answer, how quickly it speeds up, and whether it goes farther or turns
+//! more than it is told. Any robot that drives counts, whichever way it is
+//! driven: ahead, sideways or up. The numbers go into `[motors]` of the
+//! robot's file, which the simulation reads.
 
 use super::told::{Told, driven_at};
 use super::{Frame, Tape};
@@ -21,12 +23,12 @@ const HIGH: f64 = 0.7;
 const QUICKEST: f64 = 0.15;
 
 const ARM: &str = "Arms are not matched this way: it needs a robot that drives.";
-const NO_DRIVING: &str = "This run has no driving by hand to measure. Record a run while you \
-                          drive the robot with the drive pad or the arrow keys: from standing, \
-                          a few seconds at a time, ahead and turning.";
-const TOO_LITTLE: &str = "The driving by hand in this run was too short or too slow to measure. \
-                          Drive from standing for a few seconds at a time, at least a tenth of \
-                          its top speed.";
+const NO_DRIVING: &str = "This run has no driving at set speeds to measure. Record a run while \
+                          you drive the robot, by hand or with a program: from standing, a few \
+                          seconds at a time, ahead and turning.";
+const TOO_LITTLE: &str = "The driving in this run was too short or too slow to measure. Drive \
+                          from standing for a few seconds at a time, at least a tenth of its \
+                          top speed.";
 
 /// A number measured several times: how much, and how far the times
 /// differed.
@@ -72,7 +74,7 @@ impl Estimate {
 pub struct Match {
     /// Seconds from a command until the robot starts to move.
     pub delay: Option<Estimate>,
-    /// How fast it speeds up, in m/s per second.
+    /// How quickly it speeds up, in m/s per second, whichever way it goes.
     pub speed_up: Option<Estimate>,
     /// It sped up quicker than ten frames a second can show.
     pub quick: bool,
@@ -123,8 +125,8 @@ pub fn write(file: &Path, motors: &Motors) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Measures how the robot answered while it was driven by hand in `tape`,
-/// or says why it cannot.
+/// Measures how the robot answered while it was driven at set speeds in
+/// `tape`, or says why it cannot.
 pub fn measure(tape: &Tape) -> Result<Match, &'static str> {
     if tape.arm {
         return Err(ARM);
@@ -145,8 +147,8 @@ pub fn measure(tape: &Tape) -> Result<Match, &'static str> {
         let t1 = told.get(i + 1).map_or(tape.length(), |(t, _)| *t);
         // Up to the frame before it was told another speed.
         let (from, to) = (t0 + SETTLE, t1 - 0.15);
-        ahead.extend(ratio(frames, &speeds, [from, to], c[0], 0));
-        turn.extend(ratio(frames, &speeds, [from, to], c[3], 1));
+        ahead.extend(ratio(frames, &speeds, [from, to], c, false));
+        turn.extend(ratio(frames, &speeds, [from, to], c, true));
     }
     let ahead = Estimate::of(&ahead);
     let scale = ahead.map_or(1.0, |e| e.value);
@@ -174,9 +176,9 @@ pub fn measure(tape: &Tape) -> Result<Match, &'static str> {
 }
 
 /// How fast the robot went at each frame, from where it was a frame before
-/// and a frame after: ahead in m/s, and turning in rad/s. None at the ends,
-/// and across gaps.
-fn speeds(frames: &[Frame]) -> Vec<Option<[f64; 2]>> {
+/// and a frame after: ahead, sideways and up in m/s, and turning in rad/s,
+/// as it is told. None at the ends, and across gaps.
+fn speeds(frames: &[Frame]) -> Vec<Option<[f64; 4]>> {
     let at = |i: usize| {
         let (a, b) = (frames.get(i.checked_sub(1)?)?, frames.get(i + 1)?);
         let time = b.t - a.t;
@@ -185,12 +187,26 @@ fn speeds(frames: &[Frame]) -> Vec<Option<[f64; 2]>> {
         }
         let dx = f64::from(b.at[0] - a.at[0]);
         let dy = f64::from(b.at[1] - a.at[1]);
-        let heading = f64::from(frames[i].heading);
-        let ahead = (dx * heading.cos() + dy * heading.sin()) / time;
+        let up = f64::from(b.at[2] - a.at[2]) / time;
+        let (sin, cos) = f64::from(frames[i].heading).sin_cos();
+        let ahead = (dx * cos + dy * sin) / time;
+        let aside = (dy * cos - dx * sin) / time;
         let turn = wrap(f64::from(b.heading - a.heading)) / time;
-        Some([ahead, turn])
+        Some([ahead, aside, up, turn])
     };
     (0..frames.len()).map(at).collect()
+}
+
+/// How fast the robot was told to go, ahead, sideways and up together, in
+/// m/s.
+fn length(told: &[f64; 4]) -> f64 {
+    told[0].hypot(told[1]).hypot(told[2])
+}
+
+/// How fast the robot went the way that it was told to go, in m/s.
+fn along(went: &[f64; 4], told: &[f64; 4]) -> f64 {
+    let dot = went[0] * told[0] + went[1] * told[1] + went[2] * told[2];
+    dot / length(told).max(1e-9)
 }
 
 /// An angle from -π to π.
@@ -198,37 +214,43 @@ fn wrap(angle: f64) -> f64 {
     (angle + PI).rem_euclid(TAU) - PI
 }
 
-/// How fast the robot went for each m/s, or rad/s, that it was told, while
-/// it held the speed `told` from `from` to `to`: `k` 0 is ahead, 1
-/// turning. None for too few frames, or a speed too slow to tell.
+/// How fast the robot went for each m/s, or with `turning` each rad/s,
+/// that it was told, while it held the speed `told` from `from` to `to`.
+/// None for too few frames, or a speed too slow to tell.
 fn ratio(
     frames: &[Frame],
-    speeds: &[Option<[f64; 2]>],
+    speeds: &[Option<[f64; 4]>],
     [from, to]: [f64; 2],
-    told: f64,
-    k: usize,
+    told: &[f64; 4],
+    turning: bool,
 ) -> Option<f64> {
-    let least = [0.05, 0.1][k];
-    if told.abs() < least {
+    let (speed, least) = match turning {
+        true => (told[3], 0.1),
+        false => (length(told), 0.05),
+    };
+    if speed.abs() < least {
         return None;
     }
     let a = frames.partition_point(|f| f.t < from);
     let b = frames.partition_point(|f| f.t <= to);
     let went = speeds.get(a..b)?.iter().flatten();
-    let went: Vec<f64> = went.map(|s| s[k]).collect();
+    let went: Vec<f64> = match turning {
+        true => went.map(|s| s[3]).collect(),
+        false => went.map(|s| along(s, told)).collect(),
+    };
     if went.len() < 3 {
         return None;
     }
-    Some(went.iter().sum::<f64>() / (went.len() as f64 * told))
+    Some(went.iter().sum::<f64>() / (went.len() as f64 * speed))
 }
 
 /// How long the robot took to answer the `i`th thing it was told, a speed
-/// from standing, and how fast it sped up, if that shows: it was told to go
-/// on from standing, held the speed a while, and goes `scale` times as fast
-/// as told.
+/// from standing, and how quickly it sped up, if that shows: it was told to
+/// go on from standing, ahead, sideways or up, held the speed a while, and
+/// goes `scale` times as fast as told.
 fn start(
     frames: &[Frame],
-    speeds: &[Option<[f64; 2]>],
+    speeds: &[Option<[f64; 4]>],
     told: &[(f64, Told)],
     i: usize,
     scale: f64,
@@ -236,10 +258,10 @@ fn start(
     let (t0, Told::Drive(Some(c))) = &told[i] else {
         return None;
     };
-    let (t0, c) = (*t0, c[0]);
-    let before = driven_at(told, t0 - 1e-6).map_or(0.0, |v| v[0]);
+    let (t0, c) = (*t0, *c);
+    let before = driven_at(told, t0 - 1e-6).map_or(0.0, |v| length(&v));
     let t1 = told.get(i + 1).map_or(f64::INFINITY, |(t, _)| *t);
-    if c.abs() < 0.1 || before.abs() >= 0.02 || t1 - t0 < 1.0 {
+    if length(&c) < 0.1 || before >= 0.02 || t1 - t0 < 1.0 {
         return None;
     }
     let first = frames.partition_point(|f| f.t < t0);
@@ -247,10 +269,10 @@ fn start(
     let then = first
         .checked_sub(1)
         .and_then(|j| speeds.get(j).copied().flatten());
-    if !then.is_some_and(|s| s[0].abs() < 0.03) {
+    if !then.is_some_and(|s| length(&s) < 0.03) {
         return None;
     }
-    let (target, sign) = ((scale * c).abs(), c.signum());
+    let target = scale * length(&c);
     // When it first went at this share of the new speed, between frames.
     let cross = |share: f64| {
         let level = share * target;
@@ -261,7 +283,7 @@ fn start(
                 last = None;
                 continue;
             };
-            let s = s[0] * sign;
+            let s = along(s, &c);
             if s >= level {
                 return Some(match last {
                     Some((t, was)) if was < level => t + (level - was) / (s - was) * (f.t - t),
@@ -370,6 +392,55 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// A run of a robot that faces along x, answers `delay` seconds late,
+    /// speeds up at `rate` m/s² each way and goes `scale` times as fast as
+    /// told: one that steps sideways, or a drone that climbs.
+    fn moved(told: Vec<(f64, Told)>, delay: f64, rate: f64, scale: f64) -> Tape {
+        let mut tape = Tape::new("Drone", "Empty", 1, false);
+        let (mut at, mut v) = ([0.0f64; 3], [0.0f64; 3]);
+        let dt = 0.001;
+        for step in 0..=20_000u32 {
+            let t = f64::from(step) * dt;
+            if step.is_multiple_of(100) {
+                tape.frames.push(Frame {
+                    t,
+                    at: at.map(|p| p as f32),
+                    ..Frame::default()
+                });
+            }
+            let wanted = driven_at(&told, t - delay).unwrap_or_default();
+            for ((v, p), w) in v.iter_mut().zip(at.iter_mut()).zip(wanted) {
+                *v += f64::clamp(scale * w - *v, -rate * dt, rate * dt);
+                *p += *v * dt;
+            }
+        }
+        tape.told = told;
+        tape
+    }
+
+    #[test]
+    fn sideways_and_up_count_too() {
+        let told = vec![
+            (1.0, Told::Drive(Some([0.0, 0.0, 0.6, 0.0]))),
+            (5.0, Told::Drive(None)),
+            (7.0, Told::Drive(Some([0.0, -0.6, 0.0, 0.0]))),
+            (11.0, Told::Drive(None)),
+            (13.0, Told::Drive(Some([0.0, 0.0, -0.6, 0.0]))),
+            (17.0, Told::Drive(None)),
+        ];
+        let tape = moved(told, 0.2, 1.0, 0.9);
+        let found = measure(&tape).expect("measured");
+        let close = |e: Option<Estimate>, value: f64, off: f64| {
+            let e = e.expect("an estimate");
+            assert!((e.value - value).abs() <= off, "{e:?}, not {value}");
+        };
+        close(found.delay, 0.2, 0.06);
+        close(found.speed_up, 1.0, 0.2);
+        close(found.ahead, 0.9, 0.03);
+        assert_eq!(found.turn, None);
+        assert!(found.apply(Motors::default()).speed_up > 0.5);
+    }
+
     #[test]
     fn a_robot_that_speeds_up_at_once_is_quick() {
         let told = vec![(1.0, drive(0.5, 0.0)), (4.0, Told::Drive(None))];
@@ -384,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn without_driving_by_hand_nothing_is_measured() {
+    fn without_driving_nothing_is_measured() {
         let tape = driven(vec![(1.0, Told::Stop)], 0.0, 1.0, 1.0, 1.0);
         assert_eq!(measure(&tape), Err(NO_DRIVING));
         let mut short = driven(vec![(1.0, drive(0.5, 0.0))], 0.0, 1.0, 1.0, 1.0);

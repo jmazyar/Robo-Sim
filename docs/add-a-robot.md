@@ -209,12 +209,14 @@ Take sizes, weights, and speeds from the maker's data sheet. If you had to estim
 ```toml
 [motors]
 response_delay = 0.15  # seconds until the motors carry out a command
-speed_up = 1.2         # how fast the wheels speed up, m/s per second (robots on two driven wheels)
+speed_up = 1.2         # how fast it speeds up, m/s per second
 speed_scale = 1.05     # it goes 5 % farther than told
 turn_scale = 0.95      # and turns 5 % less
 ```
 
-Leave out what you don't know: without `[motors]` the simulated robot answers at once, speeds up at 3 m/s per second, and goes and turns exactly as told. Robot → Faults work on top of it.
+`speed_up` works for every robot that drives, walks or flies. On two driven wheels each wheel speeds up so, so the robot also starts turning more slowly; other robots, omni-wheeled, walking or flying, speed up their body so (a drone up and down too) and turn as before. Slowing down and stopping are never held back.
+
+Leave out what you don't know: without `[motors]` the simulated robot answers at once, speeds up as fast as usual for its kind (3 m/s per second on two driven wheels, as fast as its grip or rotors allow for the others), and goes and turns exactly as told. Robot → Faults work on top of it.
 
 For walking robots, `max_sideways` in `[type.legged]` says how fast it can walk sideways when told to, in m/s: with the drive pad's side arrows, **Q** and **E**, or by a program. 0, the default, gives half its speed ahead. The brain itself walks it sideways on its way only with `plan_sideways = true`, as for Spot. Leave that out when the robot's usual mode walks best ahead and back and turns, as a Go2's sport mode does: the brain then turns it instead.
 

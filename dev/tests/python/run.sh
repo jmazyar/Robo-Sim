@@ -7,3 +7,4 @@ python() { docker run --rm -v "$PWD:/work:ro" -w /work -e PYTHONPATH=python -e P
 # The examples run there too, one of them on its own as `python fetch.py` does.
 python dev/tests/python/test_robosim.py
 python dev/tests/python/test_missions.py
+python dev/tests/python/test_mcp_real.py

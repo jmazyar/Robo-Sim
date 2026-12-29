@@ -1,6 +1,6 @@
 //! Robot dogs and humanoids.
 
-use super::{ArmSim, BODY, CARRIER, Colors, ROBOT, carry, fresh, push};
+use super::{ArmSim, BODY, CARRIER, Colors, ROBOT, carry, fresh, push, ramp};
 use crate::STEPS_PER_SECOND;
 use rapier3d::prelude::*;
 use robo_msgs::{Legged, Twist};
@@ -27,6 +27,9 @@ pub(crate) struct LeggedSim {
     /// is: see `bend`.
     turned: bool,
     pub(super) cmd: (Twist, f64),
+    /// How fast it is told to walk now, ahead and to the left, in m/s: see
+    /// `ramp`.
+    going: [f32; 2],
     /// The arm that it carries, if any.
     pub(crate) arm: Option<ArmSim>,
 }
@@ -63,6 +66,7 @@ impl LeggedSim {
             sunk: 0.0,
             turned: false,
             cmd: (Twist::default(), f64::NEG_INFINITY),
+            going: [0.0; 2],
             arm: carry(cfg.arm.as_ref(), world, body, height)?,
         })
     }
@@ -134,7 +138,10 @@ impl LeggedSim {
         world.bodies[self.body].wake_up(true);
     }
 
-    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
+    /// `speed_up`: how fast its body speeds up, in m/s per second, or 0 for
+    /// as fast as its grip allows, about 4 m/s per second. Its turning does
+    /// not change.
+    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
         if !self.settled() {
             self.bend(world);
         }
@@ -145,6 +152,7 @@ impl LeggedSim {
             fresh(&self.cmd, now)
         };
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
+        let [vx, vy] = ramp(&mut self.going, [vx, vy], speed_up);
         push(&mut world.bodies[self.body], vx, vy, cmd.angular[2] as f32);
     }
 }
@@ -170,7 +178,7 @@ mod tests {
         for sit in [true, false] {
             dog.sit(sit);
             for _ in 0..2 * STEPS_PER_SECOND {
-                dog.actuate(&mut world, 0.0);
+                dog.actuate(&mut world, 0.0, 0.0);
             }
             assert!(dog.settled());
             // Exactly there.

@@ -1,6 +1,6 @@
 //! Drones with four rotors.
 
-use super::{BODY, COMMAND_TIMEOUT, Colors, DARK, LIGHT, ROBOT};
+use super::{BODY, COMMAND_TIMEOUT, Colors, DARK, LIGHT, ROBOT, ramp};
 use crate::scene::upright_cylinder;
 use rapier3d::prelude::*;
 use robo_msgs::{Drone, Twist};
@@ -14,6 +14,9 @@ pub(crate) struct DroneSim {
     heading: f32,
     /// Motors stay off until the first command.
     pub(super) cmd: Option<(Twist, f64)>,
+    /// The velocity that it is told to reach now, ahead, to the left and up,
+    /// in m/s: see `ramp`.
+    going: [f32; 3],
 }
 
 /// Rotor positions as fractions of the arm length, and their spin direction.
@@ -81,11 +84,15 @@ impl DroneSim {
             thrust: [0.0; 4],
             heading: start[2],
             cmd: None,
+            going: [0.0; 3],
         }
     }
 
     /// A flight controller: velocity -> tilt -> torque -> rotors.
-    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
+    /// `speed_up`: how fast it speeds up, sideways and up or down together,
+    /// in m/s per second, or 0 for as fast as its `max_accel` and its rotors
+    /// allow. Its turning does not change.
+    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
         let dt = world.integration_parameters.dt;
         let body = &mut world.bodies[self.body];
         body.reset_forces(true);
@@ -107,7 +114,8 @@ impl DroneSim {
         let pointing = ahead.y.atan2(ahead.x);
         let lag = self.heading + cmd.angular[2] as f32 * dt - pointing;
         self.heading = pointing + lag.sin().atan2(lag.cos()).clamp(-0.5, 0.5);
-        let want = Rotation::from_rotation_z(pointing) * Vector::from(cmd.linear.map(|v| v as f32));
+        let linear = ramp(&mut self.going, cmd.linear.map(|v| v as f32), speed_up);
+        let want = Rotation::from_rotation_z(pointing) * Vector::from(linear);
         let error = want - body.linvel();
         let reach = 2.0 * self.cfg.max_accel as f32;
         let side = (Vector::new(error.x, error.y, 0.0) * 3.0).clamp_length_max(reach);

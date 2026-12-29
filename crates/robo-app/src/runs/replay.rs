@@ -71,7 +71,8 @@ pub(super) fn begin(runs: &mut Runs, session: &mut Session, tape: Arc<Tape>, nam
         session.put(at, true);
     }
     let now = session.sim().time();
-    let drive = super::driven(session);
+    // A try is driven by hand, from what the real robot was told.
+    let drive = session.by_hand().map(super::speeds_of);
     runs.start(session, now, false, drive);
     if let Some(recorder) = &mut runs.recorder {
         recorder.tape.tried.clone_from(&name);

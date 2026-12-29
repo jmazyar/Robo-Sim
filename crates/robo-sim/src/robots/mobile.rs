@@ -1,6 +1,6 @@
 //! Robots on wheels.
 
-use super::{ArmSim, BODY, CARRIER, Colors, DARK, LIGHT, ROBOT, carry, fresh, push};
+use super::{ArmSim, BODY, CARRIER, Colors, DARK, LIGHT, ROBOT, carry, fresh, push, ramp};
 use crate::STEPS_PER_SECOND;
 use crate::scene::upright_cylinder;
 use rapier3d::prelude::*;
@@ -16,6 +16,9 @@ pub(crate) struct MobileSim {
     pub(super) cmd: (Twist, f64),
     /// How fast the wheels are told to roll now, left and right, in m/s.
     rolls: [f32; 2],
+    /// How fast an omni robot is told to go now, ahead and to the left, in
+    /// m/s: see `ramp`.
+    going: [f32; 2],
     /// The arm that it carries, if any.
     pub(crate) arm: Option<ArmSim>,
 }
@@ -118,17 +121,22 @@ impl MobileSim {
             wheels,
             cmd: (Twist::default(), f64::NEG_INFINITY),
             rolls: [0.0; 2],
+            going: [0.0; 2],
             arm: carry(cfg.arm.as_ref(), world, body, height)?,
         })
     }
 
-    /// `speed_up`: how fast the wheels speed up, in m/s per second, or 0 for
-    /// the usual.
+    /// `speed_up`: how fast it speeds up, in m/s per second, or 0 for the
+    /// usual. On two driven wheels, each wheel speeds up so, which also limits
+    /// how fast it starts to turn; else as fast as its grip allows, about
+    /// 4 m/s per second. An omni robot's body speeds up so, but its turning
+    /// does not change.
     pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
         let cmd = fresh(&self.cmd, now);
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
         let turn = cmd.angular[2] as f32;
         if self.wheels.is_empty() {
+            let [vx, vy] = ramp(&mut self.going, [vx, vy], speed_up);
             push(&mut world.bodies[self.body], vx, vy, turn);
         } else {
             let (r, half) = (self.cfg.wheel_radius as f32, self.cfg.track as f32 / 2.0);

@@ -11,7 +11,7 @@ This works with the **Model Context Protocol** (MCP), a standard way for chat ap
 
 The app then waits for chats on your own computer only, at `127.0.0.1:47447`. Nothing on the network can reach it. It serves one chat at a time; **Disconnect** ends that chat's connection and stops the robot. The switch is off each time the app starts.
 
-While a program runs in the Program window, the program drives and the chat waits.
+While a program runs in the Program window, the program drives and the chat waits. Real robots connected in the app need a switch of their own: see [A real robot](#a-real-robot).
 
 ## 2. Set up your chat app
 
@@ -97,7 +97,21 @@ Add `--json` to `--setup` to get only the settings, on one line, ready to copy.
 
 ### A real robot
 
-Through the app, a chat drives only the simulation: when a real robot is connected in the app, the app stops serving chats and says so. To let it drive a real robot, the server connects to the robot itself, the same way `python program.py --real` does. Give the robot's address and which robot it is:
+**Through the app.** When real robots are connected in the app, a chat can drive them the same way a program does, once you allow it:
+
+1. In the **Real robot** window, choose **Let it drive** for each robot the chat may move. The others only listen.
+2. In **Program → AI settings…**, under **Chat apps**, turn on **Let chat apps drive the real robots**. It shows only while real robots are connected, and it is off again each time real robots connect.
+
+While it is off, the app answers the chat that it may not use the real robots, and nothing moves. While it is on, keep in mind that any program on this computer could use the chat port, not only your chat app. Keep the emergency stop at hand.
+
+- Each robot keeps the safe speed chosen for it in the app.
+- **STOP**, **Space** and **STOP ALL** stop the robots at once. When a robot that the chat moved is stopped, or you take it over, the switch turns itself off: turn it on again to let the chat drive.
+- Turning the switch off, or **Disconnect**, ends the chat's connection and stops the robots.
+- When the chat asks nothing for a moment, the robots that it moved stop, within 2 seconds. A robot that the app no longer hears gets nothing but stop, and the chat is told so.
+- Connecting or removing a real robot ends the chat's connection; it connects again when it next uses a tool.
+- What only a simulation can do is refused with a plain message: `reset`, sensor faults, carrying the robot away, and `move_joints` on a real arm, also from `run_python`.
+
+**Straight to the robot.** Without the app, the server connects to the robot itself, the same way `python program.py --real` does. Give the robot's address and which robot it is:
 
 ```sh
 python3 robosim_mcp.py --setup cursor --real tcp/192.168.1.20:7447 --robot unitree_go2
@@ -159,6 +173,6 @@ With none of these, it uses Claude.
 ## Safety
 
 - **The chat has full control.** It can drive the robot, and `run_python` runs any Python code on your computer, with your rights. Use chat apps and models that you trust. Most chat apps ask before each tool call: read what it wants to do before you allow it.
-- **A real robot moves for real.** With `--real`, everything the chat does moves the real robot. Start slowly, keep people and things out of its way, and stay with it.
+- **A real robot moves for real.** With `--real`, or with **Let chat apps drive the real robots** on, everything the chat does moves the real robot. Start slowly, keep people and things out of its way, and stay with it.
 - **Keep the emergency stop at hand.** Asking the chat to stop is not fast enough when something goes wrong.
-- **Turn the switch off when you are done.** Turn off **Let AI chats use Robo-Sim** in the app's AI settings, and no chat can reach the robot anymore. With `--real`, the switch does not apply: turn the `robo-sim` server off in the chat app's MCP settings.
+- **Turn the switch off when you are done.** Turn off **Let AI chats use Robo-Sim** in the app's AI settings, and no chat can reach the robot anymore. Turn off **Let chat apps drive the real robots** as soon as the chat no longer needs to move them. With `--real`, the switch does not apply: turn the `robo-sim` server off in the chat app's MCP settings.

@@ -12,6 +12,7 @@ pub(crate) use drone::DroneSim;
 pub(crate) use legged::LeggedSim;
 pub(crate) use mobile::MobileSim;
 
+use crate::STEPS_PER_SECOND;
 use anyhow::{Context, bail};
 use rapier3d::prelude::*;
 use robo_msgs::{Arm, Command, RangeSensor, Twist};
@@ -80,13 +81,14 @@ impl Robot {
     }
 
     /// Applies the motors. Runs before every physics step. `speed_up` is
-    /// how fast wheels speed up, in m/s per second: 0 for the usual.
+    /// how fast a robot that drives, walks or flies speeds up, in m/s per
+    /// second: 0 for the usual of its kind. Arms do not use it.
     pub fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
         match self {
             Robot::Mobile(r) => r.actuate(world, now, speed_up),
-            Robot::Drone(r) => r.actuate(world, now),
+            Robot::Drone(r) => r.actuate(world, now, speed_up),
             Robot::Arm(r) => r.actuate(world, now),
-            Robot::Legged(r) => r.actuate(world, now),
+            Robot::Legged(r) => r.actuate(world, now, speed_up),
         }
         if !matches!(self, Robot::Arm(_))
             && let Some(arm) = self.arm_mut()
@@ -196,6 +198,32 @@ fn fresh(cmd: &(Twist, f64), now: f64) -> Twist {
     }
 }
 
+/// Brings `going`, the velocity that the robot is told to reach now, in m/s,
+/// towards `want` and returns it. While it speeds up in about the same
+/// direction, it gets there no faster than `speed_up`, in m/s per second;
+/// it slows down, stops and turns back at once, as the wheels of a robot on
+/// two driven wheels do. With `speed_up` 0 it is `want` at once, so the
+/// robot speeds up as fast as its kind always did.
+fn ramp<const N: usize>(going: &mut [f32; N], want: [f32; N], speed_up: f64) -> [f32; N] {
+    let gap: [f32; N] = std::array::from_fn(|i| want[i] - going[i]);
+    let along: f32 = want.iter().zip(going.iter()).map(|(a, b)| a * b).sum();
+    let faster = length(&want) > length(going) && along >= 0.0;
+    let most = speed_up as f32 / STEPS_PER_SECOND as f32;
+    if speed_up > 0.0 && faster && length(&gap) > most {
+        let share = most / length(&gap);
+        for (g, d) in going.iter_mut().zip(gap) {
+            *g += d * share;
+        }
+    } else {
+        *going = want;
+    }
+    *going
+}
+
+fn length(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
 /// Moves a body over the floor in any direction, as fast as its grip allows.
 fn push(body: &mut RigidBody, vx: f32, vy: f32, turn: f32) {
     let mass = body.mass();
@@ -209,4 +237,36 @@ fn push(body: &mut RigidBody, vx: f32, vy: f32, turn: f32) {
     body.reset_torques(true);
     body.add_force(grip * mass, true);
     body.add_torque(Vector::Z * twist * inertia, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With `speed_up` 0 it is told exactly what it was told, as always.
+    #[test]
+    fn no_speed_up_changes_nothing() {
+        let mut going = [0.0; 3];
+        for want in [[0.5, -0.2, 0.1], [1e-7, 3.0, -2.0], [0.0; 3]] {
+            let told = ramp(&mut going, want, 0.0);
+            assert_eq!(told.map(f32::to_bits), want.map(f32::to_bits));
+        }
+    }
+
+    /// It speeds up no faster than `speed_up`, and slows down at once.
+    #[test]
+    fn it_speeds_up_slowly_and_slows_down_at_once() {
+        let step = 2.0 / STEPS_PER_SECOND as f32;
+        let mut going = [0.0; 2];
+        let told = ramp(&mut going, [0.3, 0.4], 2.0);
+        assert!((length(&told) - step).abs() < 1e-6, "{told:?}");
+        // In the direction it was told.
+        assert!((told[0] * 0.4 - told[1] * 0.3).abs() < 1e-7, "{told:?}");
+        for _ in 0..STEPS_PER_SECOND {
+            ramp(&mut going, [0.3, 0.4], 2.0);
+        }
+        assert_eq!(going, [0.3, 0.4]);
+        assert_eq!(ramp(&mut going, [0.1, 0.0], 2.0), [0.1, 0.0]);
+        assert_eq!(ramp(&mut going, [-0.5, 0.0], 2.0), [-0.5, 0.0]);
+    }
 }

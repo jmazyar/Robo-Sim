@@ -3,7 +3,9 @@
 //! names and paths of the robots in the 3D view.
 
 use crate::editor::Editor;
+use crate::panel::Files;
 use crate::session::{ONLY_SIMULATED, Session, robot_file};
+use crate::sources;
 use crate::view::{over_view, to_bevy};
 use crate::{Options, Show};
 use bevy::prelude::*;
@@ -113,7 +115,7 @@ fn click_to_add(
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
-    (keys, egui): (Res<ButtonInput<KeyCode>>, Res<EguiWantsInput>),
+    (keys, egui, mut files): (Res<ButtonInput<KeyCode>>, Res<EguiWantsInput>, ResMut<Files>),
 ) {
     if options.add_robot.is_none() {
         return;
@@ -137,6 +139,12 @@ fn click_to_add(
     };
     match add_here(&mut session, &options, &file, spot) {
         Ok(name) => {
+            // Sources kept for a robot that had its name before are not its.
+            let scene = crate::library::id(&options.scene);
+            let files = &mut *files;
+            if sources::forget_robot(&mut files.1.live_sources, &scene, &name) {
+                files.0.save_settings(&files.1);
+            }
             let text = format!("'{name}' was added, and saved in the scene.");
             session.notice = Some(text);
         }

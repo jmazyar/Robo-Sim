@@ -158,6 +158,75 @@ pub fn robot_key(first: &Path, scene: &Path, names: &[String], i: usize) -> Stri
     format!("{}@{name}", crate::library::id(scene))
 }
 
+/// The start of the keys of the robot called `name` in the scene `scene`,
+/// by its file name, such as "hall@amr 2/".
+fn in_scene(scene: &str, name: &str) -> String {
+    format!("{scene}@{}/", name.trim())
+}
+
+/// Keeps the sources of a scene's robots with them as the scene is saved:
+/// `from` and `to` are the scene's file names before and after, `before`
+/// and `after` the names of its robots, the first robot not among them.
+/// Saved under another name, the robots take their sources along, and the
+/// old file keeps its own; a scene that was there under that name loses
+/// its. Saved under its own name, a robot taken out loses its sources, so
+/// that one added later under its name starts without any. Returns whether
+/// anything changed.
+pub fn scene_saved(
+    all: &mut BTreeMap<String, Source>,
+    (from, to): (&str, &str),
+    before: &[String],
+    after: &[String],
+) -> bool {
+    let was = all.clone();
+    let carried: Vec<(String, Source)> = (after.iter())
+        .flat_map(|name| {
+            let (old, new) = (in_scene(from, name), in_scene(to, name));
+            let moved = move |(k, s): (&String, &Source)| {
+                let sensor = k.strip_prefix(old.as_str())?;
+                Some((format!("{new}{sensor}"), s.clone()))
+            };
+            was.iter().filter_map(moved)
+        })
+        .collect();
+    let stays = |name: &&String| after.iter().any(|a| a.trim() == name.trim());
+    let gone: Vec<String> = match from == to {
+        true => (before.iter())
+            .filter(|name| !stays(name))
+            .map(|name| in_scene(from, name))
+            .collect(),
+        false => vec![format!("{to}@")],
+    };
+    all.retain(|key, _| !gone.iter().any(|g| key.starts_with(g.as_str())));
+    all.extend(carried);
+    *all != was
+}
+
+/// Forgets the sources of the robot called `name` in the scene `scene`, by
+/// its file name: for a robot added under a name that one had before.
+/// Returns whether it had any.
+pub fn forget_robot(all: &mut BTreeMap<String, Source>, scene: &str, name: &str) -> bool {
+    let start = in_scene(scene, name);
+    let before = all.len();
+    all.retain(|key, _| !key.starts_with(start.as_str()));
+    all.len() != before
+}
+
+/// Moves the source of `robot`'s sensor of `kind` from its old name to its
+/// new one. Returns whether it had one.
+fn rename_sensor(
+    all: &mut BTreeMap<String, Source>,
+    robot: &str,
+    kind: Kind,
+    [old, new]: [&str; 2],
+) -> bool {
+    let Some(source) = all.remove(&key(robot, kind, old)) else {
+        return false;
+    };
+    all.insert(key(robot, kind, new), source);
+    true
+}
+
 /// A sensor whose measurements come from outside, as the settings say.
 #[derive(Clone, Debug, PartialEq)]
 struct Wanted {
@@ -645,6 +714,21 @@ impl Choosing<'_> {
         };
         self.files.0.save_settings(&self.files.1);
         self.sources.checked = None;
+    }
+
+    /// Carries the source of the sensor called `old` over to its new name,
+    /// as it is renamed.
+    pub fn renamed(&mut self, kind: Kind, old: &str, new: &str) {
+        let all = &mut self.files.1.live_sources;
+        let mut moved = rename_sensor(all, &self.robot, kind, [old, new]);
+        // A depth camera's scan goes by the camera's name.
+        if kind == Kind::Camera && self.sources.made_scan.as_deref() == Some(old) {
+            moved |= rename_sensor(all, &self.robot, Kind::Scanner, [old, new]);
+        }
+        if moved {
+            self.files.0.save_settings(&self.files.1);
+            self.sources.checked = None;
+        }
     }
 
     fn running(&self, kind: Kind, name: &str) -> Option<&Running> {
@@ -1198,6 +1282,57 @@ mod tests {
         assert_eq!(fed, [1, 2]);
         assert!(jobs[..3].iter().all(|j| j.sensors.len() == 1));
         Ok(())
+    }
+
+    #[test]
+    fn robots_keep_their_sources_as_the_scene_is_saved() {
+        let webcam = Source::Webcam { number: 0 };
+        let topic = Source::Topic {
+            topic: "scan".into(),
+        };
+        let phone = Source::Webcam { number: 1 };
+        let start = BTreeMap::from([
+            (key("amr", Kind::Camera, "front"), webcam.clone()),
+            (key("hall@amr 2", Kind::Camera, "front"), webcam.clone()),
+            (key("hall@amr 3", Kind::Scanner, "lidar"), topic.clone()),
+            (key("yard@amr 2", Kind::Imu, "imu"), phone),
+        ]);
+        let names = |all: &[&str]| all.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+        let both = names(&["amr 2", "amr 3"]);
+        // Saved as it was: nothing changes.
+        let mut all = start.clone();
+        assert!(!scene_saved(&mut all, ("hall", "hall"), &both, &both));
+        assert_eq!(all, start);
+        // Taking out the first of the others leaves the next its own, and
+        // the first robot's.
+        let one = names(&["amr 3"]);
+        assert!(scene_saved(&mut all, ("hall", "hall"), &both, &one));
+        let left: Vec<&str> = all.keys().map(String::as_str).collect();
+        let expected = [
+            "amr/camera/front",
+            "hall@amr 3/lidar/lidar",
+            "yard@amr 2/imu/imu",
+        ];
+        assert_eq!(left, expected);
+        // Saved under another name, the robots take their sources along, the
+        // old scene keeps its own, and the scene that was there loses its.
+        let mut all = start.clone();
+        assert!(scene_saved(&mut all, ("hall", "yard"), &both, &both));
+        assert_eq!(all[&key("yard@amr 2", Kind::Camera, "front")], webcam);
+        assert_eq!(all[&key("yard@amr 3", Kind::Scanner, "lidar")], topic);
+        assert!(!all.contains_key(&key("yard@amr 2", Kind::Imu, "imu")));
+        assert_eq!(all[&key("hall@amr 2", Kind::Camera, "front")], webcam);
+        assert_eq!(all[&key("amr", Kind::Camera, "front")], webcam);
+        // A robot added under a name that one had starts without sources.
+        assert!(forget_robot(&mut all, "hall", "amr 2"));
+        assert!(!all.contains_key(&key("hall@amr 2", Kind::Camera, "front")));
+        assert!(!forget_robot(&mut all, "hall", "amr 2"));
+        // A renamed sensor keeps its source.
+        let mut all = start.clone();
+        assert!(rename_sensor(&mut all, "amr", Kind::Camera, ["front", "rear"]));
+        assert_eq!(all[&key("amr", Kind::Camera, "rear")], webcam);
+        assert!(!all.contains_key(&key("amr", Kind::Camera, "front")));
+        assert!(!rename_sensor(&mut all, "amr", Kind::Scanner, ["front", "rear"]));
     }
 
     #[test]

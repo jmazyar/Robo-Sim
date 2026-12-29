@@ -639,6 +639,10 @@ fn mounted(ui: &mut egui::Ui, cfg: &RobotConfig, w: &mut Window<'_>) {
 fn rows<T: Fitted>(ui: &mut egui::Ui, w: &mut Window<'_>, key: &'static str, all: &[T]) {
     for i in 0..all.len() {
         if let Some(edit) = row(ui, w, key, all, i) {
+            // A renamed sensor keeps its live source.
+            if let (Edit::Name(new), Some(live)) = (&edit, live_kind(key)) {
+                w.live.renamed(live, all[i].name(), new);
+            }
             w.change = Some(edited(all, key, i, edit));
         }
     }

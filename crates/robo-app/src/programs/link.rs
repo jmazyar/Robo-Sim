@@ -4,11 +4,13 @@
 use super::Programs;
 use super::python::install;
 use crate::Options;
+use crate::ai::RealLeave;
 use crate::files::locked;
 use crate::session::Session;
-use anyhow::{bail, ensure};
+use anyhow::bail;
 use bevy::prelude::*;
 use robo_models::serve::{Answer, Guest};
+use robo_msgs::Twist;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -16,7 +18,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Where AI chat apps reach the app, through `python/robosim_mcp.py`.
 pub const CHAT_PORT: u16 = 47447;
@@ -25,8 +27,23 @@ const CHAT_BUSY: &str = "{\"ok\": false, \"error\": \"Another AI chat uses Robo-
                          Disconnect it in AI settings.\"}";
 /// How the app begins to say why a step of the simulated robot failed.
 const STOPPED: &str = "The mission stopped: ";
-const CHATS_REAL: &str = "A real robot is connected, so AI chats no longer drive here. Run \
-                          robosim_mcp.py --real for it: see docs/chat-apps.md.";
+/// The answer to a chat app while real robots are connected, and chat apps
+/// may not drive them.
+const NOT_LET: &str = "{\"ok\": false, \"error\": \"Real robots are connected, and chat apps may \
+                       not use them: turn on Let chat apps drive the real robots in the app's \
+                       AI settings first.\"}";
+const REAL_CHANGED: &str = "The robots changed, so the chat was disconnected. It connects again \
+                            when it next uses a tool.";
+const TAKEN_BACK: &str = "Chat apps may no longer drive the real robots: the chat was \
+                          disconnected, and the robots stopped.";
+const STOPPED_BY_HAND: &str = "A robot that the chat moved was stopped or taken over, so chat \
+                               apps may no longer drive the real robots. Turn the switch on \
+                               again to let them.";
+/// What a chat app asks to move a robot, or its tool, by `"do"`.
+const MOVING: &str = "go drive joints grip tool_on tool_off use_tool sit stand pose";
+/// How long a chat app that moved real robots may ask nothing, and wait for
+/// no step, before they stop.
+const QUIET: Duration = Duration::from_millis(1500);
 /// The answer to a request for a robot that the simulation does not have.
 const NOT_HERE: &str = "{\"ok\": false, \"error\": \"That robot is not in this simulation.\"}";
 /// The longest line that the app reads, in bytes: a longer one ends the
@@ -70,6 +87,9 @@ pub(super) struct Link {
     /// [`Session::orders_of`] counts: when that changes, somebody stopped it
     /// or took it over, and the program's driving by hand ends.
     orders: Vec<u32>,
+    /// How the program drives each simulated robot by hand, by its number,
+    /// as long as that robot is driven so: see [`Link::driven`].
+    driving: Vec<Option<Twist>>,
 }
 
 impl Link {
@@ -99,6 +119,7 @@ impl Link {
             real: session.is_real(),
             failures: Vec::new(),
             orders: Vec::new(),
+            driving: Vec::new(),
         };
         link.skip_failures(session);
         Ok(link)
@@ -124,6 +145,43 @@ impl Link {
         let counts = (0..session.names.len()).map(|i| session.failures_of(i));
         self.failures.clear();
         self.failures.extend(counts);
+    }
+
+    /// How the program drives the `robot`th robot by hand now, real or
+    /// simulated: the speed that it sends. None when it does not, such as
+    /// once it went quiet, or somebody stopped the robot or took it over.
+    pub(super) fn driven(&self, robot: usize) -> Option<Twist> {
+        if self.stream.is_none() {
+            return None;
+        }
+        match self.real {
+            true => self.guest.manual_of(robot),
+            false => self.driving.get(robot).copied().flatten(),
+        }
+    }
+
+    /// Forgets how the program drove a simulated robot by hand once that
+    /// robot is driven otherwise, such as when somebody stopped it.
+    fn check_driving(&mut self, session: &mut Session) {
+        self.driving.resize(session.names.len(), None);
+        if self.driving.iter().all(Option::is_none) {
+            return;
+        }
+        let Some((runner, _)) = session.for_program() else {
+            self.driving.fill(None);
+            return;
+        };
+        let robots = runner.sim.robots();
+        for (i, twist) in self.driving.iter_mut().enumerate() {
+            let now = if i < robots {
+                runner.pilot(i).manual
+            } else {
+                None
+            };
+            if *twist != now {
+                *twist = None;
+            }
+        }
     }
 
     pub(super) fn port(&self) -> std::io::Result<u16> {
@@ -189,6 +247,7 @@ impl Link {
     /// While `held`, its requests wait for their answers.
     pub(super) fn serve(&mut self, session: &mut Session, held: bool) {
         self.hear_failures(session);
+        self.check_driving(session);
         if self.stream.is_none() {
             self.accept();
         }
@@ -230,7 +289,16 @@ impl Link {
                 let _ = writeln!(stream, "{NOT_HERE}");
                 continue;
             };
-            match self.guest.answer(runner, seen, &line) {
+            let before = runner.pilot(robot).manual;
+            let answer = self.guest.answer(runner, seen, &line);
+            let after = runner.pilot(robot).manual;
+            // How the program drives it by hand, once that changed.
+            if after != before
+                && let Some(twist) = self.driving.get_mut(robot)
+            {
+                *twist = after;
+            }
+            match answer {
                 Answer::Now(reply) => {
                     let _ = writeln!(stream, "{reply}");
                 }
@@ -477,6 +545,16 @@ pub struct Chats {
     folder: PathBuf,
     /// What went wrong, or what was done.
     pub said: String,
+    /// The user's leave for chat apps to drive the real robots connected
+    /// now. It is off each time real robots connect.
+    pub leave: RealLeave,
+    /// The real robots that the chat app gave something to do, by their
+    /// number, with their [`Session::orders_of`] then: when that changes,
+    /// somebody stopped one or took it over.
+    moved: Vec<Option<u32>>,
+    /// When the chat app last asked something of real robots, or waited for
+    /// a step.
+    heard: Option<Instant>,
 }
 
 impl Chats {
@@ -490,6 +568,36 @@ impl Chats {
         self.link.as_ref().is_some_and(|link| link.stream.is_some())
     }
 
+    /// How the chat app drives the `robot`th robot by hand now, real or
+    /// simulated, as [`Programs::driven_by_program`] says for a program.
+    pub fn driven(&self, robot: usize) -> Option<Twist> {
+        self.link.as_ref()?.driven(robot)
+    }
+
+    /// Takes back the leave for chat apps to drive the real robots: the
+    /// chat is disconnected, and the robots stop.
+    pub fn take_back(&mut self, session: &mut Session) {
+        self.end_real(session, TAKEN_BACK);
+    }
+
+    /// Ends what the chat app does with the real robots, and says `why`: it
+    /// is disconnected, the robots stop, and it may not drive them until
+    /// the switch is on again.
+    fn end_real(&mut self, session: &mut Session, why: &str) {
+        self.leave.take_back();
+        self.moved.clear();
+        if let Some(link) = &mut self.link {
+            for i in 0..session.names.len() {
+                link.guest.forget_manual(i);
+            }
+            if let Some(stream) = &link.stream {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        session.stop_all();
+        why.clone_into(&mut self.said);
+    }
+
     /// Welcomes chat apps on [`CHAT_PORT`].
     pub fn listen(
         &mut self,
@@ -497,7 +605,6 @@ impl Chats {
         options: &Options,
         folder: &Path,
     ) -> anyhow::Result<()> {
-        ensure!(!session.is_real(), CHATS_REAL);
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
         let Ok(link) = Link::at(guest, CHAT_PORT, session) else {
@@ -515,6 +622,7 @@ impl Chats {
             session.stop_all();
         }
         self.link = None;
+        self.moved.clear();
     }
 
     /// Ends the chat app's connection. It connects again when it next uses a
@@ -527,7 +635,8 @@ impl Chats {
     }
 }
 
-/// Answers the AI chat app, while no program drives the robot.
+/// Answers the AI chat app, while no program drives the robot. It drives
+/// real robots only while the user lets it, and only those let drive.
 pub fn serve_chats(
     mut chats: ResMut<Chats>,
     programs: Res<Programs>,
@@ -535,11 +644,6 @@ pub fn serve_chats(
     options: Res<Options>,
 ) {
     let chats = &mut *chats;
-    if chats.link.is_some() && session.is_real() {
-        chats.close(&mut session);
-        chats.said = CHATS_REAL.to_owned();
-        return;
-    }
     let Some(link) = &mut chats.link else {
         return;
     };
@@ -548,14 +652,29 @@ pub fn serve_chats(
         link.stream = None;
         link.until = None;
         locked(&link.lines).clear();
+        chats.moved.clear();
         session.stop_all();
     }
     // The simulation started again, or another robot or scene took its
     // place: the chat app goes on with the new one.
     if link.generation != session.generation {
+        let was_real = std::mem::replace(&mut link.real, session.is_real());
         link.generation = session.generation;
         link.skip_failures(&session);
+        chats.moved.clear();
         if let Some(stream) = &link.stream {
+            // Real robots came, went or changed: the chat app connects
+            // afresh when it next uses a tool, and real robots stop.
+            if was_real || link.real {
+                let _ = stream.shutdown(Shutdown::Both);
+                locked(&link.lines).clear();
+                link.until = None;
+                if was_real {
+                    session.stop_all();
+                }
+                REAL_CHANGED.clone_into(&mut chats.said);
+                return;
+            }
             match new_guest(&session, &options, &chats.folder) {
                 Ok(guest) => link.guest = guest,
                 Err(e) => {
@@ -583,19 +702,108 @@ pub fn serve_chats(
             Ok(guest) => link.guest = guest,
             Err(e) => chats.said = format!("{e:#}"),
         }
+        chats.moved.clear();
+        chats.heard = None;
         session.paused = false;
     }
     while let Ok((mut other, _)) = link.listener.accept() {
         let _ = other.set_nonblocking(false);
         let _ = writeln!(other, "{CHAT_BUSY}");
     }
-    if programs.runs() {
-        // What fails is the program's.
-        link.skip_failures(&session);
-    } else {
-        link.serve(&mut session, false);
-        link.plot(&mut session);
+    // Real robots, without the user's leave: nothing is answered but that.
+    if session.is_real() && !chats.leave.given(&session) {
+        if chats.moved.iter().any(Option::is_some) {
+            chats.end_real(&mut session, TAKEN_BACK);
+            return;
+        }
+        refuse(link);
+        return;
     }
+    if programs.runs() {
+        // What fails is the program's, and so is the driving.
+        link.skip_failures(&session);
+        link.driving.fill(None);
+        return;
+    }
+    if session.is_real() {
+        let (moved, heard) = (&mut chats.moved, &mut chats.heard);
+        if watch_real(link, moved, heard, &session) {
+            chats.end_real(&mut session, STOPPED_BY_HAND);
+            return;
+        }
+    }
+    link.serve(&mut session, false);
+    link.plot(&mut session);
+}
+
+/// Answers each line of the chat app that waits, and a step that it waits
+/// for, with [`NOT_LET`].
+fn refuse(link: &mut Link) {
+    let Some(stream) = &mut link.stream else {
+        return;
+    };
+    if link.until.take().is_some() {
+        let _ = writeln!(stream, "{NOT_LET}");
+    }
+    while locked(&link.lines).pop_front().is_some() {
+        let _ = writeln!(stream, "{NOT_LET}");
+    }
+}
+
+/// Watches what the chat app does with real robots, before its lines are
+/// answered: which robots it moves, and those stop once it asks nothing for
+/// a moment and waits for no step. True when somebody stopped one of them,
+/// or took it over: the chat's driving ends then.
+fn watch_real(
+    link: &mut Link,
+    moved: &mut Vec<Option<u32>>,
+    heard: &mut Option<Instant>,
+    session: &Session,
+) -> bool {
+    moved.resize(session.names.len(), None);
+    for (i, then) in moved.iter().enumerate() {
+        if then.is_some_and(|o| o != session.orders_of(i)) {
+            return true;
+        }
+    }
+    let lines = locked(&link.lines);
+    for line in lines.iter().filter(|line| moves(line)) {
+        if let Ok(i) = link.guest.robot_for(line)
+            && let Some(then) = moved.get_mut(i)
+            && then.is_none()
+        {
+            *then = Some(session.orders_of(i));
+        }
+    }
+    let asked = !lines.is_empty() || link.until.is_some();
+    drop(lines);
+    let now = Instant::now();
+    if asked {
+        *heard = Some(now);
+        return false;
+    }
+    if heard.is_none_or(|h| now.duration_since(h) < QUIET) {
+        return false;
+    }
+    // It went quiet: what it moved stops.
+    for (i, then) in moved.iter_mut().enumerate() {
+        if then.take().is_some() {
+            link.guest.forget_manual(i);
+            if let Some(body) = session.body_of(i) {
+                body.driver.stop();
+            }
+        }
+    }
+    false
+}
+
+/// Whether `line` asks a robot to move, or its tool to work.
+fn moves(line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let what = value.get("do").and_then(Value::as_str);
+    MOVING.split(' ').any(|m| Some(m) == what)
 }
 
 #[cfg(test)]
@@ -771,6 +979,39 @@ mod tests {
         let waiting = locked(&lines);
         assert_eq!(*waiting, [r#"{"do": "state"}"#]);
         Ok(())
+    }
+
+    #[test]
+    fn the_app_knows_how_a_program_drives() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene = Scene::load(root.join("scenes/empty.toml"))?;
+        let mut session = Session::simulate(&root.join("robots/amr.toml"), &scene)?;
+        let guest = Guest::new(session.cfg_of(0).clone(), scene)?;
+        let mut link = Link::new(guest, &session)?;
+        let token = link.token().unwrap_or_default().to_owned();
+        let mut program = connect(&link, Some(&token))?;
+        assert_eq!(link.driven(0), None);
+        let drive = r#"{"do": "drive", "linear": [0.2, 0.0, 0.0], "turn": 0.0}"#;
+        let answer = ask(&mut link, &mut session, &mut program, drive);
+        assert_eq!(answer["ok"], true, "{answer}");
+        let twist = link.driven(0).unwrap_or_default();
+        assert!(twist.linear[0] > 0.0, "{twist:?}");
+        // Somebody stopped it: the program no longer drives it.
+        session.stop();
+        link.serve(&mut session, false);
+        assert_eq!(link.driven(0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn what_moves_a_robot_is_known() {
+        assert!(moves(r#"{"do": "drive", "linear": [0.1, 0, 0], "turn": 0}"#));
+        assert!(moves(r#"{"do": "go", "to": [1, 1, 0], "robot": "amr"}"#));
+        assert!(moves(r#"{"do": "tool_on"}"#));
+        assert!(!moves(r#"{"do": "state"}"#));
+        assert!(!moves(r#"{"do": "stop"}"#));
+        assert!(!moves(r#"{"do": "step", "seconds": 1}"#));
+        assert!(!moves("not json"));
     }
 
     #[test]

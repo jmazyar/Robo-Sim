@@ -59,13 +59,11 @@ const PULL: &str = "Downloads a model into Ollama, which must be running. Large 
 const HUGGING_FACE: &str = "A model from Hugging Face: hf.co/USER/REPO, or hf.co/USER/REPO:Q4_K_M \
                             for one size. It must be a GGUF model.";
 const CHATS: &str = "AI chats in Cursor, VS Code or Windsurf can then see the robot in the \
-                     view and drive it, through robosim_mcp.py. It stays off until you turn it \
+                     view and drive it, through robosim_mcp.py. Real robots need a switch of \
+                     their own, shown while they are connected. It stays off until you turn it \
                      on, each time the app starts.";
 const FULL_CONTROL: &str = "A chat has full control: it drives the robot and runs any Python \
                             code on this computer. Turn this off when you are done.";
-const CHATS_REAL: &str = "AI chats drive the simulation here. For a real robot, see \
-                          docs/chat-apps.md: robosim_mcp.py --real. The AI's own driving and \
-                          its missions can drive real robots once you let them.";
 /// The switch that lets the AI drive real robots.
 const LEAVE: &str = "Let the AI drive the real robot";
 const LEAVE_HOVER: &str = "The AI's missions and its own driving then move the real robots, as \
@@ -76,6 +74,16 @@ const LEAVE_WARNING: &str = "A real robot moves: keep the emergency stop at hand
                              and STOP ALL end the AI's driving at once.";
 const NONE_MAY_MOVE: &str = "No robot may move yet: choose Let it drive in the Real robot \
                              window first.";
+/// The switch that lets chat apps drive the real robots: its label, what it
+/// does, and its warning.
+const CHAT_LEAVE: [&str; 3] = [
+    "Let chat apps drive the real robots",
+    "A connected chat then drives the real robots as a program does: only those that you chose \
+     Let it drive for, at the safe speed chosen for them. It is off again each time real robots \
+     connect, and once a robot that the chat moved is stopped.",
+    "While this is on, any program on this computer could use the chat port to move the real \
+     robots. Keep the emergency stop at hand: STOP, Space and STOP ALL end the chat's driving.",
+];
 const DISCONNECT: &str = "Ends the chat's connection, and stops the robot. The chat connects \
                           again when it next uses a tool.";
 /// Chat apps, with the file that holds their servers.
@@ -251,19 +259,30 @@ impl RealLeave {
         session.is_real() && self.given_for == Some(session.generation)
     }
 
+    /// Takes the leave back: it is given again only with the switch.
+    pub fn take_back(&mut self) {
+        self.given_for = None;
+    }
+
     /// The switch, with a short warning, while real robots are connected.
     /// Returns true when the leave was taken back just now.
     pub fn ui(&mut self, ui: &mut egui::Ui, session: &Session) -> bool {
+        self.switch(ui, session, [LEAVE, LEAVE_HOVER, LEAVE_WARNING])
+    }
+
+    /// The same, with this label, what it does on hover, and warning.
+    pub fn switch(&mut self, ui: &mut egui::Ui, session: &Session, texts: [&str; 3]) -> bool {
         if !session.is_real() {
             return false;
         }
+        let [label, hover, warning] = texts;
         let mut on = self.given(session);
-        let check = ui.checkbox(&mut on, LEAVE).on_hover_text(LEAVE_HOVER);
+        let check = ui.checkbox(&mut on, label).on_hover_text(hover);
         let changed = check.changed();
         if changed {
             self.given_for = on.then_some(session.generation);
         }
-        ui.colored_label(orange(), LEAVE_WARNING);
+        ui.colored_label(orange(), warning);
         if on {
             let names = &session.names;
             let free: Vec<&str> = (0..names.len())
@@ -783,16 +802,19 @@ fn chats_ui(
     ui.separator();
     let title = RichText::new("Chat apps").strong();
     ui.label(title).on_hover_text(CHATS);
-    let real = session.is_real();
     let mut on = chats.listens();
-    let check = egui::Checkbox::new(&mut on, "Let AI chats use Robo-Sim");
-    let check = ui.add_enabled(!real, check).on_hover_text(CHATS);
-    if check.on_disabled_hover_text(CHATS_REAL).changed() {
+    let check = ui.checkbox(&mut on, "Let AI chats use Robo-Sim");
+    if check.on_hover_text(CHATS).changed() {
         if !on {
             chats.close(session);
         } else if let Err(e) = chats.listen(session, options, folder) {
             chats.said = format!("{e:#}");
         }
+    }
+    // Real robots move only with a switch of their own: taken back, the
+    // chat is disconnected, and the robots stop.
+    if chats.listens() && chats.leave.switch(ui, session, CHAT_LEAVE) {
+        chats.take_back(session);
     }
     if chats.connected() {
         ui.horizontal(|ui| {

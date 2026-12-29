@@ -26,7 +26,7 @@ use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
-use robo_msgs::RobotKind;
+use robo_msgs::{RobotKind, Twist};
 use robo_sim::scene::Place;
 use robo_sim::suite::{Goal, Hand, Posture};
 use std::collections::VecDeque;
@@ -316,6 +316,14 @@ impl Programs {
     /// Whether a program runs, so that the simulation must not rest.
     pub fn runs(&self) -> bool {
         self.job.as_ref().is_some_and(|j| j.link.is_some())
+    }
+
+    /// How the running program drives the `robot`th robot by hand now, real
+    /// or simulated: the speed that it sends, as the robot was limited to.
+    /// None when no program drives it so, such as once it went to a goal, or
+    /// somebody stopped the robot. For the AI chat app, see [`Chats::driven`].
+    pub fn driven_by_program(&self, robot: usize) -> Option<Twist> {
+        self.job.as_ref()?.link.as_ref()?.driven(robot)
     }
 
     /// Whether Python writes or runs a program.
