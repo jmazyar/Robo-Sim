@@ -594,7 +594,12 @@ fn main() -> anyhow::Result<()> {
                 // taken by them.
                 shortcuts,
                 panel::panel,
-                (view::name_marks, mount::names, body::names, route::name_finds),
+                (
+                    view::name_marks,
+                    mount::names,
+                    body::names,
+                    route::name_finds,
+                ),
                 shop::finish,
                 importer::window,
                 real::window,

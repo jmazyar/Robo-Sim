@@ -919,7 +919,8 @@ fn place_arm(session: &Session, dots: &mut ArmDots) {
     }
     dots.q.clear();
     for (k, limit) in chain.limits.iter().enumerate() {
-        dots.q.push(arm_angle(&limit.name, k, &arm.home, &session.joints));
+        dots.q
+            .push(arm_angle(&limit.name, k, &arm.home, &session.joints));
     }
     let frames = chain.frames(&dots.q);
     let (base, turn) = arm_base(session, session.chosen());
