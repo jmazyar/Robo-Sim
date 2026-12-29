@@ -1,7 +1,7 @@
 //! The way to a real robot, with a virtual one at the other end.
 
 use robo_link::{Driver, Practice, Report, Terms};
-use robo_msgs::{Pose, RobotConfig, Step, Twist};
+use robo_msgs::{Pose, RobotConfig, RobotKind, Step, Twist};
 use robo_sim::Scene;
 use std::time::{Duration, Instant};
 
@@ -180,4 +180,47 @@ fn two_robots_are_driven_apart() {
         silent && a.goal.is_none() && near(a, [1.0, 0.0], 0.3)
     });
     assert!(one.poll().silence.is_some_and(|s| s < 1.0));
+}
+
+/// A step for an arm fails at once on a robot without one, and so does one
+/// that the arm gives up on, rather than wait for ever. The steps after it
+/// are dropped.
+#[test]
+fn arm_steps_that_cannot_be_done_fail() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let fails = |cfg: &RobotConfig, scene: &str| {
+        let scene = Scene::load(format!("{root}/scenes/{scene}.toml")).unwrap();
+        let (_practice, cfg, address) = Practice::start(cfg, &scene).unwrap();
+        let driver = Driver::listen(&cfg, &address, None).unwrap();
+        driver.drive(Terms {
+            obstacles: scene.obstacles(&cfg).unwrap(),
+            keep_out: scene.keep_out(),
+            stands_at: None,
+            map: None,
+            find: false,
+            cfg,
+        });
+        wait(&driver, 20, |r| {
+            r.driving && r.silence.is_some_and(|s| s < 0.5)
+        });
+        driver.go(vec![Step::Grip(true), Step::Wait(1.0)]);
+        let start = Instant::now();
+        loop {
+            let report = driver.poll();
+            if let Some(why) = report.failed {
+                assert!(report.goal.is_none() && report.later.is_empty());
+                return why;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "too slow");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let amr = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+    assert_eq!(fails(&amr, "empty"), "This robot has no arm.");
+    let mut arm = RobotConfig::load(format!("{root}/robots/arm6.toml")).unwrap();
+    if let RobotKind::Arm(a) = &mut arm.kind {
+        a.gripper = None;
+    }
+    let why = fails(&arm, "workcell");
+    assert!(why.contains("gripper"), "{why}");
 }

@@ -207,6 +207,8 @@ pub struct Session {
     pub recording: Option<Vec<(usize, Goal)>>,
     /// Whether it is driven by hand.
     by_hand: bool,
+    /// The speed that the chosen robot is driven at by hand now, if it is.
+    hand: Option<Twist>,
     /// How the app shows angles, as the settings say: the panel keeps it so.
     pub angles: Angles,
     /// An arm's joints that move, in the order of its model: their names,
@@ -540,6 +542,13 @@ impl Session {
             lost: link.lost || silent,
             speaker: about.speaker,
             time: start.elapsed().as_secs_f64(),
+            picture: about.picture.as_ref(),
+            depth: about.depth.as_ref(),
+            thermal: about.thermal.as_ref(),
+            pictures: &about.pictures,
+            thermals: &about.thermals,
+            microphone: about.microphone,
+            sound: about.sound.as_ref(),
         })
     }
 
@@ -646,6 +655,7 @@ impl Session {
             seen: Sensors::default(),
             recording: None,
             by_hand: false,
+            hand: None,
             angles: Angles::Degrees,
             moving,
             said: Vec::new(),
@@ -1302,6 +1312,7 @@ impl Session {
     /// Gives the robot these steps, instead of what it does now.
     fn send(&mut self, steps: Vec<Step>) {
         self.orders = self.orders.wrapping_add(1);
+        self.hand = None;
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
                 let pilot = run.pilot_mut(self.chosen);
@@ -1422,6 +1433,13 @@ impl Session {
         self.notice = Some("The map was cleared. It grows again from what the laser sees.".into());
     }
 
+    /// The speed that the chosen robot is driven at by hand now, with the
+    /// drive pad, the keys or a button, if it is: what `manual` was told
+    /// last. None once it was let go, stopped or given steps.
+    pub fn by_hand(&self) -> Option<Twist> {
+        self.hand
+    }
+
     /// Moves it directly, as long as this is called again and again. `None`
     /// ends it.
     pub fn manual(&mut self, twist: Option<Twist>) {
@@ -1437,6 +1455,7 @@ impl Session {
             });
         }
         self.by_hand |= twist.is_some();
+        self.hand = twist;
         if twist.is_some() {
             self.orders = self.orders.wrapping_add(1);
         }
@@ -1490,6 +1509,7 @@ impl Session {
     pub fn stop(&mut self) {
         self.orders = self.orders.wrapping_add(1);
         self.goal = None;
+        self.hand = None;
         self.finding = None;
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
@@ -1808,8 +1828,18 @@ impl Session {
         }
         self.measure();
         if let Mode::Simulated { run, .. } = &mut self.mode {
-            if run.sim.take_rescued() {
-                self.notice = Some(LEFT_SCENE.into());
+            // Each robot that left the scene: the chosen one needs no name.
+            for i in 0..run.sim.robots() {
+                if !run.sim.take_rescued_of(i) {
+                    continue;
+                }
+                self.notice = Some(match i == self.chosen {
+                    true => LEFT_SCENE.to_owned(),
+                    false => {
+                        let name = self.names.get(i).map_or(MAIN, String::as_str);
+                        format!("{name}: {LEFT_SCENE}")
+                    }
+                });
             }
             // The others' failed steps: a route of theirs hears of them.
             for i in (0..run.sim.robots()).filter(|&i| i != self.chosen) {

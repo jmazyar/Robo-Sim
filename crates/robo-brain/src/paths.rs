@@ -6,7 +6,7 @@
 //! cheaper.
 
 use crate::Workings;
-use crate::grid::{CELL, GridMap, KEEP, N, NoWay, Way, densify};
+use crate::grid::{CELL, GridMap, KEEP, N, NoWay, Way, densify, give_back};
 use robo_msgs::Planner;
 
 /// The longest branch of the tree, in metres.
@@ -162,9 +162,22 @@ fn cost_of(nodes: &[Node], mut k: usize) -> f64 {
 fn rrt_star(
     map: &GridMap,
     way: &Way,
-    mut tree: Option<&mut Vec<[[f64; 2]; 2]>>,
+    tree: Option<&mut Vec<[[f64; 2]; 2]>>,
 ) -> Result<Vec<[f64; 2]>, NoWay> {
     let (_, _, cost) = map.costs(way)?;
+    let planned = grow(map, way, tree, &cost);
+    // The costs are large: the next plan uses them again.
+    give_back(cost);
+    planned
+}
+
+/// RRT* on what every cell `cost`s.
+fn grow(
+    map: &GridMap,
+    way: &Way,
+    mut tree: Option<&mut Vec<[[f64; 2]; 2]>>,
+    cost: &[u8],
+) -> Result<Vec<[f64; 2]>, NoWay> {
     if let Some(tree) = tree.as_mut() {
         tree.clear();
     }
@@ -187,8 +200,8 @@ fn rrt_star(
         Some(10.0 * length / CELL + extra / 2.0)
     };
     let keep = |path: Vec<[f64; 2]>| {
-        let new = map.length(&path, from, to, &cost);
-        let old = map.length(way.current, from, to, &cost);
+        let new = map.length(&path, from, to, cost);
+        let old = map.length(way.current, from, to, cost);
         let stay = match (old, new) {
             (Some(old), Some(new)) => f64::from(old) < KEEP * f64::from(new),
             _ => false,

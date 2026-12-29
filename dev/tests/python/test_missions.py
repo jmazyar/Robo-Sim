@@ -255,6 +255,40 @@ class Refusing(unittest.TestCase):
         self.assertEqual(events.all[-1]["kind"], "done")
         self.assertEqual(events.of("step"), [])
 
+    def test_a_real_robot_that_only_listens_refuses(self):
+        class Robot:
+            real, name, tool = True, "Rover", None
+            places = {"Charger": (1.0, 0.0, 0.0, None)}
+            estimate, position, heading = ((0.0, 0.0, 0.0), 0.0), (0.0, 0.0, 0.0), 0.0
+            # As the app says of a real robot that only listens.
+            _state = {"real": True, "driving": False}
+
+            def __init__(self):
+                self.done = []
+
+            def stop(self):
+                self.done.append("stop")
+
+            def navigate_to(self, *args, **kwargs):
+                self.done.append("go")
+
+        class Sim:
+            time, _names = 0.0, None
+
+            def __init__(self):
+                self.robot = Robot()
+
+        events, sim = Events(), Sim()
+        with tempfile.TemporaryDirectory() as data:
+            result = missions.Mission(sim, "go to Charger", data=data, emit=events,
+                                      say=quiet).run()
+        self.assertFalse(result["ok"])
+        self.assertIn("only listens", events.of("refused")[0]["reason"])
+        self.assertEqual(events.of("step"), [])
+        self.assertNotIn("go", sim.robot.done)
+        self.assertTrue(missions.may_drive(type("Free", (), {"_state": {"driving": True}})()))
+        self.assertTrue(missions.may_drive(object()))
+
 
 class Memories(unittest.TestCase):
     def test_sightings_merge_and_write_whole(self):

@@ -12,7 +12,9 @@ It works in the simulation and on the real robot, with an AI service or without 
 
 Open **Program → AI missions…**, write the task, and choose **Start**. The window shows the plan, each step as it runs, the photos as they are taken, and the report at the end. **Pause** holds the robot and the simulation; **Stop** ends the mission at once and stops the robot.
 
-The mission runs with the robot and scene shown in the view, in the simulation: disconnect a real robot first. **Remember what it sees** keeps what the robot recognizes for the next mission (see [Memory](#memory)).
+The mission runs with the robot and scene shown in the view. **Remember what it sees** keeps what the robot recognizes for the next mission (see [Memory](#memory)).
+
+**With real robots connected**, a mission drives the first of them, through the app, as a program in the Program window does. It starts only once you tick **Let the AI drive the real robot** in the window, which is off again each time real robots connect, and only if that robot may drive: choose **Let it drive** for it in the Real robot window. It keeps to the safe speed chosen there. **STOP**, Space and **STOP ALL** end it at once, as does unticking the switch; a robot that is not heard for 2 seconds gets nothing but stop. **Pause** is not offered: a real robot cannot be held, so use **Stop**. To find or photograph things, it needs something that recognizes things in the robot's camera pictures, as [below](#on-a-real-robot); without it, such a mission is refused before the robot moves, and *go to Charger* or *go back home* still work. A mission is also refused at once, and says why, while the robot only listens. **Keep the emergency stop at hand.**
 
 **Test it N times** tries the mission on its own, without the view, each time in a new simulation of the scene with things placed a little differently, and counts how often it found the right thing. Set how many times beside it. See [Testing a mission](#testing-a-mission).
 

@@ -7,7 +7,7 @@ use crate::{
     connect,
 };
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
-use robo_brain::{Brain, GridMap, State, View, make_brain};
+use robo_brain::{Brain, GridMap, NO_ARM, State, View, make_brain};
 use robo_msgs::{
     Cameras, Command, Connection, Driving, Header, JointState, Mapping, Motion, Obstacle,
     OccupancyGrid, Pose, PoseStamped, PoseWithCovarianceStamped, Position, RobotConfig, RobotKind,
@@ -621,6 +621,14 @@ impl Work {
                     self.goal = None;
                     self.later.clear();
                 }
+                // A step of the arm alone that the brain gave up on ends the
+                // steps: an arm that is blocked stays so until it is told
+                // something else.
+                if self.arm_gave_up()
+                    && let Some(why) = self.brain.reason().map(str::to_owned)
+                {
+                    self.fail(&why);
+                }
                 let reached = match self.goal {
                     Some(Step::Wait(_)) => now >= self.waits_until,
                     Some(Step::Say(_) | Step::Photo(_)) => true,
@@ -832,6 +840,11 @@ impl Work {
         match step {
             Step::Go(pose) => self.brain.set_goal(pose),
             Step::Line(pose) => self.brain.set_line(pose),
+            Step::Grip(_) | Step::UseTool(_) if !self.arm && !self.carries_arm => {
+                crate::lock(&self.shared).report.error = Some(NO_ARM.into());
+                self.fail(NO_ARM);
+                return false;
+            }
             Step::Grip(close) => self.brain.grip(close),
             Step::UseTool(_) if !self.changes_tools => {
                 crate::lock(&self.shared).report.error = Some(robo_msgs::NO_CHANGER.into());
@@ -999,6 +1012,19 @@ impl Work {
             // The brain moves the arm that a robot carries.
             _ => self.nav2_drives && !self.carries_arm,
         }
+    }
+
+    /// Whether the brain gave up on a step that only the arm does, here
+    /// rather than in MoveIt: then it says why in `Brain::reason`.
+    fn arm_gave_up(&self) -> bool {
+        let arm_only = match self.goal {
+            Some(Step::Grip(_) | Step::UseTool(_)) => true,
+            Some(Step::Pose(_) | Step::Line(_)) => {
+                (self.arm || self.carries_arm) && !self.elsewhere()
+            }
+            _ => false,
+        };
+        arm_only && self.brain.state() == State::Blocked
     }
 
     /// Ends the mission, as a step of it failed: says why once, in

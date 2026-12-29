@@ -29,8 +29,39 @@ pub struct RobotConfig {
     /// How the brain maps, finds itself, plans and drives: `[navigation]`.
     #[serde(default)]
     pub navigation: Navigation,
+    /// How the real robot's motors answer, so that the simulation answers
+    /// the same: `[motors]`, which the Runs window can measure.
+    #[serde(default)]
+    pub motors: Motors,
     #[serde(rename = "type")]
     pub kind: RobotKind,
+}
+
+/// How a robot's motors answer what it is told to drive, as measured on the
+/// real robot. What is not given is what the simulation always did.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Motors {
+    /// Seconds from a command until the motors carry it out.
+    pub response_delay: f64,
+    /// How fast the wheels of a robot on two driven wheels speed up, in m/s
+    /// per second. 0 for the usual, 3.
+    pub speed_up: f64,
+    /// How far it goes for each metre it is told: 1.1 goes 10 % farther.
+    pub speed_scale: f64,
+    /// The same for turning.
+    pub turn_scale: f64,
+}
+
+impl Default for Motors {
+    fn default() -> Self {
+        Self {
+            response_delay: 0.0,
+            speed_up: 0.0,
+            speed_scale: 1.0,
+            turn_scale: 1.0,
+        }
+    }
 }
 
 /// How far a robot has been tested.
@@ -1878,6 +1909,20 @@ impl RobotConfig {
             );
             Ok(())
         };
+        let m = &self.motors;
+        for (key, v, range) in [
+            ("response_delay", m.response_delay, 0.0..=5.0),
+            ("speed_up", m.speed_up, 0.0..=50.0),
+            ("speed_scale", m.speed_scale, 0.1..=2.0),
+            ("turn_scale", m.turn_scale, 0.1..=2.0),
+        ] {
+            ensure!(
+                range.contains(&v),
+                "motors.{key} is {v}; it must be from {} to {}",
+                range.start(),
+                range.end()
+            );
+        }
         let size = |v: [f64; 3]| {
             ensure!(
                 v.iter().all(|s| s.is_finite() && *s > 0.0),
@@ -2246,6 +2291,26 @@ fn depth(line: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motors_are_measured_or_as_always() -> anyhow::Result<()> {
+        let text = include_str!("../../../robots/amr.toml");
+        // Files from before have none: the motors answer as they always did.
+        let old = RobotConfig::parse(text)?;
+        assert_eq!(old.motors, Motors::default());
+        let m = old.motors;
+        assert_eq!((m.speed_scale, m.response_delay), (1.0, 0.0));
+        let text = RobotConfig::change(text, "motors", "response_delay", "0.25")?;
+        let text = RobotConfig::change(&text, "motors", "speed_scale", "1.1")?;
+        let new = RobotConfig::parse(&text)?.motors;
+        assert_eq!((new.response_delay, new.speed_scale), (0.25, 1.1));
+        assert_eq!((new.speed_up, new.turn_scale), (0.0, 1.0));
+        let too_far = RobotConfig::change(&text, "motors", "speed_scale", "5.0");
+        assert!(too_far.is_err());
+        let nonsense = RobotConfig::change(&text, "motors", "nonsense", "1.0");
+        assert!(nonsense.is_err());
+        Ok(())
+    }
 
     #[test]
     fn changes_topics_in_the_file() {

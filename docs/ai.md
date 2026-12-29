@@ -351,6 +351,8 @@ python -m robosim_ai --pilot "look for the crate" --provider gemini --seconds 60
 
 It prints each action and why, such as `12.0 s  go to Kitchen: the task names it`. It stops when the AI says it is done, after `--seconds` (120 unless given), or when three answers in a row make no sense. It is a robosim program like any other, so it runs in the app's view, and on the real robot with `--real`.
 
+In the app, **Let the AI drive** in the Program window starts it. With real robots connected, it drives the first of them, through the app, once you tick **Let the AI drive the real robot**: the switch is off again each time real robots connect. It moves only a robot that you chose **Let it drive** for in the Real robot window, at the safe speed chosen there. **STOP**, Space and **STOP ALL** end its driving at once, and a robot that is not heard for 2 seconds gets nothing but stop. It is told what the robot's laser measures, where it is and the scene's places; what its camera sees needs a detector, as for `see`. It does not start while that robot only listens.
+
 **Safety.** The AI's speeds are kept within the robot's limits from its file, and every drive stops by itself after at most five seconds. Still, an AI can misjudge what it sees. Try a task in the simulation first. On a real robot, start slowly with `--speed 0.2`, keep people away, and **keep the emergency stop at hand**.
 
 From Python:

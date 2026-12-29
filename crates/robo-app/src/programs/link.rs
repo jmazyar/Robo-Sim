@@ -9,12 +9,14 @@ use crate::session::Session;
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
 use robo_models::serve::{Answer, Guest};
+use serde_json::Value;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 /// Where AI chat apps reach the app, through `python/robosim_mcp.py`.
 pub const CHAT_PORT: u16 = 47447;
@@ -27,6 +29,15 @@ const CHATS_REAL: &str = "A real robot is connected, so AI chats no longer drive
                           robosim_mcp.py --real for it: see docs/chat-apps.md.";
 /// The answer to a request for a robot that the simulation does not have.
 const NOT_HERE: &str = "{\"ok\": false, \"error\": \"That robot is not in this simulation.\"}";
+/// The longest line that the app reads, in bytes: a longer one ends the
+/// connection.
+const MAX_LINE: u64 = 1_000_000;
+/// The most lines that may wait for their answers, and their most bytes:
+/// more end the connection.
+const MOST_WAITING: usize = 1_000;
+const MOST_WAITING_BYTES: usize = 16_000_000;
+/// How long a program has to show its token once it connected.
+const TOKEN_WAIT: Duration = Duration::from_secs(10);
 
 /// The running program's connection to the app.
 pub(super) struct Link {
@@ -39,6 +50,14 @@ pub(super) struct Link {
     until: Option<f64>,
     /// The program closed its connection.
     closed: Arc<AtomicBool>,
+    /// The secret that the program sends first, as `{"token": "..."}`, so
+    /// that only the program that the app started drives the robot. None
+    /// on the chat port, whose apps know none.
+    token: Option<String>,
+    /// The connection that showed the token first, until it is taken.
+    shown: Arc<Mutex<Option<TcpStream>>>,
+    /// Whether a connection showed the token: later ones are turned away.
+    chosen: Arc<AtomicBool>,
     /// The simulation that it drives, as [`Session::generation`] counts: a
     /// higher one is another simulation.
     pub(super) generation: u32,
@@ -55,9 +74,11 @@ pub(super) struct Link {
 
 impl Link {
     /// Listens on any free port, for a program that drives the simulation
-    /// of `session`.
+    /// of `session`. The program shows [`Link::token`] first.
     pub(super) fn new(guest: Guest, session: &Session) -> std::io::Result<Self> {
-        Self::at(guest, 0, session)
+        let mut link = Self::at(guest, 0, session)?;
+        link.token = Some(new_token(link.port()?));
+        Ok(link)
     }
 
     /// Listens on `port`, or on any free one for 0.
@@ -71,6 +92,9 @@ impl Link {
             guest,
             until: None,
             closed: Arc::default(),
+            token: None,
+            shown: Arc::default(),
+            chosen: Arc::default(),
             generation: session.generation,
             real: session.is_real(),
             failures: Vec::new(),
@@ -106,21 +130,39 @@ impl Link {
         Ok(self.listener.local_addr()?.port())
     }
 
-    /// Takes the program's connection, once it comes.
+    /// The secret that the program sends first, if one is asked for.
+    pub(super) fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    /// Takes the program's connection, once it comes. With a token, each
+    /// connection shows it on a thread of its own, and the first that does
+    /// is the program's: one that does not is closed, and the app goes on
+    /// listening.
     fn accept(&mut self) {
-        let Ok((stream, _)) = self.listener.accept() else {
+        let Some(token) = &self.token else {
+            let Ok((stream, _)) = self.listener.accept() else {
+                return;
+            };
+            if let (Ok(()), Ok(reader)) = (stream.set_nonblocking(false), stream.try_clone()) {
+                self.closed.store(false, Ordering::Relaxed);
+                let (lines, closed) = (Arc::clone(&self.lines), Arc::clone(&self.closed));
+                std::thread::spawn(move || listen(BufReader::new(reader), &lines, &closed));
+                self.stream = Some(stream);
+            }
             return;
         };
-        let lines = Arc::clone(&self.lines);
-        let closed = Arc::clone(&self.closed);
-        if let (Ok(()), Ok(reader)) = (stream.set_nonblocking(false), stream.try_clone()) {
-            closed.store(false, Ordering::Relaxed);
-            std::thread::spawn(move || {
-                for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                    locked(&lines).push_back(line);
-                }
-                closed.store(true, Ordering::Relaxed);
-            });
+        while let Ok((stream, _)) = self.listener.accept() {
+            let welcome = Welcome {
+                token: token.clone(),
+                lines: Arc::clone(&self.lines),
+                closed: Arc::clone(&self.closed),
+                shown: Arc::clone(&self.shown),
+                chosen: Arc::clone(&self.chosen),
+            };
+            std::thread::spawn(move || welcome.check(stream));
+        }
+        if let Some(stream) = locked(&self.shown).take() {
             self.stream = Some(stream);
         }
     }
@@ -269,6 +311,125 @@ impl Link {
             }
         }
     }
+}
+
+/// What a connection needs to show the token, and then to be heard.
+struct Welcome {
+    token: String,
+    lines: Arc<Mutex<VecDeque<String>>>,
+    closed: Arc<AtomicBool>,
+    shown: Arc<Mutex<Option<TcpStream>>>,
+    chosen: Arc<AtomicBool>,
+}
+
+impl Welcome {
+    /// Reads the first line of `stream`: if it shows the token, and no other
+    /// connection did, the program's lines come from it. Otherwise it is
+    /// closed.
+    fn check(self, stream: TcpStream) {
+        let blocks = stream.set_nonblocking(false).is_ok();
+        if !blocks || stream.set_read_timeout(Some(TOKEN_WAIT)).is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let mut reader = BufReader::new(stream);
+        let first = next_line(&mut reader);
+        let shows = first.is_some_and(|line| shows_token(&line, &self.token));
+        let writer = reader.get_ref().try_clone();
+        let writer = match writer {
+            Ok(writer) if shows && reader.get_ref().set_read_timeout(None).is_ok() => writer,
+            _ => {
+                let _ = reader.get_ref().shutdown(Shutdown::Both);
+                return;
+            }
+        };
+        // Only the first that shows it.
+        if self.chosen.swap(true, Ordering::Relaxed) {
+            let _ = writer.shutdown(Shutdown::Both);
+            return;
+        }
+        self.closed.store(false, Ordering::Relaxed);
+        *locked(&self.shown) = Some(writer);
+        listen(reader, &self.lines, &self.closed);
+    }
+}
+
+/// A secret of 128 bits, as hex: from the operating system's random keys
+/// of `RandomState`, mixed with the time, the process and the `port`.
+fn new_token(port: u16) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let nanos = since.map_or(0, |d| d.as_nanos());
+    let half = |part: u8| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u8(part);
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.write_u16(port);
+        hasher.finish()
+    };
+    let token = (u128::from(half(0)) << 64) | u128::from(half(1));
+    format!("{token:032x}")
+}
+
+/// Whether `line` is `{"token": ...}` with this `token`. Compares every
+/// byte, so that how long it takes tells nothing of the token.
+fn shows_token(line: &str, token: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let given = value.get("token").and_then(Value::as_str).unwrap_or_default();
+    let (given, token) = (given.as_bytes(), token.as_bytes());
+    let differ = (given.iter().zip(token)).fold(0, |d, (a, b)| d | (a ^ b));
+    given.len() == token.len() && differ == 0
+}
+
+/// Whether `line` only shows a token: a program started by the app sends
+/// one first, also to the chat port, which asks for none.
+fn only_token(line: &str) -> bool {
+    if !line.contains("\"token\"") {
+        return false;
+    }
+    let value = serde_json::from_str::<Value>(line);
+    value.is_ok_and(|v| v.get("token").is_some() && v.get("do").is_none())
+}
+
+/// The next line from `reader`, without its line end. None at the end, on
+/// an error, and for a line longer than [`MAX_LINE`].
+fn next_line(reader: &mut impl BufRead) -> Option<String> {
+    let mut line = String::new();
+    match reader.by_ref().take(MAX_LINE).read_line(&mut line) {
+        Ok(n) if n > 0 && line.ends_with('\n') => {}
+        _ => return None,
+    }
+    line.pop();
+    if line.ends_with('\r') {
+        line.pop();
+    }
+    Some(line)
+}
+
+/// Keeps the lines from `reader` in `lines` until it closes, sends a line
+/// that is too long, or sends more than may wait: its connection ends then.
+fn listen(
+    mut reader: BufReader<TcpStream>,
+    lines: &Mutex<VecDeque<String>>,
+    closed: &AtomicBool,
+) {
+    while let Some(line) = next_line(&mut reader) {
+        if only_token(&line) {
+            continue;
+        }
+        let mut waiting = locked(lines);
+        let bytes: usize = waiting.iter().map(String::len).sum();
+        if waiting.len() >= MOST_WAITING || bytes + line.len() > MOST_WAITING_BYTES {
+            break;
+        }
+        waiting.push_back(line);
+    }
+    let _ = reader.get_ref().shutdown(Shutdown::Both);
+    closed.store(true, Ordering::Relaxed);
 }
 
 /// What answers a program: the robot and the scene shown now. Its photos go
@@ -469,6 +630,39 @@ mod tests {
         }
     }
 
+    /// Connects to `link` as a program does, and shows `token` first if
+    /// given.
+    fn connect(link: &Link, token: Option<&str>) -> std::io::Result<Program> {
+        let mut stream = TcpStream::connect(("127.0.0.1", link.port()?))?;
+        if let Some(token) = token {
+            writeln!(stream, "{}", json!({ "token": token }))?;
+        }
+        let (send, answers) = std::sync::mpsc::channel();
+        let reader = stream.try_clone()?;
+        std::thread::spawn(move || {
+            for line in BufReader::new(reader).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Program { stream, answers })
+    }
+
+    /// Lets the app take connections for a while, as each frame does, and
+    /// says whether it took one.
+    fn taken(link: &mut Link) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            link.accept();
+            if link.stream.is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
     /// Where the state says that the robot is: x and y.
     fn at(state: &Value) -> [f64; 2] {
         let xy = |i: usize| state["position"][i].as_f64().unwrap_or(f64::NAN);
@@ -496,17 +690,8 @@ mod tests {
         let mut guest = Guest::new(session.cfg_of(0).clone(), scene.clone())?;
         guest.add_robot("amr", session.cfg_of(1).clone())?;
         let mut link = Link::new(guest, &session)?;
-        let stream = TcpStream::connect(("127.0.0.1", link.port()?))?;
-        let (send, answers) = std::sync::mpsc::channel();
-        let reader = stream.try_clone()?;
-        std::thread::spawn(move || {
-            for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                if send.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        let mut program = Program { stream, answers };
+        let token = link.token().unwrap_or_default().to_owned();
+        let mut program = connect(&link, Some(&token))?;
         let (link, session, program) = (&mut link, &mut session, &mut program);
 
         let of_amr = r#"{"do": "state", "robot": "amr"}"#;
@@ -542,6 +727,50 @@ mod tests {
         assert!(why.contains("simulated"), "{why}");
         let nobody = r#"{"do": "state", "robot": "nobody"}"#;
         assert_eq!(ask(link, session, program, nobody)["ok"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_program_with_the_token_is_answered() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene = Scene::load(root.join("scenes/empty.toml"))?;
+        let mut session = Session::simulate(&root.join("robots/amr.toml"), &scene)?;
+        let guest = Guest::new(session.cfg_of(0).clone(), scene)?;
+        let mut link = Link::new(guest, &session)?;
+        let token = link.token().unwrap_or_default().to_owned();
+        assert_eq!(token.len(), 32);
+        // Without the token, or with another, the app goes on listening.
+        let _silent = connect(&link, None)?;
+        let wrong = connect(&link, Some("0123456789abcdef0123456789abcdef"))?;
+        assert!(!taken(&mut link));
+        let mut gone = String::new();
+        let mut reader = BufReader::new(wrong.stream.try_clone()?);
+        assert_eq!(reader.read_line(&mut gone)?, 0, "{gone}");
+        // The program that shows it is answered.
+        let mut program = connect(&link, Some(&token))?;
+        assert!(taken(&mut link));
+        let state = ask(&mut link, &mut session, &mut program, r#"{"do": "state"}"#);
+        assert_eq!(state["ok"], true, "{state}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_too_long_ends_the_connection() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut stream = TcpStream::connect(listener.local_addr()?)?;
+        let (accepted, _) = listener.accept()?;
+        let (lines, closed) = (Mutex::default(), AtomicBool::new(false));
+        let long = "x".repeat(MAX_LINE as usize + 10);
+        // On a thread of its own, as more than fits in the connection.
+        std::thread::spawn(move || {
+            let text = format!("{{\"do\": \"state\"}}\n{{\"token\": \"t\"}}\n{long}\nlast\n");
+            let _ = stream.write_all(text.as_bytes());
+        });
+        listen(BufReader::new(accepted), &lines, &closed);
+        assert!(closed.load(Ordering::Relaxed));
+        // The token line is no request; nothing after the long one comes.
+        let waiting = locked(&lines);
+        assert_eq!(*waiting, [r#"{"do": "state"}"#]);
         Ok(())
     }
 

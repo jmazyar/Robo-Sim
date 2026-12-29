@@ -8,6 +8,7 @@ use crate::programs::{self, CHAT_PORT, Chats, Programs};
 use crate::session::Session;
 use crate::terminal::{self, Terminal};
 use crate::text_menu;
+use crate::theme::orange;
 use crate::{Options, Show};
 use anyhow::{bail, ensure};
 use bevy::prelude::*;
@@ -63,7 +64,18 @@ const CHATS: &str = "AI chats in Cursor, VS Code or Windsurf can then see the ro
 const FULL_CONTROL: &str = "A chat has full control: it drives the robot and runs any Python \
                             code on this computer. Turn this off when you are done.";
 const CHATS_REAL: &str = "AI chats drive the simulation here. For a real robot, see \
-                          docs/chat-apps.md: robosim_mcp.py --real.";
+                          docs/chat-apps.md: robosim_mcp.py --real. The AI's own driving and \
+                          its missions can drive real robots once you let them.";
+/// The switch that lets the AI drive real robots.
+const LEAVE: &str = "Let the AI drive the real robot";
+const LEAVE_HOVER: &str = "The AI's missions and its own driving then move the real robots, as \
+                           a program does: only those that you chose Let it drive for, at the \
+                           safe speed chosen for them. It is off again each time real robots \
+                           connect.";
+const LEAVE_WARNING: &str = "A real robot moves: keep the emergency stop at hand. STOP, Space \
+                             and STOP ALL end the AI's driving at once.";
+const NONE_MAY_MOVE: &str = "No robot may move yet: choose Let it drive in the Real robot \
+                             window first.";
 const DISCONNECT: &str = "Ends the chat's connection, and stops the robot. The chat connects \
                           again when it next uses a tool.";
 /// Chat apps, with the file that holds their servers.
@@ -219,6 +231,53 @@ pub struct Ai {
     asked: Option<PathBuf>,
     /// A command to run in the Terminal, from a Run button.
     run: Option<String>,
+    /// Whether the AI may drive the real robots connected now.
+    pub leave: RealLeave,
+}
+
+/// The user's leave for the AI to drive the real robots that are connected
+/// now: its missions and its own driving, which run as programs do. It is
+/// off each time real robots connect: it holds only for the robots that were
+/// connected when it was given, as [`Session::generation`] counts them.
+#[derive(Default)]
+pub struct RealLeave {
+    given_for: Option<u32>,
+}
+
+impl RealLeave {
+    /// Whether the AI may drive the real robots connected now. Even then,
+    /// it moves only those that may drive, at their safe speed.
+    pub fn given(&self, session: &Session) -> bool {
+        session.is_real() && self.given_for == Some(session.generation)
+    }
+
+    /// The switch, with a short warning, while real robots are connected.
+    /// Returns true when the leave was taken back just now.
+    pub fn ui(&mut self, ui: &mut egui::Ui, session: &Session) -> bool {
+        if !session.is_real() {
+            return false;
+        }
+        let mut on = self.given(session);
+        let check = ui.checkbox(&mut on, LEAVE).on_hover_text(LEAVE_HOVER);
+        let changed = check.changed();
+        if changed {
+            self.given_for = on.then_some(session.generation);
+        }
+        ui.colored_label(orange(), LEAVE_WARNING);
+        if on {
+            let names = &session.names;
+            let free: Vec<&str> = (0..names.len())
+                .filter(|&i| session.real_robot_of(i).is_some_and(|r| r.driving))
+                .map(|i| names[i].as_str())
+                .collect();
+            if free.is_empty() {
+                ui.weak(NONE_MAY_MOVE);
+            } else {
+                ui.weak(format!("It may move: {}.", free.join(", ")));
+            }
+        }
+        changed && !on
+    }
 }
 
 struct Job {
@@ -808,6 +867,10 @@ pub fn window(
 ) -> Result {
     let (ai, files, session) = (&mut *ai, &mut *files, &mut *session);
     ai.finish();
+    // Gone with the real robots that it was given for.
+    if ai.leave.given_for.is_some() && !session.is_real() {
+        ai.leave.given_for = None;
+    }
     let folder = files.0.folder().to_owned();
     if show.ai && !ai.tried && ai.providers.is_none() && ai.job.is_none() {
         ai.load(&folder);

@@ -190,6 +190,17 @@ NEEDS = {
 # Skills worth one more try when they fail.
 _RETRY = ("approach", "go_to", "return_home")
 
+#: Why a mission does not start on a real robot that only listens.
+ONLY_LISTENS = ("the real robot only listens: choose Let it drive for it in the Real robot "
+                "window first")
+
+
+def may_drive(robot):
+    """False when a real robot only listens, as the app says; True if it may
+    drive, or if that is not said."""
+    state = getattr(robot, "_state", None)
+    return not isinstance(state, dict) or state.get("driving") is not False
+
 
 def skills():
     """The skills, as --skills prints them."""
@@ -1233,6 +1244,9 @@ class Mission:
             return self._finish(False, summary)
         self.emit("plan", task=self.task, steps=self.steps, by=self.by)
         self.say("The plan: " + "; ".join(s["text"] for s in self.steps))
+        if self.real and not may_drive(robot):
+            self.emit("refused", reason=ONLY_LISTENS)
+            return self._finish(False, f"Not done: {ONLY_LISTENS}.")
         if self.real and self.detector is None and self.make_detector is not None:
             names = sorted({s["args"]["thing"] for s in self.steps if "thing" in s["args"]})
             if names:

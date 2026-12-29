@@ -11,7 +11,7 @@ pub(crate) use python::{computer_python, install, python, python_path};
 
 use self::link::{Link, new_guest};
 use self::python::{keep, say};
-use crate::ai::Choice;
+use crate::ai::{Ai, Choice, RealLeave};
 use crate::browse::{self, Browser};
 use crate::code;
 use crate::files::{locked, write_atomic};
@@ -141,7 +141,12 @@ const ABOUT: &str = "A Python program drives the robot here, as it would drive t
                      Python setup…).";
 const RUN: &str = "Saves the program and runs it here. To run it on the real robot, run \
                    `python program.py --real` beside robosim.py.";
-const REAL: &str = "The AI drives only in the simulation. Disconnect the real robot first.";
+const REAL: &str = "Real robots are connected: tick \"Let the AI drive the real robot\" above \
+                    first.";
+const LISTENS: &str = "The AI drives the first robot, which only listens: choose Let it drive \
+                       for it in the Real robot window first.";
+const TAKEN_BACK: &str = "The AI may no longer drive the real robots, so it stopped, and so did \
+                          they.";
 /// What Run does while real robots are connected.
 const REAL_RUN: &str = "Run drives the real robots: each robot that the program names, once it \
                         may drive. Keep the emergency stop at hand.";
@@ -187,7 +192,7 @@ except Exception as e:
 const GO_TO_ERROR: &str = "Puts the cursor at the start of that line.";
 const COMMANDS: &str = "The robot's commands, with what each does. A click puts one into \
                         the program, where the cursor is.";
-const PILOT: &str = "The AI drives the robot itself, live, in the simulation: it looks at what \
+const PILOT: &str = "The AI drives the robot itself, live, in the view: it looks at what \
                      the robot senses and sends it commands until the task is done. Stop ends \
                      it at once. It asks the AI many times, so it costs more than a program.";
 const AI_SETTINGS: &str = "Which AI writes, fixes and drives: a service, or a model on this \
@@ -265,6 +270,11 @@ struct Job {
 /// What the window shows of the session.
 struct Now {
     real: bool,
+    /// The user lets the AI drive the real robots connected now.
+    leave: bool,
+    /// The first robot, which the AI drives, may move: always so in the
+    /// simulation.
+    first_drives: bool,
     /// Whether the robot is an arm.
     arm: bool,
     /// How many steps were recorded, while recording.
@@ -374,7 +384,15 @@ impl Programs {
         (&self.code, locked(&self.output).iter().cloned().collect())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, now: &Now) -> Option<Todo> {
+    /// The window. `leave`: whether the AI may drive the real robots of
+    /// `session`.
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        now: &Now,
+        leave: &mut RealLeave,
+        session: &Session,
+    ) -> Option<Todo> {
         let mut todo = None;
         let busy = self.job.is_some();
         let (real, recorded) = (now.real, now.recorded);
@@ -405,14 +423,24 @@ impl Programs {
             .desired_width(f32::INFINITY);
         let task = ui.add(task);
         text_menu::menu(&task, true);
+        // Taken back while the AI drives: it stops.
+        let piloting = self.job.as_ref().is_some_and(|j| j.pilot);
+        if leave.ui(ui, session) && piloting {
+            todo = Some(Todo::Stop);
+        }
         ui.horizontal(|ui| {
             let can = !busy && !self.task.trim().is_empty();
             let write = ui.add_enabled(can, egui::Button::new("Write the program"));
             if write.on_hover_text(&ai).clicked() {
                 todo = Some(Todo::Write);
             }
-            let drive = ui.add_enabled(can && !real, egui::Button::new("Let the AI drive"));
-            let hover = if real { REAL } else { PILOT };
+            let hover = match (real, now.leave, now.first_drives) {
+                (true, false, _) => REAL,
+                (true, true, false) => LISTENS,
+                _ => PILOT,
+            };
+            let may = !real || (now.leave && now.first_drives);
+            let drive = ui.add_enabled(can && may, egui::Button::new("Let the AI drive"));
             let drive = drive.on_hover_text(hover).on_disabled_hover_text(hover);
             if drive.clicked() {
                 todo = Some(Todo::Pilot);
@@ -643,6 +671,8 @@ impl Programs {
         todo
     }
 
+    /// Does what was chosen. `leave`: whether the AI may drive the real
+    /// robots connected now.
     fn act(
         &mut self,
         todo: Todo,
@@ -650,11 +680,12 @@ impl Programs {
         session: &mut Session,
         options: &Options,
         ai: &Choice,
+        leave: bool,
     ) {
         let done = match todo {
             Todo::Write => self.write(folder, options, ai),
             Todo::Run => self.run(folder, session, options),
-            Todo::Pilot => self.pilot(folder, session, options, ai),
+            Todo::Pilot => self.pilot(folder, session, options, ai, leave),
             // The window opens the AI settings, and the Terminal.
             Todo::AiSettings | Todo::Terminal(_) => Ok(()),
             Todo::Stop => {
@@ -853,16 +884,18 @@ impl Programs {
     }
 
     /// Has the AI drive the robot in the view for the task, live, as a
-    /// program does.
+    /// program does: real robots only with the user's `leave`.
     fn pilot(
         &mut self,
         folder: &Path,
         session: &mut Session,
         options: &Options,
         ai: &Choice,
+        leave: bool,
     ) -> anyhow::Result<()> {
         let task = self.task.trim().to_owned();
         ensure!(!task.is_empty(), "Say what the robot is to do, above.");
+        ensure!(!session.is_real() || leave, REAL);
         // Its speed limits come from the robot file.
         let robot = options.robot.display().to_string();
         let scene = options.scene.display().to_string();
@@ -902,12 +935,13 @@ impl Programs {
         pilot: bool,
         mission: bool,
     ) -> anyhow::Result<()> {
-        // A program of one's own may drive real robots; the AI does not.
-        ensure!(!session.is_real() || !(pilot || mission), REAL);
+        // The AI drives real robots only with the user's leave: its callers
+        // see to that.
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
         let link = Link::new(guest, session)?;
-        let child = self.start(folder, args, Some(link.port()?), mission)?;
+        let app = (link.port()?, link.token().unwrap_or_default());
+        let child = self.start(folder, args, Some(app), mission)?;
         session.paused = false;
         session.from_program = Default::default();
         self.job = Some(Job {
@@ -1078,7 +1112,7 @@ impl Programs {
         &self,
         folder: &Path,
         args: &[&str],
-        app: Option<u16>,
+        app: Option<(u16, &str)>,
         mission: bool,
     ) -> anyhow::Result<Child> {
         let mut child = match python(folder, args, app) {
@@ -1151,8 +1185,9 @@ impl Programs {
     }
 }
 
-/// Answers the running program, and notices when Python is done.
-pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
+/// Answers the running program, and notices when Python is done. The AI
+/// stops driving real robots once it may no longer.
+pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, ai: Res<Ai>) {
     let programs = &mut *programs;
     let Some(job) = &mut programs.job else {
         return;
@@ -1171,6 +1206,11 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
         };
         let session: &mut Session = &mut session;
         programs.end(drove_real.then_some(session), why);
+        return;
+    }
+    if job.pilot && drove_real && !ai.leave.given(&session) {
+        let session: &mut Session = &mut session;
+        programs.end(Some(session), TAKEN_BACK);
         return;
     }
     if let Some(link) = &mut job.link {
@@ -1226,6 +1266,7 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>) {
 }
 
 /// The inside of the Program window, which docks.
+#[allow(clippy::too_many_arguments)]
 pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut programs: ResMut<Programs>,
@@ -1234,9 +1275,13 @@ pub fn tab(
     options: Res<Options>,
     mut files: ResMut<Files>,
     mut terminal: ResMut<Terminal>,
+    mut assist: ResMut<Ai>,
 ) {
+    let real = session.is_real();
     let now = Now {
-        real: session.is_real(),
+        real,
+        leave: assist.leave.given(&session),
+        first_drives: !real || session.real_robot_of(0).is_some_and(|r| r.driving),
         arm: session.is_arm(),
         recorded: session.recording.as_ref().map(Vec::len),
         robot: session.cfg.name.clone(),
@@ -1245,7 +1290,13 @@ pub fn tab(
         data: files.0.folder().to_owned(),
         recent: files.1.recent_folders.clone(),
     };
-    let todo = programs.ui(ui, &now);
+    // Ai counts as changed only when the switch changed.
+    let leave = &mut assist.bypass_change_detection().leave;
+    let todo = programs.ui(ui, &now, leave, &session);
+    let given = assist.leave.given(&session);
+    if given != now.leave {
+        assist.set_changed();
+    }
     match todo {
         Some(Todo::AiSettings) => show.ai = true,
         Some(Todo::Terminal(command)) => {
@@ -1258,7 +1309,8 @@ pub fn tab(
                 _ => None,
             };
             let folder = files.0.folder();
-            programs.act(todo, folder, &mut session, &options, &files.1.ai);
+            let ai = &files.1.ai;
+            programs.act(todo, folder, &mut session, &options, ai, given);
             if let Some(chosen) = chosen {
                 browse::remember(&mut files.1.recent_folders, chosen);
                 files.0.save_settings(&files.1);

@@ -1038,6 +1038,13 @@ class Pilot:
     def run(self):
         """Drives until the task is done, the time is up, or the AI gave
         three bad answers in a row. True if it said it is done."""
+        robot = self.sim.robot
+        state = getattr(robot, "_state", None)
+        if getattr(robot, "real", False) and isinstance(state, dict) and (
+                state.get("driving") is False):
+            self.say("Stopped: the real robot only listens. Choose Let it drive for it in the "
+                     "Real robot window first.")
+            return False
         start, bad = self.sim.time, 0
         try:
             while self.sim.time - start < self.seconds:

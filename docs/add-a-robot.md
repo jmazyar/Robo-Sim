@@ -204,6 +204,18 @@ On a real robot, the first sensor of a kind uses its topic from `[topics]`, such
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
+`[motors]` says how the real robot's motors answer, so that the simulation answers the same. **Runs and ghost → Match the simulation to this robot** measures it from a run in which you drove the real robot by hand, and writes it here; you can also write it yourself:
+
+```toml
+[motors]
+response_delay = 0.15  # seconds until the motors carry out a command
+speed_up = 1.2         # how fast the wheels speed up, m/s per second (robots on two driven wheels)
+speed_scale = 1.05     # it goes 5 % farther than told
+turn_scale = 0.95      # and turns 5 % less
+```
+
+Leave out what you don't know: without `[motors]` the simulated robot answers at once, speeds up at 3 m/s per second, and goes and turns exactly as told. Robot → Faults work on top of it.
+
 For walking robots, `max_sideways` in `[type.legged]` says how fast it can walk sideways when told to, in m/s: with the drive pad's side arrows, **Q** and **E**, or by a program. 0, the default, gives half its speed ahead. The brain itself walks it sideways on its way only with `plan_sideways = true`, as for Spot. Leave that out when the robot's usual mode walks best ahead and back and turns, as a Go2's sport mode does: the brain then turns it instead.
 
 `sit_drop` in `[type.legged]` says how far a walking robot's body goes down when it sits, in metres, such as `sit_drop = 0.15`, in the simulation and on the real robot. An arm it carries is that much lower then, and the app aims it from there. Leave it out to use 40% of the robot's height. A robot that reports the height of its body, such as a Unitree Go2, is measured instead.

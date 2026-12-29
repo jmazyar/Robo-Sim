@@ -1259,6 +1259,12 @@ class _Program:
             self._other = f"the Robo-Sim app at {app}"
             self._input = self._socket.makefile("w", encoding="utf-8")
             self._output = self._socket.makefile("r", encoding="utf-8")
+            # The app answers only the program that it started, which shows
+            # the secret that it was given first.
+            token = os.environ.get("ROBO_SIM_TOKEN")
+            if token:
+                self._input.write(json.dumps({"token": token}) + "\n")
+                self._input.flush()
         else:
             command = _command(program, data)
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

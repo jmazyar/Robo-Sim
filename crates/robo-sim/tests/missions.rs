@@ -2,7 +2,7 @@
 //! the robot.
 
 use robo_brain::{State, kinematics::Chain};
-use robo_msgs::{Command, Inertial, Pose, RobotConfig, RobotKind, Step, Twist};
+use robo_msgs::{Command, Inertial, Motors, Pose, RobotConfig, RobotKind, Step, Twist};
 use robo_sim::scene::{BoxItem, CylinderItem, Surface, Zone};
 use robo_sim::suite::{Expect, Goal, Pass, Suite, Vary};
 use robo_sim::{Faults, Runner, STEPS_PER_SECOND, Scene, Simulation};
@@ -227,6 +227,45 @@ fn sloppy_motors_and_a_smooth_floor() {
     };
     let slipped = moved(smooth, 1.0, 1.0);
     assert!(slipped < 0.7 * normal, "{slipped} m, not {normal} m");
+}
+
+/// Motors that answer late, go less far than told, or speed up slowly, as
+/// the robot file's `[motors]` say when it is matched to a real robot.
+#[test]
+fn motors_matched_to_a_real_robot() {
+    let moved = |motors: Motors, seconds: f64| {
+        let (mut cfg, mut scene) = load("amr", "empty");
+        scene.start = [0.0, 0.0, 0.0];
+        cfg.motors = motors;
+        let mut sim = Simulation::new(&cfg, &scene).unwrap();
+        drive(&mut sim, [0.5, 0.0, 0.0], 0.0, seconds);
+        position(&sim)[0]
+    };
+    let usual = Motors::default();
+    let normal = moved(usual, 3.0);
+    let half = Motors {
+        speed_scale: 0.5,
+        ..usual
+    };
+    let less = moved(half, 3.0);
+    assert!(
+        (less - normal / 2.0).abs() < 0.1 * normal,
+        "{less} m, not half of {normal} m"
+    );
+    let late = Motors {
+        response_delay: 1.0,
+        ..usual
+    };
+    let early = moved(late, 0.8);
+    assert!(early.abs() < 0.02, "moved {early} m too early");
+    assert!(moved(late, 2.0) > 0.2, "the command never arrived");
+    let slowly = Motors {
+        speed_up: 0.5,
+        ..usual
+    };
+    let start = moved(slowly, 0.5);
+    let quick = moved(usual, 0.5);
+    assert!(start < 0.6 * quick, "{start} m, not less than {quick} m");
 }
 
 /// While the connection is broken, nothing arrives in either direction.

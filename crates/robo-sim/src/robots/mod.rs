@@ -79,10 +79,11 @@ impl Robot {
         Ok(())
     }
 
-    /// Applies the motors. Runs before every physics step.
-    pub fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
+    /// Applies the motors. Runs before every physics step. `speed_up` is
+    /// how fast wheels speed up, in m/s per second: 0 for the usual.
+    pub fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
         match self {
-            Robot::Mobile(r) => r.actuate(world, now),
+            Robot::Mobile(r) => r.actuate(world, now, speed_up),
             Robot::Drone(r) => r.actuate(world, now),
             Robot::Arm(r) => r.actuate(world, now),
             Robot::Legged(r) => r.actuate(world, now),

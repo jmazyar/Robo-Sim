@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -247,19 +248,19 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
     if let Some(name) = look {
         state["picture"] = match run {
             Run::Sim(run) => run.picture(name.as_deref())?,
-            Run::Real(run) => run.picture(name.as_deref())?,
+            Run::Real(run) => run.seat.real_picture(&run.body(), name.as_deref())?,
         };
     }
     if let Some(name) = feel {
         state["thermal"] = match run {
             Run::Sim(run) => run.thermal(name.as_deref())?,
-            Run::Real(run) => run.thermal(name.as_deref())?,
+            Run::Real(run) => run.seat.real_thermal(&run.body(), name.as_deref())?,
         };
     }
     if let Some(names) = photo {
         state["photos"] = match run {
             Run::Sim(run) => run.photos(&names)?,
-            Run::Real(run) => run.photos(&names)?,
+            Run::Real(run) => run.seat.real_photos(&run.body(), &names)?,
         };
         let captures = data.join("captures");
         state["captures"] = json!(captures.to_string_lossy());
@@ -387,12 +388,15 @@ fn talks(request: &Request) -> (bool, bool) {
 /// byte first, in base64, and how many come per second. Null if none came.
 fn sound(audio: Option<&Audio>) -> [Value; 2] {
     match audio {
-        Some(a) => {
-            let bytes: Vec<u8> = a.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            [json!(base64(&bytes)), json!(a.rate)]
-        }
+        Some(a) => samples(&a.samples, a.rate),
         None => [Value::Null, json!(Audio::RATE)],
     }
+}
+
+/// The same for these samples, `rate` per second.
+fn samples(samples: &[i16], rate: u32) -> [Value; 2] {
+    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    [json!(base64(&bytes)), json!(rate)]
 }
 
 /// The longest that `hear` listens, in seconds.
@@ -927,11 +931,23 @@ pub struct Body<'a> {
     pub speaker: bool,
     /// Seconds since the robots were connected.
     pub time: f64,
+    /// Its cameras' newest pictures, as the driver reports them: of the
+    /// first camera, depth camera and thermal camera, and of the others by
+    /// their names. Borrowed, not copied.
+    pub picture: Option<&'a Shot>,
+    pub depth: Option<&'a Shot>,
+    pub thermal: Option<&'a Shot>,
+    pub pictures: &'a BTreeMap<String, Shot>,
+    pub thermals: &'a BTreeMap<String, Shot>,
+    /// Whether its robot file names a microphone, and what that heard
+    /// lately, the newest last.
+    pub microphone: bool,
+    pub sound: Option<&'a Audio>,
 }
 
-/// Why a program cannot see or hear through a real robot in the app.
-const NOT_IN_APP: &str = "a program in the app cannot use a real robot's cameras or microphone \
-                          yet: run it beside robosim.py with --real for that";
+/// A camera's newest picture, or why it cannot be shown, as the driver
+/// reports it.
+pub type Shot = Result<Arc<robo_link::Picture>, String>;
 
 /// Why a request does not go to a real robot that is not heard.
 const NOT_HEARD: &str = "is not heard, so nothing but stop is sent to it until it is heard again";
@@ -1082,12 +1098,32 @@ impl Guest {
     pub fn reply_real(&mut self, body: Option<&Body<'_>>) -> String {
         (self.asked_at, self.waiting) = (Instant::now(), false);
         let name = &self.names[self.asked];
+        let seat = &mut self.seats[self.asked];
+        let hearing = seat.hearing.take();
         let state = match body {
             Some(body) if body.lost => Err(anyhow::anyhow!("'{name}' {NOT_HEARD}")),
-            Some(body) => Ok(self.seats[self.asked].real_state(body, &self.names)),
+            Some(body) => Ok(seat.real_state(body, &self.names)),
             None => Err(anyhow::anyhow!("'{name}' is not connected")),
         };
-        state.map_or_else(|e| failed(&e), done)
+        let mut state = match state {
+            Ok(state) => state,
+            Err(e) => return failed(&e),
+        };
+        // What the microphone heard while the program waited: the end of
+        // what came lately.
+        if let (Some(seconds), Some(body)) = (hearing, body) {
+            let [audio, rate] = match body.sound {
+                Some(a) => {
+                    let wanted = (seconds * f64::from(a.rate)).ceil() as usize;
+                    let from = a.samples.len().saturating_sub(wanted);
+                    samples(&a.samples[from..], a.rate)
+                }
+                None => sound(None),
+            };
+            state["audio"] = audio;
+            state["rate"] = rate;
+        }
+        done(state)
     }
 
     /// How the program drives the `robot`th real robot by hand, if it does:
@@ -1168,6 +1204,9 @@ struct Seat {
     failed: Option<String>,
     /// How a real robot is driven by hand, which the caller repeats.
     manual: Option<Twist>,
+    /// How long a real robot's microphone listens for the program's `hear`,
+    /// in seconds, until the answer.
+    hearing: Option<f64>,
 }
 
 impl Seat {
@@ -1186,6 +1225,7 @@ impl Seat {
             captures: None,
             failed: None,
             manual: None,
+            hearing: None,
         })
     }
 
@@ -1526,15 +1566,66 @@ impl Seat {
         let name = &names[self.index];
         let stop = matches!(request, Request::Stop);
         ensure!(stop || !body.lost, "'{name}' {NOT_HEARD}");
-        let say = matches!(request, Request::Say { .. });
+        let [look, feel] = asked_cameras(&request);
+        let photo = asked_photos(&request);
+        let (say, hear) = talks(&request);
         if let Some(seconds) = self.act_real(body, request, name)? {
             return Ok(Answer::After(seconds));
         }
         let mut state = self.real_state(body, names);
+        if let Some(camera) = look {
+            state["picture"] = self.real_picture(body, camera.as_deref())?;
+        }
+        if let Some(camera) = feel {
+            state["thermal"] = self.real_thermal(body, camera.as_deref())?;
+        }
+        if let Some(cameras) = photo {
+            state["photos"] = self.real_photos(body, &cameras)?;
+            let captures = self.captures.as_ref().map(|c| c.to_string_lossy());
+            state["captures"] = json!(captures);
+        }
         if say {
             state["spoken"] = json!(body.speaker);
         }
+        // Without a microphone, nothing was heard.
+        if hear {
+            let [audio, rate] = sound(None);
+            state["audio"] = audio;
+            state["rate"] = rate;
+        }
         Ok(Answer::Now(done(state)))
+    }
+
+    /// Checks what the program asks of a real robot before it is let move
+    /// for that: a request that is refused does not let it move.
+    fn check_real(&self, request: &Request) -> anyhow::Result<()> {
+        match request {
+            Request::Go {
+                to,
+                heading,
+                down,
+                ..
+            } => {
+                goal(*to, *heading, *down)?;
+            }
+            Request::Grip { .. } | Request::ToolOn | Request::ToolOff => {
+                ensure!(self.chain.is_some(), "this robot has no arm");
+            }
+            Request::UseTool { name: tool, fitted } => {
+                tool_of(&self.robot, tool)?;
+                let changer = self.robot.arm().is_some_and(|a| a.changer.is_some());
+                ensure!(changer, robo_msgs::NO_CHANGER);
+                ensure!(
+                    *fitted,
+                    "fit the {tool} by hand first, then say so: robot.use_tool asks for it"
+                );
+            }
+            Request::Pose { name } => {
+                pose_step(&self.robot, name)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Does what the program asks of a real robot, called `name`. Returns
@@ -1546,6 +1637,8 @@ impl Seat {
         name: &str,
     ) -> anyhow::Result<Option<f64>> {
         self.note = None;
+        self.hearing = None;
+        self.check_real(&request)?;
         let driver = body.driver;
         match request {
             // The app's own robots, connected already.
@@ -1587,14 +1680,9 @@ impl Seat {
             Request::Grip { close } => self.real_tool(body, name, close)?,
             Request::ToolOn => self.real_tool(body, name, true)?,
             Request::ToolOff => self.real_tool(body, name, false)?,
-            Request::UseTool { name: tool, fitted } => {
+            Request::UseTool { name: tool, .. } => {
+                // Checked above.
                 let fit = tool_of(&self.robot, &tool)?;
-                let changer = self.robot.arm().is_some_and(|a| a.changer.is_some());
-                ensure!(changer, robo_msgs::NO_CHANGER);
-                ensure!(
-                    fitted,
-                    "fit the {tool} by hand first, then say so: robot.use_tool asks for it"
-                );
                 allowed(body, name)?;
                 if let Some(chain) = &mut self.chain {
                     chain.set_tool(&fit);
@@ -1608,10 +1696,17 @@ impl Seat {
             }
             Request::Faults { .. } => bail!("only simulated sensors can be made worse"),
             Request::Carry { .. } => bail!("only a simulated robot can be carried away"),
-            Request::Look { .. } | Request::Feel { .. } | Request::Photo { .. } => {
-                bail!(NOT_IN_APP)
+            // Answered with the state.
+            Request::Look { .. } | Request::Feel { .. } | Request::Photo { .. } => {}
+            // The caller keeps what the microphone heard: the answer takes
+            // the end of that once the time has passed.
+            Request::Hear { seconds } => {
+                check_hearing(seconds)?;
+                if body.microphone {
+                    self.hearing = Some(seconds);
+                    return Ok(Some(seconds));
+                }
             }
-            Request::Hear { .. } => bail!(NOT_IN_APP),
             Request::Say { text } => {
                 if body.speaker {
                     driver.say(text);
@@ -1640,10 +1735,86 @@ impl Seat {
 
     /// Turns a real arm's tool on or off, after the steps that it has.
     fn real_tool(&mut self, body: &Body<'_>, name: &str, on: bool) -> anyhow::Result<()> {
-        ensure!(self.chain.is_some(), "this robot has no arm");
+        // Whether it has an arm was checked before.
         allowed(body, name)?;
         body.driver.go_later(Step::Grip(on));
         Ok(())
+    }
+
+    /// The camera's newest picture, with the depth camera's if it is as large.
+    fn real_picture(&self, body: &Body<'_>, name: Option<&str>) -> anyhow::Result<Value> {
+        let robot = &self.robot;
+        let (camera, first) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
+        let shown = match first {
+            true => body.picture,
+            false => body.pictures.get(&camera.name),
+        };
+        let shown = match shown {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => bail!("{e}"),
+            None if first => bail!(NO_PICTURE),
+            None => bail!("no picture came from the camera '{}' yet", camera.name),
+        };
+        let size = [shown.width, shown.height];
+        let depth = match body.depth {
+            Some(Ok(d)) if [d.width, d.height] == size && !d.metres.is_empty() => Some(&d.metres),
+            _ => None,
+        };
+        // Only for the first camera, if it measures depth.
+        let depth = depth.filter(|_| first && camera.depth);
+        let depth = depth.map(|d| d.as_slice());
+        let (links, chain) = (self.links.as_ref(), self.chain.as_ref());
+        let placed = place(links, chain, &camera, body.seen);
+        Ok(picture(size, &shown.rgba, depth, &placed))
+    }
+
+    /// The thermal camera's newest picture. Real thermal cameras send
+    /// pictures, in which how warm each pixel is is not known.
+    fn real_thermal(&self, body: &Body<'_>, name: Option<&str>) -> anyhow::Result<Value> {
+        let robot = &self.robot;
+        let usual = thermal_camera(robot);
+        let (camera, first) = pick(robot.thermals(), usual, "thermal camera", name)?;
+        let shown = match first {
+            true => body.thermal,
+            false => body.thermals.get(&camera.name),
+        };
+        let shown = match shown {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => bail!("{e}"),
+            None if first => bail!(NO_THERMAL),
+            None => bail!(
+                "no picture came from the thermal camera '{}' yet",
+                camera.name
+            ),
+        };
+        let size = [shown.width, shown.height];
+        let (links, chain) = (self.links.as_ref(), self.chain.as_ref());
+        let placed = place(links, chain, &camera, body.seen);
+        let mut out = picture(size, &shown.rgba, None, &placed);
+        out["celsius"] = Value::Null;
+        Ok(out)
+    }
+
+    /// The newest picture of each camera that `photo` asks for, without
+    /// depth. Of every camera, those that sent none yet are left out.
+    fn real_photos(&self, body: &Body<'_>, names: &[String]) -> anyhow::Result<Value> {
+        let every = names.is_empty();
+        let mut photos = Vec::new();
+        let mut missing = None;
+        for name in photo_cameras(&self.robot, names)? {
+            match self.real_picture(body, name.as_deref()) {
+                Ok(mut photo) => {
+                    photo["depth"] = Value::Null;
+                    photos.push(photo);
+                }
+                Err(e) if every => missing = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(e) = missing.filter(|_| photos.is_empty()) {
+            return Err(e);
+        }
+        Ok(json!(photos))
     }
 
     /// What the program is told of a real robot. `names`: of every robot.
@@ -1843,7 +2014,9 @@ impl Real {
             Request::Plot { values } => check_plot(&values)?,
             // The rest as for a program in the app.
             request => {
+                // A request that is refused does not let it move.
                 if moves(&request) {
+                    self.seat.check_real(&request)?;
                     self.allow_moving();
                 }
                 let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
@@ -1859,87 +2032,15 @@ impl Real {
         Ok(())
     }
 
-    /// The camera's newest picture, with the depth camera's if it is as large.
-    fn picture(&self, name: Option<&str>) -> anyhow::Result<Value> {
-        let robot = &self.seat.robot;
-        let (camera, first) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
-        let shown = match first {
-            true => self.report.picture.as_ref(),
-            false => self.report.pictures.get(&camera.name),
-        };
-        let shown = match shown {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => bail!("{e}"),
-            None if first => bail!(NO_PICTURE),
-            None => bail!("no picture came from the camera '{}' yet", camera.name),
-        };
-        let size = [shown.width, shown.height];
-        let depth = match &self.report.depth {
-            Some(Ok(d)) if [d.width, d.height] == size && !d.metres.is_empty() => Some(&d.metres),
-            _ => None,
-        };
-        // Only for the first camera, if it measures depth.
-        let depth = depth.filter(|_| first && camera.depth);
-        let depth = depth.map(|d| d.as_slice());
-        let (links, chain) = (self.seat.links.as_ref(), self.seat.chain.as_ref());
-        let placed = place(links, chain, &camera, &self.seen);
-        Ok(picture(size, &shown.rgba, depth, &placed))
-    }
-
-    /// The thermal camera's newest picture. Real thermal cameras send
-    /// pictures, in which how warm each pixel is is not known.
-    fn thermal(&self, name: Option<&str>) -> anyhow::Result<Value> {
-        let robot = &self.seat.robot;
-        let usual = thermal_camera(robot);
-        let (camera, first) = pick(robot.thermals(), usual, "thermal camera", name)?;
-        let shown = match first {
-            true => self.report.thermal.as_ref(),
-            false => self.report.thermals.get(&camera.name),
-        };
-        let shown = match shown {
-            Some(Ok(p)) => p,
-            Some(Err(e)) => bail!("{e}"),
-            None if first => bail!(NO_THERMAL),
-            None => bail!(
-                "no picture came from the thermal camera '{}' yet",
-                camera.name
-            ),
-        };
-        let size = [shown.width, shown.height];
-        let (links, chain) = (self.seat.links.as_ref(), self.seat.chain.as_ref());
-        let placed = place(links, chain, &camera, &self.seen);
-        let mut out = picture(size, &shown.rgba, None, &placed);
-        out["celsius"] = Value::Null;
-        Ok(out)
-    }
-
-    /// The newest picture of each camera that `photo` asks for, without
-    /// depth. Of every camera, those that sent none yet are left out.
-    fn photos(&self, names: &[String]) -> anyhow::Result<Value> {
-        let every = names.is_empty();
-        let mut photos = Vec::new();
-        let mut missing = None;
-        for name in photo_cameras(&self.seat.robot, names)? {
-            match self.picture(name.as_deref()) {
-                Ok(mut photo) => {
-                    photo["depth"] = Value::Null;
-                    photos.push(photo);
-                }
-                Err(e) if every => missing = Some(e),
-                Err(e) => return Err(e),
-            }
-        }
-        if let Some(e) = missing.filter(|_| photos.is_empty()) {
-            return Err(e);
-        }
-        Ok(json!(photos))
+    /// What its seat needs to know of it.
+    fn body(&self) -> Body<'_> {
+        let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
+        real_body(driver, seen, report, self.driving, self.start)
     }
 
     /// As for a program in the app, with what went wrong last.
     fn state(&self) -> Value {
-        let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
-        let body = real_body(driver, seen, report, self.driving, self.start);
-        let mut state = self.seat.real_state(&body, &[MAIN.to_owned()]);
+        let mut state = self.seat.real_state(&self.body(), &[MAIN.to_owned()]);
         state["error"] = json!(self.error);
         state
     }
@@ -1966,6 +2067,14 @@ fn real_body<'a>(
         lost: false,
         speaker: report.speaker,
         time: start.elapsed().as_secs_f64(),
+        picture: report.picture.as_ref(),
+        depth: report.depth.as_ref(),
+        thermal: report.thermal.as_ref(),
+        pictures: &report.pictures,
+        thermals: &report.thermals,
+        microphone: report.microphone,
+        // `hear` keeps its own.
+        sound: None,
     }
 }
 
@@ -2820,6 +2929,12 @@ name = "crate"
         let state = real.state();
         assert!(state["failed"].is_null(), "{state}");
         assert_eq!(state["robots"], json!(["main"]));
+        // A request that is refused does not let it move.
+        let pose = Request::Pose {
+            name: "up".to_owned(),
+        };
+        assert!(real.answer(pose).is_err());
+        assert_eq!(real.state()["driving"], false);
         real.seat.failed = Some("found no 'piano'".to_owned());
         assert_eq!(real.state()["failed"], "found no 'piano'");
         real.answer(Request::Sit).unwrap();

@@ -122,7 +122,9 @@ impl MobileSim {
         })
     }
 
-    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64) {
+    /// `speed_up`: how fast the wheels speed up, in m/s per second, or 0 for
+    /// the usual.
+    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
         let cmd = fresh(&self.cmd, now);
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
         let turn = cmd.angular[2] as f32;
@@ -134,7 +136,11 @@ impl MobileSim {
             // Like a motor driver, it speeds the wheels up gradually: told
             // to go fast at once, they would spin and lose their grip. They
             // slow down at once.
-            let most = WHEEL_ACCEL / STEPS_PER_SECOND as f32;
+            let accel = match speed_up > 0.0 {
+                true => speed_up as f32,
+                false => WHEEL_ACCEL,
+            };
+            let most = accel / STEPS_PER_SECOND as f32;
             let sides = self.wheels.iter().zip([1.0, -1.0]);
             for ((wheel, side), roll) in sides.zip(&mut self.rolls) {
                 let want = vx - side * turn * half;

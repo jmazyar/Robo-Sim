@@ -113,6 +113,35 @@ class Test(unittest.TestCase):
         server.close()
         self.assertEqual(asked, ["start", "step", "step"])
 
+    def test_shows_the_apps_token_first(self):
+        # The app answers only the program that shows the token it was given.
+        server = socket.create_server(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        lines = []
+
+        def app():
+            connection, _ = server.accept()
+            with connection, connection.makefile("rw", encoding="utf-8") as stream:
+                for line in stream:
+                    request = json.loads(line)
+                    lines.append(request)
+                    if "token" in request:
+                        continue
+                    state = {"time": 0.0, "status": "idle", "position": [0, 0, 0]}
+                    stream.write(json.dumps({"ok": True, "state": state}) + "\n")
+                    stream.flush()
+
+        thread = threading.Thread(target=app, daemon=True)
+        thread.start()
+        env = {"ROBO_SIM_APP": f"127.0.0.1:{port}", "ROBO_SIM_TOKEN": "secret"}
+        with mock.patch.dict(os.environ, env):
+            with robosim.Simulation("amr", "warehouse") as sim:
+                sim.step(0.1)
+        thread.join(timeout=5)
+        server.close()
+        self.assertEqual(lines[0], {"token": "secret"})
+        self.assertEqual([line.get("do") for line in lines[1:]], ["start", "step"])
+
     def test_plots_and_events(self):
         def state_at(now):
             # It touches something from 1 s to 2 s, comes closer than 0.4 m to
@@ -644,6 +673,18 @@ class Test(unittest.TestCase):
         stop = lambda s, p: '{"do": "stop"}'  # noqa: E731
         self.assertFalse(robosim_ai.pilot(sim, "x", seconds=5, ask=stop, say=said.append))
         self.assertAlmostEqual(sim.time, 5.0)
+        # A real robot that only listens is not driven, and the AI is not asked.
+        sim = FakeSim()
+        sim.robot.real, sim.robot._state = True, {"driving": False}
+        asked = []
+
+        def ask_nothing(system, prompt):
+            asked.append(prompt)
+            return '{"do": "stop"}'
+
+        self.assertFalse(robosim_ai.pilot(sim, "x", ask=ask_nothing, say=said.append))
+        self.assertEqual((asked, sim.robot.done), ([], []))
+        self.assertIn("only listens", said[-1])
 
     def test_ai_pull_progress(self):
         import robosim_ai

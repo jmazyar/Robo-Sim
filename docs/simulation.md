@@ -90,6 +90,8 @@ A robot that works in a perfect simulation may still fail on the real one. **Rob
 | `slip` | Motors | The share of their grip that wheels lose on a smooth floor |
 | `outage_every`, `outage_for` | Connection | The connection breaks every so many seconds, for so long. Nothing is measured and no command arrives meanwhile. |
 
+How the robot's own motors answer, as measured on the real robot, goes in its robot file instead, under `[motors]`: see [Add a robot](add-a-robot.md). The faults above work on top of it.
+
 Two more things happen only on purpose:
 
 - **The robot is carried away.** Choose **Robot → Put it somewhere…**, click where it is to stand, drag the way it is to face, and hold **Shift** as you let go. Its wheels don't notice, so it is lost and has to find where it stands again, as when somebody carries a real robot away. In a test suite, `carry` puts it down up to 2 m away, turned, once in every run; from Python, `sim.carry()` does the same.

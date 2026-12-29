@@ -5,7 +5,7 @@
 //! come in lines that start with `@mission `. Tests of a mission run on their
 //! own simulations, without the view.
 
-use crate::ai::Choice;
+use crate::ai::{Ai, Choice, RealLeave};
 use crate::files::write_atomic;
 use crate::panel::Files;
 use crate::programs::Programs;
@@ -46,7 +46,17 @@ const PHOTOS: &str = "How many photos it takes, at most, of what it finds";
 const REMEMBER: &str = "It notes where it saw things, so that it looks there first next time. \
                         Off: it forgets what it sees in this mission.";
 const START: &str = "Makes the plan and carries it out with the robot in the view";
-const REAL: &str = "Missions run in the simulation. Disconnect the real robot first.";
+const REAL: &str = "Real robots are connected: tick \"Let the AI drive the real robot\" above \
+                    first.";
+const LISTENS: &str = "The mission drives the first robot, which only listens: choose Let it \
+                       drive for it in the Real robot window first.";
+const REAL_MISSIONS: &str = "On a real robot, a mission drives the first robot. To find or \
+                             photograph things, it needs something that recognizes things in \
+                             its camera's pictures: an AI service that sees pictures, or a \
+                             model on this computer. Without one, only missions that go to \
+                             places and come back work.";
+const TAKEN_BACK: &str = "The AI may no longer drive the real robots, so the mission was stopped, \
+                          and so were they.";
 const OTHER: &str = "The Program window runs something now. Stop it there first.";
 const RUNNING: &str = "A mission runs now. Stop it first.";
 const NO_TASK: &str = "Say what the robot is to do first, in the box above.";
@@ -386,6 +396,11 @@ struct Test {
 /// What the window shows of the app.
 struct Now {
     real: bool,
+    /// The user lets the AI drive the real robots connected now.
+    leave: bool,
+    /// The first robot, which the mission drives, may move: always so in
+    /// the simulation.
+    first_drives: bool,
     /// Python writes or runs a program, maybe a mission.
     busy: bool,
     /// Python runs a mission or a test of one.
@@ -449,8 +464,10 @@ impl Missions {
     fn why_not(&self, now: &Now, live: bool) -> Option<&'static str> {
         if now.busy && !now.mine {
             Some(OTHER)
-        } else if live && now.real {
+        } else if live && now.real && !now.leave {
             Some(REAL)
+        } else if live && now.real && !now.first_drives {
+            Some(LISTENS)
         } else if self.task.trim().is_empty() {
             Some(NO_TASK)
         } else {
@@ -458,7 +475,15 @@ impl Missions {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, now: &Now) -> Option<Todo> {
+    /// The window. `leave`: whether the AI may drive the real robots of
+    /// `session`.
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        now: &Now,
+        leave: &mut RealLeave,
+        session: &Session,
+    ) -> Option<Todo> {
         let mut todo = None;
         ui.weak(ABOUT);
         let (robot, scene) = (&now.robot, &now.scene);
@@ -497,9 +522,17 @@ impl Missions {
             let remember = egui::Checkbox::new(&mut self.remember, "Remember what it sees");
             ui.add(remember).on_hover_text(REMEMBER);
         });
+        if now.real {
+            ui.weak(REAL_MISSIONS);
+            // Taken back while the mission drives: it stops.
+            if leave.ui(ui, session) && now.mine && now.live {
+                todo = Some(Todo::Stop);
+            }
+        }
         ui.horizontal(|ui| {
             if now.mine {
-                if now.live {
+                // A real robot is not held: it stops.
+                if now.live && !now.real {
                     let (label, hover) = if now.paused {
                         ("Resume", RESUME)
                     } else {
@@ -827,10 +860,13 @@ fn ai_hint(ai: &Choice) -> String {
 }
 
 /// Takes the mission's events from Python, notices when it ends, and reads
-/// what the robot remembers in the scene.
+/// what the robot remembers in the scene. A mission that drives real robots
+/// stops once the AI may no longer drive them.
 pub fn serve(
     mut missions: ResMut<Missions>,
-    programs: Res<Programs>,
+    mut programs: ResMut<Programs>,
+    mut session: ResMut<Session>,
+    ai: Res<Ai>,
     options: Res<Options>,
     files: Res<Files>,
     show: Res<Show>,
@@ -840,6 +876,14 @@ pub fn serve(
         if let Some(event) = parse(&line) {
             missions.apply(event);
         }
+    }
+    let real = programs.runs() && programs.on_mission() && session.is_real();
+    if real && !ai.leave.given(&session) {
+        programs.stop(&mut session);
+        if missions.started {
+            missions.ended(true);
+        }
+        missions.said = TAKEN_BACK.to_owned();
     }
     if missions.started && !programs.on_mission() {
         missions.ended(false);
@@ -874,17 +918,22 @@ pub fn draw(missions: Res<Missions>, mut gizmos: Gizmos) {
 }
 
 /// The inside of the AI missions window, which docks.
+#[allow(clippy::too_many_arguments)]
 pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut missions: ResMut<Missions>,
     mut programs: ResMut<Programs>,
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
+    mut assist: ResMut<Ai>,
     options: Res<Options>,
     files: Res<Files>,
 ) {
+    let real = session.is_real();
     let now = Now {
-        real: session.is_real(),
+        real,
+        leave: assist.leave.given(&session),
+        first_drives: !real || session.real_robot_of(0).is_some_and(|r| r.driving),
         busy: programs.busy(),
         mine: programs.on_mission(),
         live: programs.runs(),
@@ -893,14 +942,23 @@ pub fn tab(
         robot: session.cfg.name.clone(),
         scene: session.scene_name.clone(),
     };
-    let Some(todo) = missions.ui(ui, &now) else {
+    // Ai counts as changed only when the switch changed.
+    let leave = &mut assist.bypass_change_detection().leave;
+    let todo = missions.ui(ui, &now, leave, &session);
+    if assist.leave.given(&session) != now.leave {
+        assist.set_changed();
+    }
+    let Some(todo) = todo else {
         return;
     };
     let folder = files.0.folder();
     let ai = &files.1.ai;
     missions.said.clear();
     let done = match todo {
-        Todo::Start => missions.start(folder, &mut programs, &mut session, &options, ai),
+        Todo::Start => match missions.why_not(&now, true) {
+            Some(why) => Err(anyhow!(why)),
+            None => missions.start(folder, &mut programs, &mut session, &options, ai),
+        },
         Todo::Test => missions.test(folder, &mut programs, &mut session, &options, ai),
         Todo::Pause(paused) => {
             programs.pause(paused, &mut session);

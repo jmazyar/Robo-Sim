@@ -90,8 +90,13 @@ pub(crate) fn computer_python() -> Option<String> {
 }
 
 /// Starts Python with `args`, in `folder`, where it finds `robosim`. With
-/// `app`, the program talks to the app on that port.
-pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io::Result<Child> {
+/// `app`, the program talks to the app on that port, and shows it that
+/// token first.
+pub(crate) fn python(
+    folder: &Path,
+    args: &[&str],
+    app: Option<(u16, &str)>,
+) -> std::io::Result<Child> {
     let mut last = None;
     for name in pythons(folder) {
         let mut command = Command::new(name);
@@ -107,8 +112,9 @@ pub(crate) fn python(folder: &Path, args: &[&str], app: Option<u16>) -> std::io:
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(port) = app {
+        if let Some((port, token)) = app {
             command.env("ROBO_SIM_APP", format!("127.0.0.1:{port}"));
+            command.env("ROBO_SIM_TOKEN", token);
         }
         // The AI's keys from its settings, but not when it only lists the
         // services, which says whether a key is in the environment.

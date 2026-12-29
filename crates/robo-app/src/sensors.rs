@@ -327,6 +327,8 @@ pub struct Seen {
     changed: Option<Instant>,
     /// The mouse was over the window when it was drawn last.
     mouse: bool,
+    /// The number of the robot that the views showed last: the chosen one.
+    robot: Option<usize>,
     /// Robo-Sim's data folder, where pictures and recordings are saved.
     data: PathBuf,
 }
@@ -360,6 +362,8 @@ impl Seen {
 #[derive(Clone, PartialEq)]
 pub(crate) struct Moment {
     generation: u32,
+    /// The chosen robot, whose sensors measure.
+    robot: usize,
     time: f64,
     /// The simulation's count of what may have moved: the same, and nothing
     /// moved.
@@ -374,6 +378,7 @@ impl Moment {
         let sim = session.sim();
         Self {
             generation: session.generation,
+            robot: session.chosen(),
             time: sim.time(),
             moves: sim.moves(),
             live: sim.live().map_or(0, robo_sim::Live::count),
@@ -400,11 +405,15 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     seen.shown.resize_with(seen.tiles.len(), Shown::default);
     let due = seen.made.is_none_or(|at| at.elapsed() >= EVERY);
     let real = session.real_robot().filter(|_| !session.is_practice());
+    // Another robot was chosen: the views show its sensors from now on.
+    let chosen = session.chosen();
+    let switched = seen.robot.replace(chosen).is_some_and(|was| was != chosen);
     let (mut now, mut measured, mut camera) = (None, false, None);
     for (tile, shown) in seen.tiles.iter().zip(&mut seen.shown) {
-        let other = shown.of.as_ref() != Some(tile);
+        let other = switched || shown.of.as_ref() != Some(tile);
         if other {
-            start_over(shown, Some(tile.clone()), &seen.data, CHANGED);
+            let why = if switched { OTHER_ROBOT } else { CHANGED };
+            start_over(shown, Some(tile.clone()), &seen.data, why);
         }
         if let Some(robot) = real {
             // Pictures are only passed on; points are placed when due.
@@ -899,11 +908,34 @@ pub fn tab(
     // Only a simulation of the robot's own file starts again with a sensor
     // ticked off.
     let can_tick = !session.is_real() && options.replay.is_none();
+    if let Some(i) = robot_choice(ui, &session) {
+        session.choose(i);
+    }
     match contents(ui, &session, &mut seen, can_tick) {
         Some(Asked::Move) => show.properties = true,
         Some(Asked::Connect(kind, name, on)) => connect(&mut session, &options, kind, &name, on),
         None => {}
     }
+}
+
+/// "Robot: main", a list to choose the robot whose sensors the views show,
+/// while there are several. The robot picked instead, if one was.
+fn robot_choice(ui: &mut egui::Ui, session: &Session) -> Option<usize> {
+    let names = &session.names;
+    let now = session.chosen();
+    let shown = names.get(now).filter(|_| names.len() > 1)?;
+    let mut pick = now;
+    ui.horizontal(|ui| {
+        ui.label("Robot:").on_hover_text(WHOSE);
+        egui::ComboBox::from_id_salt("sensors of robot")
+            .selected_text(shown.as_str())
+            .show_ui(ui, |ui| {
+                for (i, name) in names.iter().enumerate() {
+                    ui.selectable_value(&mut pick, i, name.as_str());
+                }
+            });
+    });
+    (pick != now).then_some(pick)
 }
 
 /// What the window asks for, beyond what it shows.
@@ -1212,6 +1244,9 @@ const SEES_THERMAL: &str = "Boxes around the things that the robot recognizes, w
                             way. A thermal picture alone tells no names.";
 const CLOSED: &str = "The recording stopped when the Sensors window closed.";
 const CHANGED: &str = "The recording stopped when its view changed to show something else.";
+const OTHER_ROBOT: &str = "The recording stopped when another robot was chosen.";
+const WHOSE: &str = "The robot whose sensors the views show: the same one that the panel and \
+                     the drive pad act on.";
 const ADD: &str = "Another view beside these, of another sensor or the same one: four at most.";
 const MOVE: &str = "Robot properties moves the sensors and writes their places into the \
                     robot's file. Robot > Choose sensors… adds and takes them away.";

@@ -23,8 +23,8 @@ use rapier3d::parry::shape::TypedShape;
 use rapier3d::prelude::*;
 use robo_brain::Brain;
 use robo_msgs::{
-    Command, Header, Imu, LaserScan, Lidar, Odometry, RangeSensor, RobotConfig, RobotKind, Sensor,
-    Sensors, Twist,
+    Command, Header, Imu, LaserScan, Lidar, Motors, Odometry, RangeSensor, RobotConfig, RobotKind,
+    Sensor, Sensors, Twist,
 };
 use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
 use scene::{CEILING, FLOOR_GRIP, Names, Surface};
@@ -95,6 +95,8 @@ struct Body {
     turned: Vec<Vec<f32>>,
     /// Commands on their way to the motors, and when they arrive.
     sent: VecDeque<(f64, Command)>,
+    /// How its motors answer, from its robot file.
+    motors: Motors,
     /// The robot's velocity at the last IMU reading.
     velocity: Vector,
     /// Where each body of the robot that moves was at the start, to put it
@@ -161,6 +163,7 @@ impl Body {
                 .collect(),
             turned: Vec::new(),
             sent: VecDeque::new(),
+            motors: cfg.motors,
             velocity: Vector::ZERO,
             home,
             rescued: false,
@@ -494,8 +497,9 @@ impl Simulation {
             // Lost on the way.
             return Ok(());
         }
-        let cmd = body.sensors.sloppy(cmd);
-        let delay = body.sensors.faults.command_delay;
+        let cmd = body.sensors.sloppy(&answered(&body.motors, cmd));
+        // The robot's own delay, and a fault's on top.
+        let delay = body.motors.response_delay + body.sensors.faults.command_delay;
         if delay > 0.0 {
             body.sent.push_back((now + delay, cmd));
             return Ok(());
@@ -532,7 +536,7 @@ impl Simulation {
                 // A late command that the robot does not understand is dropped.
                 let _ = body.robot.command(&cmd, now);
             }
-            body.robot.actuate(&mut self.world, now);
+            body.robot.actuate(&mut self.world, now, body.motors.speed_up);
         }
         // People make way for the first robot only.
         let first = &self.bodies[0];
@@ -1202,6 +1206,19 @@ impl Simulation {
 }
 
 /// A pose as a position, and a rotation as x, y, z, w.
+/// `cmd` as motors that answer as `motors` say carry it out: a velocity
+/// goes farther or less far, and turns more or less, than told.
+fn answered(motors: &Motors, cmd: &Command) -> Command {
+    let mut cmd = cmd.clone();
+    if let Command::Velocity(t) = &mut cmd {
+        for v in &mut t.linear {
+            *v *= motors.speed_scale;
+        }
+        t.angular[2] *= motors.turn_scale;
+    }
+    cmd
+}
+
 fn pair(p: Pose) -> ([f32; 3], [f32; 4]) {
     (p.translation.to_array(), p.rotation.to_array())
 }
