@@ -1601,10 +1601,7 @@ impl Seat {
     fn check_real(&self, request: &Request) -> anyhow::Result<()> {
         match request {
             Request::Go {
-                to,
-                heading,
-                down,
-                ..
+                to, heading, down, ..
             } => {
                 goal(*to, *heading, *down)?;
             }

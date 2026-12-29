@@ -379,7 +379,10 @@ fn shows_token(line: &str, token: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return false;
     };
-    let given = value.get("token").and_then(Value::as_str).unwrap_or_default();
+    let given = value
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let (given, token) = (given.as_bytes(), token.as_bytes());
     let differ = (given.iter().zip(token)).fold(0, |d, (a, b)| d | (a ^ b));
     given.len() == token.len() && differ == 0
@@ -412,11 +415,7 @@ fn next_line(reader: &mut impl BufRead) -> Option<String> {
 
 /// Keeps the lines from `reader` in `lines` until it closes, sends a line
 /// that is too long, or sends more than may wait: its connection ends then.
-fn listen(
-    mut reader: BufReader<TcpStream>,
-    lines: &Mutex<VecDeque<String>>,
-    closed: &AtomicBool,
-) {
+fn listen(mut reader: BufReader<TcpStream>, lines: &Mutex<VecDeque<String>>, closed: &AtomicBool) {
     while let Some(line) = next_line(&mut reader) {
         if only_token(&line) {
             continue;

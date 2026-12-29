@@ -97,7 +97,7 @@ Add `--json` to `--setup` to get only the settings, on one line, ready to copy.
 
 ### A real robot
 
-Through the app, a chat drives only the simulation. To let it drive a real robot, the server connects to the robot itself, the same way `python program.py --real` does. Give the robot's address and which robot it is:
+Through the app, a chat drives only the simulation: when a real robot is connected in the app, the app stops serving chats and says so. To let it drive a real robot, the server connects to the robot itself, the same way `python program.py --real` does. Give the robot's address and which robot it is:
 
 ```sh
 python3 robosim_mcp.py --setup cursor --real tcp/192.168.1.20:7447 --robot unitree_go2
@@ -159,6 +159,6 @@ With none of these, it uses Claude.
 ## Safety
 
 - **The chat has full control.** It can drive the robot, and `run_python` runs any Python code on your computer, with your rights. Use chat apps and models that you trust. Most chat apps ask before each tool call: read what it wants to do before you allow it.
-- **A real robot moves for real.** When the app is connected to a real robot, everything the chat does moves the real robot. Start slowly, keep people and things out of its way, and stay with it.
+- **A real robot moves for real.** With `--real`, everything the chat does moves the real robot. Start slowly, keep people and things out of its way, and stay with it.
 - **Keep the emergency stop at hand.** Asking the chat to stop is not fast enough when something goes wrong.
 - **Turn the switch off when you are done.** Turn off **Let AI chats use Robo-Sim** in the app's AI settings, and no chat can reach the robot anymore. With `--real`, the switch does not apply: turn the `robo-sim` server off in the chat app's MCP settings.

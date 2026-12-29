@@ -536,7 +536,8 @@ impl Simulation {
                 // A late command that the robot does not understand is dropped.
                 let _ = body.robot.command(&cmd, now);
             }
-            body.robot.actuate(&mut self.world, now, body.motors.speed_up);
+            body.robot
+                .actuate(&mut self.world, now, body.motors.speed_up);
         }
         // People make way for the first robot only.
         let first = &self.bodies[0];

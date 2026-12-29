@@ -620,7 +620,8 @@ impl Programs {
             } else {
                 let can = !self.code.trim().is_empty();
                 let run = ui.add_enabled(can, egui::Button::new("Run"));
-                if run.on_hover_text(RUN).clicked() {
+                let hover = if real { REAL_RUN } else { RUN };
+                if run.on_hover_text(hover).clicked() {
                     todo = Some(Todo::Run);
                 }
                 if self.failed {

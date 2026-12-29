@@ -78,11 +78,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// The stretches of frames, first and last, for which `on` holds, that last
 /// at least `least` seconds.
-fn spans(
-    frames: &[Frame],
-    least: f64,
-    on: impl Fn(usize, &Frame) -> bool,
-) -> Vec<(usize, usize)> {
+fn spans(frames: &[Frame], least: f64, on: impl Fn(usize, &Frame) -> bool) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut from = None;
     for (i, frame) in frames.iter().enumerate() {
@@ -347,7 +343,8 @@ mod tests {
             f.at = [1.0, 0.0, 0.0];
             f.moved = Some([0.0; 3]);
         }
-        tape.events.push((9.0, format!("{FAILED}it could not go on")));
+        tape.events
+            .push((9.0, format!("{FAILED}it could not go on")));
         let reasons = reasons(&tape);
         let all = texts(&reasons);
         has(&all, "2.0 No progress for");
@@ -390,7 +387,8 @@ mod tests {
         for f in &mut tape.frames[40..60] {
             f.doing = Some(Doing::Blocked);
         }
-        tape.events.push((4.0, format!("{BLOCKED}a box is in the way")));
+        tape.events
+            .push((4.0, format!("{BLOCKED}a box is in the way")));
         for f in &mut tape.frames[70..75] {
             f.silent = true;
         }
@@ -408,7 +406,8 @@ mod tests {
     #[test]
     fn nothing_found_is_not_sure() {
         let mut tape = going(10.0, 0.5);
-        tape.events.push((10.0, format!("{FAILED}it could not go on")));
+        tape.events
+            .push((10.0, format!("{FAILED}it could not go on")));
         let reasons = reasons(&tape);
         assert_eq!(reasons.len(), 2, "{}", texts(&reasons));
         assert!(reasons[0].text.starts_with("A step failed"));

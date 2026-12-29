@@ -125,10 +125,8 @@ pub(super) fn try_again(mut runs: ResMut<Runs>, mut session: ResMut<Session>, fi
     }
     let all = next + due >= tape.told.len();
     let length = tape.length();
-    let busy = session.goal.is_some()
-        || session.is_moving()
-        || session.busy()
-        || session.queued() > 0;
+    let busy =
+        session.goal.is_some() || session.is_moving() || session.busy() || session.queued() > 0;
     if all && into >= length && (!busy || into >= length + LATER) {
         // Nothing goes on by itself after the try.
         if busy {

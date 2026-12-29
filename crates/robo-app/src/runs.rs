@@ -1721,7 +1721,8 @@ mod tests {
         });
         tape.real = true;
         tape.keeps_told = true;
-        tape.told.push((0.25, Told::Drive(Some([0.5, 0.0, 0.0, 0.1]))));
+        tape.told
+            .push((0.25, Told::Drive(Some([0.5, 0.0, 0.0, 0.1]))));
         let name = format!("robo-runs-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         let file = folder.join("Empty 2026-12-28 14-05-09.json");

@@ -65,18 +65,20 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, a 3D lidar or a depth camera, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
-- **Several robots in one scene**, each with a brain of its own. They see each other with their sensors, and programs talk to each one by its name.
-- **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper.
+- **Several robots in one scene**, each with a brain of its own. They see each other with their sensors, plan around each other, and programs talk to each one by its name. Several real robots connect at once too, up to 8, and a project remembers them all.
+- **Routes** of spots, clicked on the map, with things to do at each: sit down or stand up, move the arm to a saved pose, grip, take photos, wait, say something, or find a thing.
+- **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper. Arms can ride on wheeled and walking robots, poses can be saved by name, and **💪 Reach** shows where the tool can reach.
 - **From the simulation to the real robot** in four steps: test the mission, connect, check the sensors, and drive. Or just connect and watch what the robot senses: its position and speed, its laser, its joints, and its camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
 - **Cameras, depth cameras, and 3D lidars** for every robot: in the simulation, and from a real robot's topics. Pictures, depth, and points in 3D, which are also drawn in the 3D view.
 - **Works with ROS 2 tools.** Shows a robot's tf frames, Nav2's costmaps and planned path, and tells AMCL where the robot stands, as RViz does. You choose who drives, locates and maps: this app, or the robot's own Nav2, AMCL and SLAM, such as slam_toolbox, Cartographer or RTAB-Map. Arms can be moved by the robot's MoveIt.
 - **One brain for both worlds.** The control program gets sensor messages and returns commands. It cannot tell a simulated robot from a real one.
 - **With or without ROS.** Connects to ROS 2 robots through the standard Zenoh bridge, to PX4 drones by MAVLink, to Universal Robots arms directly, to a [Roomba or an Arduino](docs/real-robots.md#roomba-and-create-2) on a cable, and to anything else through a [small adapter program](examples/adapter.py) in any language.
-- **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself. A ROS robot's own map, such as from slam_toolbox, can be used live.
+- **Real places as scenes.** Let the real robot draw a map of the place, and practise in a scene made from it, or make a scene from a floor plan, as a picture or a PDF. Saved maps are in the format of ROS, and the robot finds where it stands on one by itself. A ROS robot's own map, such as from slam_toolbox, can be used live.
 - **A scene editor**, and scenes and robots in short text files, with STL, OBJ, and DAE models.
 - **Finds out how reliable a robot is.** [Test suites](#test-suites) repeat a mission with different starts, obstacles, and people, and with sensors that drift, lag, or fail, motors that slip, connections that drop, and robots carried away. Any run can be watched again.
+- **Runs and a ghost.** Record a run, play it back on a timeline, and race a new try against its ghost. Try a real robot's run again in the simulation, ask **Why did it fail?**, and match the simulated robot's motors to the real one's.
 - **[Python](docs/python.md)** for your own experiments and robot brains.
-- **[AI](docs/ai.md):** programs that see things with the camera and go to them, and programs written from a task in plain language. They run the same in the simulation and on the real robot.
+- **[AI](docs/ai.md):** programs that see things with the camera and go to them, programs written from a task in plain language, an AI that drives the robot live, and [missions](docs/missions.md) such as "find and photograph the red crate". They run the same in the simulation and on the real robot, where the AI drives only once you allow it.
 - **Runs without a window** too, many times faster than real time.
 
 ## Contents
@@ -116,9 +118,10 @@ The **[user guide](docs/guide.md)** goes from the first start to a real robot, s
 - **Robot → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
 - To import a robot, a scene, or a map, choose **File → Import…**, or drop its file on the window. For a robot, then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. **Ctrl**+click on the floor (**Cmd**+click on a Mac) to send a wheeled robot or a drone there, and **Ctrl+Shift**+click to add more stops. For an arm, set the tool position and choose **Go**.
+- With several robots, **Robot:** at the top of the panel chooses the one that the panel, the Drive pad and the windows act on. **Scene → Add a robot here…** adds one.
 - A plain click never moves the robot: a drag turns the view, and **Shift**+drag moves it. A robot with a laser scanner draws a map as it drives; the **Map** tab of the Navigation window saves it and makes a scene of it. Its **Route** tab sends the robot from spot to spot, marked with a click on the map, and has it sit, move its arm or take photos at each. **Scene → Scene editor…** opens the scene editor: drag things to move them, and change sizes and weights in its window.
 - **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
-- **Robot → Graphs…** shows speed, turning, and distances while the robot moves, and saves them as a CSV file.
+- **Robot → Graphs…** shows speed, turning, and distances while the robot moves, and saves them as a CSV file. **Robot → Runs and ghost…** records runs to play back and compare.
 - **Robot → Faults** makes the simulated robot as imperfect as a real one: noisy sensors, sloppy motors, a slippery floor, a connection that breaks. See what the robot makes of it.
 - **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
 - **Check for updates** in **Help → About Robo-Sim**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
@@ -170,7 +173,7 @@ Many ROS robots have their own navigation already. The brain can leave driving t
 
 ### Real robots
 
-ROS 2 robots and Unitree's connect through Zenoh, PX4 drones by MAVLink, Universal Robots arms directly, a Roomba or an Arduino robot on a cable, and anything else through a small adapter program that speaks JSON. The app leads through four steps: test the mission in the simulation, connect, check what the robot sends, and let it drive. Until then it only listens, and it stops the robot if the window hangs. **Practise with a virtual robot** puts the simulation behind a real network connection, to try all of it without a robot.
+ROS 2 robots and Unitree's connect through Zenoh, PX4 drones by MAVLink, Universal Robots arms directly, a Roomba or an Arduino robot on a cable, and anything else through a small adapter program that speaks JSON. The app leads through four steps: test the mission in the simulation, connect, check what the robot sends, and let it drive. Until then it only listens, and it stops the robot if the window hangs. Up to 8 robots can be connected at once, each with a brain of its own, and **STOP ALL** stops them together. **Practise with a virtual robot** puts the simulation behind a real network connection, to try all of it without a robot.
 
 **[Run on a real robot](docs/real-robots.md)**
 
@@ -273,8 +276,8 @@ It exits with 0 only if enough runs succeeded, so it can guard your own project.
 
 - The brain corrects the drift of wheels and feet with its laser scanner and the map it draws. On a saved map it can find where it stands by itself, but in a room that looks the same from two places it says it cannot tell. It does not recognize a place after a long way around on a new map. In a large hall, a scanner that sees only a few metres is not enough. Drones must know their own position.
 - Arms avoid the obstacles in the scene file. Their camera is only for watching, so they don't notice anything else.
-- Robots without a laser scanner know the scene file, and with a bumper also what they bump into.
+- Robots without a laser scanner, 3D lidar or depth camera to map with know the scene file and where the other robots are, and with a bumper also what they bump into.
 - Walking is not simulated: the body moves as commanded, and the legs are only for show. Stairs and falls don't exist.
-- In the simulation, a closed gripper takes what is at its tool point, without the physics of fingers and friction. What it holds is not part of the arm's collision check.
-- Simulated cameras see plain colours, without textures or shadows, and only the shapes used for physics. They and 3D lidars are only for watching: the brain does not use them. There is only one robot at a time.
+- In the simulation, a closed gripper takes what is at its tool point, without the physics of fingers and friction. What it holds moves with the tool, and the arm keeps it clear of obstacles.
+- Simulated cameras see plain colours, without textures or shadows, and only the shapes used for physics. The brain maps and avoids with a laser scanner, or with a 3D lidar or a depth camera in its place; camera pictures are for watching and for programs that see.
 - Drones map one horizontal layer at their flight height.
