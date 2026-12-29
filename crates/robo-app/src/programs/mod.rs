@@ -1468,7 +1468,10 @@ fn line(goal: &Goal, arm: bool, places: &[Place]) -> String {
         Goal::Find { find } => format!("if robot.find({:?}) is None:", find.as_str()),
         Goal::Approach { approach, distance } => {
             let distance = number(distance);
-            format!("robot.approach({:?}, distance={distance})", approach.as_str())
+            format!(
+                "robot.approach({:?}, distance={distance})",
+                approach.as_str()
+            )
         }
         Goal::Body { body } => format!("robot.body_pose({:?})", body.as_str()),
         Goal::Line { .. } => format!("robot.move_tool({x}, {y}, {z}, straight=True)"),
