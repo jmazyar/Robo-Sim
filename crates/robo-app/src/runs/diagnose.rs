@@ -10,7 +10,7 @@ const STUCK: f64 = 3.0;
 /// Less than this many metres is no progress: for a robot, and an arm's tool.
 const LITTLE: [f32; 2] = [0.05, 0.01];
 /// Closer than this to its goal, in metres, a robot or a tool is there.
-const NEAR: [f32; 2] = [0.3, 0.05];
+pub(super) const NEAR: [f32; 2] = [0.3, 0.05];
 /// Its own idea of where it stands this far off, in metres, is unsure.
 const UNSURE: f32 = 0.3;
 /// Seconds after a new speed until the robot should have it.

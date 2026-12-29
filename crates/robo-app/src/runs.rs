@@ -792,6 +792,16 @@ fn record(
     let mut frame = frame_now(session, &mut recorder.tape);
     if frame.goal.is_none() {
         frame.goal = recorder.aim(session.orders);
+        // A goal that a program sent is shown until the robot rests there.
+        let near = diagnose::NEAR[usize::from(recorder.tape.arm)];
+        let off = |g: [f32; 3]| {
+            let d = [0, 1, 2].map(|k| g[k] - frame.at[k]);
+            d[0].hypot(d[1]).hypot(d[2])
+        };
+        if !busy && frame.goal.is_some_and(|g| off(g) <= near) {
+            recorder.aim = None;
+            frame.goal = None;
+        }
     }
     if frame.goal != recorder.goal {
         recorder.goal = frame.goal;
