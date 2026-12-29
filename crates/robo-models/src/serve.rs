@@ -1134,6 +1134,16 @@ impl Guest {
         self.seats.get(robot)?.manual.filter(|_| self.attended())
     }
 
+    /// The last goal that the program gave the `robot`th robot, real or
+    /// simulated, once it was taken: how many it gave that robot so far, the
+    /// position in metres, in the frame of the robot's goals (the scene's,
+    /// or a real robot's map), and the orientation as x, y, z, w. That is
+    /// all zero for a goal of any heading, and points straight down for an
+    /// arm's tool with `down`. None before the first.
+    pub fn goal_of(&self, robot: usize) -> Option<(u32, [f64; 3], [f64; 4])> {
+        self.seats.get(robot)?.goal
+    }
+
     /// Whether the program drives the `robot`th real robot by hand, but
     /// asked nothing for 2 s and waits for no step, as when it hangs: the
     /// caller stops the robot then, and forgets the twist.
@@ -1207,6 +1217,8 @@ struct Seat {
     /// How long a real robot's microphone listens for the program's `hear`,
     /// in seconds, until the answer.
     hearing: Option<f64>,
+    /// The last goal that the program gave it: see [`Guest::goal_of`].
+    goal: Option<(u32, [f64; 3], [f64; 4])>,
 }
 
 impl Seat {
@@ -1226,7 +1238,14 @@ impl Seat {
             failed: None,
             manual: None,
             hearing: None,
+            goal: None,
         })
+    }
+
+    /// Keeps `goal` as the last one given, counted.
+    fn sent(&mut self, goal: &Pose) {
+        let count = self.goal.map_or(0, |(c, ..)| c).wrapping_add(1);
+        self.goal = Some((count, goal.position, goal.orientation));
     }
 
     /// Gives the runner a step to do after those it has, such as sitting
@@ -1313,6 +1332,7 @@ impl Seat {
                 } else {
                     pilot.brain.set_goal(goal);
                 }
+                self.sent(&goal);
             }
             Request::Drive { linear, turn } => {
                 // As a real robot is limited.
@@ -1662,6 +1682,7 @@ impl Seat {
                 };
                 (self.manual, self.failed) = (None, None);
                 driver.go(vec![step]);
+                self.sent(&goal);
             }
             Request::Drive { linear, turn } => {
                 // The driver keeps to the speed that the app chose.
@@ -2883,6 +2904,41 @@ name = "crate"
         let unknown = r#"{"do":"stop","robot":"nobody"}"#;
         let why = guest.robot_for(unknown).unwrap_err();
         assert!(why.contains("Robots: main, helper."), "{why}");
+    }
+
+    /// The app knows the last goal that a program gave each robot, and how
+    /// many it gave: one that is refused does not count.
+    #[test]
+    fn a_program_in_the_app_tells_its_goals() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        runner.add_robot(&robot, &scene, [0.0, 2.0, 0.0]).unwrap();
+        let mut guest = Guest::new(robot.clone(), scene).unwrap();
+        guest.add_robot("amr", robot).unwrap();
+        let mut seen = Sensors::default();
+        let mut ok = |guest: &mut Guest, line: &str| {
+            let Answer::Now(reply) = guest.answer(&mut runner, &mut seen, line) else {
+                panic!("go waited");
+            };
+            reply.contains(r#""ok":true"#)
+        };
+        assert_eq!(guest.goal_of(1), None);
+        let first = r#"{"do":"go","robot":"amr","to":[1.0,2.0,0.0]}"#;
+        assert!(ok(&mut guest, first));
+        assert_eq!(guest.goal_of(1), Some((1, [1.0, 2.0, 0.0], [0.0; 4])));
+        let second = r#"{"do":"go","robot":"amr","to":[3.0,-1.0,0.0],"heading":1.0}"#;
+        assert!(ok(&mut guest, second));
+        let turned = robo_msgs::yaw_rotation(1.0);
+        assert_eq!(guest.goal_of(1), Some((2, [3.0, -1.0, 0.0], turned)));
+        // Without where to: refused, and the last goal stays.
+        let refused = r#"{"do":"go","robot":"amr","heading":0.5}"#;
+        assert!(!ok(&mut guest, refused));
+        assert_eq!(guest.goal_of(1), Some((2, [3.0, -1.0, 0.0], turned)));
+        // The first robot was given none.
+        assert_eq!(guest.goal_of(0), None);
+        assert_eq!(guest.goal_of(5), None);
     }
 
     /// A program in the app that drives a real robot by hand, then asks

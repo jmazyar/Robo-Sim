@@ -37,7 +37,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime};
-use told::{Listener, Seen, Told};
+use told::{Listener, Seen, Senders, Sent, Told};
 
 /// Seconds between two frames of a run.
 const EVERY: f64 = 0.1;
@@ -340,8 +340,17 @@ struct Recorder {
     /// silent.
     blocked: Option<String>,
     silent: bool,
-    /// Finds out what the robot is told.
+    /// Finds out what the robot is told, and which goals a program, the AI
+    /// or a chat app sent it.
     listener: Listener,
+    senders: Senders,
+    /// Until the first frame: goals sent before the run are kept only when
+    /// the robot is busy with them.
+    fresh: bool,
+    /// The last goal that was sent so, while it is the goal: with the count
+    /// of the robot's orders then, as it ends when somebody stops the robot
+    /// or tells it something else.
+    aim: Option<([f32; 3], u32)>,
     tape: Tape,
 }
 
@@ -359,6 +368,9 @@ impl Recorder {
             blocked: None,
             silent: false,
             listener: Listener::default(),
+            senders: Senders::default(),
+            fresh: true,
+            aim: None,
             tape,
         }
     }
@@ -395,6 +407,46 @@ impl Recorder {
 
     fn note(&mut self, time: f64, what: String) {
         self.tape.events.push((time - self.start, what));
+    }
+
+    /// Keeps what the robot was told at `time`, if anything: `told` as the
+    /// session saw it, then a goal of those that a program or chat app
+    /// says it `sent`, unless the session saw that one too. `busy` is
+    /// whether the robot has something to do, and `orders` the count of
+    /// its orders.
+    fn hear(
+        &mut self,
+        time: f64,
+        told: Option<Told>,
+        sent: [Option<Sent>; 2],
+        busy: bool,
+        orders: u32,
+    ) {
+        let t = time - self.start;
+        if let Some(told) = told {
+            // Something else to do than the goal that was sent.
+            self.aim = None;
+            self.tape.told.push((t, told));
+        }
+        let first = std::mem::take(&mut self.fresh);
+        let Some(told) = self.senders.hear(sent).filter(|_| busy || !first) else {
+            return;
+        };
+        if let Told::Go(position, _) = &told {
+            self.aim = Some((position.map(|v| v as f32), orders));
+        }
+        let twice = (self.tape.told.last())
+            .is_some_and(|(when, last)| (t - when).abs() < 1e-9 && *last == told);
+        if !twice {
+            self.tape.told.push((t, told));
+        }
+    }
+
+    /// The goal that a program or chat app sent, while it is the goal: when
+    /// the robot's orders still count `orders`.
+    fn aim(&self, orders: u32) -> Option<[f32; 3]> {
+        let (at, then) = self.aim?;
+        (then == orders).then_some(at)
     }
 
     /// How long the robot has rested, for a run that started by itself.
@@ -727,15 +779,20 @@ fn record(
     let Some(recorder) = &mut runs.recorder else {
         return;
     };
-    // What it is told, in every frame, so as not to miss a short one.
-    if let Some(told) = recorder.listener.hear(&seen(session, drive)) {
-        let t = now - recorder.start;
-        recorder.tape.told.push((t, told));
-    }
+    // What it is told, in every frame, so as not to miss a short one. A
+    // program, the AI or a chat app may send a real robot a goal that the
+    // session does not see.
+    let told = recorder.listener.hear(&seen(session, drive));
+    let robot = recorder.robot;
+    let sent = [programs.goal_by_program(robot), chats.goal(robot)];
+    recorder.hear(now, told, sent, busy, session.orders);
     if !recorder.due(now) {
         return;
     }
-    let frame = frame_now(session, &mut recorder.tape);
+    let mut frame = frame_now(session, &mut recorder.tape);
+    if frame.goal.is_none() {
+        frame.goal = recorder.aim(session.orders);
+    }
     if frame.goal != recorder.goal {
         recorder.goal = frame.goal;
         if let Some([x, y, z]) = frame.goal {
@@ -1686,6 +1743,45 @@ mod tests {
         }
         assert_eq!(recorder.tape.frames.len(), 20);
         assert!((recorder.tape.length() - 1.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn goals_that_programs_send_are_kept() {
+        let mut recorder = Recorder::new(1, 10.0, Tape::new("AMR", "Empty", 1, true));
+        let goal = |n: u32, x: f64| Some((n, [x, 0.0, 0.0], [0.0; 4]));
+        let go = |x: f64| Told::Go([x, 0.0, 0.0], [0.0; 4]);
+        // A goal sent before the run, while the robot rests, is old.
+        recorder.hear(10.0, None, [goal(1, 9.0), None], false, 0);
+        assert!(recorder.tape.told.is_empty());
+        // Two goals of a program, each once.
+        recorder.hear(11.0, None, [goal(2, 1.0), None], true, 0);
+        recorder.hear(11.1, None, [goal(2, 1.0), None], true, 0);
+        recorder.hear(12.0, None, [goal(3, 2.0), None], true, 0);
+        recorder.hear(12.1, None, [goal(3, 2.0), None], true, 0);
+        assert_eq!(recorder.tape.told, [(1.0, go(1.0)), (2.0, go(2.0))]);
+        // It is the goal until somebody stops the robot.
+        assert_eq!(recorder.aim(0), Some([2.0, 0.0, 0.0]));
+        assert_eq!(recorder.aim(1), None);
+        // The program started again, and counts from 1.
+        recorder.hear(13.0, None, [None, None], true, 1);
+        recorder.hear(14.0, None, [goal(1, 3.0), None], true, 1);
+        assert_eq!(recorder.tape.told.len(), 3);
+        assert_eq!(recorder.tape.told[2], (4.0, go(3.0)));
+        // The same goal, seen by the session too, is kept once.
+        recorder.hear(15.0, Some(go(4.0)), [goal(2, 4.0), None], true, 2);
+        assert_eq!(recorder.tape.told.len(), 4);
+        // Told something else: the goal sent is not the goal any more.
+        recorder.hear(16.0, Some(Told::Stop), [goal(2, 4.0), None], true, 3);
+        assert_eq!(recorder.aim(3), None);
+    }
+
+    #[test]
+    fn a_goal_that_started_the_run_is_kept() {
+        let mut recorder = Recorder::new(1, 10.0, Tape::new("AMR", "Empty", 1, true));
+        let sent = [None, Some((4, [1.0, 2.0, 0.0], [0.0, 1.0, 0.0, 0.0]))];
+        recorder.hear(10.0, None, sent, true, 0);
+        let go = Told::Go([1.0, 2.0, 0.0], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(recorder.tape.told, [(0.0, go)]);
     }
 
     #[test]

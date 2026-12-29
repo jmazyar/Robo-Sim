@@ -326,6 +326,13 @@ impl Programs {
         self.job.as_ref()?.link.as_ref()?.driven(robot)
     }
 
+    /// The last goal that the running program sent the `robot`th robot, real
+    /// or simulated, as long as it is connected: see [`Chats::goal`], which
+    /// tells the same of the AI chat app.
+    pub fn goal_by_program(&self, robot: usize) -> Option<(u32, [f64; 3], [f64; 4])> {
+        self.job.as_ref()?.link.as_ref()?.goal(robot)
+    }
+
     /// Whether Python writes or runs a program.
     pub fn busy(&self) -> bool {
         self.job.is_some()

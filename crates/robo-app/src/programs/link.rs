@@ -158,6 +158,13 @@ impl Link {
         }
     }
 
+    /// The last goal that the program sent the `robot`th robot, real or
+    /// simulated, as long as it is connected: see [`Guest::goal_of`].
+    pub(super) fn goal(&self, robot: usize) -> Option<(u32, [f64; 3], [f64; 4])> {
+        self.stream.as_ref()?;
+        self.guest.goal_of(robot)
+    }
+
     /// Forgets how the program drove a simulated robot by hand once that
     /// robot is driven otherwise, such as when somebody stopped it.
     fn check_driving(&mut self, session: &mut Session) {
@@ -570,6 +577,12 @@ impl Chats {
     /// simulated, as [`Programs::driven_by_program`] says for a program.
     pub fn driven(&self, robot: usize) -> Option<Twist> {
         self.link.as_ref()?.driven(robot)
+    }
+
+    /// The last goal that the chat app sent the `robot`th robot, real or
+    /// simulated, as [`Programs::goal_by_program`] says for a program.
+    pub fn goal(&self, robot: usize) -> Option<(u32, [f64; 3], [f64; 4])> {
+        self.link.as_ref()?.goal(robot)
     }
 
     /// Takes back the leave for chat apps to drive the real robots: the

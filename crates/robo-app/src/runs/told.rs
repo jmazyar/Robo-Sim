@@ -201,6 +201,39 @@ impl Listener {
     }
 }
 
+/// A goal that a program, the AI or a chat app sent the robot, real or
+/// simulated, as it says it: how many it sent until then, x, y and z, and
+/// the rotation as x, y, z and w, all zero for any heading.
+pub type Sent = (u32, [f64; 3], [f64; 4]);
+
+/// Finds out which goals a program, the AI or a chat app sent the robot
+/// itself, which the session does not see: each one once, by its count.
+#[derive(Default)]
+pub struct Senders {
+    /// The count of each, when last seen: the program's, then the chat
+    /// app's. None when it sent none, or was not there, so that a program
+    /// that starts again is heard from its first goal.
+    counts: [Option<u32>; 2],
+}
+
+impl Senders {
+    /// The goal that was sent since they were last seen, if one was, from
+    /// what the program and the chat app say now. With two at once, the
+    /// program's.
+    pub fn hear(&mut self, now: [Option<Sent>; 2]) -> Option<Told> {
+        let mut heard = None;
+        for (count, sent) in self.counts.iter_mut().zip(now) {
+            let new = sent.map(|(n, _, _)| n);
+            if std::mem::replace(count, new) != new
+                && let Some((_, position, rotation)) = sent
+            {
+                heard = heard.or(Some(Told::Go(position, rotation)));
+            }
+        }
+        heard
+    }
+}
+
 /// How fast the robot was driven by hand at `t`, from what it was told: none
 /// while it was not.
 pub fn driven_at(told: &[(f64, Told)], t: f64) -> Option<[f64; 4]> {
@@ -290,6 +323,30 @@ mod tests {
         assert_eq!(now, Some(Told::Steps(orders)));
         let (_, now) = Listener::new(&seen(1, Some([5.0, 0.0, 0.0]), &steps));
         assert_eq!(now, Some(Told::Go([5.0, 0.0, 0.0], [0.0; 4])));
+    }
+
+    #[test]
+    fn goals_that_programs_send_are_heard_once() {
+        let mut ear = Senders::default();
+        let goal = |n: u32, x: f64| Some((n, [x, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+        let go = |x: f64| Some(Told::Go([x, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+        assert_eq!(ear.hear([None, None]), None);
+        assert_eq!(ear.hear([goal(1, 1.0), None]), go(1.0));
+        // The same goal again, as long as the count stays.
+        assert_eq!(ear.hear([goal(1, 1.0), None]), None);
+        // A second goal, even to the same place.
+        assert_eq!(ear.hear([goal(2, 1.0), None]), go(1.0));
+        // The program ended, and another one sent its first goal.
+        assert_eq!(ear.hear([None, None]), None);
+        assert_eq!(ear.hear([goal(1, 2.0), None]), go(2.0));
+        // A count that went back is another program too.
+        assert_eq!(ear.hear([goal(3, 4.0), None]), go(4.0));
+        assert_eq!(ear.hear([goal(1, 5.0), None]), go(5.0));
+        // The chat app's goals, apart from the program's.
+        assert_eq!(ear.hear([goal(1, 5.0), goal(1, 6.0)]), go(6.0));
+        assert_eq!(ear.hear([goal(1, 5.0), goal(1, 6.0)]), None);
+        // Both at once: the program's first, as for driving.
+        assert_eq!(ear.hear([goal(2, 7.0), goal(2, 8.0)]), go(7.0));
     }
 
     #[test]
