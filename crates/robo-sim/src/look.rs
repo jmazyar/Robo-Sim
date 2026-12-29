@@ -67,9 +67,14 @@ impl Simulation {
     /// that instead, at its own size, with nothing of the scene named in it.
     /// A depth camera still measures depth in the simulation.
     pub fn look(&self, camera: &Camera) -> Look {
-        let live = self.live.as_ref().and_then(|l| l.picture(&camera.name));
+        self.look_of(0, camera)
+    }
+
+    /// What `camera` on the `i`th robot sees now, or its live picture.
+    pub fn look_of(&self, i: usize, camera: &Camera) -> Look {
+        let live = self.live.as_ref().and_then(|l| l.picture_of(i, &camera.name));
         let Some(frame) = live else {
-            return self.traced(0, camera);
+            return self.traced(i, camera);
         };
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let rgba = fit(&frame, width, height);
@@ -84,22 +89,19 @@ impl Simulation {
         Look {
             rgba,
             things: Vec::new(),
-            ..self.traced(0, camera)
+            ..self.traced(i, camera)
         }
     }
 
-    /// What `camera` on the `i`th robot sees now. Only the first robot's
-    /// cameras have live pictures.
-    pub fn look_of(&self, i: usize, camera: &Camera) -> Look {
-        match i {
-            0 => self.look(camera),
-            _ => self.traced(i, camera),
-        }
-    }
-
-    /// Whether `camera` shows a live picture from outside.
+    /// Whether `camera` of the first robot shows a live picture from
+    /// outside.
     pub fn is_live(&self, camera: &Camera) -> bool {
-        (self.live.as_ref()).is_some_and(|l| l.picture(&camera.name).is_some())
+        self.is_live_of(0, camera)
+    }
+
+    /// The same, for a camera of the `i`th robot.
+    pub fn is_live_of(&self, i: usize, camera: &Camera) -> bool {
+        (self.live.as_ref()).is_some_and(|l| l.picture_of(i, &camera.name).is_some())
     }
 
     /// What `camera` on the `i`th robot sees of the simulated scene.
@@ -207,8 +209,7 @@ impl Simulation {
 
     /// The same, for a camera on the `i`th robot. Other robots can hide it.
     pub fn sees_of(&self, i: usize, camera: &Camera, words: &str) -> bool {
-        // Only the first robot's cameras have live pictures.
-        if i == 0 && self.is_live(camera) {
+        if self.is_live_of(i, camera) {
             return false;
         }
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024) as f32);

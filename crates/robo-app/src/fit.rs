@@ -435,12 +435,15 @@ pub fn tab(
     mut files: ResMut<Files>,
     mut sources: ResMut<Sources>,
 ) {
+    let i = session.chosen();
+    let file = kept.file.get(&session, &options);
     let live = Choosing {
         sources: &mut sources,
         files: &mut files,
-        robot: crate::library::id(&options.robot),
-        ros: session.cfg_of(0).connection == Connection::Ros2,
-        chosen_robot: session.chosen(),
+        robot: sources::robot_key(&options.robot, &options.scene, &session.names, i),
+        file: file.map(|f| crate::library::id(&f)).unwrap_or_default(),
+        ros: session.cfg_of(i).connection == Connection::Ros2,
+        chosen_robot: i,
     };
     contents(ui, &mut session, &options, &mut kept, live);
 }

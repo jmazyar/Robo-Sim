@@ -1425,7 +1425,7 @@ impl Seat {
             .collect();
         out["things"] = json!(things);
         // From a webcam or a ROS 2 topic, in the place of the simulated one.
-        if self.index == 0 && runner.sim.is_live(&camera) {
+        if runner.sim.is_live_of(self.index, &camera) {
             out["live"] = json!(true);
         }
         Ok(out)

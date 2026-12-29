@@ -21,41 +21,75 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
-/// The measurements from outside, by the names of the sensors they replace.
+/// The measurements from outside for one robot, by the names of the sensors
+/// they replace.
 #[derive(Debug, Default)]
-pub struct Feeds {
+struct Own {
     pictures: HashMap<String, Arc<Frame>>,
     scans: HashMap<String, (LaserScan, Instant)>,
     imu: Option<(Imu, Instant)>,
+}
+
+/// The measurements from outside, of each robot by its number, the first
+/// one first.
+#[derive(Debug, Default)]
+pub struct Feeds {
+    robots: Vec<Own>,
     /// Counts up with everything that arrives or goes.
     count: u64,
 }
 
 impl Feeds {
-    /// The camera called `camera` shows `frame` from now on, or with none
-    /// what it sees in the simulation again.
+    /// The `robot`th robot's own, made when it has none yet.
+    fn own(&mut self, robot: usize) -> &mut Own {
+        if self.robots.len() <= robot {
+            self.robots.resize_with(robot + 1, Own::default);
+        }
+        &mut self.robots[robot]
+    }
+
+    /// The camera called `camera` of the first robot shows `frame` from now
+    /// on, or with none what it sees in the simulation again.
     pub fn set_picture(&mut self, camera: &str, frame: Option<Frame>) {
+        self.set_picture_of(0, camera, frame.map(Arc::new));
+    }
+
+    /// The same, for the `robot`th robot. One picture can go to several
+    /// cameras without being copied.
+    pub fn set_picture_of(&mut self, robot: usize, camera: &str, frame: Option<Arc<Frame>>) {
+        let own = self.own(robot);
         match frame {
-            Some(frame) => self.pictures.insert(camera.to_owned(), Arc::new(frame)),
-            None => self.pictures.remove(camera),
+            Some(frame) => own.pictures.insert(camera.to_owned(), frame),
+            None => own.pictures.remove(camera),
         };
         self.count += 1;
     }
 
-    /// The laser scanner called `lidar` measures `scan`, or with none what it
-    /// measures in the simulation again.
+    /// The laser scanner called `lidar` of the first robot measures `scan`,
+    /// or with none what it measures in the simulation again.
     pub fn set_scan(&mut self, lidar: &str, scan: Option<LaserScan>) {
+        self.set_scan_of(0, lidar, scan);
+    }
+
+    /// The same, for the `robot`th robot.
+    pub fn set_scan_of(&mut self, robot: usize, lidar: &str, scan: Option<LaserScan>) {
+        let own = self.own(robot);
         match scan {
-            Some(scan) => self.scans.insert(lidar.to_owned(), (scan, Instant::now())),
-            None => self.scans.remove(lidar),
+            Some(scan) => own.scans.insert(lidar.to_owned(), (scan, Instant::now())),
+            None => own.scans.remove(lidar),
         };
         self.count += 1;
     }
 
-    /// The IMU measures `imu`, or with none what it measures in the
-    /// simulation again.
+    /// The IMU of the first robot measures `imu`, or with none what it
+    /// measures in the simulation again.
     pub fn set_imu(&mut self, imu: Option<Imu>) {
-        self.imu = imu.map(|imu| (imu, Instant::now()));
+        self.set_imu_of(0, imu);
+    }
+
+    /// The same, for the `robot`th robot.
+    pub fn set_imu_of(&mut self, robot: usize, imu: Option<Imu>) {
+        self.own(robot).imu = imu.map(|imu| (imu, Instant::now()));
         self.count += 1;
     }
 }
@@ -86,26 +120,44 @@ impl Live {
         self.feeds().count
     }
 
-    /// The newest picture for the camera called `camera`, if one came.
+    /// The newest picture for the first robot's camera called `camera`, if
+    /// one came.
     pub fn picture(&self, camera: &str) -> Option<Arc<Frame>> {
-        self.feeds().pictures.get(camera).cloned()
+        self.picture_of(0, camera)
     }
 
-    /// The newest scan for the scanner called `lidar`, if it is fresh,
-    /// stamped `header`.
-    pub fn scan(&self, lidar: &str, header: Header) -> Option<LaserScan> {
+    /// The same, for the `robot`th robot.
+    pub fn picture_of(&self, robot: usize, camera: &str) -> Option<Arc<Frame>> {
         let feeds = self.feeds();
-        let (scan, at) = feeds.scans.get(lidar)?;
+        feeds.robots.get(robot)?.pictures.get(camera).cloned()
+    }
+
+    /// The newest scan for the first robot's scanner called `lidar`, if it
+    /// is fresh, stamped `header`.
+    pub fn scan(&self, lidar: &str, header: Header) -> Option<LaserScan> {
+        self.scan_of(0, lidar, header)
+    }
+
+    /// The same, for the `robot`th robot.
+    pub fn scan_of(&self, robot: usize, lidar: &str, header: Header) -> Option<LaserScan> {
+        let feeds = self.feeds();
+        let (scan, at) = feeds.robots.get(robot)?.scans.get(lidar)?;
         (at.elapsed() < FRESH).then(|| LaserScan {
             header,
             ..scan.clone()
         })
     }
 
-    /// The newest IMU reading, if it is fresh, stamped `header`.
+    /// The newest IMU reading of the first robot, if it is fresh, stamped
+    /// `header`.
     pub fn imu(&self, header: Header) -> Option<Imu> {
+        self.imu_of(0, header)
+    }
+
+    /// The same, for the `robot`th robot.
+    pub fn imu_of(&self, robot: usize, header: Header) -> Option<Imu> {
         let feeds = self.feeds();
-        let (imu, at) = feeds.imu.as_ref()?;
+        let (imu, at) = feeds.robots.get(robot)?.imu.as_ref()?;
         (at.elapsed() < FRESH).then(|| Imu {
             header,
             ..imu.clone()
@@ -209,7 +261,7 @@ mod tests {
         let got = live.scan("front", header.clone()).unwrap_or_default();
         assert_eq!((got.header, got.ranges), (header, vec![1.0]));
         live.edit(|f| {
-            if let Some(kept) = f.scans.get_mut("front") {
+            if let Some(kept) = f.own(0).scans.get_mut("front") {
                 kept.1 -= FRESH * 2;
             }
         });
@@ -226,5 +278,28 @@ mod tests {
         live.edit(|f| f.set_picture("front", None));
         assert!(live.picture("front").is_none());
         assert_eq!(live.count(), 2);
+    }
+
+    #[test]
+    fn each_robot_has_its_own() {
+        let live = Live::default();
+        let frame = Arc::new(grid(2, 2));
+        live.edit(|f| {
+            f.set_picture_of(2, "front", Some(Arc::clone(&frame)));
+            f.set_picture_of(1, "front", Some(Arc::clone(&frame)));
+            f.set_imu_of(1, Some(Imu::default()));
+        });
+        // The same picture for two robots, not copied.
+        let [one, two] = [1, 2].map(|i| live.picture_of(i, "front"));
+        assert!(one.zip(two).is_some_and(|(a, b)| Arc::ptr_eq(&a, &b)));
+        // The first robot's and a robot's without any stay simulated.
+        assert!(live.picture("front").is_none());
+        assert!(live.picture_of(5, "front").is_none());
+        assert!(live.imu(Header::default()).is_none());
+        assert!(live.imu_of(1, Header::default()).is_some());
+        assert!(live.imu_of(2, Header::default()).is_none());
+        live.edit(|f| f.set_picture_of(1, "front", None));
+        assert!(live.picture_of(1, "front").is_none());
+        assert!(live.picture_of(2, "front").is_some());
     }
 }

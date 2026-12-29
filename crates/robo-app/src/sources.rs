@@ -2,7 +2,9 @@
 //! camera, a phone or network camera, or a ROS 2 topic. The simulated robot
 //! still drives in the 3D scene; only what the sensor measures comes from
 //! outside. Robot > Choose sensors offers it for each camera, laser scanner
-//! and IMU, and the settings keep the choice, by robot and sensor.
+//! and IMU of each robot, and the settings keep the choice, by robot and
+//! sensor. One camera can feed several sensors: it is opened once, and each
+//! of them gets the same pictures.
 
 use crate::Options;
 use crate::files::locked;
@@ -128,12 +130,13 @@ impl Kind {
         }
     }
 
-    /// Forgets what came for the sensor called `name`.
-    fn forget(self, feeds: &mut Feeds, name: &str) {
+    /// Forgets what came for the sensor called `name` of the `robot`th
+    /// robot.
+    fn forget(self, feeds: &mut Feeds, robot: usize, name: &str) {
         match self {
-            Kind::Camera => feeds.set_picture(name, None),
-            Kind::Scanner => feeds.set_scan(name, None),
-            Kind::Imu => feeds.set_imu(None),
+            Kind::Camera => feeds.set_picture_of(robot, name, None),
+            Kind::Scanner => feeds.set_scan_of(robot, name, None),
+            Kind::Imu => feeds.set_imu_of(robot, None),
         }
     }
 }
@@ -143,14 +146,81 @@ pub fn key(robot: &str, kind: Kind, name: &str) -> String {
     format!("{robot}/{}/{name}", kind.word())
 }
 
+/// The settings' name of the `i`th robot of the scene `scene`, for `key`.
+/// The first robot goes by its file `first`, as before there were several
+/// robots. The others go by the scene and their name in it, which no other
+/// robot has, even when robots share a file.
+pub fn robot_key(first: &Path, scene: &Path, names: &[String], i: usize) -> String {
+    if i == 0 {
+        return crate::library::id(first);
+    }
+    let name = names.get(i).map_or("", |n| n.trim());
+    format!("{}@{name}", crate::library::id(scene))
+}
+
 /// A sensor whose measurements come from outside, as the settings say.
 #[derive(Clone, Debug, PartialEq)]
 struct Wanted {
+    /// Its robot's number.
+    robot: usize,
     kind: Kind,
     name: String,
     source: Source,
     /// A camera's picture size.
     size: [usize; 2],
+}
+
+/// One source, and the sensors that it feeds: a camera chosen for several
+/// sensors, of one robot or of several, is opened once, and each of them
+/// gets the same pictures. A topic feeds one sensor.
+#[derive(Clone, Debug, PartialEq)]
+struct Job {
+    kind: Kind,
+    source: Source,
+    /// The picture size: the largest of the cameras'.
+    size: [usize; 2],
+    /// The sensors, by their robot's number and their name.
+    sensors: Vec<(usize, String)>,
+}
+
+impl Job {
+    /// Forgets what came for each of its sensors.
+    fn forget(&self, feeds: &mut Feeds) {
+        for (robot, name) in &self.sensors {
+            self.kind.forget(feeds, *robot, name);
+        }
+    }
+
+    fn feeds(&self, robot: usize, kind: Kind, name: &str) -> bool {
+        let same = |(r, n): &(usize, String)| *r == robot && n == name;
+        self.kind == kind && self.sensors.iter().any(same)
+    }
+}
+
+/// The sources that `wanted` needs. A camera, which only one program can
+/// open, is opened once for all the sensors that want it. A topic is
+/// listened to for each sensor, at its own robot's address.
+fn jobs(wanted: Vec<Wanted>) -> Vec<Job> {
+    let mut jobs: Vec<Job> = Vec::new();
+    for w in wanted {
+        let same = match w.source {
+            Source::Topic { .. } => None,
+            _ => (jobs.iter_mut()).find(|j| j.kind == w.kind && j.source == w.source),
+        };
+        match same {
+            Some(job) => {
+                job.size = [0, 1].map(|k| job.size[k].max(w.size[k]));
+                job.sensors.push((w.robot, w.name));
+            }
+            None => jobs.push(Job {
+                kind: w.kind,
+                source: w.source,
+                size: w.size,
+                sensors: vec![(w.robot, w.name)],
+            }),
+        }
+    }
+    jobs
 }
 
 /// How a source does, as its worker tells.
@@ -167,14 +237,14 @@ type Shared<T> = Arc<Mutex<T>>;
 
 /// A source that runs, in a thread of its own.
 struct Running {
-    wanted: Wanted,
+    job: Job,
     stop: Arc<AtomicBool>,
     status: Shared<Status>,
 }
 
 /// What a worker needs.
 struct Work {
-    wanted: Wanted,
+    job: Job,
     stop: Arc<AtomicBool>,
     status: Shared<Status>,
     live: Live,
@@ -203,9 +273,11 @@ pub struct Sources {
     typing: HashMap<String, String>,
     /// Wakes the app when something new comes, so that it shows.
     waker: Shared<Option<egui::Context>>,
-    /// The depth camera that is also the robot's laser scanner, by its name,
-    /// if one is.
+    /// The depth camera that is also the chosen robot's laser scanner, by
+    /// its name, if one is.
     made_scan: Option<String>,
+    /// The robots' names, the first one first, to say who shares a source.
+    names: Vec<String>,
 }
 
 impl Drop for Sources {
@@ -232,27 +304,34 @@ pub fn update(
         return;
     }
     sources.checked = Some(Instant::now());
-    // The simulation feeds live data to the first robot only, whichever is
-    // chosen.
-    let first = session.cfg_of(0);
-    sources.made_scan = made_scan(first);
-    let robot = crate::library::id(&options.robot);
-    let wanted = match session.is_real() {
+    sources.made_scan = made_scan(session.cfg_of(session.chosen()));
+    if sources.names != session.names {
+        sources.names.clone_from(&session.names);
+    }
+    let chosen = &files.1.live_sources;
+    let idle = chosen.is_empty() && sources.running.is_empty();
+    let wanted = match session.is_real() || idle {
         true => Vec::new(),
-        false => wanted(first, &robot, &files.1.live_sources),
+        false => {
+            let robots = 0..session.names.len().max(1);
+            let of = |i: usize| {
+                let robot = robot_key(&options.robot, &options.scene, &session.names, i);
+                wanted(session.cfg_of(i), i, &robot, chosen)
+            };
+            jobs(robots.flat_map(of).collect())
+        }
     };
     let live = sources.live.clone();
     sources.running.retain(|running| {
-        let keep = wanted.contains(&running.wanted);
+        let keep = wanted.contains(&running.job);
         if !keep {
             running.stop.store(true, Ordering::Relaxed);
-            let w = &running.wanted;
-            live.edit(|feeds| w.kind.forget(feeds, &w.name));
+            live.edit(|feeds| running.job.forget(feeds));
         }
         keep
     });
-    let new: Vec<Wanted> = (wanted.into_iter())
-        .filter(|w| !sources.running.iter().any(|r| r.wanted == *w))
+    let new: Vec<Job> = (wanted.into_iter())
+        .filter(|j| !sources.running.iter().any(|r| r.job == *j))
         .collect();
     let asleep = locked(&sources.waker).is_none();
     if !new.is_empty()
@@ -261,14 +340,23 @@ pub fn update(
     {
         *locked(&sources.waker) = Some(ctx.clone());
     }
-    for wanted in new {
+    for job in new {
+        // A topic is listened to where its robot is.
+        let i = job.sensors.first().map_or(0, |(i, _)| *i);
+        let address = match job.source {
+            Source::Topic { .. } => {
+                let file = crate::crew::file_id_of(&session, &options, i);
+                address(session.cfg_of(i), &file, &files)
+            }
+            _ => Address::default(),
+        };
         let running = start(Work {
-            wanted,
+            job,
             stop: Arc::default(),
             status: Shared::default(),
             live: live.clone(),
             data: files.0.folder().to_owned(),
-            address: address(session.cfg_of(0), &robot, &files),
+            address,
             waker: Arc::clone(&sources.waker),
         });
         sources.running.push(running);
@@ -282,14 +370,21 @@ pub fn update(
     }
 }
 
-/// The sensors of `cfg` whose measurements come from outside.
-fn wanted(cfg: &RobotConfig, robot: &str, chosen: &BTreeMap<String, Source>) -> Vec<Wanted> {
+/// The sensors of `cfg`, the `i`th robot's, whose measurements come from
+/// outside. `robot`: the robot's settings name, see `robot_key`.
+fn wanted(
+    cfg: &RobotConfig,
+    i: usize,
+    robot: &str,
+    chosen: &BTreeMap<String, Source>,
+) -> Vec<Wanted> {
     let mut all = Vec::new();
     let mut add = |kind: Kind, name: &str, size: [usize; 2]| {
         if let Some(source) = chosen.get(&key(robot, kind, name))
             && *source != Source::Simulated
         {
             all.push(Wanted {
+                robot: i,
                 kind,
                 name: name.to_owned(),
                 source: source.clone(),
@@ -331,12 +426,12 @@ fn address(cfg: &RobotConfig, robot: &str, files: &Files) -> Address {
 /// Starts a worker for `work`.
 fn start(work: Work) -> Running {
     let running = Running {
-        wanted: work.wanted.clone(),
+        job: work.job.clone(),
         stop: Arc::clone(&work.stop),
         status: Arc::clone(&work.status),
     };
     std::thread::spawn(move || {
-        let result = match &work.wanted.source {
+        let result = match &work.job.source {
             Source::Simulated => Ok(()),
             Source::Webcam { number } => camera(&work, &number.to_string()),
             Source::Network { url } => camera(&work, url),
@@ -345,8 +440,7 @@ fn start(work: Work) -> Running {
         if let Err(e) = result {
             locked(&work.status).problem = Some(format!("{e:#}"));
         }
-        let w = &work.wanted;
-        put(&work, |feeds| w.kind.forget(feeds, &w.name));
+        put(&work, |feeds| work.job.forget(feeds));
     });
     running
 }
@@ -380,7 +474,7 @@ fn arrived(work: &Work) {
 /// Shows the pictures of this computer's camera `source`, or of a network
 /// camera at that address, through the webcam helper.
 fn camera(work: &Work, source: &str) -> anyhow::Result<()> {
-    let [width, height] = work.wanted.size.map(|v| v.clamp(1, 1024));
+    let [width, height] = work.job.size.map(|v| v.clamp(1, 1024));
     let args = [
         "capture".to_owned(),
         source.to_owned(),
@@ -389,12 +483,11 @@ fn camera(work: &Work, source: &str) -> anyhow::Result<()> {
         RATE.to_owned(),
     ];
     let mut helper = Helper::start("webcam", &args, &work.data)?;
-    let name = &work.wanted.name;
     while !work.stop.load(Ordering::Relaxed) {
         if let Some(jpeg) = newest_frame(helper.take()) {
             match frame_of(jpeg) {
                 Ok(frame) => {
-                    put(work, |feeds| feeds.set_picture(name, Some(frame)));
+                    show(work, frame);
                     arrived(work);
                 }
                 Err(e) => locked(&work.status).problem = Some(format!("{e:#}")),
@@ -412,6 +505,17 @@ fn camera(work: &Work, source: &str) -> anyhow::Result<()> {
     }
     helper.stop();
     Ok(())
+}
+
+/// Shows `frame` in each camera that the worker feeds, the same picture in
+/// all of them.
+fn show(work: &Work, frame: Frame) {
+    let frame = Arc::new(frame);
+    put(work, |feeds| {
+        for (robot, name) in &work.job.sensors {
+            feeds.set_picture_of(*robot, name, Some(Arc::clone(&frame)));
+        }
+    });
 }
 
 /// The bytes of the newest picture among `messages`: older ones are not
@@ -441,24 +545,31 @@ fn frame(picture: Picture) -> Frame {
 
 /// Uses what comes on a ROS 2 topic.
 fn listen(work: &Work, topic: &str) -> anyhow::Result<()> {
-    let listened = Listened::open(&work.address, topic, work.wanted.kind.topic())?;
-    let name = &work.wanted.name;
+    let listened = Listened::open(&work.address, topic, work.job.kind.topic())?;
+    let sensors = &work.job.sensors;
     while !work.stop.load(Ordering::Relaxed) {
         match listened.take() {
             Some(Measured::Picture(Ok(picture))) => {
-                let frame = frame(picture);
-                put(work, |feeds| feeds.set_picture(name, Some(frame)));
+                show(work, frame(picture));
                 arrived(work);
             }
             Some(Measured::Picture(Err(e))) => {
                 locked(&work.status).problem = Some(format!("{e:#}"));
             }
             Some(Measured::Scan(scan)) => {
-                put(work, |feeds| feeds.set_scan(name, Some(scan)));
+                put(work, |feeds| {
+                    for (robot, name) in sensors {
+                        feeds.set_scan_of(*robot, name, Some(scan.clone()));
+                    }
+                });
                 arrived(work);
             }
             Some(Measured::Imu(imu)) => {
-                put(work, |feeds| feeds.set_imu(Some(*imu)));
+                put(work, |feeds| {
+                    for (robot, _) in sensors {
+                        feeds.set_imu_of(*robot, Some((*imu).clone()));
+                    }
+                });
                 arrived(work);
             }
             None => {}
@@ -497,19 +608,17 @@ fn cameras_of(head: &Value) -> Vec<(u32, String)> {
 
 // In Choose sensors --------------------------------------------------------------
 
-/// Why another robot's sensors offer no live source.
-const FIRST_ONLY: &str = "Live camera and sensor feeds go to the first robot only.";
-
 /// What the Source choice of Choose sensors needs.
 pub struct Choosing<'a> {
     pub sources: &'a mut Sources,
     pub files: &'a mut Files,
-    /// The robot, by its name.
+    /// The robot, as the settings know it: see `robot_key`.
     pub robot: String,
+    /// The robot's file, by its name, whose saved address has its topics.
+    pub file: String,
     /// The robot speaks ROS 2, so its topics are at its saved address.
     pub ros: bool,
-    /// The number of the robot whose sensors are shown: live sources are
-    /// only for the first one, 0.
+    /// The number of the robot whose sensors are shown.
     pub chosen_robot: usize,
 }
 
@@ -532,10 +641,29 @@ impl Choosing<'_> {
         self.sources.checked = None;
     }
 
+    fn running(&self, kind: Kind, name: &str) -> Option<&Running> {
+        let robot = self.chosen_robot;
+        (self.sources.running.iter()).find(|r| r.job.feeds(robot, kind, name))
+    }
+
     fn status(&self, kind: Kind, name: &str) -> Option<Status> {
-        let running = (self.sources.running.iter())
-            .find(|r| r.wanted.kind == kind && r.wanted.name == name)?;
+        let running = self.running(kind, name)?;
         Some(locked(&running.status).clone())
+    }
+
+    /// The other sensors that the same source feeds, such as "'front' of
+    /// amr 2", if any.
+    fn shared(&self, kind: Kind, name: &str) -> Option<String> {
+        let robot = self.chosen_robot;
+        let sensors = &self.running(kind, name)?.job.sensors;
+        let others: Vec<String> = (sensors.iter())
+            .filter(|(r, n)| (*r, n.as_str()) != (robot, name))
+            .map(|(r, n)| match self.sources.names.get(*r) {
+                Some(owner) if self.sources.names.len() > 1 => format!("'{n}' of {owner}"),
+                _ => format!("'{n}'"),
+            })
+            .collect();
+        (!others.is_empty()).then(|| others.join(", "))
     }
 }
 
@@ -543,7 +671,7 @@ impl Choosing<'_> {
 /// outside, such as "Live: webcam 0".
 pub fn badge(ui: &mut egui::Ui, choosing: &Choosing<'_>, kind: Kind, name: &str) {
     let source = choosing.chosen(kind, name);
-    if source == Source::Simulated || choosing.chosen_robot != 0 {
+    if source == Source::Simulated {
         return;
     }
     let status = choosing.status(kind, name).unwrap_or_default();
@@ -574,10 +702,6 @@ fn waiting(kind: Kind) -> &'static str {
 /// source needs. `depth`: a camera that measures depth. A depth camera that
 /// is also the robot's laser scanner offers a source for its scan too.
 pub fn choose(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: &str, depth: bool) {
-    if choosing.chosen_robot != 0 {
-        ui.weak(FIRST_ONLY);
-        return;
-    }
     choose_one(ui, choosing, kind, name, depth);
     let scans = choosing.sources.made_scan.as_deref() == Some(name);
     if kind == Kind::Camera && depth && scans {
@@ -650,6 +774,13 @@ fn choose_one(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: 
     }
     if now != Source::Simulated {
         status_line(ui, choosing, kind, name);
+        if let Some(others) = choosing.shared(kind, name) {
+            let text = format!(
+                "The same {} also go to {others}: the camera is opened once.",
+                what(kind)
+            );
+            ui.weak(text);
+        }
     }
     let note = match kind {
         Kind::Camera if depth => CAMERA_DEPTH,
@@ -664,16 +795,21 @@ fn choose_one(ui: &mut egui::Ui, choosing: &mut Choosing<'_>, kind: Kind, name: 
 fn status_line(ui: &mut egui::Ui, choosing: &Choosing<'_>, kind: Kind, name: &str) {
     let status = choosing.status(kind, name).unwrap_or_default();
     if fresh(&status) {
-        let what = match kind {
-            Kind::Camera => "pictures",
-            Kind::Scanner => "scans",
-            Kind::Imu => "readings",
-        };
+        let what = what(kind);
         ui.label(format!("Live: {:.0} {what} a second.", status.rate));
     } else if let Some(problem) = &status.problem {
         ui.colored_label(ui.visuals().error_fg_color, problem);
     } else {
         ui.weak(waiting(kind));
+    }
+}
+
+/// What a kind of sensor measures, such as "pictures".
+fn what(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Camera => "pictures",
+        Kind::Scanner => "scans",
+        Kind::Imu => "readings",
     }
 }
 
@@ -803,7 +939,7 @@ fn topic_field(
     };
     let mut given = typed(ui, choosing, sensor, now, hint);
     let address = Address {
-        connect: (choosing.files.1.addresses.get(&choosing.robot))
+        connect: (choosing.files.1.addresses.get(&choosing.file))
             .map(|a| a.trim().to_owned())
             .filter(|a| choosing.ros && !a.is_empty()),
         listen: None,
@@ -930,7 +1066,7 @@ mod tests {
             };
             chosen.insert(key("other", Kind::Scanner, lidar), topic);
         }
-        let wanted = wanted(&cfg, "amr", &chosen);
+        let wanted = wanted(&cfg, 0, "amr", &chosen);
         let names: Vec<&str> = wanted.iter().map(|w| w.name.as_str()).collect();
         let expected: Vec<&str> = camera.iter().map(String::as_str).collect();
         assert_eq!(names, expected);
@@ -954,10 +1090,69 @@ mod tests {
             topic: "scan".into(),
         };
         let chosen = BTreeMap::from([(key("amr", Kind::Scanner, "front"), topic)]);
-        let wanted = wanted(&cfg, "amr", &chosen);
+        let wanted = wanted(&cfg, 0, "amr", &chosen);
         assert_eq!(wanted.len(), 1);
         let w = &wanted[0];
         assert_eq!((w.kind, w.name.as_str()), (Kind::Scanner, "front"));
+        Ok(())
+    }
+
+    #[test]
+    fn each_robot_has_sources_of_its_own() -> anyhow::Result<()> {
+        let names = ["main", "amr 2", "amr 3"].map(String::from);
+        let first = Path::new("/robots/amr.toml");
+        let scene = Path::new("/scenes/hall.toml");
+        let keys: Vec<String> = (0..3)
+            .map(|i| robot_key(first, scene, &names, i))
+            .collect();
+        // The first robot's settings are as before several robots.
+        assert_eq!(keys, ["amr", "hall@amr 2", "hall@amr 3"]);
+        // Two robots of the same file each have their own source.
+        let cfg = RobotConfig::parse(include_str!("../../../robots/amr.toml"))?;
+        let camera = cfg.cameras().first().map_or("camera", |c| c.name.as_str());
+        let lidar = cfg.lidars()[0].name.clone();
+        let topic = Source::Topic {
+            topic: "robot3/scan".into(),
+        };
+        let chosen = BTreeMap::from([
+            (key(&keys[1], Kind::Scanner, &lidar), Source::Simulated),
+            (key(&keys[2], Kind::Scanner, &lidar), topic.clone()),
+        ]);
+        assert!(wanted(&cfg, 1, &keys[1], &chosen).is_empty());
+        let third = wanted(&cfg, 2, &keys[2], &chosen);
+        assert_eq!(third.len(), 1);
+        assert_eq!((third[0].robot, &third[0].source), (2, &topic));
+        // One webcam for two robots is opened once, for both; topics are
+        // listened to for each sensor.
+        let webcam = |robot: usize, size: [usize; 2]| Wanted {
+            robot,
+            kind: Kind::Camera,
+            name: camera.to_owned(),
+            source: Source::Webcam { number: 0 },
+            size,
+        };
+        let scan = |robot: usize| Wanted {
+            robot,
+            kind: Kind::Scanner,
+            name: lidar.clone(),
+            source: topic.clone(),
+            size: [0, 0],
+        };
+        let all = vec![
+            webcam(0, [320, 240]),
+            scan(1),
+            webcam(2, [640, 200]),
+            scan(2),
+        ];
+        let jobs = jobs(all);
+        assert_eq!(jobs.len(), 3);
+        let shared = &jobs[0];
+        assert_eq!(shared.size, [640, 240]);
+        let fed: Vec<usize> = shared.sensors.iter().map(|(r, _)| *r).collect();
+        assert_eq!(fed, [0, 2]);
+        assert!(shared.feeds(2, Kind::Camera, camera));
+        assert!(!shared.feeds(1, Kind::Camera, camera));
+        assert!(jobs[1..].iter().all(|j| j.sensors.len() == 1));
         Ok(())
     }
 

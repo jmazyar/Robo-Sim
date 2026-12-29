@@ -80,6 +80,9 @@ pub struct ArmWindow {
     /// The arm's kinematics, and the name of the robot and the arm's model
     /// that they are for: a robot may get another arm.
     chain: Option<(String, PathBuf, Chain)>,
+    /// The robot, by its number, and the simulation that the chain is for:
+    /// two robots may share a name and an arm's model, but not their tools.
+    of: (usize, u32),
     /// Joint angles that are being set, before the arm moves.
     angles: Option<Vec<f64>>,
     /// Where the tool's tip is being dragged to.
@@ -139,7 +142,9 @@ pub fn window(
     let same = |(known, urdf, _): &(String, PathBuf, Chain)| {
         *known == session.cfg.name && *urdf == arm.urdf
     };
-    if !state.chain.as_ref().is_some_and(same) {
+    let of = (session.chosen(), session.generation);
+    if state.of != of || !state.chain.as_ref().is_some_and(same) {
+        state.of = of;
         let (name, urdf) = (session.cfg.name.clone(), arm.urdf.clone());
         state.chain = Chain::of(arm).ok().map(|chain| (name, urdf, chain));
         state.tools = arm.tools();

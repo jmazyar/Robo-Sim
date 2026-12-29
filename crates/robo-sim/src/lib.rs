@@ -71,7 +71,7 @@ pub struct Simulation {
     /// middle only when it left the scene.
     edge: [f32; 2],
     /// Measurements from outside, such as a webcam's pictures, that some of
-    /// the first robot's sensors give instead of their own.
+    /// the robots' sensors give instead of their own.
     live: Option<Live>,
     /// Goes up whenever something may have moved: see `moves`.
     moves: u64,
@@ -583,11 +583,9 @@ impl Simulation {
         self.bodies[i].sensors.disturb_odom(&mut odom);
         out.odom = Some(odom);
         out.imu = self.imu(i, tick, Header::new(now, "imu"));
-        // Only the first robot's sensors measure from outside.
-        if i == 0
-            && out.imu.is_some()
+        if out.imu.is_some()
             && let Some(live) = &self.live
-            && let Some(imu) = live.imu(Header::new(now, "imu"))
+            && let Some(imu) = live.imu_of(i, Header::new(now, "imu"))
         {
             out.imu = Some(imu);
         }
@@ -603,9 +601,8 @@ impl Simulation {
                 let mut scan = self.scan(i, lidar, k);
                 self.bodies[i].sensors.disturb_scan(&mut scan);
                 // A real scanner's scan, stamped as the simulated one.
-                if i == 0
-                    && let Some(live) = &self.live
-                    && let Some(real) = live.scan(&lidar.name, scan.header.clone())
+                if let Some(live) = &self.live
+                    && let Some(real) = live.scan_of(i, &lidar.name, scan.header.clone())
                 {
                     scan = real;
                 }

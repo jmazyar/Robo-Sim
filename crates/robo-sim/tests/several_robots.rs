@@ -276,3 +276,45 @@ fn a_suite_runs_several_robots() {
     suite.others[0].name = "stranger".into();
     assert!(suite.run(&cfg, &scene, 1).is_err());
 }
+
+/// Each robot's sensors can measure from outside, each with what comes for
+/// it: a live picture and scan for the second robot leave the first's alone.
+#[test]
+fn live_measurements_go_to_their_own_robot() {
+    let (cfg, scene) = load("amr", "empty");
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    sim.add_robot(&cfg, [2.0, 0.0, 90.0]).unwrap();
+    let (camera, _) = cfg.camera();
+    let lidar = cfg.lidars()[0].name.clone();
+    let live = robo_sim::Live::default();
+    let frame = robo_sim::live::Frame {
+        width: 2,
+        height: 2,
+        rgba: [9, 8, 7, 255].repeat(4),
+    };
+    let scan = LaserScan {
+        ranges: vec![0.5; 360],
+        ..Default::default()
+    };
+    live.edit(|f| {
+        f.set_picture_of(1, &camera.name, Some(std::sync::Arc::new(frame)));
+        f.set_scan_of(1, &lidar, Some(scan));
+    });
+    sim.set_live(Some(live));
+    assert!(sim.is_live_of(1, &camera) && !sim.is_live_of(0, &camera));
+    let [first, second] = [0, 1].map(|i| sim.look_of(i, &camera));
+    assert!(second.rgba.chunks(4).all(|p| p == [9, 8, 7, 255]));
+    assert!(second.things.is_empty());
+    assert_ne!(first.rgba, second.rgba);
+    let mut scans = [None, None];
+    for _ in 0..STEPS_PER_SECOND / 2 {
+        for (kept, seen) in scans.iter_mut().zip(sim.step_all()) {
+            if let Some(new) = seen.and_then(|s| s.scan) {
+                *kept = Some(new);
+            }
+        }
+    }
+    let [first, second] = scans.map(|s| s.expect("no scan"));
+    assert!(second.ranges.iter().all(|r| *r == 0.5));
+    assert!(first.ranges.iter().any(|r| *r != 0.5));
+}

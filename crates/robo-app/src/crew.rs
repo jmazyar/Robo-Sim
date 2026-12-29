@@ -264,6 +264,24 @@ pub fn own_file(session: &mut Session, options: &Options) -> anyhow::Result<Path
     anyhow::Context::with_context(file, || no_file(&copy, &options.robots))
 }
 
+/// The name of the `i`th robot's file, such as "amr", as the settings keep
+/// its address by. It reads the scene for a robot that the scene adds, so
+/// not for every frame. Empty when it is not found.
+pub fn file_id_of(session: &Session, options: &Options, i: usize) -> String {
+    if i == 0 {
+        return crate::library::id(&options.robot);
+    }
+    if let Some(file) = session.real_file_of(i) {
+        return crate::library::id(file);
+    }
+    let Some(name) = session.names.get(i) else {
+        return String::new();
+    };
+    let scene = options.scene().ok();
+    let other = scene.as_ref().and_then(|s| s.robot(name));
+    other.map(|r| r.file.trim().to_owned()).unwrap_or_default()
+}
+
 /// Why the chosen robot is not found in the scene.
 fn no_robot(name: &str) -> String {
     format!("the scene has no robot called '{name}'")
