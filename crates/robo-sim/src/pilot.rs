@@ -246,7 +246,9 @@ impl Pilot {
     fn body(&mut self, sim: &mut Simulation, name: Words) {
         let i = self.robot;
         if matches!(sim.bodies[i].robot, Robot::Arm(_)) {
-            self.fail(format!("an arm takes arm poses, not body poses such as '{name}'"));
+            self.fail(format!(
+                "an arm takes arm poses, not body poses such as '{name}'"
+            ));
             return;
         }
         let Some(skin) = &sim.bodies[i].skin else {

@@ -1495,7 +1495,7 @@ mod tests {
         // Neither the app nor Nav2 takes a real robot to a thing, nor moves
         // its joints to a body pose.
         let printer = Words::new("printer").unwrap();
-        for step in [Step::Approach(printer, 1.0), Step::Body(up)] {
+        for step in [Step::Approach(printer, 1.0), Step::Body(printer)] {
             assert_eq!(roles(true, true, true).mover(&step), None);
         }
     }

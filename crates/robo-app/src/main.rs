@@ -578,8 +578,7 @@ fn main() -> anyhow::Result<()> {
                 displays::measure,
                 // Not while another tab hides the 3D view.
                 view::draw_kept.run_if(view::shown),
-                (view::draw_overlays, missions::draw, mount::draw, body::draw)
-                    .run_if(view::shown),
+                (view::draw_overlays, missions::draw, mount::draw, body::draw).run_if(view::shown),
                 editor::outline.run_if(view::shown),
             )
                 .chain(),

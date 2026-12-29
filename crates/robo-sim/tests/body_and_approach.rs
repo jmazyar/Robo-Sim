@@ -185,7 +185,10 @@ fn goes_to_what_it_found_and_faces_it() {
     let pose = run.sim.truth().pose;
     let [x, y, _] = pose.position;
     let far = (x + 2.0).hypot(y);
-    assert!((far - 1.2).abs() < 0.2, "stopped {far} m from it, at {x} {y}");
+    assert!(
+        (far - 1.2).abs() < 0.2,
+        "stopped {far} m from it, at {x} {y}"
+    );
     // It faces it: along -x.
     let off = (pose.yaw() - PI).sin().abs();
     assert!(off < 0.2, "heading {}", pose.yaw());

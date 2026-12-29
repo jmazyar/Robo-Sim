@@ -1031,7 +1031,8 @@ impl Run {
             return Some(FAILED.into());
         }
         if session.orders_of(self.robot) != self.orders {
-            self.board.fail("the robot was stopped or given something else to do");
+            self.board
+                .fail("the robot was stopped or given something else to do");
             return Some(TAKEN_OVER.into());
         }
         let left = session.queued_of(self.robot);
@@ -1661,12 +1662,7 @@ fn stop_row(ui: &mut egui::Ui, route: &mut Route, i: usize, angles: Angles) -> O
     }
     naming_row(ui, route, i);
     let stop = &mut route.plan.stops[i];
-    actions(
-        ui,
-        &mut stop.actions,
-        &route.choices,
-        &mut route.new_pose,
-    );
+    actions(ui, &mut stop.actions, &route.choices, &mut route.new_pose);
     change
 }
 
