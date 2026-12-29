@@ -1466,6 +1466,11 @@ fn line(goal: &Goal, arm: bool, places: &[Place]) -> String {
         Goal::Wait { wait } => format!("sim.step({})", number(wait)),
         Goal::Say { say } => format!("robot.say({:?})", say.as_str()),
         Goal::Find { find } => format!("if robot.find({:?}) is None:", find.as_str()),
+        Goal::Approach { approach, distance } => {
+            let distance = number(distance);
+            format!("robot.approach({:?}, distance={distance})", approach.as_str())
+        }
+        Goal::Body { body } => format!("robot.body_pose({:?})", body.as_str()),
         Goal::Line { .. } => format!("robot.move_tool({x}, {y}, {z}, straight=True)"),
         Goal::Posture(Posture::Sit) => "robot.sit()".to_owned(),
         Goal::Posture(Posture::Stand) => "robot.stand()".to_owned(),

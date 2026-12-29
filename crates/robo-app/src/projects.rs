@@ -220,6 +220,8 @@ impl SavedStep {
                 pose: Some(pose.to_string()),
                 ..none
             },
+            // Steps of old projects had none of these.
+            Goal::Approach { .. } | Goal::Body { .. } => none,
         }
     }
 

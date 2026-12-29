@@ -21,6 +21,10 @@ pub enum Order {
     Wait(f64),
     Say(String),
     Find(String),
+    /// Goes this many metres in front of the thing so called, facing it.
+    Approach(String, f64),
+    /// The 3D model's body pose of this name.
+    Body(String),
     /// Sits down if true, stands up if false.
     Sit(bool),
     Pose(String),
@@ -37,6 +41,10 @@ impl Order {
             Goal::Wait { wait } => Order::Wait(wait),
             Goal::Say { say } => Order::Say(say.to_string()),
             Goal::Find { find } => Order::Find(find.to_string()),
+            Goal::Approach { approach, distance } => {
+                Order::Approach(approach.to_string(), distance)
+            }
+            Goal::Body { body } => Order::Body(body.to_string()),
             Goal::Posture(posture) => Order::Sit(matches!(posture, Posture::Sit)),
             Goal::Pose { pose } => Order::Pose(pose.to_string()),
         }
@@ -63,6 +71,13 @@ impl Order {
             },
             Order::Find(find) => Goal::Find {
                 find: Words::new(find).ok()?,
+            },
+            Order::Approach(thing, distance) => Goal::Approach {
+                approach: Words::new(thing).ok()?,
+                distance: *distance,
+            },
+            Order::Body(body) => Goal::Body {
+                body: Words::new(body).ok()?,
             },
             Order::Sit(true) => Goal::Posture(Posture::Sit),
             Order::Sit(false) => Goal::Posture(Posture::Stand),

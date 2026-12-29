@@ -342,6 +342,10 @@ impl RoutePlan {
                 Goal::Wait { wait } => Action::Wait(wait),
                 Goal::Say { say } => Action::Say(say.to_string()),
                 Goal::Find { find } => Action::Find(find.to_string(), None),
+                Goal::Approach { approach, distance } => {
+                    Action::Find(approach.to_string(), Some(distance))
+                }
+                Goal::Body { body } => Action::Body(body.to_string()),
                 Goal::Posture(Posture::Sit) => Action::Sit,
                 Goal::Posture(Posture::Stand) => Action::Stand,
                 Goal::Pose { pose } => Action::Arm(pose.to_string()),
