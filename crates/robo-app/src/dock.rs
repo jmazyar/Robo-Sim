@@ -863,6 +863,7 @@ mod tests {
         let mut layout = Layout::default();
         put(&mut layout.dock, Tab::Runs, Place::Beside(Side::Right, 0.7));
         layout.places.push((Tab::Runs, Place::With(Tab::View)));
+        finite(&mut layout.dock);
         let text = serde_json::to_string(&layout).unwrap();
         let back = parse(&text).expect("an old layout still loads");
         assert_eq!(open_tabs(&back.dock), [Tab::View]);

@@ -890,7 +890,8 @@ mod tests {
 
     #[test]
     fn a_plan_too_large_for_a_map() {
-        let n = 900;
+        // 210 m on a side, at 10 cm a cell: more than maps reach.
+        let n = 2100;
         let cells = vec![false; n * n];
         let e = to_map(&cells, n, n).err().unwrap();
         assert!(format!("{e:#}").contains("reach only"), "{e:#}");
