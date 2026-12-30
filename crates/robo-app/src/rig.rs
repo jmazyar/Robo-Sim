@@ -12,7 +12,7 @@ use crate::properties::{self, Arms, ChosenFile, path_text, relative};
 use crate::session::{RealRobot, Session};
 use crate::{Options, Show};
 use anyhow::Context as _;
-use bevy::prelude::*;
+use bevy::prelude::{InMut, Local, Res, ResMut};
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Traffic;
@@ -815,7 +815,7 @@ fn dot(ui: &mut egui::Ui, live: &Live, traffic: &[Traffic]) {
 fn node(
     ui: &mut egui::Ui,
     title: &str,
-    salt: impl std::hash::Hash,
+    salt: impl std::hash::Hash + std::fmt::Debug,
     add: impl FnOnce(&mut egui::Ui),
 ) {
     let title = RichText::new(title).strong();

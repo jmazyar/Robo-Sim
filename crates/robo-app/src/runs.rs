@@ -2520,10 +2520,10 @@ mod tests {
         let mut recorder = Recorder::new(3, 10.0, Tape::new("AMR", "Empty", 1, false));
         recorder.add(12.0, Frame::default());
         assert_eq!(recorder.tape.frames[0].t, 2.0);
-        assert_eq!(recorder.ends(3, 12.5), None);
-        assert_eq!(recorder.ends(4, 12.5), Some(RESTARTED));
+        assert_eq!(recorder.ends(3, 12.5, 1800.0), None);
+        assert_eq!(recorder.ends(4, 12.5, 1800.0), Some(RESTARTED));
         // The simulated time went back.
-        assert_eq!(recorder.ends(3, 1.0), Some(RESTARTED));
+        assert_eq!(recorder.ends(3, 1.0, 1800.0), Some(RESTARTED));
     }
 
     #[test]

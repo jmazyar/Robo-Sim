@@ -404,7 +404,9 @@ fn picture(ui: &mut egui::Ui, t: &mut Terrain, data: &Path) -> bool {
         ui.data_mut(|d| {
             d.remove::<String>(typed);
             match failed {
-                Some(e) => d.insert_temp(why, format!("{e:#}")),
+                Some(e) => {
+                    d.insert_temp(why, format!("{e:#}"));
+                }
                 None => d.remove::<String>(why),
             }
         });
