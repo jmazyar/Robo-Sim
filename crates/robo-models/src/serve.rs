@@ -4232,6 +4232,8 @@ name = "crate"
     fn a_real_robots_sensing_is_told_as_far_as_it_is_known() {
         let arm = include_str!("../../../robots/amr_arm.toml");
         let wrist = "[type.mobile.arm]\nforce_torque = true\n";
+        // Git may check the file out with Windows line ends.
+        let arm = arm.replace("\r\n", "\n");
         let arm = arm.replace("[type.mobile.arm]\n", wrist);
         let more = "\n[[type.mobile.radar]]\nname = \"front\"\nposition = [0.3, 0.0, 0.2]\n\
                     \n[[type.mobile.gas_sensor]]\nkind = \"co2\"\n\
