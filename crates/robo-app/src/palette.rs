@@ -1267,7 +1267,8 @@ fn row(
     let visuals = ui.visuals();
     if chosen || response.hovered() {
         let fill = visuals.selection.bg_fill.gamma_multiply(0.5);
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(4), fill);
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(4), fill);
     }
     let weak = visuals.weak_text_color();
     let strong = if why.is_some() {

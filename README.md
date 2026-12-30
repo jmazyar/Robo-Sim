@@ -65,7 +65,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 - **Wheeled robots** with differential or omnidirectional drive. They map with a laser scanner, a 3D lidar or a depth camera, plan a path, and go around obstacles, moving ones included. Robots without a scanner find obstacles with their bumper.
 - **Quadcopters** with simulated rotors and a flight controller, using the same mapping and planning.
 - **Walking robots**, steered like wheeled ones. Their own controller does the walking, as on the real machines.
-- **Several robots in one scene**, each with a brain of its own. They see each other with their sensors, plan around each other, and programs talk to each one by its name. Several real robots connect at once too, up to 8, and a project remembers them all.
+- **Several robots in one scene**, each with a brain of its own. They see each other with their sensors, plan around each other, and programs talk to each one by its name. Up to 24 robots fit in a scene, and several real robots connect at once too, up to 24, and a project remembers them all.
 - **Routes** of spots, clicked on the map, with things to do at each: sit down or stand up, move the arm to a saved pose, grip, take photos, wait, say something, or find a thing.
 - **Robot arms** that plan around obstacles and around themselves, and pick up and put down things with a gripper. Arms can ride on wheeled and walking robots, poses can be saved by name, and **💪 Reach** shows where the tool can reach.
 - **From the simulation to the real robot** in four steps: test the mission, connect, check the sensors, and drive. Or just connect and watch what the robot senses: its position and speed, its laser, its joints, and its camera. You can [practise it](docs/guide.md#5-move-to-the-real-robot) with a virtual robot first.
@@ -115,14 +115,14 @@ Put the file in a folder you can write to, then open it. The files are unsigned:
 The **[user guide](docs/guide.md)** goes from the first start to a real robot, step by step. In short:
 
 - The menus hold everything; the panel on the left holds what you need while the robot runs; the line at the bottom shows where it is and how it is doing.
-- **Robot → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
+- **Robots → Get robots** opens the library. **Get** downloads a robot and starts it. Each robot says how far it has been tested.
 - To import a robot, a scene, or a map, choose **File → Import…**, or drop its file on the window. For a robot, then check the sizes and speeds in its `robot.toml`.
 - Choose a robot and a scene. **Ctrl**+click on the floor (**Cmd**+click on a Mac) to send a wheeled robot or a drone there, and **Ctrl+Shift**+click to add more stops. For an arm, set the tool position and choose **Go**.
-- With several robots, **Robot:** at the top of the panel chooses the one that the panel, the Drive pad and the windows act on. **Scene → Add a robot here…** adds one.
+- With several robots, **Robot:** at the top of the panel chooses the one that the panel, the Drive pad and the windows act on. **Robots → Add a robot here…** adds one.
 - A plain click moves nothing unless **Click to send** or **📌 Mark spots** in the toolbar is on: a drag turns the view, and **Shift**+drag moves it. A robot with a laser scanner draws a map as it drives; the **Map** tab of the Navigation window saves it and makes a scene of it. Its **Route** tab sends the robot from spot to spot, marked with a click on the map, and has it sit, move its arm or take photos at each. **Scene → Scene editor…** opens the scene editor: drag things to move them, and change sizes and weights in its window.
 - **File → Export** writes the robot and the scene for [another simulator](docs/other-simulators.md).
-- **Robot → Graphs…** shows speed, turning, and distances while the robot moves, and saves them as a CSV file. **Robot → Runs and ghost…** records runs to play back and compare.
-- **Robot → Faults** makes the simulated robot as imperfect as a real one: noisy sensors, sloppy motors, a slippery floor, a connection that breaks. See what the robot makes of it.
+- **Navigate → Graphs…** shows speed, turning, and distances while the robot moves, and saves them as a CSV file. **Navigate → Runs and ghost…** records runs to play back and compare.
+- **Robots → Faults** makes the simulated robot as imperfect as a real one: noisy sensors, sloppy motors, a slippery floor, a connection that breaks. See what the robot makes of it.
 - **Run on the real robot** leads from the simulation to a robot on the network, or to a virtual one to practise. [Run on a real robot](docs/real-robots.md) has the details for each kind.
 - **Check for updates** in **Help → About Robo-Sim**, on by default, asks GitHub for a newer release when the app starts. **Update** downloads the file for your computer, checks it against the release's SHA-256 checksums, replaces the app, and restarts. This uses the system `curl`. Development builds don't check.
 
@@ -159,7 +159,7 @@ flowchart LR
 
 [Rapier](https://rapier.rs/) simulates the physics at 240 steps per second: wheels that grip the floor, drones held up by four rotors, arms whose joints follow a trajectory, and boxes that can be pushed or picked up. Each kind of robot has a small controller that turns a command into motor forces, as the maker's controller does on the real robot. Sensors are made by casting rays into the scene: a laser scanner that turns as real ones do, cameras, depth cameras, thermal cameras, 3D lidars, infrared, ultrasonic and time-of-flight range sensors, a bumper, and an IMU. Time passes only in the simulation's own steps, so every run can be repeated exactly, and without a window it runs many times faster than real time.
 
-To prepare a robot for reality, **Robot → Faults** adds what goes wrong there: noisy and lost sensor data, drifting wheels, motors that react late or not at all at low speeds, a slippery floor, and a connection that breaks. Scenes can have ramps and sills to drive over, glass that lasers see through, and dark surfaces that send no light back. **Robot → Put it somewhere…** moves the robot where you drag it, and, with Shift, without its wheels noticing, to see whether it finds itself again.
+To prepare a robot for reality, **Robots → Faults** adds what goes wrong there: noisy and lost sensor data, drifting wheels, motors that react late or not at all at low speeds, a slippery floor, and a connection that breaks. Scenes can have ramps and sills to drive over, glass that lasers see through, and dark surfaces that send no light back. **Robots → Put it somewhere…** moves the robot where you drag it, and, with Shift, without its wheels noticing, to see whether it finds itself again.
 
 **[More about the simulation](docs/simulation.md)**
 
@@ -173,7 +173,7 @@ Many ROS robots have their own navigation already. The brain can leave driving t
 
 ### Real robots
 
-ROS 2 robots and Unitree's connect through Zenoh, PX4 drones by MAVLink, Universal Robots arms directly, a Roomba or an Arduino robot on a cable, and anything else through a small adapter program that speaks JSON. The app leads through four steps: test the mission in the simulation, connect, check what the robot sends, and let it drive. Until then it only listens, and it stops the robot if the window hangs. Up to 8 robots can be connected at once, each with a brain of its own, and **STOP ALL** stops them together. **Practise with a virtual robot** puts the simulation behind a real network connection, to try all of it without a robot.
+ROS 2 robots and Unitree's connect through Zenoh, PX4 drones by MAVLink, Universal Robots arms directly, a Roomba or an Arduino robot on a cable, and anything else through a small adapter program that speaks JSON. The app leads through four steps: test the mission in the simulation, connect, check what the robot sends, and let it drive. Until then it only listens, and it stops the robot if the window hangs. Up to 24 robots can be connected at once, each with a brain of its own, and **STOP ALL** stops them together. **Practise with a virtual robot** puts the simulation behind a real network connection, to try all of it without a robot.
 
 **[Run on a real robot](docs/real-robots.md)**
 

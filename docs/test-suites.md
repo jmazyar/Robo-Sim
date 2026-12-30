@@ -137,7 +137,7 @@ name = "helper"
 goals = [[3.0, 3.0, 0.0], { wait = 2.0 }, [-2.0, 3.0, 0.0]]
 ```
 
-`name` is that of one of the scene's robots, those added with **Scene → Add a robot here…**: it starts where the scene says, made from its robot file in the same folder as the suite's `robot`. A robot that the scene does not have needs `file`, relative to the suite file, and `start`, x and y in metres and the heading in degrees, such as `start = [0.0, 3.0, 90.0]`. Both also work for a robot of the scene, instead of what the scene says. The scene's robots that the suite does not name stay out of the runs. Up to 7 robots can be added, and each makes the runs slower.
+`name` is that of one of the scene's robots, those added with **Robots → Add a robot here…**: it starts where the scene says, made from its robot file in the same folder as the suite's `robot`. A robot that the scene does not have needs `file`, relative to the suite file, and `start`, x and y in metres and the heading in degrees, such as `start = [0.0, 3.0, 90.0]`. Both also work for a robot of the scene, instead of what the scene says. The scene's robots that the suite does not name stay out of the runs. Up to 23 robots can be added, and each makes the runs slower.
 
 The goals work as those of the first robot. `[vary]` changes only the first robot's start and the people's, but nothing is put on any robot's start or goals. A run succeeds when every robot reached all its goals in `max_time`, within `tolerance`, without touching anything, other robots included. Otherwise its result names the robot, such as "robot 'helper': goal 2 not reached in time: no way to the goal". An arm's goals count when its brain says it is there. The other robots plan around each other, as in the simulation.
 

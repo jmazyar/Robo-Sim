@@ -24,7 +24,7 @@ While it is connected, the app sends nothing before **Let it drive**. The connec
 
 ## Connecting
 
-The **Connect** page of **Robot → Connect to a real robot…** asks for:
+The **Connect** page of **Real robot → Connect to a real robot…** asks for:
 
 - **Network adapter**: the connection of this computer that leads to the robot, such as Ethernet, Wi-Fi or USB, with its address. The app picks the one in the robot's network by itself; **Any** lets the computer choose. **Refresh** lists them again, after you plug in a cable. With ROS 2 and Unitree robots, the connection goes out through the chosen adapter, and so does MAVLink with **Call it**.
 - **Robot's IP**: such as `192.168.1.20`. For ROS 2 and Unitree, leave it empty to search the local network. A drone with **Wait for it** needs none: it sends to this computer.
@@ -92,7 +92,7 @@ plan = "plan"                              # the path that Nav2 plans
 
 With `map` too, the brain plans on the robot's own map, and the app shows it, as it changes. Use `map` only together with `pose`: the robot's place on its map decides where the map lies in the scene. Maps that are sent only once, as map_server does, arrive too, from the Zenoh bridge's cache.
 
-`camera`, `depth` and `cloud` are for watching, in **Robot → Sensors…**, and `camera` and `depth` also for [Python programs that see](ai.md). `camera` is a sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network. `depth` is a depth or stereo camera's sensor_msgs/Image in millimetres (16UC1) or metres (32FC1). `cloud` is a sensor_msgs/PointCloud2 from a 3D lidar or a depth camera. Its points are drawn where the robot's tf puts the sensor. Without tf, they are drawn from where the robot file puts its `lidar_3d`, or its `camera` when the points' frame has `camera` or `optical` in its name, and points in a frame whose name starts with `base` from the robot's centre.
+`camera`, `depth` and `cloud` are for watching, in **Navigate → Sensors…**, and `camera` and `depth` also for [Python programs that see](ai.md). `camera` is a sensor_msgs/Image (colour, grey, or depth), or CompressedImage as JPEG when the name ends in `compressed`. Compressed pictures need far less of the network. `depth` is a depth or stereo camera's sensor_msgs/Image in millimetres (16UC1) or metres (32FC1). `cloud` is a sensor_msgs/PointCloud2 from a 3D lidar or a depth camera. Its points are drawn where the robot's tf puts the sensor. Without tf, they are drawn from where the robot file puts its `lidar_3d`, or its `camera` when the points' frame has `camera` or `optical` in its name, and points in a frame whose name starts with `base` from the robot's centre.
 
 `thermal` is a thermal camera's sensor_msgs/Image or CompressedImage, as its driver sends it. `ranges` lists a sensor_msgs/Range topic for each of the robot file's `ranges`, in the same order. The brain slows down and stops for what they measure, as it does for the laser scanner. On the **Check** page, under **Topics**, each range sensor gets its own choice. For a robot whose `camera` has `scan = true`, the app makes laser scans of the `depth` pictures itself, until scans arrive on `scan`.
 
@@ -149,7 +149,7 @@ To connect:
      eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447
    ```
 
-2. Then either use the app: choose **Robot → Connect to a real robot…** or **Run on the real robot…**, and enter the robot's IP address, with the port 7447 (`tcp/<robot address>:7447` under **Advanced**).
+2. Then either use the app: choose **Real robot → Connect to a real robot…** or **Run on the real robot…**, and enter the robot's IP address, with the port 7447 (`tcp/<robot address>:7447` under **Advanced**).
 3. Or run the brain on the robot, with the robot tools from the release page:
 
    ```sh
@@ -158,7 +158,7 @@ To connect:
 
    Give it goals with `--goal x,y`, or publish them on `goal_pose`, for example from RViz.
 
-A robot that is not in the library can make its own robot file: **Robot → Read from a real robot…** listens for a few seconds to `robot_description`, which robot_state_publisher sends, and to the robot's topics. Its shape and joints become the new robot, and its topics are written into the file: the position, laser scanner, camera, and commands that it has. 3D files that stay on the robot are drawn as small boxes. Check the sizes and speeds in the new `robot.toml` afterwards.
+A robot that is not in the library can make its own robot file: **Real robot → Read from a real robot…** listens for a few seconds to `robot_description`, which robot_state_publisher sends, and to the robot's topics. Its shape and joints become the new robot, and its topics are written into the file: the position, laser scanner, camera, and commands that it has. 3D files that stay on the robot are drawn as small boxes. Check the sizes and speeds in the new `robot.toml` afterwards.
 
 Never connect two brains to one robot. None of these connections has a password, so keep them inside a trusted network.
 
@@ -227,13 +227,13 @@ Write a small program that talks to your robot on one side and JSON on the other
 
 ## Map a room with a lidar in your hand
 
-No robot is needed to map a room: carry a laser scanner through it. Plug an RPLIDAR, such as an A1, A2, A3, C1, S1 or S2, into the computer by USB, and choose **Robot → Map with a lidar in your hand…**, or **Map with a lidar in your hand** on the Connect step of **Map a real place**, in the **Map** tab of the Navigation window. The window installs pyserial into [Robo-Sim's Python](python.md#robo-sims-own-python) when it is missing, and lists the serial ports. On Linux, your user may need to be in the `dialout` group; on Windows, install the CP210x driver of the lidar's USB adapter. Choose the port and the model, or **Find out by itself**, and **Start**.
+No robot is needed to map a room: carry a laser scanner through it. Plug an RPLIDAR, such as an A1, A2, A3, C1, S1 or S2, into the computer by USB, and choose **Navigate → Map with a lidar in your hand…**, or **Map with a lidar in your hand** on the Connect step of **Map a real place**, in the **Map** tab of the Navigation window. The window installs pyserial into [Robo-Sim's Python](python.md#robo-sims-own-python) when it is missing, and lists the serial ports. On Linux, your user may need to be in the `dialout` group; on Windows, install the CP210x driver of the lidar's USB adapter. Choose the port and the model, or **Find out by itself**, and **Start**.
 
 The app opens the empty scene, and the map starts where the lidar is. Hold it still for a moment, then carry it level at waist height with your body behind it, walk and turn slowly, and come back to the start now and then so that the map closes. The window says when it lost track. **Save the map** keeps it, and **Make a practice scene from this map** opens it as a scene, **Mapped room**, to try a robot in.
 
 ## Replay a recording
 
-**Robot → Replay a recording…**, or **Replay a recording…** on the Connect page, plays a ROS 2 bag: a folder with `metadata.yaml` and `.mcap` or `.db3` files, as `ros2 bag record` makes. It needs no ROS, only the rosbags package, which the window installs into [Robo-Sim's Python](python.md#robo-sims-own-python). Choose the robot that was recorded first, since its file says where the laser sits. The recording then plays as if that robot were connected: the map, **Robot → Sensors…**, the graphs and finding itself on a map all work, and nothing is sent anywhere. It plays the laser scan, odometry, or the position from tf when there is no odometry, the IMU, and up to four cameras. It can pause, play at 0.5× to 4×, start again and loop. 3D points are not played.
+**Navigate → Replay a recording…**, or **Replay a recording…** on the Connect page, plays a ROS 2 bag: a folder with `metadata.yaml` and `.mcap` or `.db3` files, as `ros2 bag record` makes. It needs no ROS, only the rosbags package, which the window installs into [Robo-Sim's Python](python.md#robo-sims-own-python). Choose the robot that was recorded first, since its file says where the laser sits. The recording then plays as if that robot were connected: the map, **Navigate → Sensors…**, the graphs and finding itself on a map all work, and nothing is sent anywhere. It plays the laser scan, odometry, or the position from tf when there is no odometry, the IMU, and up to four cameras. It can pause, play at 0.5× to 4×, start again and loop. 3D points are not played.
 
 ## Robots that carry an arm
 

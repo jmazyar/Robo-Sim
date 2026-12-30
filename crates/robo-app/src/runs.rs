@@ -1349,6 +1349,10 @@ fn frame_now(session: &Session, tape: &mut Tape, live: bool) -> Frame {
         at: tool.unwrap_or(pose.position).map(|v| v as f32),
         heading: pose.yaw() as f32,
         poses: sim.poses_of(i),
+        // The packer keeps these, as the recorder adds the frame.
+        base: None,
+        parts: Vec::new(),
+        key: false,
         joints,
         goal: session.goal.map(|g| g.position.map(|v| v as f32)),
         values,
@@ -2315,7 +2319,10 @@ mod tests {
         let mut packer = Packer::default();
         let mut wanted = Vec::new();
         for i in 0..120 {
-            let base = ([i as f32 * 0.05, 1.0, 0.0], Quat::from_rotation_z(0.3).to_array());
+            let base = (
+                [i as f32 * 0.05, 1.0, 0.0],
+                Quat::from_rotation_z(0.3).to_array(),
+            );
             // The wheel turns for a while, then stops; the body never moves
             // against the base.
             let turn = Quat::from_rotation_y(i.min(60) as f32 * 0.1).to_array();

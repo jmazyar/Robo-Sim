@@ -350,7 +350,7 @@ pub fn duplicate(scene: &mut Scene, item: Item) -> Option<Item> {
             });
             Item::Zone(scene.zones.len() - 1)
         }
-        // A robot needs a name of its own: Scene > Add a robot here adds one.
+        // A robot needs a name of its own: Robots > Add a robot here adds one.
         Item::Start | Item::Robot(_) => return None,
     };
     place(scene, copy, Vec2::new(pos[0], pos[1] - size[1] - 0.5));

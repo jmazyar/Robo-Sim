@@ -39,7 +39,7 @@ A robot's 3D model is only for show. The physics uses simple shapes: a box on wh
 
 ### Several robots
 
-A scene can hold up to 24 robots, each with a brain of its own, added with **Scene → Add a robot here…**. They share one physics world: they bump into each other, and see each other with their laser scanners, cameras and other sensors, as they see anything that moves. Twice a second, each brain is also told where the other robots really are, and plans its way around them with the room it gives people, more for a robot that moves fast. Robots on the ground keep clear of each other, and drones of other drones. An added arm robot knows what stands around its own base. An arm that a robot carries passes through nothing but its own robot. A robot cannot be put down where another one stands. Each robot more makes the simulation slower, but less than before: the robots' laser scanners are cast on several processor cores at once, and a robot that has had nothing to do for two seconds rests, scanning once a second, until it gets a goal, is driven or moves. Every robot's route runs at the same time, whichever robot the panel has chosen.
+A scene can hold up to 24 robots, each with a brain of its own, added with **Robots → Add a robot here…**. They share one physics world: they bump into each other, and see each other with their laser scanners, cameras and other sensors, as they see anything that moves. Twice a second, each brain is also told where the other robots really are, and plans its way around them with the room it gives people, more for a robot that moves fast. Robots on the ground keep clear of each other, and drones of other drones. An added arm robot knows what stands around its own base. An arm that a robot carries passes through nothing but its own robot. A robot cannot be put down where another one stands. Each robot more makes the simulation slower, but less than before: the robots' laser scanners are cast on several processor cores at once, and a robot that has had nothing to do for two seconds rests, scanning once a second, until it gets a goal, is driven or moves. Every robot's route runs at the same time, whichever robot the panel has chosen.
 
 ## Sensors
 
@@ -50,7 +50,7 @@ A scene can hold up to 24 robots, each with a brain of its own, added with **Sce
 | Joint angles of arms | 60 per second | From the joints |
 | Bumper | 60 per second | Whether the robot touches something |
 | IMU, for robots with `imu` in their file | 60 per second | Turn rates and accelerations, gravity included |
-| Camera, depth camera, 3D lidar | While **Robot → Sensors…** is open, or when a Python program looks | Rays cast into the scene |
+| Camera, depth camera, 3D lidar | While **Navigate → Sensors…** is open, or when a Python program looks | Rays cast into the scene |
 
 **Laser scanners turn**, as real ones do: each ray is measured a little later than the one before, from where the robot is at that moment. A scan taken while the robot drives or turns is therefore slightly bent, and its message says when each ray was taken, as real drivers do. The brain uses that to straighten it. For a scanner that measures all rays at once, write `spinning = false` in the `lidar` of the robot's file.
 
@@ -64,7 +64,7 @@ A scene is a floor with boxes, cylinders, people, and 3D models of buildings or 
 
 A scene can also come from a map that a robot drew, or from a picture of a floor plan (**Scene → Make a scene from a floor plan…**): the plan's dark lines become boxes 1 m high, in cells of 10 cm, so its walls follow the plan to within about 10 cm.
 
-- **Angles are in degrees**, everywhere in the file: the heading in `start = [x, y, heading]`, a box's turn `yaw` and tilt `pitch`, a 3D model's `yaw`, and a place's `heading`. A heading of 0 is along x, 90 along y. Test suites use degrees too. **View → Settings… → Units** only changes how the app shows angles.
+- **Angles are in degrees**, everywhere in the file: the heading in `start = [x, y, heading]`, a box's turn `yaw` and tilt `pitch`, a 3D model's `yaw`, and a place's `heading`. A heading of 0 is along x, 90 along y. Test suites use degrees too. **File → Settings… → Units** only changes how the app shows angles.
 
 - **Fixed or loose.** A box or cylinder with a `mass` is loose: the robot can push it, and an arm can pick it up. Without one it stays where it is, like a wall.
 - **Metal.** A box or cylinder with `metal = true` is made of iron or steel, so an arm's magnet can pick it up. Other things it leaves alone.
@@ -76,7 +76,7 @@ A scene can also come from a map that a robot drew, or from a picture of a floor
 
 ## Making it as imperfect as a real robot
 
-A robot that works in a perfect simulation may still fail on the real one. **Robot → Faults** adds what goes wrong in reality, in three groups. The same settings go under `[faults]` in a [test suite](test-suites.md), and in Python's `faults=`.
+A robot that works in a perfect simulation may still fail on the real one. **Robots → Faults** adds what goes wrong in reality, in three groups. The same settings go under `[faults]` in a [test suite](test-suites.md), and in Python's `faults=`.
 
 | Setting | In the window | What happens |
 | --- | --- | --- |
@@ -94,16 +94,16 @@ How the robot's own motors answer, as measured on the real robot, goes in its ro
 
 Two more things happen only on purpose:
 
-- **The robot is carried away.** Choose **Robot → Put it somewhere…**, click where it is to stand, drag the way it is to face, and hold **Shift** as you let go. Its wheels don't notice, so it is lost and has to find where it stands again, as when somebody carries a real robot away. In a test suite, `carry` puts it down up to 2 m away, turned, once in every run; from Python, `sim.carry()` does the same.
+- **The robot is carried away.** Choose **Robots → Put it somewhere…**, click where it is to stand, drag the way it is to face, and hold **Shift** as you let go. Its wheels don't notice, so it is lost and has to find where it stands again, as when somebody carries a real robot away. In a test suite, `carry` puts it down up to 2 m away, turned, once in every run; from Python, `sim.carry()` does the same.
 - **Things move between runs.** In a test suite, `shift` moves loose objects a little in every run, as a warehouse changes from day to day.
 
 ## Drawing it
 
-The 3D view is drawn with [Bevy](https://bevy.org/). **View → Graphics** has two settings:
+The 3D view is drawn with [Bevy](https://bevy.org/). **Settings → Look → Graphics** has two settings:
 
 - **Light**, the default: no shadows, no smoothed edges, and detailed 3D models simplified to a few thousand triangles. It runs well on any computer.
 - **Full**: shadows, smoothed edges, and every triangle of the models.
 
 Both show the same simulation; only the picture differs. The panels and menus are drawn with [egui](https://www.egui.rs/), in a light or a dark theme.
 
-The ghost of a recorded run, from **Robot → Runs and ghost…**, is a see-through copy of the robot's own shapes, made lighter as the other models are with **Light**. It is built once for each run, and as the run plays only the places of its shapes change, between the two nearest of the ten frames a second that the run kept. Runs are saved and read in the background, as JSON files in the `runs` folder of `Robo-Sim Data`.
+The ghost of a recorded run, from **Navigate → Runs and ghost…**, is a see-through copy of the robot's own shapes, made lighter as the other models are with **Light**. It is built once for each run, and as the run plays only the places of its shapes change, between the two nearest of the ten frames a second that the run kept. Runs are saved and read in the background, as JSON files in the `runs` folder of `Robo-Sim Data`.
