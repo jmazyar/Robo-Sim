@@ -6,8 +6,9 @@
 //! say.
 
 use crate::arm::ArmPart;
+use crate::devices::{Devices, Readings};
 use crate::ros::{Latest, Link};
-use crate::{Address, RobotLink};
+use crate::{Address, RobotLink, Traffic};
 use robo_msgs::{
     Command, Header, LaserScan, Odometry, Pose, PoseStamped, RobotConfig, Sensors, Time, Twist,
 };
@@ -92,6 +93,9 @@ pub(crate) struct Unitree {
     sent: i64,
     /// The arm that it carries, if any.
     arm: Option<ArmPart>,
+    /// Satellite positioning, compass and barometer, and the lights and
+    /// heads that the app may command, over the same bridge.
+    devices: Devices,
 }
 
 impl Unitree {
@@ -108,6 +112,7 @@ impl Unitree {
             scan: link.latest(&cfg.topics.scan)?,
             goal: link.latest(&cfg.topics.goal)?,
             arm,
+            devices: Devices::listen(&link, cfg)?,
             link,
             model,
             sent: 0,
@@ -256,6 +261,38 @@ impl RobotLink for Unitree {
 
     fn status(&self) -> Option<String> {
         self.arm.as_ref()?.status()
+    }
+
+    fn traffic(&self) -> Vec<Traffic> {
+        self.link.traffic()
+    }
+
+    fn readings(&mut self) -> Option<Readings> {
+        self.devices.readings()
+    }
+
+    fn light(
+        &mut self,
+        name: &str,
+        on: Option<bool>,
+        colour: Option<[u8; 3]>,
+    ) -> anyhow::Result<bool> {
+        self.devices.light(&self.link, name, on, colour)
+    }
+
+    fn turn_head(&mut self, name: &str, pan: f64, tilt: f64) -> anyhow::Result<bool> {
+        self.devices.turn_head(&self.link, name, pan, tilt)
+    }
+
+    fn hold_heads(&mut self) {
+        self.devices.hold_heads(&self.link);
+    }
+
+    fn other_arm_tool(&mut self, arm: &str, cmd: &Command) -> anyhow::Result<()> {
+        match &mut self.arm {
+            Some(part) => part.send_to(&self.link, arm, cmd),
+            None => anyhow::bail!("this robot carries no arm"),
+        }
     }
 }
 

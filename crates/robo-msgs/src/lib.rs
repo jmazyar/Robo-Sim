@@ -492,6 +492,71 @@ impl Range {
     pub const INFRARED: u8 = 1;
 }
 
+/// `sensor_msgs/NavSatStatus`: whether satellite positioning has a fix, and
+/// with which satellites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NavSatStatus {
+    /// -1 without a fix, 0 with one, 1 and 2 with corrections.
+    pub status: i8,
+    /// Which systems: 1 GPS, 2 GLONASS, 4 BeiDou, 8 Galileo, added up.
+    pub service: u16,
+}
+
+impl NavSatStatus {
+    pub const NO_FIX: i8 = -1;
+}
+
+/// `sensor_msgs/NavSatFix`: where satellite positioning puts the robot, in
+/// degrees, and its height in metres.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NavSatFix {
+    pub header: Header,
+    pub status: NavSatStatus,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude: f64,
+    pub position_covariance: [f64; 9],
+    pub position_covariance_type: u8,
+}
+
+/// `sensor_msgs/MagneticField`: the magnetic field in the sensor's frame, in
+/// tesla: x ahead, y to the left, z up.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MagneticField {
+    pub header: Header,
+    pub magnetic_field: [f64; 3],
+    pub magnetic_field_covariance: [f64; 9],
+}
+
+/// `sensor_msgs/FluidPressure`: the air's pressure, in pascals.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FluidPressure {
+    pub header: Header,
+    pub fluid_pressure: f64,
+    pub variance: f64,
+}
+
+/// `std_msgs/Float64`, such as a heading in degrees.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Float64 {
+    pub data: f64,
+}
+
+/// `std_msgs/Bool`, such as to switch a light on or off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Bool {
+    pub data: bool,
+}
+
+/// `std_msgs/ColorRGBA`: a colour, each part from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColorRgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
 /// `sensor_msgs/JointState`
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JointState {

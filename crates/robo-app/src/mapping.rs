@@ -193,7 +193,9 @@ fn connect(ui: &mut egui::Ui, reach: &mut Reach<'_>) {
     let session = &*reach.session;
     ui.label(CONNECT);
     ui.weak(CONNECT_WHY);
-    if session.cfg.lidar().is_none() {
+    // One on an arm moves with it, so it cannot map.
+    let body = |l: &robo_msgs::Lidar| l.connected && l.on.is_none();
+    if !session.cfg.lidars().iter().any(body) {
         ui.colored_label(orange(), NO_LASER);
     }
     if session.is_real() {

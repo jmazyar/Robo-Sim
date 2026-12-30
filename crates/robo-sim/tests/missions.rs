@@ -82,6 +82,7 @@ fn robots_keep_out_of_zones() {
         thing: thing.into(),
         ends_in: ends_in.map(Into::into),
         never_in: never_in.map(Into::into),
+        state: None,
     };
     let suite = Suite {
         name: "Keep out".into(),

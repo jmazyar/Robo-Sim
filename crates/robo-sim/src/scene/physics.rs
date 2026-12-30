@@ -286,6 +286,10 @@ impl Scene {
                 }
             }
         }
+        // After the objects, so that each keeps its place among the colours.
+        if let Some(ground) = self.terrain.as_ref().and_then(|t| t.build(world)) {
+            colors.push(ground);
+        }
         Ok((walkers, colors, surfaces, names, warmth))
     }
 }

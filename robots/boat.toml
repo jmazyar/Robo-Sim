@@ -1,0 +1,14 @@
+# A small survey boat with two thrusters. It floats on a scene's water, drifts
+# with its current, and turns by pushing more on one side.
+name = "Boat (two thrusters)"
+
+[type.mobile]
+drive = "boat"
+size = [1.20, 0.60, 0.35]   # length, width, height of the hull in m
+mass = 30.0                 # kg
+wheel_radius = 0.05         # not used by boats
+track = 0.50                # distance between the two thrusters
+max_speed = 1.0             # m/s
+max_accel = 0.5             # m/s2
+max_turn = 0.8              # rad/s
+lidar = { position = [0.2, 0.0, 0.45], rays = 360, min_range = 0.3, range = 20.0, noise = 0.02 }

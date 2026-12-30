@@ -7,6 +7,10 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+mod devices;
+
+pub use devices::*;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RobotConfig {
@@ -236,6 +240,15 @@ pub struct Topics {
     /// One for each of the robot's `ranges`, in their order
     /// (sensor_msgs/Range). Empty: not used.
     pub ranges: Vec<String>,
+    /// Satellite positioning (sensor_msgs/NavSatFix), for robots with `gps`.
+    pub gps: String,
+    /// The compass, for robots with `compass`: a magnetometer's
+    /// sensor_msgs/MagneticField, or a std_msgs/Float64 heading in degrees
+    /// from north, clockwise, when the name ends in "heading".
+    pub compass: String,
+    /// The barometer (sensor_msgs/FluidPressure), for robots with
+    /// `barometer`.
+    pub barometer: String,
 }
 
 impl Topics {
@@ -273,6 +286,9 @@ impl Default for Topics {
             audio: String::new(),
             speech: String::new(),
             ranges: Vec::new(),
+            gps: "gps/fix".into(),
+            compass: "imu/mag".into(),
+            barometer: "pressure".into(),
         }
     }
 }
@@ -644,6 +660,50 @@ pub enum Drive {
     Differential,
     /// Mecanum or swerve wheels; can also move sideways.
     Omni,
+    /// Steers its front wheels as a car does: it cannot turn on the spot, and
+    /// turns no tighter than `wheelbase` and `max_steer` allow.
+    Car,
+    /// Tracks on both sides, which slip sideways when it turns: see
+    /// `track_slip`.
+    Tracks,
+    /// A boat with two thrusters, left and right, on the scene's water.
+    Boat,
+}
+
+impl Drive {
+    /// Every kind, in the order that the app offers them.
+    pub const ALL: [Drive; 5] = [
+        Drive::Differential,
+        Drive::Omni,
+        Drive::Car,
+        Drive::Tracks,
+        Drive::Boat,
+    ];
+
+    /// As robot files write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Drive::Differential => "differential",
+            Drive::Omni => "omni",
+            Drive::Car => "car",
+            Drive::Tracks => "tracks",
+            Drive::Boat => "boat",
+        }
+    }
+
+    /// Whether it turns by driving its two sides at different speeds, as two
+    /// driven wheels, tracks and two thrusters do.
+    pub fn two_sides(self) -> bool {
+        matches!(self, Drive::Differential | Drive::Tracks | Drive::Boat)
+    }
+}
+
+fn default_max_steer() -> f64 {
+    30.0
+}
+
+fn default_track_slip() -> f64 {
+    0.2
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -660,6 +720,17 @@ pub struct Mobile {
     pub max_accel: f64,
     /// rad/s
     pub max_turn: f64,
+    /// For `drive = "car"`: from the front wheels to the back ones, in
+    /// metres. 0: seven tenths of its length.
+    #[serde(default)]
+    pub wheelbase: f64,
+    /// For `drive = "car"`: how far its front wheels steer, in degrees.
+    #[serde(default = "default_max_steer")]
+    pub max_steer: f64,
+    /// For `drive = "tracks"`: how much of a turn its tracks lose by slipping
+    /// sideways, from 0 to below 1.
+    #[serde(default = "default_track_slip")]
+    pub track_slip: f64,
     /// Laser scanners. Without one, only obstacles from the scene file are
     /// avoided. Each sensor kind takes one table, or a list of them with a
     /// `name` each, such as `[[type.mobile.lidar]]`.
@@ -694,12 +765,60 @@ pub struct Mobile {
     /// sits.
     #[serde(default)]
     pub arm: Option<Arm>,
+    /// More arms that it carries, `[[...more_arms]]`, each with a `name`.
+    #[serde(default)]
+    pub more_arms: Vec<Arm>,
+    /// Lights and LEDs: one table, or several with a `name` each.
+    #[serde(rename = "light", default, deserialize_with = "one_or_many")]
+    pub lights: Vec<Light>,
+    /// Heads that pan and tilt what sits on them: `[[...pan_tilt]]`.
+    #[serde(rename = "pan_tilt", default, deserialize_with = "one_or_many")]
+    pub pan_tilts: Vec<PanTilt>,
+    /// Satellite positioning, `[...gps]`.
+    #[serde(default)]
+    pub gps: Option<Gps>,
+    /// A compass, `[...compass]`.
+    #[serde(default)]
+    pub compass: Option<Compass>,
+    /// A barometer, `[...barometer]`.
+    #[serde(default)]
+    pub barometer: Option<Barometer>,
+    /// Touch sensors, `[[...touch]]`.
+    #[serde(rename = "touch", default)]
+    pub touches: Vec<Touch>,
+    /// Radars, `[[...radar]]`: what moves and stands around, through rain,
+    /// fog and smoke.
+    #[serde(rename = "radar", default)]
+    pub radars: Vec<Radar>,
+    /// Gas sensors, `[[...gas_sensor]]`: how much of a gas is in the air.
+    #[serde(rename = "gas_sensor", default)]
+    pub gas_sensors: Vec<GasSensor>,
+    /// Microphones, `[[...microphone]]`: how loud it is, and from where.
+    #[serde(rename = "microphone", default)]
+    pub microphones: Vec<Microphone>,
 }
 
 impl Mobile {
     /// Radius of the circle around the robot's footprint.
     pub fn radius(&self) -> f64 {
         self.size[0].hypot(self.size[1]) / 2.0
+    }
+
+    /// For a car: from its front wheels to its back ones, in metres.
+    pub fn wheelbase(&self) -> f64 {
+        match self.wheelbase > 0.0 {
+            true => self.wheelbase,
+            false => 0.7 * self.size[0],
+        }
+    }
+
+    /// The tightest turn that it can make, as the radius of the circle that
+    /// its middle drives on, in metres: 0 for robots that turn on the spot.
+    pub fn min_turn_radius(&self) -> f64 {
+        match self.drive {
+            Drive::Car => self.wheelbase() / self.max_steer.to_radians().tan(),
+            _ => 0.0,
+        }
     }
 }
 
@@ -738,6 +857,34 @@ pub struct Drone {
     pub imu: Option<Inertial>,
     #[serde(default)]
     pub skin: Skin,
+    /// Lights and LEDs: one table, or several with a `name` each.
+    #[serde(rename = "light", default, deserialize_with = "one_or_many")]
+    pub lights: Vec<Light>,
+    /// Heads that pan and tilt what sits on them: `[[...pan_tilt]]`.
+    #[serde(rename = "pan_tilt", default, deserialize_with = "one_or_many")]
+    pub pan_tilts: Vec<PanTilt>,
+    /// Satellite positioning, `[...gps]`.
+    #[serde(default)]
+    pub gps: Option<Gps>,
+    /// A compass, `[...compass]`.
+    #[serde(default)]
+    pub compass: Option<Compass>,
+    /// A barometer, `[...barometer]`.
+    #[serde(default)]
+    pub barometer: Option<Barometer>,
+    /// Touch sensors, `[[...touch]]`.
+    #[serde(rename = "touch", default)]
+    pub touches: Vec<Touch>,
+    /// Radars, `[[...radar]]`: what moves and stands around, through rain,
+    /// fog and smoke.
+    #[serde(rename = "radar", default)]
+    pub radars: Vec<Radar>,
+    /// Gas sensors, `[[...gas_sensor]]`: how much of a gas is in the air.
+    #[serde(rename = "gas_sensor", default)]
+    pub gas_sensors: Vec<GasSensor>,
+    /// Microphones, `[[...microphone]]`: how loud it is, and from where.
+    #[serde(rename = "microphone", default)]
+    pub microphones: Vec<Microphone>,
 }
 
 impl Drone {
@@ -794,6 +941,37 @@ pub struct Legged {
     /// An arm that it carries, `[type.legged.arm]`, as for wheeled robots.
     #[serde(default)]
     pub arm: Option<Arm>,
+    /// More arms that it carries, `[[...more_arms]]`, each with a `name`.
+    #[serde(default)]
+    pub more_arms: Vec<Arm>,
+    /// Lights and LEDs: one table, or several with a `name` each.
+    #[serde(rename = "light", default, deserialize_with = "one_or_many")]
+    pub lights: Vec<Light>,
+    /// Heads that pan and tilt what sits on them: `[[...pan_tilt]]`.
+    #[serde(rename = "pan_tilt", default, deserialize_with = "one_or_many")]
+    pub pan_tilts: Vec<PanTilt>,
+    /// Satellite positioning, `[...gps]`.
+    #[serde(default)]
+    pub gps: Option<Gps>,
+    /// A compass, `[...compass]`.
+    #[serde(default)]
+    pub compass: Option<Compass>,
+    /// A barometer, `[...barometer]`.
+    #[serde(default)]
+    pub barometer: Option<Barometer>,
+    /// Touch sensors, `[[...touch]]`.
+    #[serde(rename = "touch", default)]
+    pub touches: Vec<Touch>,
+    /// Radars, `[[...radar]]`: what moves and stands around, through rain,
+    /// fog and smoke.
+    #[serde(rename = "radar", default)]
+    pub radars: Vec<Radar>,
+    /// Gas sensors, `[[...gas_sensor]]`: how much of a gas is in the air.
+    #[serde(rename = "gas_sensor", default)]
+    pub gas_sensors: Vec<GasSensor>,
+    /// Microphones, `[[...microphone]]`: how loud it is, and from where.
+    #[serde(rename = "microphone", default)]
+    pub microphones: Vec<Microphone>,
 }
 
 /// How much of its height a walking robot loses when it sits, unless its
@@ -905,7 +1083,31 @@ pub struct Arm {
     /// it to the left.
     #[serde(default)]
     pub mount_yaw: f64,
+    /// What programs and the app call it, such as "left". Needed for each of
+    /// `more_arms`; the first arm without one is called "arm".
+    #[serde(default)]
+    pub name: String,
+    /// Whether its wrist measures force and torque, as a force-torque sensor
+    /// between the last link and the tool does.
+    #[serde(default)]
+    pub force_torque: bool,
+    /// Touch sensors on its links, `[[type.arm.touch]]`.
+    #[serde(rename = "touch", default)]
+    pub touches: Vec<Touch>,
+    /// The most that it lifts, in kg: its tools take nothing heavier. None:
+    /// as much as each tool takes.
+    #[serde(default)]
+    pub payload: Option<f64>,
+    /// For an arm that a robot carries: it folds into its pose "stow" before
+    /// the robot drives off.
+    #[serde(default)]
+    pub stow_to_drive: bool,
 }
+
+/// The pose that every arm has besides "home": folded in, small, to drive
+/// with. From the arm's `poses` if they have one called so, or else worked
+/// out from its joints' limits.
+pub const STOW_POSE: &str = "stow";
 
 /// A gripper whose fingers are joints in the URDF.
 #[derive(Clone, Debug, Deserialize)]
@@ -1177,6 +1379,15 @@ pub struct Camera {
     /// None: on the robot's body.
     #[serde(default)]
     pub on: Option<String>,
+    /// A fisheye lens: it sees up to 220° wide, bent as fisheye lenses bend
+    /// it (equidistant), instead of the straight lines of a usual lens.
+    #[serde(default)]
+    pub fisheye: bool,
+    /// Besides its colours, it gives a labelled picture, as segmentation
+    /// cameras in other simulators do: each kind of thing in its own colour,
+    /// and a number for each thing. Only in a simulation.
+    #[serde(default)]
+    pub labels: bool,
 }
 
 impl Camera {
@@ -1212,6 +1423,8 @@ impl Camera {
             connected: true,
             topic: String::new(),
             on: None,
+            fisheye: false,
+            labels: false,
         }
     }
 }
@@ -1546,8 +1759,8 @@ fn check_on<T: Sensor>(table: &str, all: &[T], arm: bool) -> anyhow::Result<()> 
         );
         anyhow::ensure!(
             arm,
-            "{at}.on is \"{link}\", but the robot has no arm to put it on; leave out `on`, \
-             or give the robot an arm"
+            "{at}.on is \"{link}\", but the robot has nothing to put it on: no arm, no \
+             pan-tilt head and no 3D model; leave out `on`, or give the robot one"
         );
     }
     Ok(())
@@ -1559,6 +1772,51 @@ fn sensor_at<T: Sensor>(table: &str, all: &[T], s: &T) -> String {
     match all.len() {
         1 => table.into(),
         _ => format!("{table}[{:?}]", s.name()),
+    }
+}
+
+/// The paths in an arm's table are relative to the robot file in `folder`.
+fn arm_paths(arm: &mut Arm, folder: &Path) {
+    arm.urdf = folder.join(&arm.urdf);
+    for tool in &mut arm.listed_tools {
+        if let Some(model) = &mut tool.model {
+            *model = folder.join(&*model);
+        }
+    }
+}
+
+/// Each sensor of `all` that sits on a link of one of the arms that the
+/// robot carries beside its first, "<arm name>/<link>", names one of those
+/// arms. Which links there are, the simulation checks.
+fn check_arm_names<T: Sensor>(table: &str, all: &[T], more: &[Arm]) -> anyhow::Result<()> {
+    if more.is_empty() {
+        return Ok(());
+    }
+    for s in all {
+        let Some((arm, _)) = s.on().and_then(|on| on.split_once('/')) else {
+            continue;
+        };
+        if !more.iter().any(|a| a.name == arm) {
+            let names: Vec<&str> = more.iter().map(|a| a.name.as_str()).collect();
+            anyhow::bail!(
+                "{}.on names the arm \"{arm}\", but the robot has no arm of that name; its \
+                 other arms are {}",
+                sensor_at(table, all, s),
+                names.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+impl Arm {
+    /// What programs and the app call it: its `name`, or "arm".
+    pub fn called(&self) -> &str {
+        if self.name.is_empty() {
+            "arm"
+        } else {
+            &self.name
+        }
     }
 }
 
@@ -1586,6 +1844,26 @@ impl RobotConfig {
         match &self.kind {
             RobotKind::Mobile(m) => m.arm.as_ref(),
             RobotKind::Legged(l) => l.arm.as_ref(),
+            RobotKind::Drone(_) | RobotKind::Arm(_) => None,
+        }
+    }
+
+    /// What each arm of the robot is called, in the order of `all_arms`:
+    /// the first by its `name`, or "arm".
+    pub fn arm_names(&self) -> Vec<&str> {
+        self.all_arms().map(Arm::called).collect()
+    }
+
+    /// Which of `all_arms` is called `name`: 0 for the first.
+    pub fn arm_index(&self, name: &str) -> Option<usize> {
+        self.all_arms().position(|a| a.called() == name)
+    }
+
+    /// The arms that a wheeled or walking robot carries beside its first.
+    pub fn more_arms_mut(&mut self) -> Option<&mut Vec<Arm>> {
+        match &mut self.kind {
+            RobotKind::Mobile(m) => Some(&mut m.more_arms),
+            RobotKind::Legged(l) => Some(&mut l.more_arms),
             RobotKind::Drone(_) | RobotKind::Arm(_) => None,
         }
     }
@@ -1833,13 +2111,11 @@ impl RobotConfig {
         let mut cfg =
             Self::parse(&text).with_context(|| format!("in robot file {}", path.display()))?;
         let folder = path.parent().unwrap_or(Path::new("."));
+        for arm in cfg.more_arms_mut().into_iter().flatten() {
+            arm_paths(arm, folder);
+        }
         if let Some(arm) = cfg.arm_mut() {
-            arm.urdf = folder.join(&arm.urdf);
-            for tool in &mut arm.listed_tools {
-                if let Some(model) = &mut tool.model {
-                    *model = folder.join(&*model);
-                }
-            }
+            arm_paths(arm, folder);
         }
         if let Some(model) = cfg.skin_mut().and_then(|s| s.model.as_mut()) {
             *model = folder.join(&*model);
@@ -1979,11 +2255,24 @@ impl RobotConfig {
             Ok(())
         };
         let camera = |at: &str, c: &Camera| -> anyhow::Result<()> {
-            ensure!(
-                c.fov > 0.0 && c.fov < 180.0,
-                "{at}.fov is {}; it must be more than 0 and less than 180",
-                c.fov
-            );
+            if c.fisheye {
+                ensure!(
+                    c.fov > 0.0 && c.fov <= 220.0,
+                    "{at}.fov is {}; with fisheye = true it must be more than 0 and at most 220",
+                    c.fov
+                );
+                ensure!(
+                    !c.scan,
+                    "{at}.scan is true, but it has a fisheye lens: only a camera with a usual \
+                     lens can serve as a laser scanner"
+                );
+            } else {
+                ensure!(
+                    c.fov > 0.0 && c.fov < 180.0,
+                    "{at}.fov is {}; it must be more than 0 and less than 180",
+                    c.fov
+                );
+            }
             ensure!(
                 c.size[0] >= 1 && c.size[1] >= 1,
                 "{at}.size is {:?}; each of its numbers must be at least 1",
@@ -2037,12 +2326,8 @@ impl RobotConfig {
             }
             Ok(())
         };
-        // An arm that a wheeled or walking robot carries.
-        let carried = |arm: Option<&Arm>| -> anyhow::Result<()> {
-            let Some(a) = arm else {
-                return Ok(());
-            };
-            let at = format!("{section}.arm");
+        // An arm that a wheeled or walking robot carries, whose table is `at`.
+        let carried_at = |at: &str, a: &Arm| -> anyhow::Result<()> {
             ensure!(
                 a.speed > 0.0 && a.speed <= 1.0,
                 "{at}.speed is {}; it must be more than 0 and at most 1",
@@ -2063,14 +2348,56 @@ impl RobotConfig {
                 "{at}.camera: the cameras of an arm that the robot carries go with the \
                  robot's own, as [[{section}.camera]] with on = \"tool\" or the name of a link"
             );
-            a.check_tools(&at)
+            a.check_tools(at)
         };
-        let arm = self.arm().is_some();
+        let carried = |arm: Option<&Arm>| -> anyhow::Result<()> {
+            arm.map_or(Ok(()), |a| carried_at(&format!("{section}.arm"), a))
+        };
+        // The arms that it carries beside its first, each with a name of its
+        // own, which sensors on their links go by.
+        let more_arms = |first: Option<&Arm>, more: &[Arm]| -> anyhow::Result<()> {
+            let table = format!("{section}.more_arms");
+            ensure!(
+                more.is_empty() || first.is_some(),
+                "{table}: a robot with more arms needs its first one too, [{section}.arm]"
+            );
+            for (i, a) in more.iter().enumerate() {
+                let name = a.name.as_str();
+                ensure!(
+                    !name.trim().is_empty(),
+                    "{table}: arm {} has no name; each needs one, such as name = \"left\"",
+                    i + 1
+                );
+                ensure!(
+                    name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    "{table}: the name \"{name}\" may only have letters, digits and _"
+                );
+                ensure!(
+                    name != "arm" && first.is_none_or(|f| f.called() != name),
+                    "{table}: the name \"{name}\" is the first arm's; give this arm another"
+                );
+                ensure!(
+                    !more[..i].iter().any(|other| other.name == name),
+                    "{table}: two are called \"{name}\"; each needs a name of its own"
+                );
+                carried_at(&format!("{table}[{name:?}]"), a)?;
+            }
+            Ok(())
+        };
+        // An arm, a pan-tilt head or a 3D model to put sensors on.
+        let arm = self.can_mount();
+        self.check_devices(section)?;
         check_on(&format!("{section}.camera"), self.cameras(), arm)?;
         check_on(&format!("{section}.thermal"), self.thermals(), arm)?;
         check_on(&format!("{section}.lidar"), self.lidars(), arm)?;
         check_on(&format!("{section}.lidar_3d"), self.lidars_3d(), arm)?;
         check_on(&format!("{section}.ranges"), self.ranges(), arm)?;
+        let more = self.more_arms();
+        check_arm_names(&format!("{section}.camera"), self.cameras(), more)?;
+        check_arm_names(&format!("{section}.thermal"), self.thermals(), more)?;
+        check_arm_names(&format!("{section}.lidar"), self.lidars(), more)?;
+        check_arm_names(&format!("{section}.lidar_3d"), self.lidars_3d(), more)?;
+        check_arm_names(&format!("{section}.ranges"), self.ranges(), more)?;
         let cameras = |key: &str, all: &[Camera]| -> anyhow::Result<()> {
             let table = format!("{section}.{key}");
             check_names(&table, all)?;
@@ -2108,11 +2435,27 @@ impl RobotConfig {
                 positive("max_speed", m.max_speed)?;
                 positive("max_accel", m.max_accel)?;
                 positive("max_turn", m.max_turn)?;
+                ensure!(
+                    m.wheelbase.is_finite() && m.wheelbase >= 0.0,
+                    "{section}.wheelbase is {}; it must not be below 0",
+                    m.wheelbase
+                );
+                ensure!(
+                    m.max_steer > 0.0 && m.max_steer < 80.0,
+                    "{section}.max_steer is {}; it must be more than 0 and less than 80",
+                    m.max_steer
+                );
+                ensure!(
+                    (0.0..1.0).contains(&m.track_slip),
+                    "{section}.track_slip is {}; it must be from 0 to below 1",
+                    m.track_slip
+                );
                 cameras("camera", &m.cameras)?;
                 cameras("thermal", &m.thermals)?;
                 ranges(&m.ranges)?;
                 lidars_3d(&m.lidars_3d)?;
                 carried(m.arm.as_ref())?;
+                more_arms(m.arm.as_ref(), &m.more_arms)?;
                 lidars(&m.lidars)
             }
             RobotKind::Drone(d) => {
@@ -2162,6 +2505,7 @@ impl RobotConfig {
                 ranges(&l.ranges)?;
                 lidars_3d(&l.lidars_3d)?;
                 carried(l.arm.as_ref())?;
+                more_arms(l.arm.as_ref(), &l.more_arms)?;
                 lidars(&l.lidars)
             }
             RobotKind::Arm(a) => {
@@ -2196,6 +2540,9 @@ impl RobotConfig {
             RobotKind::Arm(_) => {}
         }
         if let Some(a) = self.arm_mut() {
+            a.speed *= f;
+        }
+        for a in self.more_arms_mut().into_iter().flatten() {
             a.speed *= f;
         }
     }
@@ -2708,6 +3055,40 @@ position = [0.05, 0.0, 0.03]
         // A camera on the arm moves, so it cannot be the laser scanner.
         let scans = CARRIER.replace("on = \"Link6\"", "on = \"Link6\"\nscan = true");
         assert!(error(&scans).contains("scan is true"), "{}", error(&scans));
+    }
+
+    /// A second arm that the dog carries, as `more_arms`.
+    fn with_left_arm(name: &str) -> String {
+        format!(
+            "{CARRIER}\n[[type.legged.more_arms]]\nname = \"{name}\"\nurdf = \"d1.urdf\"\n\
+             tool_link = \"Link6\"\nhome = [0, 0, 0, 0, 0, 0]\nspeed = 0.5\n\
+             mount = [0.0, 0.1, 0.40]\nmount_yaw = 90.0\n"
+        )
+    }
+
+    #[test]
+    fn a_robot_can_carry_more_arms_by_name() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(&with_left_arm("left"))?;
+        assert_eq!(cfg.arm_names(), ["arm", "left"]);
+        assert_eq!(cfg.arm_index("left"), Some(1));
+        assert_eq!(cfg.more_arms()[0].mount_yaw, 90.0);
+        let error = |text: &str| match RobotConfig::parse(text) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        for bad in ["", "arm", "le ft"] {
+            let e = error(&with_left_arm(bad));
+            assert!(e.contains("type.legged.more_arms"), "{bad:?}: {e}");
+        }
+        let left = with_left_arm("left");
+        let twice = format!("{left}{}", &left[CARRIER.len()..]);
+        assert!(error(&twice).contains("two are called"), "{}", error(&twice));
+        // A sensor on one of its links names it.
+        let on = left.replace("on = \"Link6\"", "on = \"right/Link6\"");
+        assert!(error(&on).contains("\"right\""), "{}", error(&on));
+        let on = left.replace("on = \"Link6\"", "on = \"left/Link6\"");
+        assert_eq!(error(&on), "");
+        Ok(())
     }
 
     #[test]

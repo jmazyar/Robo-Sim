@@ -461,10 +461,18 @@ impl Pilot {
             // again.
             let again = sim.bodies[i].resent;
             let scan = s.scan.take_if(|_| again);
+            let scans = if again {
+                std::mem::take(&mut s.scans)
+            } else {
+                Default::default()
+            };
             self.brain.sense(s, now);
             if scan.is_some() {
                 self.brain.same_scan(now);
                 s.scan = scan;
+            }
+            if again {
+                s.scans = scans;
             }
         }
         if sim.steps.is_multiple_of(THINK_EVERY) {

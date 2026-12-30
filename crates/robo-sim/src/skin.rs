@@ -106,6 +106,9 @@ pub(crate) struct Skin {
     /// much of the way they go in a second.
     way: f32,
     pace: f32,
+    /// The names of the model's links, in the URDF's order: sensors and
+    /// lights may sit on them.
+    link_names: Vec<String>,
 }
 
 const LIGHT: [f32; 3] = [0.85, 0.87, 0.90];
@@ -253,6 +256,7 @@ impl Skin {
             goal: rest,
             way: 1.0,
             pace: 1.0,
+            link_names: robot.links.iter().map(|l| l.name.clone()).collect(),
         })
     }
 
@@ -384,6 +388,26 @@ impl Skin {
             })
             .collect();
         self.crouch(angles, f64::from(sunk))
+    }
+
+    /// The names of the model's links, in the URDF's order.
+    pub fn link_names(&self) -> impl Iterator<Item = &str> {
+        self.link_names.iter().map(String::as_str)
+    }
+
+    /// Where the link called `name` is in the world now, as `pose` places
+    /// it, if the model has one of that name.
+    pub fn link(&self, body: &Pose, height: f32, sunk: f32, name: &str) -> Option<Pose> {
+        let k = self.link_names.iter().position(|n| n == name)?;
+        let angles = self.angles(sunk);
+        let chain = self.skeleton.chain_to(k);
+        let l = self.skeleton.pose_along(&chain, |i| angles[i]);
+        let root = *body * Pose::from_translation(self.origin - Vector::Z * height);
+        let t = l.translation.vector.cast::<f32>();
+        let q = l.rotation.coords.cast::<f32>();
+        let at = Vector::new(t.x, t.y, t.z);
+        let turn = Rotation::from_xyzw(q.x, q.y, q.z, q.w);
+        Some(root * Pose::from_parts(at, turn))
     }
 
     /// Where every link is in the world, with the joints at `angles`.

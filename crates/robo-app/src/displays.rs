@@ -172,6 +172,7 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
     }
     if displays.depth.show {
         let (camera, _) = session.cfg.camera();
+        let link = camera.on.as_deref().and_then(|l| session.link_place(l));
         let points = match real {
             Some(robot) => match (&robot.depth, session.pose()) {
                 (Some(Ok(depth)), Some(pose)) if displays.depth.source != Some(id(depth)) => {
@@ -182,7 +183,7 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                         }
                         _ => None,
                     };
-                    Some(depth_cloud(depth, colours, &camera, &pose))
+                    Some(depth_cloud(depth, colours, &camera, &pose, link))
                 }
                 _ => None,
             },
@@ -194,7 +195,7 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                     displays.depth.source = Some(id(picture));
                     displays.depth.moment = None;
                     let colours = Some(picture.rgba.as_slice());
-                    Some(depth_cloud(picture, colours, &camera, pose))
+                    Some(depth_cloud(picture, colours, &camera, pose, link))
                 }
                 Some(_) => None,
                 None if displays.depth.moment == moment => None,
@@ -208,7 +209,7 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                         metres: look.depth,
                     };
                     let pose = session.true_pose();
-                    Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose))
+                    Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose, link))
                 }
             },
         };
@@ -249,6 +250,7 @@ fn depth_cloud(
     colours: Option<&[u8]>,
     camera: &Camera,
     pose: &Pose,
+    link: Option<([f32; 3], [f32; 4])>,
 ) -> Vec<Point> {
     let (w, h) = (depth.width, depth.height);
     if w == 0 || depth.metres.len() != w * h {
@@ -262,9 +264,21 @@ fn depth_cloud(
     } else {
         Quat::IDENTITY
     };
-    let turn = robot * Quat::from_rotation_y(camera.tilt.to_radians() as f32);
+    // Its yaw, then its tilt down, as the simulation aims it.
+    let yaw = Quat::from_rotation_z(camera.yaw.to_radians() as f32);
+    let aim = yaw * Quat::from_rotation_y(camera.tilt.to_radians() as f32);
     let mount = Vec3::from(camera.position.map(|v| v as f32));
-    let origin = Vec3::from(pose.position.map(|v| v as f32)) + robot * mount;
+    // A camera on an arm's link moves with that link.
+    let (turn, origin) = match link {
+        Some((at, q)) => {
+            let q = Quat::from_array(q).normalize();
+            (q * aim, Vec3::from(at) + q * mount)
+        }
+        None => {
+            let base = Vec3::from(pose.position.map(|v| v as f32));
+            (robot * aim, base + robot * mount)
+        }
+    };
     let mut out = Vec::new();
     for v in (0..h).step_by(step) {
         for u in (0..w).step_by(step) {

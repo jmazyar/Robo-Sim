@@ -40,7 +40,7 @@ const STOPPED_BY_HAND: &str = "A robot that the chat moved was stopped or taken 
                                apps may no longer drive the real robots. Turn the switch on \
                                again to let them.";
 /// What a chat app asks to move a robot, or its tool, by `"do"`.
-const MOVING: &str = "go drive joints grip tool_on tool_off use_tool sit stand pose";
+const MOVING: &str = "go drive joints grip tool_on tool_off use_tool sit stand pose other_arm";
 /// How long a chat app that moved real robots may ask nothing, and wait for
 /// no step, before they stop.
 const QUIET: Duration = Duration::from_millis(1500);

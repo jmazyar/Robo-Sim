@@ -10,16 +10,24 @@ use crate::{NoWay, SENSOR_TIMEOUT, State, paths};
 use nalgebra::{Isometry2, Rotation2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{DriveMethod, Twist};
 
+/// How fast a car backs up to turn towards a point close beside it, in m/s.
+const REVERSE: f64 = 0.3;
+
 impl Navigator {
     /// Whether the corners stay clear of everything when it turns a little.
     /// Only the sign of `turn` counts.
     pub(super) fn can_turn(&self, turn: f64) -> bool {
-        let (Some([l, w]), Some(hits), Some(lidar)) = (self.half, &self.hits, &self.lidar) else {
+        let Some([l, w]) = self.half else {
             return true;
         };
         let inside = |x: f64, y: f64, margin: f64| x.abs() < l + margin && y.abs() < w + margin;
-        !hits.iter().any(|&[x, y]| {
-            let (x, y) = (x + lidar.position[0], y + lidar.position[1]);
+        // What every scanner saw lately, from where it sits.
+        let fresh = self.scanners.iter().filter(|s| s.fresh);
+        let mut hits = fresh.flat_map(|s| {
+            let [x0, y0, _] = s.mount;
+            s.hits.iter().map(move |&[x, y]| (x + x0, y + y0))
+        });
+        !hits.any(|(x, y)| {
             // Nothing outside the circle of its corners can be in the way.
             x.hypot(y) < self.radius + 0.02
                 && (1..=3).any(|i| {
@@ -35,15 +43,18 @@ impl Navigator {
         })
     }
 
-    /// What the scanner and the range sensors see around the robot, in its
-    /// frame. None while a robot with a scanner has no scan yet.
+    /// What the scanners and the range sensors see around the robot, in its
+    /// frame. None while a robot with scanners has no scan lately.
     pub(super) fn seen(&self, tilt: &UnitQuaternion<f64>) -> Option<Vec<Vector2<f64>>> {
+        if !self.scanners.is_empty() && !self.scanners.iter().any(|s| s.fresh) {
+            return None;
+        }
         let mut seen = self.near.clone();
-        if let Some(lidar) = &self.lidar {
-            let hits = self.hits.as_ref()?;
-            for &[x, y] in hits {
-                let p = tilt * (Vector3::new(x, y, 0.0) + Vector3::from(lidar.position));
-                if self.motion == Motion::Flying && (p.z - lidar.position[2]).abs() > 0.4 {
+        for s in self.scanners.iter().filter(|s| s.fresh) {
+            let mount = Vector3::from(s.mount);
+            for &[x, y] in &s.hits {
+                let p = tilt * (Vector3::new(x, y, 0.0) + mount);
+                if self.motion == Motion::Flying && (p.z - mount.z).abs() > 0.4 {
                     continue;
                 }
                 seen.push(p.xy());
@@ -183,7 +194,7 @@ impl Navigator {
     }
 
     pub(super) fn decide(&mut self, now: f64, dt: f64) -> Twist {
-        let blind = self.lidar.is_some() && now - self.scan_at >= SENSOR_TIMEOUT;
+        let blind = !self.scanners.is_empty() && now - self.scan_at >= SENSOR_TIMEOUT;
         let lost = blind || now - self.odom_at >= SENSOR_TIMEOUT;
         let Some(odom) = self.odoms.back().filter(|_| !lost) else {
             self.state = State::NoSensors;
@@ -196,8 +207,9 @@ impl Navigator {
             // One view was not enough: it turns on the spot for another, as a
             // person would turn it. Drones find themselves otherwise.
             let mut out = Twist::default();
+            // A car cannot turn on the spot.
             let unsure = self.reason.is_some() && self.motion != Motion::Flying;
-            if unsure && self.can_turn(1.0) {
+            if unsure && self.min_radius == 0.0 && self.can_turn(1.0) {
                 out.angular[2] = LOOK_AROUND.min(self.max_turn);
             }
             return out;
@@ -243,7 +255,7 @@ impl Navigator {
         } else {
             self.cruise_height
         };
-        if self.lidar.is_none() && self.map.is_none() {
+        if self.scanners.is_empty() && self.map.is_none() {
             self.draw_known_map(at.into(), height);
         }
         if self.motion == Motion::Flying {
@@ -262,13 +274,17 @@ impl Navigator {
         let close = match self.motion {
             // Wind never lets a drone stand quite still.
             Motion::Flying => 2.0 * GOAL_TOLERANCE,
+            // A car cannot shift sideways onto the very spot.
+            _ if self.min_radius > 0.0 => 2.5 * GOAL_TOLERANCE,
             _ => GOAL_TOLERANCE,
         };
         let tolerance = if self.path.is_empty() { 2.0 } else { 1.0 } * close;
         if level && remaining < tolerance {
             self.path.clear();
             self.velocity = Vector2::zeros();
-            if yaw_error.abs() > YAW_TOLERANCE {
+            self.reversing = false;
+            // A car cannot turn on the spot to the goal's heading.
+            if yaw_error.abs() > YAW_TOLERANCE && self.min_radius == 0.0 {
                 self.state = State::Moving;
                 if self.can_turn(yaw_error) {
                     out.angular[2] = (1.5 * yaw_error).clamp(-self.max_turn, self.max_turn);
@@ -327,7 +343,13 @@ impl Navigator {
             return self.dwa(seen, to_aim, speed, dt, here, out);
         }
 
-        let want = if self.motion == Motion::Differential {
+        // How tightly a car steers, 1/m: it turns only as it moves.
+        let mut bend = None;
+        let want = if self.min_radius > 0.0 {
+            let (want, steer) = self.steer(seen, to_aim, speed);
+            bend = Some(steer);
+            want
+        } else if self.motion == Motion::Differential {
             let turn = dir.y.atan2(dir.x);
             out.angular[2] = (2.5 * turn).clamp(-self.max_turn, self.max_turn);
             // Slow down in curves, and turn on the spot for sharp ones.
@@ -401,7 +423,51 @@ impl Navigator {
         };
         out.linear[0] = self.velocity.x;
         out.linear[1] = self.velocity.y;
+        if let Some(bend) = bend {
+            let turn = self.velocity.x * bend;
+            out.angular[2] = turn.clamp(-self.max_turn, self.max_turn);
+        }
         out
+    }
+
+    /// How a car follows the path to `aim`, in its frame, at up to `speed`:
+    /// its velocity, ahead or back, and how tightly it steers, in 1/m, + to
+    /// the left. It turns no tighter than `min_radius`. A point inside its
+    /// tightest circle it cannot reach ahead: it backs up first, steering
+    /// the other way, which turns its front towards the point.
+    fn steer(
+        &mut self,
+        seen: Option<&[Vector2<f64>]>,
+        aim: Vector2<f64>,
+        speed: f64,
+    ) -> (Vector2<f64>, f64) {
+        let tightest = 1.0 / self.min_radius;
+        // The circle that leads from here, as it heads now, through the point.
+        let bend = 2.0 * aim.y / aim.norm_squared().max(1e-9);
+        let side = if aim.y < 0.0 { -1.0 } else { 1.0 };
+        if self.reversing {
+            self.reversing = aim.x <= 0.0 || bend.abs() > 0.7 * tightest;
+        } else {
+            self.reversing = bend.abs() > tightest;
+        }
+        let back = self.speed_limit(seen, -Vector2::x());
+        let ahead = self.speed_limit(seen, Vector2::x());
+        if self.reversing && back > 0.02 {
+            let speed = speed.min(REVERSE).min(back);
+            return (-Vector2::x() * speed, -side * tightest);
+        }
+        if ahead <= 0.02 && back > 0.02 {
+            // Something is just ahead: back up straight.
+            return (-Vector2::x() * back.min(BACK_OFF), 0.0);
+        }
+        // A point behind: around the tightest circle, until it is ahead.
+        let bend = match aim.x > 0.0 {
+            true => bend.clamp(-tightest, tightest),
+            false => side * tightest,
+        };
+        // Slower in tight bends.
+        let slow = 1.0 - 0.5 * bend.abs() / tightest;
+        (Vector2::x() * (speed * slow).min(ahead), bend)
     }
 }
 

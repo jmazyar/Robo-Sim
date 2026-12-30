@@ -1,6 +1,6 @@
 //! Moves an arm's tool to a pose, around obstacles.
 
-use crate::collision::ArmBody;
+use crate::collision::{ArmBody, Outline};
 use crate::kinematics::Chain;
 use crate::planner::{self, blend};
 use crate::{Brain, SENSOR_TIMEOUT, State};
@@ -39,6 +39,9 @@ pub struct ArmBrain {
     /// How it finds a way for its joints.
     planner: robo_msgs::ArmPlanner,
     chain: Chain,
+    /// The names of the joints of `chain` in messages: as the URDF has them,
+    /// or for an arm that a robot carries beside its first, "<arm>/<joint>".
+    names: Vec<String>,
     body: ArmBody,
     speed: f64,
     joints: Option<Vec<f64>>,
@@ -97,6 +100,7 @@ impl ArmBrain {
         let body = ArmBody::of(cfg, &chain)?;
         Ok(Self {
             planner: robo_msgs::ArmPlanner::default(),
+            names: chain.limits.iter().map(|l| l.name.clone()).collect(),
             chain,
             speed: cfg.speed,
             body,
@@ -123,6 +127,34 @@ impl ArmBrain {
     pub fn with(mut self, planner: robo_msgs::ArmPlanner) -> Self {
         self.planner = planner;
         self
+    }
+
+    /// One of the arms that a robot carries beside its first, called `arm`:
+    /// its joints go by "<arm>/<joint>" in messages.
+    pub fn called(mut self, arm: &str) -> Self {
+        for (name, limit) in self.names.iter_mut().zip(&self.chain.limits) {
+            *name = format!("{arm}/{}", limit.name);
+        }
+        self
+    }
+
+    /// Where its parts are now, in a frame in which its base is at `base`,
+    /// for another arm on the same robot to keep clear of. None while its
+    /// joints are not known.
+    pub(crate) fn outline(&self, base: &Isometry3<f64>) -> Option<Outline> {
+        Some(self.body.outline(self.joints.as_deref()?, base))
+    }
+
+    /// Keeps clear of the other arms of the robot that carries it, as their
+    /// `outline`s from its base give them, from now on.
+    pub(crate) fn keep_clear_of(&mut self, others: Vec<Outline>) {
+        self.body.keep_clear_of(others, self.joints.as_deref());
+    }
+
+    /// The arm is carried by a robot whose body is `body`, a box from the
+    /// arm's base, which the arm keeps clear of.
+    pub fn carried_by(&mut self, body: Obstacle) {
+        self.body.carried_by(body);
     }
 
     /// The scene, from the arm's base, which is at `frame` in the scene's
@@ -321,7 +353,10 @@ impl ArmBrain {
         if let Some((_, q)) = self.poses.iter().find(|(n, _)| n == name) {
             return Ok(q.as_slice());
         }
-        let names: Vec<&str> = self.poses.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<&str> = (self.poses.iter())
+            .map(|(n, _)| n.as_str())
+            .filter(|n| *n != robo_msgs::HAND_POSE)
+            .collect();
         let names = names.join(", ");
         Err(format!("This arm has no pose '{name}', only {names}."))
     }
@@ -329,7 +364,7 @@ impl ArmBrain {
     /// A zero stamp in the header means "start now" to ROS controllers.
     fn trajectory(&self, points: Vec<JointTrajectoryPoint>) -> Command {
         Command::Trajectory(JointTrajectory {
-            joint_names: self.chain.limits.iter().map(|l| l.name.clone()).collect(),
+            joint_names: self.names.clone(),
             points,
             ..Default::default()
         })
@@ -455,7 +490,7 @@ impl ArmBrain {
 impl Brain for ArmBrain {
     fn sense(&mut self, sensors: &Sensors, now: f64) {
         let Some(msg) = &sensors.joints else { return };
-        let names = self.chain.limits.iter().map(|l| l.name.as_str());
+        let names = self.names.iter().map(String::as_str);
         if let Some(q) = msg.positions_of(names) {
             self.joints = Some(q);
             self.joints_at = now;
@@ -487,7 +522,7 @@ impl Brain for ArmBrain {
 
     fn pose_joints(&self, name: &str) -> Result<JointState, String> {
         Ok(JointState {
-            name: self.chain.limits.iter().map(|l| l.name.clone()).collect(),
+            name: self.names.clone(),
             position: self.named(name)?.to_vec(),
             ..Default::default()
         })
@@ -567,7 +602,7 @@ impl Brain for ArmBrain {
             });
         };
         Ok(JointState {
-            name: self.chain.limits.iter().map(|l| l.name.clone()).collect(),
+            name: self.names.clone(),
             position,
             ..Default::default()
         })

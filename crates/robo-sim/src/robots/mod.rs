@@ -62,9 +62,11 @@ pub(crate) enum Robot {
 
 impl Robot {
     pub fn command(&mut self, cmd: &Command, now: f64) -> anyhow::Result<()> {
-        // The arm's commands go to the arm, also to one that a robot carries.
+        // The arm's commands go to the arm, also to one that a robot carries,
+        // and a trajectory for another arm that it carries to that one.
+        let k = self.arm_for(cmd);
         if !matches!(cmd, Command::Velocity(_))
-            && let Some(arm) = self.arm_mut()
+            && let Some(arm) = self.arm_at_mut(k)
         {
             match cmd {
                 Command::Trajectory(t) => arm.follow(t, now)?,
@@ -88,7 +90,7 @@ impl Robot {
     /// later.
     pub fn check(&self, cmd: &Command) -> anyhow::Result<()> {
         if !matches!(cmd, Command::Velocity(_))
-            && let Some(arm) = self.arm()
+            && let Some(arm) = self.arm_at(self.arm_for(cmd))
         {
             return match cmd {
                 Command::Trajectory(t) => arm.plan(t).map(drop),
@@ -132,6 +134,9 @@ impl Robot {
         {
             arm.actuate(world, now);
         }
+        for arm in self.more_arms_mut() {
+            arm.actuate(world, now);
+        }
     }
 
     /// An arm robot's arm, or the arm that a robot carries.
@@ -161,6 +166,65 @@ impl Robot {
         }
     }
 
+    /// The arms that a wheeled or walking robot carries beside its first.
+    pub fn more_arms(&self) -> &[ArmSim] {
+        match self {
+            Robot::Mobile(r) => &r.more_arms,
+            Robot::Legged(r) => &r.more_arms,
+            Robot::Drone(_) | Robot::Arm(_) => &[],
+        }
+    }
+
+    fn more_arms_mut(&mut self) -> &mut [ArmSim] {
+        match self {
+            Robot::Mobile(r) => &mut r.more_arms,
+            Robot::Legged(r) => &mut r.more_arms,
+            Robot::Drone(_) | Robot::Arm(_) => &mut [],
+        }
+    }
+
+    /// Every arm of the robot: its first, then the others that it carries.
+    pub fn arms(&self) -> impl Iterator<Item = &ArmSim> {
+        self.arm().into_iter().chain(self.more_arms())
+    }
+
+    /// The `k`th of `arms`: 0 for the first.
+    pub fn arm_at(&self, k: usize) -> Option<&ArmSim> {
+        match k {
+            0 => self.arm(),
+            _ => self.more_arms().get(k - 1),
+        }
+    }
+
+    pub fn arm_at_mut(&mut self, k: usize) -> Option<&mut ArmSim> {
+        match k {
+            0 => self.arm_mut(),
+            _ => self.more_arms_mut().get_mut(k - 1),
+        }
+    }
+
+    /// Which of `arms` a command is for: a trajectory whose joints are
+    /// called "<arm name>/<joint>" is for that one of the other arms that
+    /// the robot carries; everything else is for the first.
+    fn arm_for(&self, cmd: &Command) -> usize {
+        let Command::Trajectory(t) = cmd else {
+            return 0;
+        };
+        let Some((arm, _)) = t.joint_names.first().and_then(|n| n.split_once('/')) else {
+            return 0;
+        };
+        (self.more_arms().iter())
+            .position(|a| a.name() == arm)
+            .map_or(0, |k| k + 1)
+    }
+
+    /// Where the link called `name` of any of its arms is now, as
+    /// `ArmSim::frame` finds it: "tool" or "Link6" on the first arm,
+    /// "left/tool" or "left/Link6" on the one called "left".
+    pub fn arm_frame(&self, world: &PhysicsWorld, name: &str) -> Option<Pose> {
+        self.arms().find_map(|a| a.frame(world, name))
+    }
+
     /// The body whose pose is the robot's pose, and its height above the point
     /// that the pose is reported for.
     pub fn base(&self) -> (RigidBodyHandle, f32) {
@@ -186,6 +250,7 @@ impl Robot {
             Robot::Arm(_) => return Vec::new(),
         };
         all.extend(self.carried().into_iter().flat_map(ArmSim::bodies));
+        all.extend(self.more_arms().iter().flat_map(ArmSim::bodies));
         all
     }
 
@@ -216,6 +281,23 @@ fn carry(
     let carried = ArmSim::carried(arm, world, body, mount);
     let carried = carried.context("in the arm that the robot carries")?;
     Ok(Some(carried))
+}
+
+/// The arms that a robot carries beside its first, each bolted to `body` as
+/// `carry` bolts the first, and called by its name.
+fn carry_more(
+    arms: &[Arm],
+    world: &mut PhysicsWorld,
+    body: RigidBodyHandle,
+    height: f32,
+) -> anyhow::Result<Vec<ArmSim>> {
+    let mut out = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let carried = carry(Some(arm), world, body, height);
+        let carried = carried.with_context(|| format!("in the arm '{}'", arm.name))?;
+        out.extend(carried.map(|a| a.call(&arm.name)));
+    }
+    Ok(out)
 }
 
 fn finite(t: &Twist) -> anyhow::Result<Twist> {

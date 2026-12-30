@@ -73,12 +73,8 @@ fn build(world: &World, folder: &Path, warnings: &mut Warnings) -> anyhow::Resul
         name: world.name.replace('_', " "),
         floor: [0.0; 2],
         start: [0.0; 3],
-        boxes: Vec::new(),
-        cylinders: Vec::new(),
-        meshes: Vec::new(),
-        places: Vec::new(),
-        zones: Vec::new(),
-        robots: Vec::new(),
+        geo: None,
+        ..Scene::default()
     };
     let mut add = Adder {
         scene: &mut scene,

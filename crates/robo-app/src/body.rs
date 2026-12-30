@@ -253,6 +253,12 @@ pub struct Asked {
     arm_angles: Option<Vec<f64>>,
     /// Fold all or Unfold all, and for how many frames more.
     fold: Option<(bool, u8)>,
+    /// The kinematics of the arms beside the first, if they could be read,
+    /// with each arm's model, for the robot and the simulation `more_of`.
+    more: Vec<(PathBuf, Option<Chain>)>,
+    more_of: (usize, u32),
+    /// Their joint angles while a slider is dragged, one entry per arm.
+    more_angles: Vec<Option<Vec<f64>>>,
 }
 
 /// What the window's buttons ask for.
@@ -262,12 +268,19 @@ enum Order {
     /// The model's pose is saved, with these angles.
     Save(String, BTreeMap<String, f64>),
     Delete(List, String),
-    /// The arm moves to these joint angles.
+    /// The arm moves to these joint angles, joint by joint.
     ArmTo(Vec<f64>),
+    /// The arm moves to the pose that it starts in.
+    ArmHome,
     /// The arm's pose is saved, with these joint angles.
     ArmSave(String, Vec<f64>),
     /// The model takes its angles, as `Hold`, and the arm moves to these.
     Both(Vec<f64>),
+    /// One of the arms beside the first, by its number, moves to these
+    /// joint angles, joint by joint.
+    OtherTo(usize, Vec<f64>),
+    /// It moves to the pose that it starts in.
+    OtherHome(usize),
     /// One pose for both is saved: the model's angles and the arm's.
     BothSave(String, BTreeMap<String, f64>, Vec<f64>),
 }
@@ -399,6 +412,17 @@ pub fn window(
         None if posing.arm.chain.is_some() => posing.arm = ArmDots::default(),
         None => {}
     }
+    // The arms beside the first, read again for another robot or arm.
+    let more = session.cfg.more_arms();
+    let read = asked.more.iter().map(|(urdf, _)| urdf);
+    if asked.more_of != of || !read.eq(more.iter().map(|a| &a.urdf)) {
+        asked.more = (more.iter())
+            .map(|a| (a.urdf.clone(), Chain::of(a).ok()))
+            .collect();
+        asked.more_of = of;
+        asked.more_angles = vec![None; more.len()];
+    }
+    let more_chains = std::mem::take(&mut asked.more);
     let chain = posing.arm.chain.take();
     let arm_chain = chain.as_ref().and_then(|(_, _, c)| c.as_ref());
     let moves = session.can_move();
@@ -458,6 +482,31 @@ pub fn window(
                 if let Some(o) = part.flatten() {
                     order = Some(o);
                 }
+                // A move that the arm did not take says why.
+                if let Some(why) = session.arm_refused() {
+                    ui.colored_label(ui.visuals().error_fg_color, why);
+                }
+            }
+            // One section for each of the other arms.
+            for (j, arm) in session.cfg.more_arms().iter().enumerate() {
+                let chain = more_chains.get(j).and_then(|(_, c)| c.as_ref());
+                let Some(angles) = asked.more_angles.get_mut(j) else {
+                    continue;
+                };
+                let title = format!("Arm {}", arm.name);
+                let part = section(ui, &title, fold, |ui| match chain {
+                    Some(chain) => {
+                        let now = other_now(arm, chain, &session.joints);
+                        other_arm_part(ui, j + 1, arm, chain, &now, moves, angles)
+                    }
+                    None => {
+                        ui.weak("The arm's model could not be read.");
+                        None
+                    }
+                });
+                if let Some(o) = part.flatten() {
+                    order = Some(o);
+                }
             }
             if let (Some((skin, arm)), Some(now)) = (one, &now) {
                 let angles = &mut posing.angles;
@@ -483,7 +532,14 @@ pub fn window(
         Some(Order::Delete(part, name)) => delete(&mut session, &options, part, &name),
         Some(Order::ArmTo(q)) => {
             if let Some(chain) = arm_chain.filter(|c| c.limits.len() == q.len()) {
-                session.move_tool_to(crate::arm::pose(chain, &q));
+                session.move_arm_to(&q, crate::arm::pose(chain, &q));
+            }
+        }
+        Some(Order::ArmHome) => {
+            let arm = session.cfg.arm();
+            let home = arm.map(|a| a.home.clone()).unwrap_or_default();
+            if let Some(chain) = arm_chain.filter(|c| c.limits.len() == home.len()) {
+                session.arm_home(crate::arm::pose(chain, &home));
             }
         }
         Some(Order::ArmSave(name, q)) => {
@@ -494,7 +550,21 @@ pub fn window(
         Some(Order::Both(q)) => {
             hold_all(&mut session, i, &mut posing);
             if let Some(chain) = arm_chain.filter(|c| c.limits.len() == q.len()) {
-                session.move_tool_to(crate::arm::pose(chain, &q));
+                session.move_arm_to(&q, crate::arm::pose(chain, &q));
+            }
+        }
+        Some(Order::OtherTo(k, q)) => {
+            let chain = more_chains.get(k - 1).and_then(|(_, c)| c.as_ref());
+            if let Some(chain) = chain.filter(|c| c.limits.len() == q.len()) {
+                session.move_arm_of(k, &q, crate::arm::pose(chain, &q));
+            }
+        }
+        Some(Order::OtherHome(k)) => {
+            let arm = session.cfg.more_arms().get(k - 1);
+            let home = arm.map(|a| a.home.clone()).unwrap_or_default();
+            let chain = more_chains.get(k - 1).and_then(|(_, c)| c.as_ref());
+            if let Some(chain) = chain.filter(|c| c.limits.len() == home.len()) {
+                session.arm_home_of(k, crate::arm::pose(chain, &home));
             }
         }
         Some(Order::BothSave(name, pose, q)) => {
@@ -509,6 +579,7 @@ pub fn window(
         None => {}
     }
     posing.arm.chain = chain;
+    asked.more = more_chains;
     Ok(())
 }
 
@@ -916,36 +987,14 @@ fn arm_part(
     let mut order = None;
     ui.label(RichText::new("Joints").strong());
     ui.weak(if moves { ARM_ABOUT } else { WAITS });
-    let moving = chain.moving();
-    for (k, limit) in chain.limits.iter().enumerate() {
-        let slides = moving.get(k).is_some_and(|(_, s)| *s);
-        let value = asked.arm_angles.as_ref().map_or(now[k], |q| q[k]);
-        let (mut shown, suffix, range) = if slides {
-            (value, " m", limit.min..=limit.max)
-        } else {
-            let range = limit.min.to_degrees()..=limit.max.to_degrees();
-            (value.to_degrees(), "°", range)
-        };
-        let slider = egui::Slider::new(&mut shown, range)
-            .text(limit.name.as_str())
-            .suffix(suffix)
-            .max_decimals(2);
-        let response = ui.add(slider);
-        if response.changed() {
-            let q = asked.arm_angles.get_or_insert_with(|| now.to_vec());
-            q[k] = if slides { shown } else { shown.to_radians() };
-        }
-        // The arm moves when the slider is let go.
-        let done = response.drag_stopped() || (response.changed() && !response.dragged());
-        if done && let Some(q) = asked.arm_angles.take() {
-            order = Some(Order::ArmTo(q));
-        }
+    if let Some(q) = joint_sliders(ui, chain, now, &mut asked.arm_angles) {
+        order = Some(Order::ArmTo(q));
     }
     let fits = arm.home.len() == chain.limits.len();
     let home = ui.add_enabled(fits, egui::Button::new("Home"));
     if home.on_hover_text(HOME).clicked() {
         asked.arm_angles = None;
-        order = Some(Order::ArmTo(arm.home.clone()));
+        order = Some(Order::ArmHome);
     }
     ui.label(RichText::new("Saved poses").strong());
     let mut listed = false;
@@ -974,6 +1023,89 @@ fn arm_part(
         order = Some(Order::ArmSave(key, q));
     }
     order
+}
+
+/// A slider for each of an arm's joints, at `now`, or at `angles` while
+/// they are being set: the angles to move to, once a slider is let go.
+fn joint_sliders(
+    ui: &mut egui::Ui,
+    chain: &Chain,
+    now: &[f64],
+    angles: &mut Option<Vec<f64>>,
+) -> Option<Vec<f64>> {
+    let mut chosen = None;
+    let moving = chain.moving();
+    for (k, limit) in chain.limits.iter().enumerate() {
+        let slides = moving.get(k).is_some_and(|(_, s)| *s);
+        let value = angles.as_ref().map_or(now[k], |q| q[k]);
+        let (mut shown, suffix, range) = if slides {
+            (value, " m", limit.min..=limit.max)
+        } else {
+            let range = limit.min.to_degrees()..=limit.max.to_degrees();
+            (value.to_degrees(), "°", range)
+        };
+        let slider = egui::Slider::new(&mut shown, range)
+            .text(limit.name.as_str())
+            .suffix(suffix)
+            .max_decimals(2);
+        let response = ui.add(slider);
+        if response.changed() {
+            let q = angles.get_or_insert_with(|| now.to_vec());
+            q[k] = if slides { shown } else { shown.to_radians() };
+        }
+        // The arm moves when the slider is let go.
+        let done = response.drag_stopped() || (response.changed() && !response.dragged());
+        if done && let Some(q) = angles.take() {
+            chosen = Some(q);
+        }
+    }
+    chosen
+}
+
+/// One of the arms beside the first, number `which` among the robot's arms:
+/// its joints, Home, and its saved poses to move to. Poses are saved for
+/// the first arm only.
+fn other_arm_part(
+    ui: &mut egui::Ui,
+    which: usize,
+    arm: &Arm,
+    chain: &Chain,
+    now: &[f64],
+    moves: bool,
+    angles: &mut Option<Vec<f64>>,
+) -> Option<Order> {
+    let mut order = None;
+    ui.weak(if moves { ARM_ABOUT } else { WAITS });
+    if let Some(q) = joint_sliders(ui, chain, now, angles) {
+        order = Some(Order::OtherTo(which, q));
+    }
+    let fits = arm.home.len() == chain.limits.len();
+    let home = ui.add_enabled(fits, egui::Button::new("Home"));
+    if home.on_hover_text(HOME).clicked() {
+        *angles = None;
+        order = Some(Order::OtherHome(which));
+    }
+    if !arm.poses.is_empty() {
+        ui.label(RichText::new("Saved poses").strong());
+    }
+    for (name, q) in &arm.poses {
+        let button = ui.button(name.as_str()).on_hover_text(SHOW_ARM);
+        if button.clicked() {
+            order = Some(Order::OtherTo(which, q.clone()));
+        }
+    }
+    order
+}
+
+/// The joint angles now of one of the arms beside the first, whose joints
+/// the simulation measures as "<arm>/<joint>", else as it starts.
+fn other_now(arm: &Arm, chain: &Chain, joints: &[(String, f64)]) -> Vec<f64> {
+    (chain.limits.iter().enumerate())
+        .map(|(k, limit)| {
+            let name = format!("{}/{}", arm.name, limit.name);
+            arm_angle(&name, k, &arm.home, joints)
+        })
+        .collect()
 }
 
 /// The poses of one name for the model and the arm: each shows once, Show
@@ -1450,7 +1582,7 @@ fn arm_to(session: &mut Session, dots: &ArmDots, turn: &Turn) {
     }
     let mut q = dots.q.clone();
     q[turn.k] = turn.angle;
-    session.move_tool_to(crate::arm::pose(chain, &q));
+    session.move_arm_to(&q, crate::arm::pose(chain, &q));
 }
 
 /// The handle nearest to `cursor` on the screen, if one is near enough, of

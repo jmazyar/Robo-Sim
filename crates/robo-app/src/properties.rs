@@ -8,7 +8,7 @@ use crate::fit::on_text;
 use crate::library::Angles;
 use crate::panel::Files;
 use crate::session::Session;
-use crate::{Options, restart};
+use crate::{Options, Show, restart};
 use bevy::prelude::*;
 use bevy_egui::egui;
 use egui::RichText;
@@ -26,6 +26,8 @@ const UNDO: &str = "Puts back the values that the robot's file has.";
 const REDO: &str = "Brings back the changes that Undo changes took away.";
 const STALE: &str = "The changes made here earlier were left out: the robot's file changed since.";
 const SENSORS: &str = "To add or take away sensors, use Robots > Choose sensors… instead.";
+const MOUNT: &str = "Everything on the robot in one tree: sensors, lights, pan-tilt heads, more \
+                     arms, and the tools on each arm.";
 const SEVERAL: &str = "It has several of these. Move them in Robots > Choose sensors….";
 const IN_FILE: &str =
     "This is only in the robot's file. Change it in any text editor, then load the robot again.";
@@ -73,7 +75,9 @@ const DRIVE: Field = Field {
     min: 0.0,
     max: 0.0,
     about: "Two driven wheels: it turns by driving them at different speeds. Mecanum or swerve \
-            wheels: it can also move sideways.",
+            wheels: it can also move sideways. Car: it steers its front wheels and cannot turn \
+            on the spot. Tracks: as two wheels, but they slip when it turns. Boat: two \
+            thrusters on the scene's water.",
 };
 
 const SIZE: Field = Field {
@@ -119,6 +123,35 @@ const TRACK: Field = Field {
     min: 0.01,
     max: 20.0,
     about: "Track: the distance between the two driven wheels, in metres.",
+};
+
+const WHEELBASE: Field = Field {
+    key: "wheelbase",
+    name: "Wheelbase",
+    unit: " m",
+    min: 0.0,
+    max: 20.0,
+    about: "From the front wheels to the back ones, in metres. 0: seven tenths of its length. \
+            The longer, the wider it turns.",
+};
+
+const MAX_STEER: Field = Field {
+    key: "max_steer",
+    name: "Steering",
+    unit: DEG,
+    min: 1.0,
+    max: 79.0,
+    about: "How far the front wheels steer to each side. The less, the wider it turns.",
+};
+
+const TRACK_SLIP: Field = Field {
+    key: "track_slip",
+    name: "Track slip",
+    unit: "",
+    min: 0.0,
+    max: 0.95,
+    about: "How much of a turn the tracks lose by slipping sideways: 0 for none, 0.2 for most \
+            tracks. The more, the slower it turns.",
 };
 
 const MAX_SPEED: Field = Field {
@@ -405,7 +438,7 @@ type Seen = (PathBuf, Option<SystemTime>);
 
 /// The arm robots of the library, by name, and how many robots it had when
 /// they were looked for.
-type Arms = (usize, Vec<(String, PathBuf)>);
+pub(crate) type Arms = (usize, Vec<(String, PathBuf)>);
 
 /// Which simulation and robot a file was found for, and the file, or why
 /// it was not found.
@@ -565,6 +598,7 @@ pub fn tab(
     files: Res<Files>,
     mut state: Local<Working>,
     mut shown: Local<u64>,
+    mut show: ResMut<Show>,
 ) {
     // Read the file afresh when the window shows again.
     let pass = ui.ctx().cumulative_pass_nr();
@@ -574,11 +608,14 @@ pub fn tab(
     }
     *shown = pass;
     let (robots, angles) = (&files.0.robots, files.1.angles);
-    contents(ui, &mut session, &options, &mut state, angles, robots);
+    if contents(ui, &mut session, &options, &mut state, angles, robots) {
+        show.rig = true;
+        crate::dock::bring_to_front(ui.ctx(), crate::rig::TITLE);
+    }
 }
 
 /// Angles show in the chosen unit. `robots`: the library's, to take arms
-/// from.
+/// from. Returns whether Open Mount… was pressed.
 fn contents(
     ui: &mut egui::Ui,
     session: &mut Session,
@@ -586,17 +623,17 @@ fn contents(
     state: &mut Working,
     angles: Angles,
     robots: &[PathBuf],
-) {
+) -> bool {
     if session.is_real() {
         ui.label("Disconnect the real robot first: this changes the robot's file.");
-        return;
+        return false;
     }
     let robot = match state.file.get(session, options) {
         Ok(robot) => robot,
         Err(e) => {
             let e = format!("The robot's file is not found: {e}");
             ui.colored_label(ui.visuals().error_fg_color, e);
-            return;
+            return false;
         }
     };
     state.load(&robot);
@@ -610,7 +647,7 @@ fn contents(
     let Some(v) = &mut state.values else {
         let problem = state.problem.as_deref().unwrap_or(IN_FILE);
         ui.colored_label(red, problem);
-        return;
+        return false;
     };
     ui.label(ABOUT);
     let mut changed = fields(ui, &mut v.now, &v.wrong, angles, &slides);
@@ -621,6 +658,8 @@ fn contents(
     }
     ui.add_space(4.0);
     ui.weak(SENSORS);
+    // More arms, tools, lights and heads: all in one place.
+    let mount = ui.button("Open Mount…").on_hover_text(MOUNT).clicked();
     ui.separator();
     let edited = v.edited;
     if let Some(wrong) = v.wrong.get("") {
@@ -668,6 +707,7 @@ fn contents(
             }
         }
     }
+    mount
 }
 
 /// Starts the simulation again after the chosen robot's file changed. A
@@ -820,7 +860,7 @@ impl Form<'_> {
         egui::ComboBox::from_id_salt("drive")
             .selected_text(drive_name(before))
             .show_ui(ui, |ui| {
-                for d in [Drive::Differential, Drive::Omni] {
+                for d in Drive::ALL {
                     ui.selectable_value(drive, d, drive_name(d));
                 }
             })
@@ -875,6 +915,9 @@ fn drive_name(drive: Drive) -> &'static str {
     match drive {
         Drive::Differential => "Two driven wheels",
         Drive::Omni => "Mecanum or swerve",
+        Drive::Car => "Car (steers)",
+        Drive::Tracks => "Tracks",
+        Drive::Boat => "Boat",
     }
 }
 
@@ -931,6 +974,14 @@ fn fields(
                 form.number(ui, &MASS, &mut m.mass);
                 form.number(ui, &WHEEL_RADIUS, &mut m.wheel_radius);
                 form.number(ui, &TRACK, &mut m.track);
+                match m.drive {
+                    Drive::Car => {
+                        form.number(ui, &WHEELBASE, &mut m.wheelbase);
+                        form.number(ui, &MAX_STEER, &mut m.max_steer);
+                    }
+                    Drive::Tracks => form.number(ui, &TRACK_SLIP, &mut m.track_slip),
+                    _ => {}
+                }
             });
             section(ui, "Speeds", |ui| {
                 form.number(ui, &MAX_SPEED, &mut m.max_speed);
@@ -1176,15 +1227,14 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
     match &cfg.kind {
         RobotKind::Mobile(m) => {
             let t = "type.mobile";
-            let drive = match m.drive {
-                Drive::Differential => "\"differential\"",
-                Drive::Omni => "\"omni\"",
-            };
-            all.put(t, "drive", drive.to_owned());
+            all.put(t, "drive", format!("\"{}\"", m.drive.name()));
             all.put(t, "size", list(&m.size));
             all.put(t, "mass", num(m.mass));
             all.put(t, "wheel_radius", num(m.wheel_radius));
             all.put(t, "track", num(m.track));
+            all.put(t, "wheelbase", num(m.wheelbase));
+            all.put(t, "max_steer", num(m.max_steer));
+            all.put(t, "track_slip", num(m.track_slip));
             all.put(t, "max_speed", num(m.max_speed));
             all.put(t, "max_accel", num(m.max_accel));
             all.put(t, "max_turn", num(m.max_turn));
@@ -1357,7 +1407,7 @@ fn arm_changed(
 }
 
 /// The table of a robot that can carry an arm: wheeled and walking robots.
-fn carrier(cfg: &RobotConfig) -> Option<&'static str> {
+pub(crate) fn carrier(cfg: &RobotConfig) -> Option<&'static str> {
     match cfg.kind {
         RobotKind::Mobile(_) => Some("type.mobile"),
         RobotKind::Legged(_) => Some("type.legged"),
@@ -1473,7 +1523,10 @@ fn carried(
 
 /// The arm robots of the library, by name. They are looked for when the
 /// list is first shown, and again when robots were added or removed.
-fn arm_list<'a>(arms: &'a mut Option<Arms>, robots: &[PathBuf]) -> &'a [(String, PathBuf)] {
+pub(crate) fn arm_list<'a>(
+    arms: &'a mut Option<Arms>,
+    robots: &[PathBuf],
+) -> &'a [(String, PathBuf)] {
     let known = arms.as_ref().map(|(count, _)| *count);
     if known != Some(robots.len()) {
         let found = robots.iter().filter_map(|f| arm_robot(f.as_path()));
@@ -1521,7 +1574,7 @@ fn add_arm(v: &mut Values, source: &Path, robot: &Path) -> anyhow::Result<()> {
 /// Where a new arm sits: on the middle of the back of a robot that walks,
 /// as a Unitree Go2 carries its D1, where its weight is between the legs;
 /// at the top of the front of others, where it reaches ahead.
-fn arm_place(cfg: &RobotConfig) -> [f64; 3] {
+pub(crate) fn arm_place(cfg: &RobotConfig) -> [f64; 3] {
     let walks = matches!(cfg.kind, RobotKind::Legged(_));
     match crate::fit::body(cfg) {
         Some([_, top, _]) if walks => [0.0, 0.0, round(top)],
@@ -1540,7 +1593,7 @@ fn round(v: f64) -> f64 {
 /// and the tables under it come along with their notes. Paths, of the
 /// model and of tools, are what `path` makes of the old ones. Cameras stay
 /// behind: a robot's cameras sit on the arm with `on`.
-fn arm_table(text: &str, table: &str, path: impl Fn(&str) -> String) -> String {
+pub(crate) fn arm_table(text: &str, table: &str, path: impl Fn(&str) -> String) -> String {
     let mut out: Vec<String> = Vec::new();
     let (mut inside, mut open) = (false, 0);
     for line in text.lines() {
@@ -1588,7 +1641,7 @@ fn quoted(code: &str) -> Option<&str> {
 /// `to` as a path from the folder `from`, with `..` where needed. A path
 /// that has nothing in common with `from`, such as on another drive, stays
 /// whole.
-fn relative(from: &Path, to: &Path) -> PathBuf {
+pub(crate) fn relative(from: &Path, to: &Path) -> PathBuf {
     let a: Vec<_> = from.components().collect();
     let b: Vec<_> = to.components().collect();
     let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -1606,7 +1659,7 @@ fn relative(from: &Path, to: &Path) -> PathBuf {
 }
 
 /// A path as the robot's file has it: with / on every system.
-fn path_text(path: &Path) -> String {
+pub(crate) fn path_text(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -1745,7 +1798,7 @@ fn find(text: &str, table: &str, key: &str) -> Option<Found> {
 
 /// How many more brackets a line opens than it closes, outside of strings
 /// and notes.
-fn depth(line: &str) -> i32 {
+pub(crate) fn depth(line: &str) -> i32 {
     let mut open = 0;
     for (_, c) in code(line) {
         match c {
@@ -1805,7 +1858,7 @@ fn replace_lines(text: &str, table: &str, key: &str, value: &str) -> anyhow::Res
 }
 
 /// A line of the robot's file, and the note after `#` on it.
-fn split_note(line: &str) -> (&str, Option<&str>) {
+pub(crate) fn split_note(line: &str) -> (&str, Option<&str>) {
     match code(line).into_iter().find(|(_, c)| *c == '#') {
         Some((i, _)) => (&line[..i], Some(&line[i..])),
         None => (line, None),

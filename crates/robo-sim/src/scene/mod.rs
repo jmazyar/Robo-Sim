@@ -2,9 +2,22 @@
 
 mod people;
 mod physics;
+mod sensing;
+mod terrain;
+mod things;
 
 pub(crate) use people::Walker;
 pub(crate) use physics::{CEILING, FLOOR_GRIP, Names, fence, upright_cylinder};
+pub(crate) use sensing::Air;
+pub use sensing::{GasSource, Randomize, SoundSource};
+pub use terrain::{STEEP, Terrain};
+pub(crate) use things::Things;
+pub use things::{
+    Button, Conveyor, Door, Drawer, Gauge, Lift, Ramp, SceneLight, Stairs, ThingKind,
+    ThingReading, Trigger, Valve, daylight, sun_direction,
+};
+
+pub use crate::water::{Water, Wind};
 
 use crate::Noise;
 use crate::suite::Goal;
@@ -15,7 +28,7 @@ use robo_msgs::{Obstacle, ObstacleShape, RobotConfig, RobotKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub name: String,
@@ -24,6 +37,19 @@ pub struct Scene {
     /// 0 along x, 90 along y.
     #[serde(default)]
     pub start: [f32; 3],
+    /// Where on the Earth the scene is, for satellite positioning, compasses
+    /// and barometers. None: see `Geo::default`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<Geo>,
+    /// Water over the floor, which boats float on: `[water]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water: Option<Water>,
+    /// Wind, which pushes drones and boats: `[wind]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<Wind>,
+    /// Uneven ground over the floor, such as hills: `[terrain]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<Terrain>,
     #[serde(default, rename = "box", skip_serializing_if = "Vec::is_empty")]
     pub boxes: Vec<BoxItem>,
     #[serde(default, rename = "cylinder", skip_serializing_if = "Vec::is_empty")]
@@ -41,10 +67,85 @@ pub struct Scene {
     /// simulation.
     #[serde(default, rename = "robot", skip_serializing_if = "Vec::is_empty")]
     pub robots: Vec<SceneRobot>,
+    // Things that robots work with: see `things`.
+    #[serde(default, rename = "door", skip_serializing_if = "Vec::is_empty")]
+    pub doors: Vec<Door>,
+    #[serde(default, rename = "drawer", skip_serializing_if = "Vec::is_empty")]
+    pub drawers: Vec<Drawer>,
+    #[serde(default, rename = "valve", skip_serializing_if = "Vec::is_empty")]
+    pub valves: Vec<Valve>,
+    #[serde(default, rename = "gauge", skip_serializing_if = "Vec::is_empty")]
+    pub gauges: Vec<Gauge>,
+    #[serde(default, rename = "button", skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<Button>,
+    #[serde(default, rename = "conveyor", skip_serializing_if = "Vec::is_empty")]
+    pub conveyors: Vec<Conveyor>,
+    #[serde(default, rename = "lift", skip_serializing_if = "Vec::is_empty")]
+    pub lifts: Vec<Lift>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stairs: Vec<Stairs>,
+    #[serde(default, rename = "ramp", skip_serializing_if = "Vec::is_empty")]
+    pub ramps: Vec<Ramp>,
+    /// Areas that do something when a robot goes into them.
+    #[serde(default, rename = "trigger", skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<Trigger>,
+    /// The sun at a time of day, and lamps.
+    #[serde(default, rename = "light", skip_serializing_if = "Vec::is_empty")]
+    pub lights: Vec<SceneLight>,
+    /// Where a gas comes out, such as CO2 from a leak: what gas sensors
+    /// smell, `[[gas]]`.
+    #[serde(default, rename = "gas", skip_serializing_if = "Vec::is_empty")]
+    pub gases: Vec<GasSource>,
+    /// What makes a sound, such as an alarm: what microphones hear,
+    /// `[[sound]]`.
+    #[serde(default, rename = "sound", skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<SoundSource>,
+    /// Changes the scene a little each time the simulation starts again:
+    /// `[randomize]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub randomize: Option<Randomize>,
 }
 
 /// What the app and programs call a scene's first robot.
 pub const MAIN: &str = "main";
+
+/// Where a scene is on the Earth: `[geo]` in a scene file. Its middle, x = 0
+/// and y = 0 on the floor, is at `lat`, `lon` and `height`.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Geo {
+    /// Latitude, in degrees: + north of the equator.
+    pub lat: f64,
+    /// Longitude, in degrees: + east of Greenwich.
+    pub lon: f64,
+    /// The floor's height above the sea, in metres.
+    #[serde(default)]
+    pub height: f64,
+    /// Which way north is in the scene, in degrees as headings are: 0 along
+    /// x, 90 along y.
+    #[serde(default = "Geo::default_north")]
+    pub north: f64,
+}
+
+impl Geo {
+    fn default_north() -> f64 {
+        90.0
+    }
+}
+
+impl Default for Geo {
+    /// A scene without `[geo]` lies where the equator meets the prime
+    /// meridian, at sea level, with north along y: a place that belongs to
+    /// nobody, far out at sea.
+    fn default() -> Self {
+        Self {
+            lat: 0.0,
+            lon: 0.0,
+            height: 0.0,
+            north: Self::default_north(),
+        }
+    }
+}
 
 /// Another robot in a scene, beside the first one.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -380,12 +481,10 @@ impl Scene {
             name: name.to_owned(),
             floor,
             start,
+            geo: None,
             boxes,
             cylinders: posts,
-            meshes: Vec::new(),
-            places: Vec::new(),
-            zones: Vec::new(),
-            robots: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -395,11 +494,16 @@ impl Scene {
         [x, y, heading.to_radians()]
     }
 
-    /// The zones to keep out of, as `Brain::set_keep_out` takes them.
+    /// The zones to keep out of, as `Brain::set_keep_out` takes them, and
+    /// the ground that is too steep to go on: see `STEEP`.
     pub fn keep_out(&self) -> Vec<[f64; 4]> {
         let area = |z: &Zone| [z.at[0], z.at[1], z.size[0], z.size[1]].map(f64::from);
         let areas = self.zones.iter().filter(|z| z.keep_out);
-        areas.map(area).collect()
+        let mut out: Vec<[f64; 4]> = areas.map(area).collect();
+        if let Some(t) = &self.terrain {
+            out.extend(t.steep_areas(STEEP));
+        }
+        out
     }
 
     pub fn zone(&self, name: &str) -> Option<&Zone> {
@@ -512,6 +616,12 @@ impl Scene {
                 list(&z.size)
             );
         }
+        crate::water::check(self.water.as_ref(), self.wind.as_ref())?;
+        if let Some(t) = &self.terrain {
+            t.check()?;
+        }
+        self.check_sensing()?;
+        self.check_things()?;
         self.check_robots()
     }
 

@@ -32,6 +32,8 @@ enum Tab {
     Displays,
     Sensors,
     Fit,
+    /// The Mount window: everything fitted to the robot, in one tree.
+    Rig,
     Properties,
     Voice,
     Faults,
@@ -45,7 +47,7 @@ enum Tab {
 
 impl Tab {
     /// Every window that can close.
-    const TOOLS: [Tab; 13] = [
+    const TOOLS: [Tab; 14] = [
         Tab::Program,
         Tab::Missions,
         Tab::Graphs,
@@ -53,6 +55,7 @@ impl Tab {
         Tab::Displays,
         Tab::Sensors,
         Tab::Fit,
+        Tab::Rig,
         Tab::Properties,
         Tab::Voice,
         Tab::Faults,
@@ -71,6 +74,7 @@ impl Tab {
             Tab::Displays => "Displays",
             Tab::Sensors => "Sensors",
             Tab::Fit => "Choose sensors",
+            Tab::Rig => crate::rig::TITLE,
             Tab::Properties => "Robot properties",
             Tab::Voice => "Voice",
             Tab::Faults => "Faults",
@@ -96,7 +100,7 @@ impl Tab {
     fn first_rect(self, area: egui::Rect) -> egui::Rect {
         let (width, height) = match self {
             Tab::Program => (540.0, 560.0),
-            Tab::Fit => (520.0, 560.0),
+            Tab::Fit | Tab::Rig => (520.0, 560.0),
             Tab::Robots | Tab::Sensors | Tab::Missions | Tab::Navigation => (480.0, 540.0),
             Tab::Properties => (460.0, 560.0),
             Tab::Runs => (440.0, 560.0),
@@ -125,6 +129,7 @@ fn is_wanted(world: &World, tab: Tab) -> bool {
         Tab::Displays => show.displays,
         Tab::Sensors => show.sensors,
         Tab::Fit => show.fit,
+        Tab::Rig => show.rig,
         Tab::Properties => show.properties,
         Tab::Voice => world.resource::<Voice>().open,
         Tab::Faults => show.faults,
@@ -151,6 +156,7 @@ fn set_wanted(world: &mut World, tab: Tab, open: bool) {
                 Tab::Displays => &mut show.displays,
                 Tab::Sensors => &mut show.sensors,
                 Tab::Fit => &mut show.fit,
+                Tab::Rig => &mut show.rig,
                 Tab::Properties => &mut show.properties,
                 Tab::Faults => &mut show.faults,
                 Tab::Terminal => &mut show.terminal,
@@ -772,6 +778,7 @@ fn body(world: &mut World, tab: Tab, ui: &mut egui::Ui) {
         Tab::Displays => world.run_system_cached_with(crate::displays::tab, ui),
         Tab::Sensors => world.run_system_cached_with(crate::sensors::tab, ui),
         Tab::Fit => world.run_system_cached_with(crate::fit::tab, ui),
+        Tab::Rig => world.run_system_cached_with(crate::rig::tab, ui),
         Tab::Properties => world.run_system_cached_with(crate::properties::tab, ui),
         Tab::Voice => world.run_system_cached_with(crate::voice::tab, ui),
         Tab::Faults => world.run_system_cached_with(crate::panel::faults_tab, ui),

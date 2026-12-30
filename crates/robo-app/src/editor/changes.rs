@@ -2,7 +2,9 @@
 
 use bevy::math::{Quat, Vec2, Vec3};
 use robo_sim::Scene;
-use robo_sim::scene::{BoxItem, CylinderItem, Place, Surface, Zone};
+use robo_sim::scene::{
+    BoxItem, CylinderItem, GasSource, Place, SoundSource, Surface, ThingKind, Zone,
+};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -17,11 +19,20 @@ pub enum Item {
     Zone(usize),
     /// Where one of the scene's other robots starts.
     Robot(usize),
+    /// A door, a valve, a lift or another thing of the scene, by its kind and
+    /// its number.
+    Thing(ThingKind, usize),
+    /// Where a gas comes out, for gas sensors to smell.
+    Gas(usize),
+    /// What makes a sound, for microphones to hear.
+    Sound(usize),
 }
 
 const CRATE: [f32; 3] = [0.76, 0.58, 0.36];
 const SHELF: [f32; 3] = [0.25, 0.42, 0.68];
 const PERSON: [f32; 3] = [0.90, 0.45, 0.20];
+/// How wide the frame around a gas or sound source is, in metres.
+const SOURCE: f32 = 0.4;
 /// How steep a ready-made ramp is, in degrees.
 const RAMP: f32 = 7.0;
 
@@ -112,12 +123,17 @@ pub fn add(scene: &mut Scene, what: &str, at: Vec2) -> Item {
     match item {
         Item::Box(i) => scene.boxes[i].name = name,
         Item::Cylinder(i) => scene.cylinders[i].name = name,
-        Item::Start | Item::Place(_) | Item::Zone(_) | Item::Robot(_) => {}
+        _ => {}
     }
     if let Some(free) = free_place(scene, item, at) {
         place(scene, item, free);
     }
     item
+}
+
+/// Adds a door, a valve, a lift or another thing, as it comes ready-made.
+pub fn add_thing(scene: &mut Scene, kind: ThingKind, at: Vec2) -> Item {
+    Item::Thing(kind, scene.add_thing(kind, at.to_array()))
 }
 
 /// Adds a place, a zone or a zone to keep out of. They are only marks on the
@@ -144,6 +160,22 @@ fn add_mark(scene: &mut Scene, what: &str, at: Vec2) -> Option<Item> {
             };
             scene.zones.push(zone);
             Some(Item::Zone(scene.zones.len() - 1))
+        }
+        "Gas source" => {
+            scene.gases.push(GasSource {
+                at: [at.x, at.y, 0.5],
+                rate: 1000.0,
+                kind: "co2".to_owned(),
+            });
+            Some(Item::Gas(scene.gases.len() - 1))
+        }
+        "Sound source" => {
+            scene.sounds.push(SoundSource {
+                at: [at.x, at.y, 1.0],
+                loudness: 85.0,
+                kind: "alarm".to_owned(),
+            });
+            Some(Item::Sound(scene.sounds.len() - 1))
         }
         _ => None,
     }
@@ -203,6 +235,9 @@ pub fn bounds(scene: &Scene, item: Item) -> Option<([f32; 3], [f32; 3], f32)> {
             let [x, y, yaw] = scene.robots.get(i)?.start;
             ([x, y, 0.2], [0.8, 0.8, 0.4], yaw.to_radians())
         }
+        Item::Thing(kind, i) => scene.thing_box(kind, i)?,
+        Item::Gas(i) => (scene.gases.get(i)?.at, [SOURCE; 3], 0.0),
+        Item::Sound(i) => (scene.sounds.get(i)?.at, [SOURCE; 3], 0.0),
     })
 }
 
@@ -213,12 +248,19 @@ pub fn pick(scene: &Scene, from: Vec3, dir: Vec3) -> Option<(Item, f32)> {
     let places = (0..scene.places.len()).map(Item::Place);
     let zones = (0..scene.zones.len()).map(Item::Zone);
     let robots = (0..scene.robots.len()).map(Item::Robot);
+    let gases = (0..scene.gases.len()).map(Item::Gas);
+    let sounds = (0..scene.sounds.len()).map(Item::Sound);
+    let of_kind = |k: ThingKind| (0..scene.count_of(k)).map(move |i| Item::Thing(k, i));
+    let things = ThingKind::ALL.into_iter().flat_map(of_kind);
     boxes
         .chain(cylinders)
+        .chain(things)
         .chain([Item::Start])
         .chain(robots)
         .chain(places)
         .chain(zones)
+        .chain(gases)
+        .chain(sounds)
         .filter_map(|item| {
             let (pos, size, yaw) = bounds(scene, item)?;
             let turn = Quat::from_rotation_z(-yaw);
@@ -268,6 +310,17 @@ pub fn place(scene: &mut Scene, item: Item, to: Vec2) {
                 (r.start[0], r.start[1]) = (to.x, to.y);
             }
         }
+        Item::Thing(kind, i) => scene.move_thing(kind, i, to.to_array()),
+        Item::Gas(i) => {
+            if let Some(g) = scene.gases.get_mut(i) {
+                (g.at[0], g.at[1]) = (to.x, to.y);
+            }
+        }
+        Item::Sound(i) => {
+            if let Some(s) = scene.sounds.get_mut(i) {
+                (s.at[0], s.at[1]) = (to.x, to.y);
+            }
+        }
     }
 }
 
@@ -279,7 +332,7 @@ pub fn turn(scene: &mut Scene, item: Item, by: f32) {
                 b.yaw = wrapped(b.yaw + by);
             }
         }
-        Item::Cylinder(_) | Item::Zone(_) => {}
+        Item::Cylinder(_) | Item::Zone(_) | Item::Gas(_) | Item::Sound(_) => {}
         Item::Start => scene.start[2] = wrapped(scene.start[2] + by),
         Item::Place(i) => {
             if let Some(p) = scene.places.get_mut(i) {
@@ -291,6 +344,7 @@ pub fn turn(scene: &mut Scene, item: Item, by: f32) {
                 r.start[2] = wrapped(r.start[2] + by);
             }
         }
+        Item::Thing(kind, i) => scene.turn_thing(kind, i, by),
     }
 }
 
@@ -315,6 +369,13 @@ pub fn remove(scene: &mut Scene, item: Item) {
         }
         Item::Robot(i) if i < scene.robots.len() => {
             scene.robots.remove(i);
+        }
+        Item::Thing(kind, i) => scene.remove_thing(kind, i),
+        Item::Gas(i) if i < scene.gases.len() => {
+            scene.gases.remove(i);
+        }
+        Item::Sound(i) if i < scene.sounds.len() => {
+            scene.sounds.remove(i);
         }
         _ => {}
     }
@@ -349,6 +410,15 @@ pub fn duplicate(scene: &mut Scene, item: Item) -> Option<Item> {
                 ..scene.zones[i].clone()
             });
             Item::Zone(scene.zones.len() - 1)
+        }
+        Item::Thing(kind, i) => Item::Thing(kind, scene.copy_thing(kind, i)?),
+        Item::Gas(i) => {
+            scene.gases.push(scene.gases[i].clone());
+            Item::Gas(scene.gases.len() - 1)
+        }
+        Item::Sound(i) => {
+            scene.sounds.push(scene.sounds[i].clone());
+            Item::Sound(scene.sounds.len() - 1)
         }
         // A robot needs a name of its own: Robots > Add a robot here adds one.
         Item::Start | Item::Robot(_) => return None,
@@ -474,6 +544,28 @@ mod tests {
         assert_eq!(duplicate(&mut s, robot), None);
         remove(&mut s, robot);
         assert!(s.robots.is_empty());
+    }
+
+    #[test]
+    fn doors_and_valves_are_picked_copied_and_removed() {
+        let mut s = scene();
+        let door = add_thing(&mut s, ThingKind::Door, Vec2::new(2.0, -2.0));
+        assert_eq!(door, Item::Thing(ThingKind::Door, 0));
+        let (pos, ..) = bounds(&s, door).unwrap();
+        let above = Vec3::new(pos[0], pos[1], 5.0);
+        assert_eq!(pick(&s, above, -Vec3::Z).unwrap().0, door);
+        let copy = duplicate(&mut s, door).unwrap();
+        assert_eq!(copy, Item::Thing(ThingKind::Door, 1));
+        assert_eq!(s.doors[1].name, "Door 2");
+        place(&mut s, copy, Vec2::new(-1.0, 3.0));
+        let (moved, ..) = bounds(&s, copy).unwrap();
+        assert!(Vec2::new(moved[0], moved[1]).distance(Vec2::new(-1.0, 3.0)) < 1e-4);
+        remove(&mut s, door);
+        assert_eq!(s.doors.len(), 1);
+        let valve = add_thing(&mut s, ThingKind::Valve, Vec2::new(3.0, 0.0));
+        turn(&mut s, valve, 90.0);
+        assert_eq!(s.valves[0].yaw, 90.0);
+        s.check().unwrap();
     }
 
     #[test]

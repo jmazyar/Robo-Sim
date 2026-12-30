@@ -5,7 +5,7 @@ use crate::library::Angles;
 use crate::text_menu;
 use bevy_egui::egui;
 use robo_sim::Scene;
-use robo_sim::scene::Surface;
+use robo_sim::scene::{Surface, Water, Wind};
 
 /// A number to drag or type. Returns whether it is still changing.
 pub fn number(
@@ -141,6 +141,9 @@ pub fn fields(ui: &mut egui::Ui, scene: &mut Scene, item: Item, angles: Angles) 
                 row(ui, "Start", &mut [x, y], place, " m");
                 busy |= turning;
             }
+            Item::Thing(kind, i) => busy |= super::things::fields(ui, scene, kind, i, angles),
+            Item::Gas(i) => busy |= super::air::gas(ui, scene, i),
+            Item::Sound(i) => busy |= super::air::sound(ui, scene, i),
         }
     });
     if item != Item::Start {
@@ -278,5 +281,58 @@ fn motion(
         busy |= number(ui, m, 0.01..=10_000.0, " kg");
         ui.end_row();
     }
+    busy
+}
+
+const WATER: &str = "Water over the whole floor, this high: boats float on it, and drift with \
+                     its current, along x and y. Walls and other things still stop them.";
+const WIND: &str = "Wind of this speed, blowing the way that the angle says: 0 along x, 90 \
+                    along y. Gusts, from 0 to 1, make it come and go. It pushes drones and \
+                    boats.";
+
+/// Whether the scene has water, how high, and its current. Returns whether
+/// a value is still changing.
+pub fn water(ui: &mut egui::Ui, scene: &mut Scene) -> bool {
+    let mut on = scene.water.is_some();
+    ui.label("Water").on_hover_text(WATER);
+    if ui.checkbox(&mut on, "").changed() {
+        scene.water = on.then_some(Water {
+            level: 0.4,
+            current: [0.0; 2],
+        });
+        return false;
+    }
+    let Some(w) = &mut scene.water else {
+        return false;
+    };
+    let mut busy = number(ui, &mut w.level, 0.0..=10.0, " m");
+    ui.label("current");
+    let [x, y] = &mut w.current;
+    busy |= number(ui, x, -5.0..=5.0, " m/s");
+    busy |= number(ui, y, -5.0..=5.0, " m/s");
+    busy
+}
+
+/// Whether the scene has wind, how strong, which way and how gusty, with
+/// the angle in the chosen unit. Returns whether a value is still changing.
+pub fn wind(ui: &mut egui::Ui, scene: &mut Scene, angles: Angles) -> bool {
+    let mut on = scene.wind.is_some();
+    ui.label("Wind").on_hover_text(WIND);
+    if ui.checkbox(&mut on, "").changed() {
+        scene.wind = on.then_some(Wind {
+            speed: 3.0,
+            direction: 0.0,
+            gusts: 0.3,
+        });
+        return false;
+    }
+    let Some(w) = &mut scene.wind else {
+        return false;
+    };
+    let mut busy = number(ui, &mut w.speed, 0.0..=30.0, " m/s");
+    ui.label("towards");
+    busy |= angle(ui, &mut w.direction, 180.0, angles);
+    ui.label("gusts");
+    busy |= number(ui, &mut w.gusts, 0.0..=1.0, "");
     busy
 }

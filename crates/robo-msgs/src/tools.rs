@@ -16,6 +16,12 @@ pub const FLANGE: &str = "flange";
 /// The name of the arm's pose `home`, for `Step::Pose`.
 pub const HOME_POSE: &str = "home";
 
+/// The name of the pose that joint angles set by hand go to, such as with
+/// the sliders of the app's arm windows: the arm moves joint by joint, as to
+/// a pose with a name. A robot file's pose names have no spaces, so none is
+/// called so.
+pub const HAND_POSE: &str = "set by hand";
+
 /// Why a real arm does not change its tool.
 pub const NO_CHANGER: &str = "A real arm cannot change its tool by itself. If somebody changes \
                               it by hand, add changer = \"manual\" under [type.arm] in the \

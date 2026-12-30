@@ -141,6 +141,24 @@ enum Request {
     Pose {
         name: String,
     },
+    /// One of the arms that the robot carries beside its first, by its
+    /// `name` in the robot file: its joints go to `positions`, by name, in
+    /// `seconds`; it goes to its pose called `pose`, as a step; its tool is
+    /// turned on or off with `tool_on`; or `use_tool` fits another. Only in
+    /// a simulation: on a real robot only the first arm moves.
+    OtherArm {
+        arm: String,
+        #[serde(default)]
+        positions: Option<BTreeMap<String, f64>>,
+        #[serde(default)]
+        seconds: Option<f64>,
+        #[serde(default)]
+        pose: Option<String>,
+        #[serde(default)]
+        tool_on: Option<bool>,
+        #[serde(default)]
+        use_tool: Option<String>,
+    },
     /// Goes `distance` metres in front of the thing called `thing` that the
     /// camera sees, such as the one that a `find` found, and faces it, as a
     /// step. Only in a simulation: a real robot needs a detector for it.
@@ -163,8 +181,63 @@ enum Request {
         #[serde(default)]
         cameras: Vec<String>,
     },
+    /// Switches a light on or off, colours or dims it. Only in a simulation:
+    /// a real robot's lights are not commanded. `name`: the light's, or ""
+    /// for the first.
+    Light {
+        #[serde(default)]
+        name: String,
+        on: Option<bool>,
+        colour: Option<[u8; 3]>,
+        brightness: Option<f64>,
+    },
+    /// Turns a pan-tilt head to `pan` and `tilt` degrees, as far as it goes.
+    /// Only in a simulation. `name`: the head's, or "" for the first.
+    PanTilt {
+        #[serde(default)]
+        name: String,
+        pan: f64,
+        tilt: f64,
+    },
+    /// Turns a pan-tilt head so that it, or the camera on it called `name`,
+    /// looks at `at`: x, y and z in the world. Only in a simulation.
+    LookAt {
+        #[serde(default)]
+        name: String,
+        at: [f64; 3],
+    },
+    /// Does something with one of the scene's doors, drawers, valves,
+    /// gauges, buttons, conveyors or lifts, by its kind and name: `act` as
+    /// `Simulation::use_thing` takes it, or nothing to only check the name.
+    /// Every answer tells how they all are, in `things`. Only in a
+    /// simulation.
+    Thing {
+        kind: String,
+        name: String,
+        #[serde(default)]
+        act: String,
+        value: Option<f64>,
+    },
     /// Nothing but the answer: the state of the robot that it is for.
     State,
+    /// A camera's labelled picture, in the answer's `labels`: of the one
+    /// called `name`, or of the first connected one. Only in a simulation.
+    Labels {
+        name: Option<String>,
+    },
+    /// What a radar sees, in the answer's `radar`: of the one called `name`,
+    /// or of the first. Only in a simulation.
+    Radar {
+        name: Option<String>,
+    },
+    /// What the robot's gas sensor for `kind` reads, in the answer's `gas`.
+    /// Only in a simulation.
+    Gas {
+        kind: String,
+    },
+    /// What the robot's microphone hears of the scene's sounds, in the
+    /// answer's `sound`. Only in a simulation.
+    Sound,
 }
 
 fn one() -> u64 {
@@ -186,6 +259,241 @@ fn metre() -> f64 {
 /// Said when a program gives a real robot a body pose, which it does not take.
 const NO_BODY: &str = "A body pose is shown only in the simulation: Robo-Sim does not move a \
                        real robot's joints.";
+
+/// Said when a program gives a real robot's lights or head a command that
+/// its robot file does not let the app give.
+const SIMULATED_ONLY: &str = "Simulated only: the app commands a real robot's light or pan-tilt \
+                              head only when its table in the robot file has command = true.";
+/// Said when a program dims a real robot's light.
+const NO_DIMMING: &str = "A real robot's light is only switched and coloured: dimming it is \
+                          simulated only.";
+/// Said when a program asks a real robot's head to look at a point.
+const LOOK_SIMULATED: &str = "Simulated only: turn a real robot's head with pan_tilt, by its \
+                              angles.";
+
+/// Switches, colours or dims the `i`th robot's light called `name`, or its
+/// first with "".
+fn set_light(
+    sim: &mut robo_sim::Simulation,
+    i: usize,
+    name: &str,
+    on: Option<bool>,
+    colour: Option<[u8; 3]>,
+    brightness: Option<f64>,
+) -> anyhow::Result<()> {
+    let first = sim.lights_of(i).first().map(|l| l.name.clone());
+    let name = match name.trim() {
+        "" => first.context("the robot has no lights")?,
+        name => name.to_owned(),
+    };
+    if let Some(on) = on {
+        sim.switch_light_of(i, &name, on)?;
+    }
+    if let Some(colour) = colour {
+        sim.colour_light_of(i, &name, colour)?;
+    }
+    if let Some(brightness) = brightness {
+        sim.dim_light_of(i, &name, brightness)?;
+    }
+    Ok(())
+}
+
+/// What the `i`th robot's lights, pan-tilt heads, satellite positioning,
+/// compass, barometer, touch sensors and force-torque sensor tell now, for
+/// a program. None without any of them.
+fn devices_value(sim: &robo_sim::Simulation, i: usize) -> Option<Value> {
+    let (lights, heads) = (sim.lights_of(i), sim.heads_of(i));
+    let touches = sim.touches_of(i);
+    let gps = sim.gps_of(i).map(|g| g.map(round));
+    let compass = sim.compass_of(i).map(round);
+    let barometer = sim.barometer_of(i).map(round);
+    let force = sim.force_torque_of(i).map(|f| f.map(round));
+    let none = lights.is_empty() && heads.is_empty() && touches.is_empty();
+    if none && gps.is_none() && compass.is_none() && barometer.is_none() && force.is_none() {
+        return None;
+    }
+    let lights: serde_json::Map<String, Value> = (lights.iter())
+        .map(|l| {
+            let light = json!({"on": l.on, "colour": l.colour, "brightness": l.brightness});
+            (l.name.clone(), light)
+        })
+        .collect();
+    let heads: serde_json::Map<String, Value> = (heads.iter())
+        .map(|h| {
+            let head = json!({"pan": round(h.pan), "tilt": round(h.tilt), "goal": h.goal});
+            (h.name.clone(), head)
+        })
+        .collect();
+    let touches: serde_json::Map<String, Value> = (touches.into_iter())
+        .map(|(name, on)| (name, json!(on)))
+        .collect();
+    Some(json!({
+        "lights": lights,
+        "heads": heads,
+        "gps": gps,
+        "compass": compass,
+        "barometer": barometer,
+        "touches": touches,
+        "force": force,
+    }))
+}
+
+/// What a real robot's lights, pan-tilt heads, satellite positioning,
+/// compass and barometer tell, for a program, as far as it reports them: a
+/// light's state is not known, and `commanded` says whether the app may
+/// switch it, or turn a head. None without any of them.
+fn real_devices(robot: &RobotConfig, readings: &robo_link::Readings) -> Option<Value> {
+    let (lights, heads) = (robot.lights(), robot.pan_tilts());
+    let none = lights.is_empty() && heads.is_empty();
+    let positioning = robot.gps().is_some() || robot.compass().is_some();
+    if none && !positioning && robot.barometer().is_none() {
+        return None;
+    }
+    let lights: serde_json::Map<String, Value> = (lights.iter())
+        .map(|l| {
+            let light = json!({
+                "on": null,
+                "colour": null,
+                "brightness": null,
+                "commanded": l.command,
+            });
+            (l.called().to_owned(), light)
+        })
+        .collect();
+    let heads: serde_json::Map<String, Value> = (heads.iter())
+        .map(|h| {
+            let at = readings.head(&h.name).map(|a| a.map(round));
+            let (pan, tilt) = (at.map(|a| a[0]), at.map(|a| a[1]));
+            let head = json!({"pan": pan, "tilt": tilt, "goal": null, "commanded": h.command});
+            (h.name.clone(), head)
+        })
+        .collect();
+    Some(json!({
+        "lights": lights,
+        "heads": heads,
+        "gps": readings.gps.map(|g| g.map(round)),
+        "compass": readings.heading.map(round),
+        "barometer": readings.height.map(round),
+        "touches": {},
+        "force": null,
+    }))
+}
+
+/// Said when a program asks a real robot for what only the simulation has.
+const SIMULATED_SENSING: &str = "Simulated only: labelled pictures, radars, gas sensors and the \
+                                 scene's sounds come from the simulation, not from a real robot.";
+
+/// What `labels`, `radar`, `gas` and `sound` ask for.
+enum Sensing {
+    Labels(Option<String>),
+    Radar(Option<String>),
+    Gas(String),
+    Sound,
+}
+
+impl Sensing {
+    fn of(request: &Request) -> Option<Self> {
+        Some(match request {
+            Request::Labels { name } => Self::Labels(name.clone()),
+            Request::Radar { name } => Self::Radar(name.clone()),
+            Request::Gas { kind } => Self::Gas(kind.clone()),
+            Request::Sound => Self::Sound,
+            _ => return None,
+        })
+    }
+
+    /// The answer's key for it, and what the `i`th robot, made from `robot`,
+    /// measures. A robot without a radar, a gas sensor or a microphone in
+    /// its file gets one in its middle, to try out.
+    fn value(
+        &self,
+        sim: &robo_sim::Simulation,
+        i: usize,
+        robot: &RobotConfig,
+    ) -> anyhow::Result<(&'static str, Value)> {
+        Ok(match self {
+            Self::Labels(name) => ("labels", labels_value(sim, i, robot, name.as_deref())?),
+            Self::Radar(name) => ("radar", radar_value(sim, i, robot, name.as_deref())?),
+            Self::Gas(kind) => {
+                let own = (robot.gas_sensors().iter())
+                    .find(|g| g.kind.trim().eq_ignore_ascii_case(kind.trim()));
+                let usual = || robo_msgs::GasSensor::usual(kind);
+                let sensor = own.cloned().unwrap_or_else(usual);
+                let value = sim.gas_of(i, &sensor).context("no such robot")?;
+                ("gas", json!({"kind": sensor.kind, "value": round(value)}))
+            }
+            Self::Sound => {
+                let own = robot.microphones().first().cloned();
+                let microphone = own.unwrap_or_else(robo_msgs::Microphone::usual);
+                let heard = sim.hear_of(i, &microphone).context("no such robot")?;
+                let sound = json!({
+                    "loudness": round(heard.loudness),
+                    "bearing": heard.bearing.map(round),
+                    "kind": heard.kind,
+                });
+                ("sound", sound)
+            }
+        })
+    }
+}
+
+/// The labelled picture of the `i`th robot's camera called `name`, or of
+/// its first: the number of the thing that each pixel shows, as 4 bytes
+/// each, the lowest first, and the kind and the name of each.
+fn labels_value(
+    sim: &robo_sim::Simulation,
+    i: usize,
+    robot: &RobotConfig,
+    name: Option<&str>,
+) -> anyhow::Result<Value> {
+    let (camera, _) = pick(robot.cameras(), robot.camera().0, "camera", name)?;
+    ensure!(
+        camera.labels || robot.cameras().is_empty(),
+        "the camera '{}' gives no labelled pictures: write labels = true in its table in the \
+         robot's file",
+        camera.name
+    );
+    let labels = sim.labels_of(i, &camera);
+    let ids: Vec<u8> = labels.ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+    let things: Vec<Value> = (labels.things.iter())
+        .map(|t| json!({"id": t.id, "kind": t.kind, "name": t.name, "pixels": t.pixels}))
+        .collect();
+    Ok(json!({
+        "name": camera.name,
+        "width": labels.width,
+        "height": labels.height,
+        "ids": base64(&ids),
+        "rgb": base64(&rgb(&labels.rgba())),
+        "things": things,
+    }))
+}
+
+/// What the `i`th robot's radar called `name`, or its first, sees: each
+/// echo's range in metres, bearing in degrees and closing speed in m/s.
+fn radar_value(
+    sim: &robo_sim::Simulation,
+    i: usize,
+    robot: &RobotConfig,
+    name: Option<&str>,
+) -> anyhow::Result<Value> {
+    let radars = robot.radars();
+    let usual = robo_msgs::Radar::usual();
+    let radar = match name {
+        None => radars.first().unwrap_or(&usual),
+        Some(name) => {
+            let found = radars.iter().find(|r| r.called() == name);
+            found.with_context(|| {
+                let all: Vec<&str> = radars.iter().map(|r| r.called()).collect();
+                format!("the robot has no radar called '{name}'; its radars: {all:?}")
+            })?
+        }
+    };
+    let echo = |e: &robo_sim::Echo| {
+        json!({"range": round(e.range), "bearing": round(e.bearing), "closing": round(e.closing)})
+    };
+    let echoes: Vec<Value> = sim.radar_of(i, radar).iter().map(echo).collect();
+    Ok(json!({"name": radar.called(), "echoes": echoes}))
+}
 
 /// A simulation, or a real robot.
 enum Run {
@@ -225,6 +533,7 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
     let [look, feel] = asked_cameras(&request);
     let photo = asked_photos(&request);
     let (say, hear) = talks(&request);
+    let sensing = Sensing::of(&request);
     match request {
         Request::Start {
             robot,
@@ -288,6 +597,13 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
         let captures = data.join("captures");
         state["captures"] = json!(captures.to_string_lossy());
     }
+    if let Some(ask) = sensing {
+        let Run::Sim(run) = run else {
+            bail!(SIMULATED_SENSING);
+        };
+        let (key, value) = run.sensing(&ask)?;
+        state[key] = value;
+    }
     if say {
         let spoken = match run {
             Run::Sim(_) => false,
@@ -345,11 +661,26 @@ fn photo_cameras(robot: &RobotConfig, names: &[String]) -> anyhow::Result<Vec<Op
     Ok(connected)
 }
 
+/// Why a real robot's arms beside its first do not move.
+const OTHER_ARMS_SIMULATED: &str =
+    "this robot's connection moves only its first arm: its other arms move only in a simulation";
+
+/// What a program asks of one of the arms beside the first: see
+/// `Request::OtherArm`.
+struct OtherOrder {
+    positions: Option<BTreeMap<String, f64>>,
+    seconds: Option<f64>,
+    pose: Option<String>,
+    tool_on: Option<bool>,
+    use_tool: Option<String>,
+}
+
 /// The step that moves the arm to the pose called `name`, or why it cannot.
 fn pose_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
     let arm = robot.arm().context("this robot has no arm")?;
     let name = name.trim();
-    if arm.pose(name).is_none() {
+    // Every arm has "stow" too, worked out from its joints.
+    if arm.pose(name).is_none() && name != robo_msgs::STOW_POSE {
         let names = arm.pose_names().join(", ");
         bail!("the arm has no pose '{name}'; its poses are {names}");
     }
@@ -668,6 +999,34 @@ fn scan_value(s: &LaserScan) -> Value {
     })
 }
 
+/// Tells a program how the scene's doors, valves and other things are, in
+/// `things`: by kind, then by name, each with its `value` (an angle in rad,
+/// a height or a distance in metres, a gauge's value, a speed in m/s, or how
+/// often a button was pressed) and whether it is `on`. Nothing for a scene
+/// without them.
+fn add_things(sim: &robo_sim::Simulation, state: &mut Value) {
+    let readings = sim.thing_readings();
+    if readings.is_empty() {
+        return;
+    }
+    let mut things = serde_json::Map::new();
+    for r in readings {
+        let kind = things.entry(r.kind.name()).or_insert_with(|| json!({}));
+        kind[r.name] = json!({"value": round(r.value), "on": r.on});
+    }
+    state["things"] = Value::Object(things);
+}
+
+/// What a program can use in a scene.
+const THINGS: &str = "door, drawer, valve, gauge, button, conveyor, lift or trigger";
+
+/// A kind of thing in a scene, by its name, such as "door".
+fn thing_kind(word: &str) -> anyhow::Result<robo_sim::scene::ThingKind> {
+    let wrong = || format!("'{word}' is not a kind of thing that a program can use: {THINGS}");
+    let kind = robo_sim::scene::ThingKind::parse(word);
+    kind.filter(|k| k.named()).with_context(wrong)
+}
+
 /// Tells a program the robot's sensors: in `sensors`, each one's kind, name
 /// and whether it is connected; in `scans`, the newest scan of each 2D
 /// lidar by name; and in `ranges`, each range sensor's name too.
@@ -934,6 +1293,11 @@ impl Running {
         let i = self.guest.asked;
         self.guest.seats[i].photos(&self.runner, &self.seen[i], names)
     }
+
+    fn sensing(&self, ask: &Sensing) -> anyhow::Result<(&'static str, Value)> {
+        let seat = &self.guest.seats[self.guest.asked];
+        ask.value(&self.runner.sim, seat.index, &seat.robot)
+    }
 }
 
 /// A scene file, a name in the data folder, or the text of a scene.
@@ -1014,6 +1378,9 @@ pub struct Body<'a> {
     /// lately, the newest last.
     pub microphone: bool,
     pub sound: Option<&'a Audio>,
+    /// What its satellite positioning, compass and barometer said last,
+    /// and where its heads that the app turns are.
+    pub readings: &'a robo_link::Readings,
 }
 
 /// A camera's newest picture, or why it cannot be shown, as the driver
@@ -1362,6 +1729,7 @@ impl Seat {
         let [look, feel] = asked_cameras(&request);
         let photo = asked_photos(&request);
         let (say, hear) = talks(&request);
+        let sensing = Sensing::of(&request);
         if let Some(seconds) = self.act(runner, seen, request)? {
             return Ok(Answer::After(seconds));
         }
@@ -1377,6 +1745,10 @@ impl Seat {
             state["photos"] = self.photos(runner, seen, &names)?;
             let captures = self.captures.as_ref().map(|c| c.to_string_lossy());
             state["captures"] = json!(captures);
+        }
+        if let Some(ask) = sensing {
+            let (key, value) = ask.value(&runner.sim, self.index, &self.robot)?;
+            state[key] = value;
         }
         // A simulated robot has no speaker and hears nothing.
         if say {
@@ -1486,6 +1858,23 @@ impl Seat {
                 let step = pose_step(&self.robot, &name)?;
                 self.queue(runner, step);
             }
+            Request::OtherArm {
+                arm,
+                positions,
+                seconds,
+                pose,
+                tool_on,
+                use_tool,
+            } => {
+                let order = OtherOrder {
+                    positions,
+                    seconds,
+                    pose,
+                    tool_on,
+                    use_tool,
+                };
+                self.other_arm(runner, seen, &arm, order)?;
+            }
             Request::Approach { thing, distance } => {
                 let step = approach_step(&thing, distance)?;
                 self.queue(runner, step);
@@ -1494,8 +1883,31 @@ impl Seat {
                 let step = body_step(&self.robot, &name)?;
                 self.queue(runner, step);
             }
+            Request::Thing {
+                kind,
+                name,
+                act,
+                value,
+            } => {
+                let kind = thing_kind(&kind)?;
+                runner.sim.use_thing(kind, &name, &act, value)?;
+            }
             Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
             Request::Photo { .. } | Request::State => {}
+            Request::Labels { .. } | Request::Radar { .. } | Request::Gas { .. } => {}
+            Request::Sound => {}
+            Request::Light {
+                name,
+                on,
+                colour,
+                brightness,
+            } => set_light(&mut runner.sim, self.index, &name, on, colour, brightness)?,
+            Request::PanTilt { name, pan, tilt } => {
+                runner.sim.aim_head_of(self.index, &name, pan, tilt)?;
+            }
+            Request::LookAt { name, at } => {
+                runner.sim.look_at_of(self.index, &name, at)?;
+            }
         }
         Ok(None)
     }
@@ -1633,6 +2045,89 @@ impl Seat {
         runner.sim.command_to(self.index, &command)
     }
 
+    /// Does what the program asks of one of the arms that the robot carries
+    /// beside its first, called `arm`: see `Request::OtherArm`.
+    fn other_arm(
+        &mut self,
+        runner: &mut Runner,
+        seen: &mut Sensors,
+        arm: &str,
+        order: OtherOrder,
+    ) -> anyhow::Result<()> {
+        let more = self.robot.more_arms();
+        let Some(k) = more.iter().position(|a| a.name == arm) else {
+            let names: Vec<&str> = more.iter().map(|a| a.name.as_str()).collect();
+            bail!(
+                "the robot has no other arm called '{arm}'; its other arms: {}",
+                names.join(", ")
+            );
+        };
+        let cfg = &more[k];
+        let (i, k) = (self.index, k + 1);
+        if let Some(to) = order.positions {
+            let chain = Chain::of(cfg)?;
+            let seconds = order.seconds.unwrap_or(2.0);
+            ensure!(!to.is_empty(), "no joints given");
+            ensure!(
+                (0.01..=3600.0).contains(&seconds),
+                "seconds must be between 0.01 and 3600"
+            );
+            for (name, q) in &to {
+                let Some(limit) = chain.limits.iter().find(|l| l.name == *name) else {
+                    let names: Vec<_> = chain.limits.iter().map(|l| l.name.as_str()).collect();
+                    bail!("there is no joint '{name}', only {}", names.join(", "));
+                };
+                ensure!(
+                    (limit.min..=limit.max).contains(q),
+                    "{name} must be between {:.3} and {:.3} rad",
+                    limit.min,
+                    limit.max
+                );
+            }
+            let brain = &mut runner.pilot_mut(i).brain;
+            if brain.state() == State::Moving {
+                // Its own command to stop would come after this one.
+                brain.cancel();
+                simulate(runner, seen, i, 0.05)?;
+            }
+            // Its joints go by "<arm>/<joint>".
+            let (joint_names, positions) = (to.into_iter())
+                .map(|(name, q)| (format!("{arm}/{name}"), q))
+                .unzip();
+            let trajectory = JointTrajectory {
+                joint_names,
+                points: vec![JointTrajectoryPoint {
+                    positions,
+                    time_from_start: Time::from_secs(seconds),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            runner.sim.command_to(i, &Command::Trajectory(trajectory))?;
+        }
+        if let Some(tool) = order.use_tool {
+            ensure!(
+                cfg.tool(&tool).is_some(),
+                "the arm '{arm}' has no tool '{tool}'"
+            );
+            let tool = robo_msgs::ToolName::new(&tool)?;
+            runner.sim.arm_use_tool_of(i, k, tool)?;
+        }
+        if let Some(on) = order.tool_on {
+            runner.sim.arm_tool_on_of(i, k, on)?;
+        }
+        if let Some(pose) = order.pose {
+            let pose = pose.trim();
+            if cfg.pose(pose).is_none() && pose != robo_msgs::STOW_POSE {
+                let names = cfg.pose_names().join(", ");
+                bail!("the arm '{arm}' has no pose '{pose}'; its poses are {names}");
+            }
+            let step = Step::Pose(robo_msgs::Words::new(&format!("{arm}/{pose}"))?);
+            self.queue(runner, step);
+        }
+        Ok(())
+    }
+
     /// What the program is told of the robot. `names`: of every robot.
     fn state(&self, runner: &Runner, seen: &Sensors, touched: bool, names: &[String]) -> Value {
         let truth = runner.sim.truth_of(self.index);
@@ -1668,6 +2163,11 @@ impl Seat {
         });
         add_sensors(&self.robot, seen, &mut state);
         add_tools(&self.robot, brain.tool(), &mut state);
+        add_more_arms(&self.robot, Some((&runner.sim, self.index)), &mut state);
+        if let Some(devices) = devices_value(&runner.sim, self.index) {
+            state["devices"] = devices;
+        }
+        add_things(&runner.sim, &mut state);
         if let Some(note) = runner.sim.tool_of(self.index).and_then(|t| t.note) {
             state["tool_note"] = json!(note);
         }
@@ -1840,6 +2340,23 @@ impl Seat {
                 let step = pose_step(&self.robot, &pose)?;
                 self.real_later(body, name, step)?;
             }
+            Request::OtherArm {
+                arm,
+                positions,
+                seconds,
+                pose,
+                tool_on,
+                use_tool,
+            } => {
+                let order = OtherOrder {
+                    positions,
+                    seconds,
+                    pose,
+                    tool_on,
+                    use_tool,
+                };
+                self.real_other_arm(body, name, &arm, order)?;
+            }
             Request::Approach { thing, distance } => {
                 approach_step(&thing, distance)?;
                 let why = format!(
@@ -1860,8 +2377,104 @@ impl Seat {
                 }
             }
             Request::State => {}
+            Request::Thing { .. } => {
+                bail!("a scene's doors, valves, buttons and lifts are only in a simulation")
+            }
+            Request::Labels { .. } | Request::Radar { .. } | Request::Gas { .. } => {
+                bail!(SIMULATED_SENSING)
+            }
+            Request::Sound => bail!(SIMULATED_SENSING),
+            // Only those that the robot file lets the app command.
+            Request::Light {
+                name: light,
+                on,
+                colour,
+                brightness,
+            } => {
+                let lights = self.robot.lights();
+                let found = match light.trim() {
+                    "" => lights.first(),
+                    light => lights.iter().find(|l| l.called() == light),
+                };
+                let found = found.with_context(|| format!("the robot has no light '{light}'"))?;
+                if found.command {
+                    allowed(body, name)?;
+                    body.driver.light(found.called(), on, colour);
+                    if brightness.is_some() {
+                        self.note = Some(NO_DIMMING.to_owned());
+                    }
+                } else {
+                    self.note = Some(SIMULATED_ONLY.to_owned());
+                }
+            }
+            Request::PanTilt {
+                name: head,
+                pan,
+                tilt,
+            } => {
+                let heads = self.robot.pan_tilts();
+                let found = match head.trim() {
+                    "" => heads.first(),
+                    head => heads.iter().find(|h| h.name == head),
+                };
+                let found = found.with_context(|| format!("the robot has no head '{head}'"))?;
+                if found.command {
+                    allowed(body, name)?;
+                    body.driver.turn_head(&found.name, pan, tilt);
+                } else {
+                    self.note = Some(SIMULATED_ONLY.to_owned());
+                }
+            }
+            Request::LookAt { .. } => self.note = Some(LOOK_SIMULATED.to_owned()),
         }
         Ok(None)
+    }
+
+    /// Does what the program asks of one of the arms beside the first of a
+    /// real robot, called `arm`, when its connection moves it: to one of its
+    /// poses, after the steps that the robot has, as the first arm goes, and
+    /// its tool on or off. As for the first arm, a real arm moves to poses,
+    /// so that it avoids obstacles, and somebody fits its tools by hand.
+    fn real_other_arm(
+        &mut self,
+        body: &Body<'_>,
+        name: &str,
+        arm: &str,
+        order: OtherOrder,
+    ) -> anyhow::Result<()> {
+        ensure!(robo_link::moves_other_arms(&self.robot), OTHER_ARMS_SIMULATED);
+        let more = self.robot.more_arms();
+        let Some(cfg) = more.iter().find(|a| a.name == arm) else {
+            let names: Vec<&str> = more.iter().map(|a| a.name.as_str()).collect();
+            bail!(
+                "the robot has no other arm called '{arm}'; its other arms: {}",
+                names.join(", ")
+            );
+        };
+        ensure!(
+            order.positions.is_none(),
+            "a real arm moves to one of its poses, so that it avoids obstacles"
+        );
+        ensure!(
+            order.use_tool.is_none(),
+            "fit another tool on a real arm by hand, then choose it in the arm window"
+        );
+        let step = match order.pose.as_deref().map(str::trim) {
+            Some(pose) if cfg.pose(pose).is_none() && pose != robo_msgs::STOW_POSE => {
+                let names = cfg.pose_names().join(", ");
+                bail!("the arm '{arm}' has no pose '{pose}'; its poses are {names}");
+            }
+            Some(pose) => Some(Step::Pose(robo_msgs::Words::new(&format!("{arm}/{pose}"))?)),
+            None => None,
+        };
+        allowed(body, name)?;
+        if let Some(step) = step {
+            self.real_later(body, name, step)?;
+        }
+        if let Some(on) = order.tool_on {
+            body.driver.other_arm_tool(arm, Command::Gripper(on));
+        }
+        Ok(())
     }
 
     /// Gives a real robot a step to do after those it has.
@@ -1998,6 +2611,10 @@ impl Seat {
         });
         add_sensors(&self.robot, body.seen, &mut state);
         add_tools(&self.robot, view.tool, &mut state);
+        add_more_arms(&self.robot, None, &mut state);
+        if let Some(devices) = real_devices(&self.robot, body.readings) {
+            state["devices"] = devices;
+        }
         if let Some(note) = &self.note {
             state["note"] = json!(note);
         }
@@ -2226,6 +2843,7 @@ fn real_body<'a>(
         microphone: report.microphone,
         // `hear` keeps its own.
         sound: None,
+        readings: &report.readings,
     }
 }
 
@@ -2243,6 +2861,9 @@ fn moves(request: &Request) -> bool {
             | Request::Sit
             | Request::Stand
             | Request::Pose { .. }
+            | Request::OtherArm { .. }
+            | Request::Light { .. }
+            | Request::PanTilt { .. }
     )
 }
 
@@ -2254,6 +2875,32 @@ fn tool_of(robot: &RobotConfig, name: &str) -> anyhow::Result<robo_msgs::Tool> {
     let names = arm.tool_names();
     arm.tool(name)
         .with_context(|| format!("this arm has no tool '{name}', only {names}"))
+}
+
+/// What the robot's arms are called, in the state, the first one first; and
+/// for each of those beside the first, by its name: its tools, the one
+/// fitted and whether it is on, as `sim`, the simulation and the robot's
+/// number in it, has them. Without `sim`, for a real robot, whose other arms
+/// never move, `simulated` is false.
+fn add_more_arms(
+    robot: &RobotConfig,
+    sim: Option<(&robo_sim::Simulation, usize)>,
+    state: &mut Value,
+) {
+    state["arm_names"] = json!(robot.arm_names());
+    let more = robot.more_arms().iter().enumerate();
+    let arms = more.map(|(j, arm)| {
+        let view = sim.and_then(|(sim, i)| sim.arm_tool_of(i, j + 1));
+        let tools: Vec<String> = arm.tools().into_iter().map(|t| t.name).collect();
+        let value = json!({
+            "tools": tools,
+            "tool_name": view.as_ref().map(|v| v.tool.name.clone()),
+            "tool_on": view.is_some_and(|v| v.on),
+            "simulated": sim.is_some(),
+        });
+        (arm.name.clone(), value)
+    });
+    state["more_arms"] = Value::Object(arms.collect());
 }
 
 /// An arm's tools in the state: all of them, the one fitted, whether it is

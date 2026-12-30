@@ -288,6 +288,13 @@ impl GridMap {
         self.moving.retain(|(_, seen)| now - seen < MOVING_SCANS);
     }
 
+    /// Call this instead of `begin_scan` before adding the rays of another
+    /// scanner's scan of the same time, so that what moved is kept as long
+    /// as with one scanner.
+    pub fn same_turn(&mut self, step: f64) {
+        self.step = step;
+    }
+
     pub fn cell(&self, p: [f64; 2]) -> Option<Cell> {
         let x = (p[0] - self.origin[0]) / CELL;
         let y = (p[1] - self.origin[1]) / CELL;
@@ -892,9 +899,94 @@ pub(crate) fn densify(path: &[[f64; 2]]) -> Vec<[f64; 2]> {
     out
 }
 
+impl GridMap {
+    /// The parts of uneven ground that are too steep to drive or walk on, as
+    /// `Brain::set_keep_out` takes areas: x and y of the middle, the length
+    /// along x and the width along y. The ground is a grid of `heights`, in
+    /// metres, `counts[0]` along x and `counts[1]` along y, row by row from
+    /// the lowest y, each row from the lowest x. It reaches `size` metres
+    /// around `middle`. A cell between four heights is too steep where it
+    /// slopes more than `limit` degrees. Neighbouring cells make one area.
+    pub fn steep_areas(
+        middle: [f64; 2],
+        size: [f64; 2],
+        counts: [usize; 2],
+        heights: &[f64],
+        limit: f64,
+    ) -> Vec<[f64; 4]> {
+        let [nx, ny] = counts;
+        if nx < 2 || ny < 2 || heights.len() != nx * ny {
+            return Vec::new();
+        }
+        let [dx, dy] = [size[0] / (nx - 1) as f64, size[1] / (ny - 1) as f64];
+        let most = limit.to_radians().tan();
+        let h = |i: usize, j: usize| heights[j * nx + i];
+        let steep = |i: usize, j: usize| {
+            let along = (h(i + 1, j) - h(i, j) + h(i + 1, j + 1) - h(i, j + 1)) / (2.0 * dx);
+            let across = (h(i, j + 1) - h(i, j) + h(i + 1, j + 1) - h(i + 1, j)) / (2.0 * dy);
+            along.hypot(across) > most
+        };
+        // Runs of steep cells along each row, and runs of the same cells on
+        // top of each other: first and last cell along x -> first and last
+        // row.
+        let mut open: Vec<([usize; 2], [usize; 2])> = Vec::new();
+        let mut done = Vec::new();
+        for j in 0..ny - 1 {
+            let mut runs: Vec<[usize; 2]> = Vec::new();
+            for i in (0..nx - 1).filter(|&i| steep(i, j)) {
+                match runs.last_mut() {
+                    Some(run) if run[1] + 1 == i => run[1] = i,
+                    _ => runs.push([i, i]),
+                }
+            }
+            let (kept, ended): (Vec<_>, Vec<_>) = std::mem::take(&mut open)
+                .into_iter()
+                .partition(|(run, rows)| rows[1] + 1 == j && runs.contains(run));
+            done.extend(ended);
+            open = kept;
+            for run in runs {
+                match open.iter_mut().find(|(r, _)| *r == run) {
+                    Some((_, rows)) => rows[1] = j,
+                    None => open.push((run, [j, j])),
+                }
+            }
+        }
+        done.extend(open);
+        let low = [middle[0] - size[0] / 2.0, middle[1] - size[1] / 2.0];
+        let area = |([i0, i1], [j0, j1]): ([usize; 2], [usize; 2])| {
+            let (l, w) = ((i1 - i0 + 1) as f64 * dx, (j1 - j0 + 1) as f64 * dy);
+            [
+                low[0] + i0 as f64 * dx + l / 2.0,
+                low[1] + j0 as f64 * dy + w / 2.0,
+                l,
+                w,
+            ]
+        };
+        done.into_iter().map(area).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slope of 30° in the middle of flat ground is kept out of, as one
+    /// area; a slope of 10° is not.
+    #[test]
+    fn steep_ground_is_kept_out_of() {
+        // 5 heights along x and 3 along y, 1 m apart: x from -2 to 2.
+        let ramp = |degrees: f64| {
+            let rise = degrees.to_radians().tan();
+            let row = [0.0, 0.0, rise, rise, rise];
+            row.repeat(3)
+        };
+        let areas = |degrees| {
+            GridMap::steep_areas([0.0; 2], [4.0, 2.0], [5, 3], &ramp(degrees), 20.0)
+        };
+        assert!(areas(10.0).is_empty());
+        let steep = areas(30.0);
+        assert_eq!(steep, vec![[-0.5, 0.0, 1.0, 2.0]]);
+    }
 
     fn wall(map: &mut GridMap, x: f64, y: std::ops::Range<i32>) {
         for i in y {

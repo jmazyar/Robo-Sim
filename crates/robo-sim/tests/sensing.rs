@@ -1,0 +1,123 @@
+//! Labelled pictures, radar, gas sensors and microphones, and scenes that
+//! change a little in every start.
+
+use robo_msgs::RobotConfig;
+use robo_sim::{STEPS_PER_SECOND, Scene, Simulation};
+
+/// The AMR with a labelling camera, a radar, a gas sensor and a microphone.
+fn rover() -> RobotConfig {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let amr = std::fs::read_to_string(format!("{root}/robots/amr.toml")).unwrap();
+    let sensing = "\n[[type.mobile.camera]]\nname = \"eye\"\nposition = [0.3, 0.0, 0.3]\n\
+                   range = 10.0\nlabels = true\n\
+                   [[type.mobile.radar]]\nposition = [0.35, 0.0, 1.2]\nfov = 90.0\n\
+                   resolution = 0.5\n\
+                   [[type.mobile.gas_sensor]]\nkind = \"co2\"\nnoise = 0.0\n\
+                   [[type.mobile.microphone]]\nnoise = 0.0\n";
+    RobotConfig::parse(&(amr + sensing)).unwrap()
+}
+
+fn scene(more: &str) -> Scene {
+    Scene::parse(&format!("name = \"Yard\"\nfloor = [20.0, 20.0]\n{more}")).unwrap()
+}
+
+fn run_for(sim: &mut Simulation, seconds: f64) {
+    for _ in 0..(seconds * f64::from(STEPS_PER_SECOND)) as u32 {
+        sim.step();
+    }
+}
+
+#[test]
+fn labels_tell_a_box_from_the_floor() {
+    let cfg = rover();
+    let ahead = "[[box]]\npos = [3.0, 0.0, 0.5]\nsize = [1.0, 1.0, 1.0]\nname = \"crate\"\n";
+    let sim = Simulation::new(&cfg, &scene(ahead)).unwrap();
+    let eye = cfg.cameras()[0].clone();
+    assert!(eye.labels);
+    let labels = sim.labels_of(0, &eye);
+    let (w, h) = (labels.width, labels.height);
+    assert_eq!(labels.ids.len(), w * h);
+    let middle = labels.ids[h / 2 * w + w / 2];
+    let bottom = labels.ids[(h - 1) * w + w / 2];
+    assert!(middle != 0 && bottom != 0, "{middle} {bottom}");
+    assert_ne!(middle, bottom);
+    let thing = |id: u32| labels.things.iter().find(|t| t.id == id).unwrap();
+    assert_eq!(thing(middle).kind, "box");
+    assert_eq!(thing(middle).name, "crate");
+    assert_eq!(thing(bottom).kind, "floor");
+    assert!(thing(middle).pixels > 10);
+    // The same numbers in the next picture, and in colour, other colours.
+    assert_eq!(sim.labels_of(0, &eye).ids, labels.ids);
+    let rgba = labels.rgba();
+    let colour = |i: usize| &rgba[4 * i..4 * i + 3];
+    assert_ne!(colour(h / 2 * w + w / 2), colour((h - 1) * w + w / 2));
+}
+
+#[test]
+fn radar_sees_a_person_coming_nearer() {
+    let cfg = rover();
+    let person = "[[cylinder]]\npos = [8.0, 0.0, 0.9]\nradius = 0.3\nheight = 1.8\n\
+                  person = true\nwalk_to = [2.0, 0.0]\nspeed = 1.0\n";
+    let mut sim = Simulation::new(&cfg, &scene(person)).unwrap();
+    run_for(&mut sim, 1.0);
+    let radar = cfg.radars()[0].clone();
+    let echoes = sim.radar_of(0, &radar);
+    let found = echoes
+        .iter()
+        .find(|e| e.bearing.abs() < 10.0 && (4.0..8.0).contains(&e.range));
+    let Some(echo) = found else {
+        panic!("no echo of the person: {echoes:?}");
+    };
+    assert!((echo.closing - 1.0).abs() < 0.3, "{echo:?}");
+}
+
+#[test]
+fn a_gas_sensor_near_the_source_reads_more() {
+    let cfg = rover();
+    let leak = "[wind]\nspeed = 1.0\ndirection = 0.0\n\
+                [[gas]]\nat = [5.0, 0.0, 0.3]\nrate = 10.0\nkind = \"co2\"\n";
+    let mut sim = Simulation::new(&cfg, &scene(leak)).unwrap();
+    // Downwind of the leak, and as far upwind of it.
+    let near = sim.add_robot(&cfg, [6.0, 0.0, 0.0]).unwrap();
+    let upwind = sim.add_robot(&cfg, [4.0, 0.0, 0.0]).unwrap();
+    let sensor = cfg.gas_sensors()[0].clone();
+    let far = sim.gas_of(0, &sensor).unwrap();
+    let close = sim.gas_of(near, &sensor).unwrap();
+    assert!(close > far, "{close} near, {far} far");
+    assert!(close > sim.gas_of(upwind, &sensor).unwrap());
+    // Another gas is not there.
+    let methane = robo_msgs::GasSensor {
+        kind: "methane".into(),
+        ..sensor
+    };
+    assert_eq!(sim.gas_of(near, &methane), Some(0.0));
+}
+
+#[test]
+fn a_microphone_hears_where_the_alarm_is() {
+    let cfg = rover();
+    let alarm = "[[sound]]\nat = [0.0, 5.0, 1.0]\nloudness = 85.0\nkind = \"alarm\"\n";
+    let sim = Simulation::new(&cfg, &scene(alarm)).unwrap();
+    let heard = sim.hear_of(0, &cfg.microphones()[0]).unwrap();
+    assert_eq!(heard.kind.as_deref(), Some("alarm"));
+    let bearing = heard.bearing.unwrap();
+    assert!((bearing - 90.0).abs() < 5.0, "{bearing}");
+    assert!(heard.loudness > 60.0 && heard.loudness < 85.0, "{heard:?}");
+}
+
+#[test]
+fn randomize_gives_the_same_scene_for_the_same_seed() {
+    let loose = "[[box]]\npos = [2.0, 0.0, 0.25]\nsize = [0.5, 0.5, 0.5]\nmass = 5.0\n\
+                 [[box]]\npos = [0.0, 3.0, 1.0]\nsize = [4.0, 0.2, 2.0]\n\
+                 [randomize]\npositions = 0.5\ncolours = true\nlight = 0.5\nseed = 7\n";
+    let s = scene(loose);
+    assert_eq!(s.randomized(7), s.randomized(7));
+    assert_ne!(s.randomized(7), s.randomized(8));
+    let moved = s.randomized(8);
+    let [x, y, _] = moved.boxes[0].pos;
+    assert!((x - 2.0).abs() <= 0.5 && y.abs() <= 0.5, "{x} {y}");
+    // A fixed wall stays where it is.
+    assert_eq!(moved.boxes[1].pos, s.boxes[1].pos);
+    // A simulation of it starts.
+    Simulation::new(&rover(), &s).unwrap();
+}

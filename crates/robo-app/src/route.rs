@@ -89,6 +89,14 @@ const SETTLE: f64 = 1.5;
 /// How far in front of a thing that was found the robot stops, in metres:
 /// at first, and at least and at most.
 const APPROACH: f64 = 2.0;
+/// How far behind a thing that it follows the robot stays, in metres, and
+/// how often it looks for the thing and goes up to it again.
+const FOLLOW_GAP: f64 = 1.5;
+const FOLLOW_ROUNDS: usize = 60;
+const FOLLOW: &str = "The robot looks for the nearest thing with this name, such as a walking \
+                      person, and goes up to it, stopping 1.5 m behind it, again and again: \
+                      at least half a minute, until it loses it or you press Stop. In a \
+                      simulation; a real robot needs a program with a detector for it.";
 const NEAREST: f64 = 0.3;
 const FARTHEST: f64 = 10.0;
 /// How far the lines of a stop are set in, in points.
@@ -132,6 +140,10 @@ pub enum Action {
     /// distance, it goes up to the thing and stops that many metres in front
     /// of it.
     Find(String, Option<f64>),
+    /// Follows the nearest thing with this name, such as a walking person:
+    /// finds it and goes up to it, `FOLLOW_GAP` metres behind it, again and
+    /// again.
+    Follow(String),
 }
 
 /// An action as a project file has it: `do`, and what it needs.
@@ -181,6 +193,7 @@ impl From<Action> for SavedAction {
                 distance,
                 ..named("find", thing)
             },
+            Action::Follow(thing) => named("follow", thing),
         }
     }
 }
@@ -201,6 +214,7 @@ impl TryFrom<SavedAction> for Action {
             "let go" => Action::Grip(false),
             "tool" => Action::Tool(saved.name),
             "find" => Action::Find(saved.name, saved.distance),
+            "follow" => Action::Follow(saved.name),
             other => return Err(format!("a route's action is '{other}', which is unknown")),
         })
     }
@@ -453,8 +467,15 @@ pub fn round_steps(stops: &[Stop], places: &[Place], cfg: &RobotConfig) -> Resul
         for action in &stop.actions {
             let step = action_step(action, cfg);
             let (step, then) = step.map_err(|why| format!("At {name}: {why}"))?;
-            steps.push((i, step));
-            steps.extend(then.map(|then| (i, then)));
+            // Following is finding and going up to the thing, again and again.
+            let rounds = match action {
+                Action::Follow(_) => FOLLOW_ROUNDS,
+                _ => 1,
+            };
+            for _ in 0..rounds {
+                steps.push((i, step));
+                steps.extend(then.map(|then| (i, then)));
+            }
         }
     }
     Ok(steps)
@@ -501,6 +522,11 @@ fn action_step(action: &Action, cfg: &RobotConfig) -> Result<(Step, Option<Step>
             let metres = then.map(|m| m.clamp(NEAREST, FARTHEST));
             let near = metres.map(|m| Step::Approach(thing, m));
             return Ok((Step::Find(thing), near));
+        }
+        Action::Follow(thing) => {
+            let thing = words(thing, "Follow")?;
+            let near = Step::Approach(thing, FOLLOW_GAP);
+            return Ok((Step::Find(thing), Some(near)));
         }
     };
     Ok((step, None))
@@ -615,7 +641,15 @@ impl Choices {
             return;
         }
         let poses = match arm {
-            Some(a) => a.pose_names().into_iter().map(str::to_owned).collect(),
+            Some(a) => {
+                let names = a.pose_names().into_iter().map(str::to_owned);
+                let mut names: Vec<String> = names.collect();
+                // Every arm can fold in, as its brain works the pose out.
+                if a.pose(robo_msgs::STOW_POSE).is_none() {
+                    names.push(robo_msgs::STOW_POSE.to_owned());
+                }
+                names
+            }
             None => Vec::new(),
         };
         let tools = arm.map(|a| a.tools()).unwrap_or_default();
@@ -1283,15 +1317,19 @@ impl Board {
         let mut lines: Vec<Line> = Vec::with_capacity(steps.len());
         let mut of = Vec::with_capacity(steps.len());
         let mut done = 0;
+        // The steps still to come of a Follow, which are all on its line.
+        let mut more: usize = 0;
         for (k, (stop, step)) in steps.iter().enumerate() {
             let same = lines.last().is_some_and(|line| line.stop == *stop);
             if !same {
                 done = 0;
+                more = 0;
             }
             // A Find's going up to the thing is on the Find's line.
             let approach = same && matches!(step, Step::Approach(..));
-            if approach && let Some(line) = lines.last_mut() {
+            if (approach || more > 0) && let Some(line) = lines.last_mut() {
                 line.last = k;
+                more = more.saturating_sub(1);
             } else {
                 let action = match step {
                     Step::Go(_) | Step::Line(_) => None,
@@ -1310,6 +1348,12 @@ impl Board {
                     why: String::new(),
                     progress: Progress::ToCome,
                 });
+                let actions = stops.get(*stop).map(|s| s.actions.as_slice());
+                let doing = action.and_then(|a| actions?.get(a));
+                if let (Some(Action::Follow(thing)), Some(line)) = (doing, lines.last_mut()) {
+                    line.text = format!("Follow the {}", thing.trim());
+                    more = 2 * FOLLOW_ROUNDS - 1;
+                }
             }
             of.push(lines.len().saturating_sub(1));
         }
@@ -2216,6 +2260,9 @@ fn add_menu(ui: &mut egui::Ui, choices: &Choices, new_pose: &mut bool) -> Option
     if !choices.is_arm && ui.button("Find a thing").clicked() {
         chosen = Some(Action::Find(String::new(), None));
     }
+    if !choices.is_arm && ui.button("Follow a person").clicked() {
+        chosen = Some(Action::Follow("person".into()));
+    }
     chosen
 }
 
@@ -2292,6 +2339,10 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, choices: &Choices) {
                     .suffix(" m in front of it");
                 ui.add(field);
             }
+        }
+        Action::Follow(words) => {
+            text(ui, "Follow", words, "person");
+            ui.label("1.5 m behind it").on_hover_text(FOLLOW);
         }
         Action::Grip(true) => {
             ui.label("Grip");

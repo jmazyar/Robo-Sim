@@ -2,6 +2,7 @@
 //! caller decides when time passes, so runs are repeatable and can go much
 //! faster than real time.
 
+mod devices;
 mod faults;
 pub mod live;
 mod look;
@@ -10,10 +11,12 @@ mod robots;
 pub mod scene;
 mod skin;
 pub mod suite;
+mod water;
 
+pub use devices::{Echo, HeadState, Heard, LightState};
 pub use faults::Faults;
 pub use live::Live;
-pub use look::{Heat, Look, ROOM, Thing};
+pub use look::{Heat, Label, Labels, Look, ROOM, Thing, kind_colour};
 pub use pilot::{Pilot, Runner};
 pub use robots::{Stroke, ToolView};
 pub use scene::Scene;
@@ -62,6 +65,8 @@ pub struct Simulation {
     /// are for the first.
     bodies: Vec<Body>,
     walkers: Vec<scene::Walker>,
+    /// Doors, valves, lifts and the other things that robots work with.
+    things: scene::Things,
     colors: robots::Colors,
     /// The same, to look up quickly.
     palette: ByCollider<[f32; 3]>,
@@ -95,6 +100,12 @@ pub struct Simulation {
     /// The robots' rays, taken out of them in each step to cast them on
     /// several threads: kept to use again.
     casting: Vec<Rays>,
+    /// Where the scene is on the Earth.
+    geo: scene::Geo,
+    /// The scene's water and wind.
+    weather: water::Weather,
+    /// The scene's gases and sounds, for gas sensors and microphones.
+    air: scene::Air,
 }
 
 /// One robot in a simulation, and what is its own.
@@ -105,6 +116,8 @@ struct Body {
     skin: Option<Skin>,
     /// The model of the arm that the robot carries, if any.
     arm_skin: Option<Skin>,
+    /// The models of the arms that it carries beside that one.
+    more_skins: Vec<Skin>,
     /// Its entries in the simulation's `colors`.
     shapes: Range<usize>,
     noise: Noise,
@@ -143,6 +156,9 @@ struct Body {
     parts: Vec<ColliderHandle>,
     /// What its last `Step::Find` found, by its name, and where: x, y, z.
     found: Option<(String, [f64; 3])>,
+    /// Its lights, pan-tilt heads, positioning, compass, barometer, touch
+    /// sensors and force-torque sensor.
+    devices: devices::Devices,
 }
 
 impl Body {
@@ -163,9 +179,20 @@ impl Body {
             RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, world, start)?),
             RobotKind::Legged(l) => Robot::Legged(LeggedSim::new(l, world, start, colors)?),
         };
-        check_mounts(cfg, robot.arm())?;
         let skin = Skin::of(cfg)?;
+        let devices = devices::Devices::new(cfg);
+        // Besides the arms' links: the heads, and the links of the robot's
+        // 3D model.
+        let fixed = matches!(cfg.kind, RobotKind::Arm(_));
+        let model = skin.as_ref().filter(|_| !fixed);
+        let model_links = model.into_iter().flat_map(Skin::link_names);
+        let others: Vec<&str> = devices.head_names().chain(model_links).collect();
+        let arms: Vec<&ArmSim> = robot.arms().collect();
+        check_mounts(cfg, &arms, &others, &devices)?;
         let arm_skin = cfg.carried_arm().map(|a| Skin::load(&a.urdf)).transpose()?;
+        let more_skins = (cfg.more_arms().iter())
+            .map(|a| Skin::load(&a.urdf))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut home: Vec<_> = (robot.bodies(world).into_iter())
             .map(|b| (b, *world.bodies[b].position()))
             .collect();
@@ -188,6 +215,7 @@ impl Body {
             radius: suite::radius(cfg),
             skin,
             arm_skin,
+            more_skins,
             shapes: first..colors.len(),
             noise: Noise(1),
             sensors,
@@ -209,6 +237,7 @@ impl Body {
             mark: ROBOT,
             parts,
             found: None,
+            devices,
         })
     }
 
@@ -226,7 +255,8 @@ impl Body {
         // Counted without copying the models' meshes.
         let model = |s: &Skin| s.visuals().size_hint().0;
         let own = self.skin.as_ref().map_or(self.shapes.len(), model);
-        own + self.arm_skin.as_ref().map_or(0, model)
+        let more: usize = self.more_skins.iter().map(model).sum();
+        own + self.arm_skin.as_ref().map_or(0, model) + more
     }
 }
 
@@ -251,10 +281,14 @@ pub struct Visual {
 
 impl Simulation {
     pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
+        // A scene with [randomize] is a little different in every start.
+        let varied = scene.varied();
+        let scene = varied.as_ref().unwrap_or(scene);
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, 0.0, -9.81);
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
-        let (walkers, mut colors, surfaces, names, warmth) = scene.build(&mut world)?;
+        let (walkers, mut colors, surfaces, mut names, warmth) = scene.build(&mut world)?;
+        let things = scene.build_things(&mut world, &mut colors, &mut names);
         let scenery = colors.len();
         let edge = scene.floor.map(|f| f / 2.0 + OFF_SCENE);
         let start = scene.start_radians();
@@ -271,6 +305,7 @@ impl Simulation {
             world,
             bodies: vec![body],
             walkers,
+            things,
             palette: colors.iter().copied().collect(),
             colors,
             scenery,
@@ -286,6 +321,9 @@ impl Simulation {
             moving: Vec::new(),
             truths: Vec::new(),
             casting: Vec::new(),
+            geo: scene.geo.unwrap_or_default(),
+            weather: water::Weather::new(scene.water, scene.wind),
+            air: scene::Air::of(scene),
         };
         sim.find_moving();
         Ok(sim)
@@ -390,6 +428,11 @@ impl Simulation {
         }
     }
 
+    /// The scene's water, if it has `[water]`, for the app to draw.
+    pub fn water(&self) -> Option<scene::Water> {
+        self.weather.water()
+    }
+
     /// The size of the floor, which is centred on 0, in metres.
     pub fn floor(&self) -> [f32; 2] {
         let floor = self.colors[0].0;
@@ -437,7 +480,8 @@ impl Simulation {
             moved.set_linvel(Vector::ZERO, true);
             moved.set_angvel(Vector::ZERO, true);
         }
-        if let Some(arm) = body.robot.carried() {
+        let robot = &body.robot;
+        for arm in robot.carried().into_iter().chain(robot.more_arms()) {
             arm.still(&mut self.world);
         }
         self.world
@@ -451,9 +495,9 @@ impl Simulation {
         self.moves += 1;
     }
 
-    /// Whether things move by themselves, such as people.
+    /// Whether things move by themselves, such as people, or a lift.
     pub fn is_lively(&self) -> bool {
-        !self.walkers.is_empty()
+        !self.walkers.is_empty() || self.things.lively()
     }
 
     /// Whether nothing moves: no people walk, and every body that can move
@@ -463,6 +507,7 @@ impl Simulation {
         // bodies tremble a little, more on some computers than on others.
         const STILL: f32 = 0.01;
         self.walkers.is_empty()
+            && !self.things.lively()
             && self.world.bodies.iter().all(|(_, body)| {
                 !body.is_dynamic()
                     || (body.linvel().length() < STILL && body.angvel().length() < STILL)
@@ -609,12 +654,20 @@ impl Simulation {
             body.robot
                 .actuate(&mut self.world, now, body.motors.speed_up);
         }
+        // Water and wind, after the motors, which clear the forces of before.
+        let robots = self.bodies.iter_mut().map(|b| &mut b.robot);
+        self.weather.act(&mut self.world, robots, now);
         // People make way for the first robot only.
         let first = &self.bodies[0];
         let robot = self.world.bodies[first.robot.base().0].translation();
         let dt = 1.0 / STEPS_PER_SECOND as f32;
         for w in &mut self.walkers {
             w.step(&mut self.world, dt, (robot, first.radius));
+        }
+        // Doors, buttons, lifts and the rest, when the scene has them.
+        if self.things.any() {
+            let robots = self.bodies.iter().map(|b| b.robot.base().0);
+            self.things.step(&mut self.world, dt, robots);
         }
         self.world.step();
         self.moves += 1;
@@ -641,7 +694,15 @@ impl Simulation {
             return Some(self.bodies[i].sensors.deliver(out, now));
         }
         if let Some(arm) = self.bodies[i].robot.carried() {
-            out.joints = Some(arm.state(&self.world, header("")));
+            let mut joints = arm.state(&self.world, header(""));
+            // The other arms' joints, by "<arm name>/<joint>".
+            for more in self.bodies[i].robot.more_arms() {
+                let state = more.state(&self.world, header(""));
+                joints.name.extend(state.name);
+                joints.position.extend(state.position);
+                joints.velocity.extend(state.velocity);
+            }
+            out.joints = Some(joints);
         }
         let mut odom = Odometry {
             header: header("odom"),
@@ -675,8 +736,9 @@ impl Simulation {
     }
 
     /// What the `i`th robot's laser scanners measured in their last turn,
-    /// into `out`: the first is the brain's; the others come by name. Kept to
-    /// send again while the robot is `quiet`.
+    /// into `out`: the first as `scan`, the others by name. The brain uses
+    /// all of them that are on the robot's body. Kept to send again while
+    /// the robot is `quiet`.
     fn scan_all(&mut self, i: usize, out: &mut Sensors) {
         let lidars = std::mem::take(&mut self.bodies[i].lidars);
         let mut kept = std::mem::take(&mut self.bodies[i].kept);
@@ -798,7 +860,8 @@ impl Simulation {
             part.set_linvel(Vector::ZERO, true);
             part.set_angvel(Vector::ZERO, true);
         }
-        if let Some(arm) = body.robot.carried() {
+        let robot = &body.robot;
+        for arm in robot.carried().into_iter().chain(robot.more_arms()) {
             arm.still(&mut self.world);
         }
         self.world
@@ -988,6 +1051,17 @@ impl Simulation {
                 _ => f32::INFINITY,
             }
         }));
+    }
+
+    /// What `lidar` on the `i`th robot measures now, without noise and
+    /// without a step: a distance for each ray, from its first, in metres,
+    /// infinite where nothing is in range. Empty without that robot.
+    pub fn ranges_now_of(&self, i: usize, lidar: &Lidar) -> Vec<f32> {
+        let mut out = Vec::with_capacity(lidar.rays);
+        if i < self.bodies.len() {
+            self.cast(i, lidar, 0..lidar.rays, &mut out);
+        }
+        out
     }
 
     /// Whether an upright cylinder of `radius` around `at` stays clear of all
@@ -1277,6 +1351,7 @@ impl Simulation {
             if let Some(skin) = &mut body.skin {
                 moved |= skin.animate(self.world.bodies[base].position(), dt);
             }
+            moved |= body.devices.turn(dt);
         }
         if moved {
             self.moves += 1;
@@ -1405,6 +1480,7 @@ impl Simulation {
         out.extend(self.plain(body).iter().map(|s| self.shaped(s)));
         out.extend(body.skin.iter().flat_map(Skin::visuals));
         out.extend(body.arm_skin.iter().flat_map(Skin::visuals));
+        out.extend(body.more_skins.iter().flat_map(Skin::visuals));
     }
 
     /// Which of `visuals` and `poses` belong to bodies that are not fixed,
@@ -1469,6 +1545,90 @@ impl Simulation {
         Some(tool.translation.to_array().map(f64::from))
     }
 
+    /// How many arms the `i`th robot has: an arm robot one, a robot that
+    /// carries arms its first and the others in its file's `more_arms`.
+    pub fn arms_of(&self, i: usize) -> usize {
+        self.bodies.get(i).map_or(0, |b| b.robot.arms().count())
+    }
+
+    /// The tool on the `i`th robot's arm number `arm`, 0 for the first, as
+    /// `tool_of` gives it.
+    pub fn arm_tool_of(&self, i: usize, arm: usize) -> Option<ToolView> {
+        let arm = self.bodies.get(i)?.robot.arm_at(arm)?;
+        Some(arm.view(&self.world))
+    }
+
+    /// Where the tool point of the `i`th robot's arm number `arm` is now,
+    /// in the world, as `tool_point_of` gives it.
+    pub fn arm_tool_point_of(&self, i: usize, arm: usize) -> Option<[f64; 3]> {
+        let tool = self.bodies.get(i)?.robot.arm_at(arm)?.tool(&self.world);
+        Some(tool.translation.to_array().map(f64::from))
+    }
+
+    /// The joints of the `i`th robot's arm number `arm` now, by the names
+    /// that its URDF gives them: without the arm's name in front, as the
+    /// measurements have them for the arms beside the first.
+    pub fn arm_joints_of(&self, i: usize, arm: usize) -> Option<robo_msgs::JointState> {
+        let arm = self.bodies.get(i)?.robot.arm_at(arm)?;
+        let mut state = arm.state(&self.world, Header::new(self.time(), ""));
+        let cut = match arm.name() {
+            "" => 0,
+            name => name.len() + 1,
+        };
+        for name in &mut state.name {
+            name.replace_range(..cut.min(name.len()), "");
+        }
+        Some(state)
+    }
+
+    /// Moves the `i`th robot's arm number `arm`, 0 for the first, to the
+    /// joint angles `q`, from its base to its tool, in `seconds`: joint by
+    /// joint, without keeping clear of anything. It goes as a command, late
+    /// or lost as the robot's commands are.
+    pub fn move_arm_of(
+        &mut self,
+        i: usize,
+        arm: usize,
+        q: &[f64],
+        seconds: f64,
+    ) -> anyhow::Result<()> {
+        let trajectory = self.arm_of(i, arm)?.trajectory_to(q, seconds)?;
+        self.command_to(i, &Command::Trajectory(trajectory))
+    }
+
+    /// Moves it to the joint angles that it starts with, as `move_arm_of`.
+    pub fn arm_home_of(&mut self, i: usize, arm: usize, seconds: f64) -> anyhow::Result<()> {
+        let home = self.arm_of(i, arm)?.home().to_vec();
+        self.move_arm_of(i, arm, &home, seconds)
+    }
+
+    /// Turns the tool of the `i`th robot's arm number `arm` on, or off, at
+    /// the next step: closes a gripper or opens it, and so on.
+    pub fn arm_tool_on_of(&mut self, i: usize, arm: usize, on: bool) -> anyhow::Result<()> {
+        self.arm_mut_of(i, arm)?.grip(on)
+    }
+
+    /// Fits the `i`th robot's arm number `arm` with its tool called `name`,
+    /// at the next step.
+    pub fn arm_use_tool_of(
+        &mut self,
+        i: usize,
+        arm: usize,
+        name: robo_msgs::ToolName,
+    ) -> anyhow::Result<()> {
+        self.arm_mut_of(i, arm)?.use_tool(name)
+    }
+
+    fn arm_of(&self, i: usize, arm: usize) -> anyhow::Result<&ArmSim> {
+        let found = self.bodies.get(i).and_then(|b| b.robot.arm_at(arm));
+        found.ok_or_else(|| no_arm(i, arm))
+    }
+
+    fn arm_mut_of(&mut self, i: usize, arm: usize) -> anyhow::Result<&mut ArmSim> {
+        let robot = &mut self.bodies.get_mut(i).ok_or_else(|| no_arm(i, arm))?.robot;
+        robot.arm_at_mut(arm).ok_or_else(|| no_arm(i, arm))
+    }
+
     /// Where a link of the robot's arm is in the world now, z up: its
     /// position, and its rotation as x, y, z, w. "tool" is the tool point.
     /// None without an arm, or when the arm has no such link. Sensors with
@@ -1477,9 +1637,10 @@ impl Simulation {
         self.link_place_of(0, link)
     }
 
-    /// The same, for the `i`th robot.
+    /// The same, for the `i`th robot. Also a pan-tilt head, turned as it is
+    /// now, or a link of the robot's 3D model.
     pub fn link_place_of(&self, i: usize, link: &str) -> Option<([f32; 3], [f32; 4])> {
-        let at = self.bodies[i].robot.arm()?.frame(&self.world, link)?;
+        let at = self.frame_of(i, link)?;
         Some((at.translation.to_array(), at.rotation.to_array()))
     }
 
@@ -1487,10 +1648,21 @@ impl Simulation {
     /// then the links of the robot's arm, in the URDF's order. Empty without
     /// an arm.
     pub fn mounts(&self) -> Vec<&str> {
-        let Some(arm) = self.bodies[0].robot.arm() else {
+        self.mounts_of(0)
+    }
+
+    /// The same, for the `i`th robot: also the arms that a robot carries,
+    /// those beside its first as "left/tool" and "left/Link6".
+    pub fn mounts_of(&self, i: usize) -> Vec<&str> {
+        let Some(body) = self.bodies.get(i) else {
             return Vec::new();
         };
-        std::iter::once(TOOL).chain(arm.mounts()).collect()
+        let mut out = Vec::new();
+        for arm in body.robot.arms() {
+            out.push(arm.tool_label());
+            out.extend(arm.mounts());
+        }
+        out
     }
 
     /// The shapes of the tool on an arm, to draw at `ToolView::link`: none
@@ -1564,6 +1736,9 @@ impl Simulation {
         if let (Some(skin), Some(arm)) = (&body.arm_skin, body.robot.carried()) {
             out.extend(skin.place(&links(arm, bodies)).into_iter().map(pair));
         }
+        for (skin, arm) in body.more_skins.iter().zip(body.robot.more_arms()) {
+            out.extend(skin.place(&links(arm, bodies)).into_iter().map(pair));
+        }
     }
 
     /// Which of `visuals` and `poses` are the robot's own shapes: its
@@ -1580,6 +1755,11 @@ impl Simulation {
         let start = self.scenery + before;
         start..start + self.bodies[i].shown()
     }
+}
+
+/// Why the `i`th robot cannot move its arm number `arm`.
+fn no_arm(i: usize, arm: usize) -> anyhow::Error {
+    anyhow::anyhow!("robot {i} has no arm number {arm}")
 }
 
 /// A pose as a position, and a rotation as x, y, z, w.
@@ -1614,32 +1794,69 @@ fn links(arm: &ArmSim, bodies: &RigidBodySet) -> Vec<Pose> {
         .collect()
 }
 
-/// Every sensor that sits on a link of the robot's arm names one that is
-/// there: of the arm robot, or of the arm that a robot carries.
-fn check_mounts(cfg: &RobotConfig, arm: Option<&ArmSim>) -> anyhow::Result<()> {
-    check_on("camera", cfg.cameras(), arm)?;
-    check_on("thermal camera", cfg.thermals(), arm)?;
-    check_on("lidar", cfg.lidars(), arm)?;
-    check_on("3D lidar", cfg.lidars_3d(), arm)?;
-    check_on("range sensor", cfg.ranges(), arm)
+/// Every sensor that sits on a link of the robot's arms names one that is
+/// there: of the arm robot, or of the arms that a robot carries.
+/// `others`: what else sensors, lights and heads may sit on, the pan-tilt
+/// heads and the links of the robot's 3D model.
+fn check_mounts(
+    cfg: &RobotConfig,
+    arms: &[&ArmSim],
+    others: &[&str],
+    devices: &devices::Devices,
+) -> anyhow::Result<()> {
+    check_on("camera", cfg.cameras(), arms, others)?;
+    check_on("thermal camera", cfg.thermals(), arms, others)?;
+    check_on("lidar", cfg.lidars(), arms, others)?;
+    check_on("3D lidar", cfg.lidars_3d(), arms, others)?;
+    check_on("range sensor", cfg.ranges(), arms, others)?;
+    for (kind, name, on) in devices.mounts() {
+        check_place(kind, name, on, arms, others)?;
+    }
+    Ok(())
 }
 
-/// Each of `all`, sensors of one kind, that sits on a link of `arm`.
-fn check_on<T: Sensor>(kind: &str, all: &[T], arm: Option<&ArmSim>) -> anyhow::Result<()> {
+/// Each of `all`, sensors of one kind, that sits on something: see
+/// `check_place`.
+fn check_on<T: Sensor>(
+    kind: &str,
+    all: &[T],
+    arms: &[&ArmSim],
+    others: &[&str],
+) -> anyhow::Result<()> {
     for s in all {
-        let Some(link) = s.on() else { continue };
-        let there = |a: &ArmSim| link == TOOL || a.mounts().any(|m| m == link);
-        if !arm.is_some_and(there) {
-            let links: Vec<&str> = arm.into_iter().flat_map(ArmSim::mounts).collect();
-            anyhow::bail!(
-                "the {kind} '{}' is on = \"{link}\", but the robot's arm has no link of that \
-                 name. It has {}, and \"{TOOL}\" for the tool point.",
-                s.name(),
-                links.join(", ")
-            );
+        if let Some(link) = s.on() {
+            check_place(kind, s.name(), link, arms, others)?;
         }
     }
     Ok(())
+}
+
+/// That the `kind` called `name` sits on something that is there: a link
+/// of one of `arms`, "tool" or "Link6" of the first, "left/tool" or
+/// "left/Link6" of the one called "left", or one of `others`.
+fn check_place(
+    kind: &str,
+    name: &str,
+    link: &str,
+    arms: &[&ArmSim],
+    others: &[&str],
+) -> anyhow::Result<()> {
+    let there = |a: &&ArmSim| link == a.tool_label() || a.mounts().any(|m| m == link);
+    if arms.iter().any(there) || others.contains(&link) {
+        return Ok(());
+    }
+    let mut links: Vec<&str> = arms.iter().copied().flat_map(ArmSim::mounts).collect();
+    links.extend(others);
+    let tool = if arms.is_empty() {
+        String::new()
+    } else {
+        format!(", and \"{TOOL}\" for the tool point")
+    };
+    anyhow::bail!(
+        "the {kind} '{name}' is on = \"{link}\", but the robot has nothing of that name to \
+         sit on. It has {}{tool}.",
+        links.join(", ")
+    );
 }
 
 fn triangulate(

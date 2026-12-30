@@ -190,7 +190,7 @@ fn unknown_poses_fail_with_a_reason() {
     let mut run = Runner::new(&robot("arm6"), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Pose(words("dance")), Step::Sit], 10.0);
     let why = run.lead.failed.as_deref();
-    assert_eq!(why, Some("this arm has no pose 'dance', only home"));
+    assert_eq!(why, Some("this arm has no pose 'dance', only home, stow"));
     assert!(run.lead.goals.is_empty());
     let mut run = Runner::new(&robot("amr"), &scene()).unwrap();
     run_steps(&mut run, vec![Step::Pose(words("home"))], 10.0);

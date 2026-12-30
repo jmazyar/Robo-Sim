@@ -80,7 +80,7 @@ const RAPIER: Color32 = rgb(0x2F, 0x85, 0x5A);
 const ZENOH: Color32 = rgb(0x0A, 0x5B, 0xAA);
 
 /// The scenes that come with the app as examples, apart from the empty floor.
-pub const SAMPLES: [&str; 7] = [
+pub const SAMPLES: [&str; 10] = [
     "warehouse",
     "workcell",
     "office",
@@ -88,6 +88,9 @@ pub const SAMPLES: [&str; 7] = [
     "hospital",
     "factory",
     "drone_course",
+    "inspection",
+    "harbour",
+    "hills",
 ];
 
 #[derive(Resource)]
@@ -985,6 +988,7 @@ impl Menus<'_, '_> {
             self.act(ui, Action::Poses);
             ui.separator();
             self.act(ui, Action::ChooseSensors);
+            self.act(ui, Action::Mount);
             self.act(ui, Action::Properties);
             self.act(ui, Action::Faults);
         });

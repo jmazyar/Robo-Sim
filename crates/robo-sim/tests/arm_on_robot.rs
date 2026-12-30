@@ -4,8 +4,8 @@
 
 use robo_brain::State;
 use robo_msgs::{
-    Camera, Command, JointTrajectory, JointTrajectoryPoint, Localization, Pose, RobotConfig,
-    RobotKind, Step, Time, Twist,
+    Camera, Command, HAND_POSE, HOME_POSE, JointTrajectory, JointTrajectoryPoint, Localization,
+    Pose, RobotConfig, RobotKind, Step, Time, Twist, Words,
 };
 use robo_sim::{Runner, STEPS_PER_SECOND, Scene, Simulation};
 
@@ -247,4 +247,194 @@ fn the_robot_does_not_tip_over_with_its_arm() {
     assert!(z.abs() < 0.02, "its base is {z} m above the floor");
     let sagged = distance(tip(&sim), tool);
     assert!(sagged < 0.02, "the tool sagged {sagged} m");
+}
+
+/// The carried arm's joints now, once the runner has measured them.
+fn arm_joints(run: &mut Runner) -> Vec<f64> {
+    let names: Vec<String> = (1..=6).map(|i| format!("joint_{i}")).collect();
+    for _ in 0..STEPS_PER_SECOND {
+        let Some(seen) = run.step().unwrap().and_then(|s| s.joints) else {
+            continue;
+        };
+        if let Some(q) = seen.positions_of(names.iter().map(String::as_str)) {
+            return q;
+        }
+    }
+    panic!("no joint states within a second");
+}
+
+/// Joint angles set by hand, as with the sliders, go joint by joint as a
+/// pose with a name does: also leaning back over the walking robot, where
+/// no straight line of the tool leads. Home brings the arm back.
+#[test]
+fn a_carried_arm_leans_back_and_comes_home() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_arm();
+    cfg.navigation.localization = Localization::Perfect;
+    let home = cfg.carried_arm().expect("an arm").home.clone();
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    for _ in 0..STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    let mut back = home.clone();
+    back[1] = -0.8;
+    assert_eq!(run.add_pose(HAND_POSE, &back), Ok(()));
+    let words = |name: &str| Words::new(name).unwrap();
+    run.lead.goals = vec![Step::Pose(words(HAND_POSE))].into();
+    finish(&mut run, 20.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    let q = arm_joints(&mut run);
+    let off = (q[1] - back[1]).abs();
+    assert!(off < 0.03, "joint_2 is at {}, not {}", q[1], back[1]);
+    run.lead.goals = vec![Step::Pose(words(HOME_POSE))].into();
+    finish(&mut run, 20.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let q = arm_joints(&mut run);
+    for (a, b) in q.iter().zip(&home) {
+        assert!((a - b).abs() < 0.03, "the joints are {q:?}, not {home:?}");
+    }
+}
+
+/// A depth camera can sit on a link of the arm that a walking robot
+/// carries, as an Orbbec Gemini at the wrist of a D1 on a Go2.
+#[test]
+fn a_walking_robot_carries_a_camera_on_its_arm() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_arm();
+    let sim = Simulation::new(&cfg, &scene).unwrap();
+    let mounts = sim.mounts_of(0);
+    let has = |link: &str| mounts.iter().any(|m| *m == link);
+    assert!(has("tool") && has("flange"), "{mounts:?}");
+    // Beside the flange, looking along the tool, down to the floor.
+    let mut wrist = Camera::at([0.05, 0.0, 0.03], -90.0);
+    wrist.name = "gemini".into();
+    wrist.on = Some("flange".into());
+    let RobotKind::Legged(legged) = &mut cfg.kind else {
+        panic!("a walking robot");
+    };
+    legged.cameras.push(wrist);
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    run_for(&mut sim, 0.5);
+    let camera = cfg.cameras().last().expect("the camera").clone();
+    let look = sim.look(&camera);
+    assert!(look.depth.iter().any(|d| *d > 0.0), "it sees nothing");
+}
+
+/// The walking robot with two arms side by side: its first arm on its
+/// right, and the one called "left" on its left.
+fn dog_with_two_arms() -> RobotConfig {
+    let mut dog = dog_with_arm();
+    let RobotKind::Legged(legged) = &mut dog.kind else {
+        panic!("a walking robot");
+    };
+    let first = legged.arm.as_mut().expect("an arm");
+    first.mount = [0.15, -0.15, 0.4];
+    let mut left = first.clone();
+    left.name = "left".into();
+    left.mount = [0.15, 0.15, 0.4];
+    legged.more_arms.push(left);
+    dog
+}
+
+/// The angle of `joint` of the robot's arm number `arm` now.
+fn joint(sim: &Simulation, arm: usize, joint: &str) -> f64 {
+    let state = sim.arm_joints_of(0, arm).expect("the arm");
+    state.positions_of([joint]).expect("the joint")[0]
+}
+
+/// Each arm of a robot with two is simulated: its links go by its name, its
+/// joints are measured with its name in front, and it moves on its own.
+#[test]
+fn a_walking_robot_moves_two_arms_on_their_own() {
+    let (_, scene) = load();
+    let cfg = dog_with_two_arms();
+    let home = cfg.carried_arm().expect("an arm").home.clone();
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    assert_eq!(sim.arms_of(0), 2);
+    // Both arms are drawn with the robot.
+    assert_eq!(sim.visuals().len(), sim.poses().len());
+    let mounts = sim.mounts_of(0);
+    let has = |link: &str| mounts.iter().any(|m| *m == link);
+    assert!(
+        has("tool") && has("left/tool") && has("left/flange"),
+        "{mounts:?}"
+    );
+    let (right, left) = (sim.link_place("tool"), sim.link_place("left/tool"));
+    let ([_, right_y, _], [_, left_y, _]) = (right.unwrap().0, left.unwrap().0);
+    assert!(left_y > right_y + 0.2, "y {right_y} and {left_y}");
+    let joints = (0..STEPS_PER_SECOND)
+        .find_map(|_| sim.step().and_then(|s| s.joints))
+        .expect("joint states within a second");
+    let named = |n: &str| joints.name.iter().any(|j| j == n);
+    assert!(named("joint_1") && named("left/joint_1"), "{joints:?}");
+    // The left arm turns, the first one does not.
+    let mut turned = home.clone();
+    turned[0] = 0.5;
+    sim.move_arm_of(0, 1, &turned, 1.0).unwrap();
+    run_for(&mut sim, 2.0);
+    let (first, left) = (joint(&sim, 0, "joint_1"), joint(&sim, 1, "joint_1"));
+    assert!((left - 0.5).abs() < 0.03, "left joint_1: {left}");
+    assert!((first - home[0]).abs() < 0.03, "first joint_1: {first}");
+    // And the first one turns, while the left one stays.
+    turned[0] = -0.5;
+    sim.move_arm_of(0, 0, &turned, 1.0).unwrap();
+    run_for(&mut sim, 2.0);
+    let (first, left) = (joint(&sim, 0, "joint_1"), joint(&sim, 1, "joint_1"));
+    assert!((first + 0.5).abs() < 0.03, "first joint_1: {first}");
+    assert!((left - 0.5).abs() < 0.03, "left joint_1: {left}");
+    // Home brings each back.
+    sim.arm_home_of(0, 0, 1.0).unwrap();
+    sim.arm_home_of(0, 1, 1.0).unwrap();
+    run_for(&mut sim, 2.0);
+    for arm in 0..2 {
+        let at = joint(&sim, arm, "joint_1");
+        assert!((at - home[0]).abs() < 0.03, "arm {arm}: {at}");
+    }
+    // There is no third arm.
+    assert!(sim.move_arm_of(0, 2, &home, 1.0).is_err());
+}
+
+/// The brain moves each arm to its poses by name, "left/..." for the one
+/// called "left", joint by joint, and brings both home.
+#[test]
+fn both_arms_go_to_their_poses_and_home() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_two_arms();
+    cfg.navigation.localization = Localization::Perfect;
+    let home = cfg.carried_arm().expect("an arm").home.clone();
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    for _ in 0..STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    // Each turns away from the other.
+    let (mut right, mut left) = (home.clone(), home.clone());
+    (right[0], left[0]) = (-0.3, 0.3);
+    assert_eq!(run.add_pose("out", &right), Ok(()));
+    assert_eq!(run.add_pose("left/out", &left), Ok(()));
+    let words = |name: &str| Words::new(name).unwrap();
+    let steps = vec![Step::Pose(words("out")), Step::Pose(words("left/out"))];
+    run.lead.goals = steps.into();
+    finish(&mut run, 30.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    let first = joint(&run.sim, 0, "joint_1");
+    let second = joint(&run.sim, 1, "joint_1");
+    assert!((first + 0.3).abs() < 0.03, "first joint_1: {first}");
+    assert!((second - 0.3).abs() < 0.03, "left joint_1: {second}");
+    let steps = vec![Step::Pose(words("left/home")), Step::Pose(words(HOME_POSE))];
+    run.lead.goals = steps.into();
+    finish(&mut run, 30.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let names: Vec<String> = (1..=6).map(|i| format!("joint_{i}")).collect();
+    for arm in 0..2 {
+        let state = run.sim.arm_joints_of(0, arm).expect("the arm");
+        let q = state.positions_of(names.iter().map(String::as_str));
+        let q = q.expect("its joints");
+        for (a, b) in q.iter().zip(&home) {
+            assert!((a - b).abs() < 0.03, "arm {arm}: {q:?}, not {home:?}");
+        }
+    }
 }

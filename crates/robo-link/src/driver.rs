@@ -3,8 +3,8 @@
 
 use crate::slam::{self, Call, SlamOrder};
 use crate::{
-    Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Sinking, Traffic,
-    connect,
+    Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, Readings, RobotLink,
+    Sinking, Traffic, connect,
 };
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2};
 use robo_brain::{Brain, GridMap, NO_ARM, State, View, make_brain};
@@ -55,6 +55,12 @@ const NO_SITTING: &str = "This robot cannot be told to sit or stand through its 
 /// Said when a real robot comes to a body pose, which it does not take.
 const NO_BODY: &str = "A body pose is shown only in the simulation: Robo-Sim does not move a \
                        real robot's joints.";
+/// Said when a light, a head or another arm's tool is to be commanded while
+/// the robot only listens.
+const LISTENS: &str = "The robot only listens for now: choose Let it drive first.";
+/// Said when MoveIt is to move one of the arms beside the first.
+const MOVEIT_FIRST: &str = "MoveIt moves only the robot's first arm: this app moves the others \
+                            itself.";
 
 /// Turns and shifts positions from the robot's own origin, which is often where
 /// it was switched on, to the one of the scene.
@@ -197,6 +203,9 @@ pub struct Report {
     /// The cameras of each `Step::Photo` since the last report, for the app
     /// to take the pictures with.
     pub photos: Vec<Cameras>,
+    /// What the robot's satellite positioning, compass and barometer said
+    /// last, and where its heads that the app turns are.
+    pub readings: Readings,
 }
 
 /// How to drive.
@@ -227,6 +236,12 @@ enum Order {
     Slam(SlamOrder),
     Say(String),
     AddPose(String, Vec<f64>),
+    /// A light, by name: on or off, and its colour.
+    Light(String, Option<bool>, Option<[u8; 3]>),
+    /// A pan-tilt head, by name: its pan and tilt in degrees.
+    Head(String, f64, f64),
+    /// The tool of one of the arms beside the first, by the arm's name.
+    ArmTool(String, Command),
 }
 
 struct Shared {
@@ -306,6 +321,7 @@ impl Driver {
             slam_services: String::new(),
             map_topic: String::new(),
             answers: Vec::new(),
+            more_arms: Vec::new(),
         };
         work.take_roles(cfg);
         let thread = std::thread::Builder::new().name("robot".into());
@@ -372,6 +388,28 @@ impl Driver {
     /// it cannot.
     pub fn say(&self, text: String) {
         self.order(Order::Say(text));
+    }
+
+    /// Switches the robot's light called `name` on or off, and gives it a
+    /// colour, if its robot file lets the app command it. Only while the
+    /// app drives the robot. `Report::error` tells why not, if it cannot.
+    pub fn light(&self, name: &str, on: Option<bool>, colour: Option<[u8; 3]>) {
+        self.order(Order::Light(name.to_owned(), on, colour));
+    }
+
+    /// Turns the robot's pan-tilt head called `name` to `pan` and `tilt`, in
+    /// degrees, if its robot file lets the app turn it: a real move, so only
+    /// while the app drives the robot, and STOP stops it. `Report::error`
+    /// tells why not, if it cannot.
+    pub fn turn_head(&self, name: &str, pan: f64, tilt: f64) {
+        self.order(Order::Head(name.to_owned(), pan, tilt));
+    }
+
+    /// Turns the tool of the arm called `arm`, one of those beside the
+    /// first, on or off with `Command::Gripper`, or fits it with another
+    /// with `Command::UseTool`. Only while the app drives the robot.
+    pub fn other_arm_tool(&self, arm: &str, command: Command) {
+        self.order(Order::ArmTool(arm.to_owned(), command));
     }
 
     fn order(&self, order: Order) {
@@ -486,6 +524,8 @@ struct Work {
     map_topic: String,
     /// Services called, whose answers have not come yet.
     answers: Vec<(Call, Answer)>,
+    /// The names of the arms that the robot carries beside its first.
+    more_arms: Vec<String>,
 }
 
 enum Next {
@@ -559,6 +599,9 @@ impl Work {
             }
             if let Some(sound) = self.robot.audio() {
                 Audio::gather(&mut crate::lock(&self.shared).report.sound, sound);
+            }
+            if let Some(readings) = self.robot.readings() {
+                crate::lock(&self.shared).report.readings = readings;
             }
             self.nav2();
             let new_map = self.use_robot_map(&mut error_from_map);
@@ -666,7 +709,8 @@ impl Work {
                 (counts, counted_at) = ([0; 4], now);
                 rates
             });
-            map_changed |= arrived[1];
+            // The other scanners draw on the map too.
+            map_changed |= arrived[1] || !seen.scans.is_empty();
             let show_map = new_map || (map_changed && now - map_shown >= MAP_EVERY);
             if show_map {
                 (map_changed, map_shown) = (false, now);
@@ -760,10 +804,12 @@ impl Work {
                 }
                 Ok(Order::Stop) => {
                     self.stop();
+                    self.robot.hold_heads();
                     result = Next::Stopped;
                 }
                 Ok(Order::Land) => {
                     self.stop();
+                    self.robot.hold_heads();
                     result = Next::Stopped;
                     if let Err(e) = self.robot.land() {
                         crate::lock(&self.shared).report.error = Some(format!("{e:#}"));
@@ -784,6 +830,25 @@ impl Work {
                     if error.is_some() {
                         crate::lock(&self.shared).report.error = error;
                     }
+                }
+                Ok(Order::Light(name, on, colour)) => {
+                    let why = format!(
+                        "The light '{name}' is switched only in the simulation: its table in \
+                         the robot file has no command = true."
+                    );
+                    self.device(now, &why, |robot| robot.light(&name, on, colour));
+                }
+                Ok(Order::Head(name, pan, tilt)) => {
+                    let why = format!(
+                        "The head '{name}' turns only in the simulation: its table in the robot \
+                         file has no command = true."
+                    );
+                    self.device(now, &why, |robot| robot.turn_head(&name, pan, tilt));
+                }
+                Ok(Order::ArmTool(arm, command)) => {
+                    self.device(now, "", |robot| {
+                        robot.other_arm_tool(&arm, &command).map(|()| true)
+                    });
                 }
                 Ok(Order::SetPose(at)) => {
                     let mut covariance = [[0.0; 6]; 6];
@@ -806,6 +871,31 @@ impl Work {
         }
     }
 
+    /// Commands a light, a head or another arm's tool, as `act` does, but
+    /// only while the app drives the robot and hears it, as for moves.
+    /// `refused`: why, when `act` says that the robot file does not let it.
+    fn device(
+        &mut self,
+        now: f64,
+        refused: &str,
+        act: impl FnOnce(&mut dyn RobotLink) -> anyhow::Result<bool>,
+    ) {
+        let error = if !self.driving {
+            Some(LISTENS.to_owned())
+        } else if self.unheard(now) {
+            Some(UNHEARD_ORDER.to_owned())
+        } else {
+            match act(self.robot.as_mut()) {
+                Ok(true) => None,
+                Ok(false) => Some(refused.to_owned()),
+                Err(e) => Some(format!("{e:#}")),
+            }
+        };
+        if error.is_some() {
+            crate::lock(&self.shared).report.error = error;
+        }
+    }
+
     fn set_goals(&mut self, steps: Vec<Step>) {
         self.manual = None;
         self.later = steps.into();
@@ -824,6 +914,12 @@ impl Work {
         }
         // A body pose with the name of one of the arm's poses moves the arm.
         step = for_real(step, |name| self.brain.pose_joints(name).is_ok());
+        if self.moveit_moves
+            && let Step::Pose(name) = step
+            && self.other_arm(name.as_str())
+        {
+            crate::lock(&self.shared).report.notice = Some(MOVEIT_FIRST.into());
+        }
         // A walking robot that sits stands up before it goes anywhere.
         let drives = match step {
             Step::Go(_) => true,
@@ -855,8 +951,21 @@ impl Work {
         }
     }
 
+    /// Whether a pose's name is of one of the arms beside the first:
+    /// "left/up" of the arm called left.
+    fn other_arm(&self, pose: &str) -> bool {
+        let arm = pose.split_once('/').map(|(arm, _)| arm);
+        arm.is_some_and(|arm| self.more_arms.iter().any(|a| a == arm))
+    }
+
     /// Who moves the robot for `step`, if it is a move.
     fn mover(&self, step: &Step) -> Option<Mover> {
+        // MoveIt moves the first arm only.
+        if let Step::Pose(name) = step
+            && self.other_arm(name.as_str())
+        {
+            return Some(Mover::App);
+        }
         let roles = Roles {
             nav2: self.nav2_drives,
             moveit: self.moveit_moves,
@@ -1109,6 +1218,9 @@ impl Work {
         self.slam = cfg.roles.slam;
         self.slam_services.clone_from(&cfg.topics.slam_services);
         self.map_topic.clone_from(&cfg.topics.map);
+        self.more_arms = (cfg.more_arms().iter())
+            .map(|a| a.name.trim().to_owned())
+            .collect();
     }
 
     /// Whether nothing was heard from the robot for a while, or ever.
@@ -1145,6 +1257,7 @@ impl Work {
             // The connection ends right after, so it must arrive.
             let _ = self.robot.send_stop();
         }
+        self.robot.hold_heads();
     }
 
     /// Gives the robot's own map to the brain, once it is known where on

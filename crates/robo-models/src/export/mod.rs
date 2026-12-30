@@ -807,7 +807,7 @@ fn wheels(m: &Mobile) -> Model {
         LIGHT,
         false,
     );
-    let driven = m.drive == Drive::Differential;
+    let driven = matches!(m.drive, Drive::Differential | Drive::Tracks);
     let feet: &[[f64; 2]] = if driven {
         &[[0.42, 0.0], [-0.42, 0.0]]
     } else {

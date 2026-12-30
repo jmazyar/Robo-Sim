@@ -1,0 +1,722 @@
+//! What else can be fitted to a robot besides its sensors and its arm: lights,
+//! pan-tilt heads, satellite positioning, a compass, a barometer, touch
+//! sensors and more arms. Each sits where its table says, on the robot's body,
+//! on a link of an arm or of the robot's 3D model, or on a pan-tilt head.
+
+use super::{Arm, RobotConfig, RobotKind};
+use serde::Deserialize;
+
+/// A light on the robot: a lamp that lights up the scene, or a small LED that
+/// only shows a colour, such as a status light.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Light {
+    /// To tell several apart, such as "front". One alone may go without: it
+    /// is then called "light".
+    #[serde(default)]
+    pub name: String,
+    /// Where it sits, as for sensors: x ahead, y left, z up, in metres.
+    pub position: [f64; 3],
+    /// Which way it shines, in degrees: 0 ahead, 90 to the left.
+    #[serde(default)]
+    pub yaw: f64,
+    /// How far it shines down, in degrees.
+    #[serde(default)]
+    pub tilt: f64,
+    /// "spot" shines in a cone, "lamp" all around, "led" only glows.
+    #[serde(default)]
+    pub kind: LightKind,
+    /// Red, green and blue, 0 to 255.
+    #[serde(default = "Light::white")]
+    pub colour: [u8; 3],
+    /// How bright, in lumens. An LED's brightness does not light the scene.
+    #[serde(default = "Light::default_lumens")]
+    pub lumens: f64,
+    /// How wide a spot shines, in degrees.
+    #[serde(default = "Light::default_cone")]
+    pub cone: f64,
+    /// Whether it is on at start-up.
+    #[serde(default)]
+    pub on_at_start: bool,
+    /// What it sits on, as a sensor's `on`: a link of the arm, "tool", a link
+    /// of the robot's 3D model or a pan-tilt head's name. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
+    /// Whether the app may switch the real robot's light, over ROS 2:
+    /// std_msgs/Bool on `<name>/on` and std_msgs/ColorRGBA on
+    /// `<name>/colour`. Without it, it is switched only in a simulation.
+    #[serde(default)]
+    pub command: bool,
+}
+
+/// What a light does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LightKind {
+    #[default]
+    Spot,
+    Lamp,
+    Led,
+}
+
+impl Light {
+    fn white() -> [u8; 3] {
+        [255, 255, 255]
+    }
+
+    fn default_lumens() -> f64 {
+        800.0
+    }
+
+    fn default_cone() -> f64 {
+        40.0
+    }
+}
+
+/// A head that turns what sits on it: left and right (pan), and up and down
+/// (tilt). Sensors and lights whose `on` is its name sit on it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanTilt {
+    /// What sensors and lights call it in their `on`, such as "head".
+    pub name: String,
+    /// Where it sits, as for sensors.
+    pub position: [f64; 3],
+    /// How far it pans, in degrees: from right (−) to left (+).
+    #[serde(default = "PanTilt::default_pan")]
+    pub pan: [f64; 2],
+    /// How far it tilts, in degrees: from up (−) to down (+).
+    #[serde(default = "PanTilt::default_tilt")]
+    pub tilt: [f64; 2],
+    /// How fast it turns, in degrees a second.
+    #[serde(default = "PanTilt::default_speed")]
+    pub speed: f64,
+    /// What it sits on, as a sensor's `on`. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
+    /// Whether the app may turn the real robot's head, over ROS 2: a
+    /// trajectory_msgs/JointTrajectory of the joints `<name>_pan` and
+    /// `<name>_tilt` on `<name>/joint_trajectory`, read back on
+    /// `<name>/joint_states`. Without it, it turns only in a simulation.
+    #[serde(default)]
+    pub command: bool,
+}
+
+impl PanTilt {
+    fn default_pan() -> [f64; 2] {
+        [-170.0, 170.0]
+    }
+
+    fn default_tilt() -> [f64; 2] {
+        [-30.0, 90.0]
+    }
+
+    fn default_speed() -> f64 {
+        90.0
+    }
+}
+
+/// Satellite positioning (GPS, GNSS): where the robot is on the Earth, as the
+/// scene's `geo` origin puts the scene. It sees nothing indoors.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Gps {
+    /// Standard deviation of the position, in metres.
+    pub noise: f64,
+    /// Fixes a second.
+    pub rate: f64,
+    /// Where it sits, as for sensors.
+    pub position: [f64; 3],
+    /// Whether it sends anything.
+    pub connected: bool,
+}
+
+impl Default for Gps {
+    /// About a common GPS receiver without corrections.
+    fn default() -> Self {
+        Self {
+            noise: 1.5,
+            rate: 5.0,
+            position: [0.0, 0.0, 0.3],
+            connected: true,
+        }
+    }
+}
+
+/// A compass (magnetometer): which way the robot faces, from north.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Compass {
+    /// Standard deviation of the heading, in degrees.
+    pub noise: f64,
+    /// Whether it sends anything.
+    pub connected: bool,
+}
+
+impl Default for Compass {
+    fn default() -> Self {
+        Self {
+            noise: 2.0,
+            connected: true,
+        }
+    }
+}
+
+/// A barometer: how high the robot is, from the air's pressure.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Barometer {
+    /// Standard deviation of the height, in metres.
+    pub noise: f64,
+    /// Whether it sends anything.
+    pub connected: bool,
+}
+
+impl Default for Barometer {
+    fn default() -> Self {
+        Self {
+            noise: 0.3,
+            connected: true,
+        }
+    }
+}
+
+/// A touch sensor: it tells when the part it sits on touches something, such
+/// as a foot on the floor, a bumper or a gripper's finger.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Touch {
+    /// To tell several apart, such as "front_left_foot".
+    pub name: String,
+    /// Where it sits, as for sensors.
+    #[serde(default)]
+    pub position: [f64; 3],
+    /// How far around that point it feels, in metres.
+    #[serde(default = "Touch::default_radius")]
+    pub radius: f64,
+    /// What it sits on, as a sensor's `on`. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
+}
+
+impl Touch {
+    fn default_radius() -> f64 {
+        0.03
+    }
+}
+
+/// An arm that a robot carries beside its first one, `[[type.legged.more_arms]]`:
+/// the same table as `arm`, with a `name` of its own.
+pub type MoreArm = Arm;
+
+impl RobotConfig {
+    /// The robot's lights. An arm robot has none of its own.
+    pub fn lights(&self) -> &[Light] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.lights,
+            RobotKind::Drone(d) => &d.lights,
+            RobotKind::Legged(l) => &l.lights,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's pan-tilt heads.
+    pub fn pan_tilts(&self) -> &[PanTilt] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.pan_tilts,
+            RobotKind::Drone(d) => &d.pan_tilts,
+            RobotKind::Legged(l) => &l.pan_tilts,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's satellite positioning, if it has one.
+    pub fn gps(&self) -> Option<&Gps> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.gps.as_ref(),
+            RobotKind::Drone(d) => d.gps.as_ref(),
+            RobotKind::Legged(l) => l.gps.as_ref(),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    /// The robot's compass, if it has one.
+    pub fn compass(&self) -> Option<&Compass> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.compass.as_ref(),
+            RobotKind::Drone(d) => d.compass.as_ref(),
+            RobotKind::Legged(l) => l.compass.as_ref(),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    /// The robot's barometer, if it has one.
+    pub fn barometer(&self) -> Option<&Barometer> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.barometer.as_ref(),
+            RobotKind::Drone(d) => d.barometer.as_ref(),
+            RobotKind::Legged(l) => l.barometer.as_ref(),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    /// The robot's touch sensors.
+    pub fn touches(&self) -> &[Touch] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.touches,
+            RobotKind::Drone(d) => &d.touches,
+            RobotKind::Legged(l) => &l.touches,
+            RobotKind::Arm(a) => &a.touches,
+        }
+    }
+
+    /// The arms that a wheeled or walking robot carries beside its first.
+    pub fn more_arms(&self) -> &[MoreArm] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.more_arms,
+            RobotKind::Legged(l) => &l.more_arms,
+            RobotKind::Drone(_) | RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// Every arm of the robot: its first arm, then the others, in order. The
+    /// first is called by its `name`, or "arm".
+    pub fn all_arms(&self) -> impl Iterator<Item = &Arm> {
+        self.arm().into_iter().chain(self.more_arms())
+    }
+}
+
+impl Light {
+    /// Its name: "light" for one alone without a name.
+    pub fn called(&self) -> &str {
+        match self.name.trim() {
+            "" => "light",
+            name => name,
+        }
+    }
+}
+
+impl RobotConfig {
+    /// Whether sensors, lights and heads can sit on something besides the
+    /// robot's body: an arm, a pan-tilt head or a link of its 3D model.
+    pub fn can_mount(&self) -> bool {
+        let model = match &self.kind {
+            RobotKind::Mobile(m) => m.skin.model.is_some(),
+            RobotKind::Drone(d) => d.skin.model.is_some(),
+            RobotKind::Legged(l) => l.skin.model.is_some(),
+            RobotKind::Arm(_) => false,
+        };
+        model || self.arm().is_some() || !self.pan_tilts().is_empty()
+    }
+
+    /// Every touch sensor of the robot: its own, then those on its first
+    /// arm, which sit on the arm's tool point unless their `on` says
+    /// otherwise.
+    pub fn all_touches(&self) -> Vec<Touch> {
+        let own: &[Touch] = match &self.kind {
+            RobotKind::Arm(_) => &[],
+            _ => self.touches(),
+        };
+        let on_arm: &[Touch] = match self.arm() {
+            Some(a) => &a.touches,
+            None => &[],
+        };
+        let tool = |t: &Touch| Touch {
+            on: t.on.clone().or_else(|| Some("tool".into())),
+            ..t.clone()
+        };
+        let mut all = own.to_vec();
+        all.extend(on_arm.iter().map(tool));
+        all
+    }
+
+    /// Checks the lights, heads, positioning, compass, barometer and touch
+    /// sensors. `section`: such as `type.mobile`.
+    pub(super) fn check_devices(&self, section: &str) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let mount = self.can_mount();
+        let heads = self.pan_tilts();
+        let lights = self.lights();
+        let mut names = Vec::new();
+        for l in lights {
+            let table = format!("{section}.light");
+            check_name(&table, &l.name, lights.len() > 1, &names)?;
+            names.push(l.name.as_str());
+            let at = thing_at(&table, lights.len(), l.called());
+            check_place(&at, l.position, l.on.as_deref(), mount)?;
+            ensure!(
+                l.lumens.is_finite() && l.lumens >= 0.0,
+                "{at}.lumens is {}; it must not be below 0",
+                l.lumens
+            );
+            ensure!(
+                l.cone > 0.0 && l.cone < 180.0,
+                "{at}.cone is {}; it must be more than 0 and less than 180",
+                l.cone
+            );
+            ensure!(
+                l.yaw.is_finite() && l.tilt.is_finite(),
+                "{at}: yaw and tilt must be plain numbers"
+            );
+        }
+        let mut names = Vec::new();
+        for h in heads {
+            let table = format!("{section}.pan_tilt");
+            check_name(&table, &h.name, true, &names)?;
+            names.push(h.name.as_str());
+            let at = thing_at(&table, heads.len(), &h.name);
+            ensure!(
+                h.name != "tool",
+                "{at}: \"tool\" is the arm's tool point; give the head another name"
+            );
+            check_place(&at, h.position, h.on.as_deref(), mount)?;
+            let named = |o: &PanTilt| h.on.as_deref() == Some(o.name.as_str());
+            let on_head = heads.iter().any(named);
+            ensure!(
+                !on_head,
+                "{at}.on names a pan-tilt head: a head cannot sit on another head"
+            );
+            let [left, right] = h.pan;
+            ensure!(
+                left.is_finite() && right.is_finite() && left <= right && right - left <= 360.0,
+                "{at}.pan is {:?}; it must be from right to left, at most 360° apart",
+                h.pan
+            );
+            let [up, down] = h.tilt;
+            ensure!(
+                up >= -90.0 && down <= 90.0 && up <= down,
+                "{at}.tilt is {:?}; it must be from up to down, each from -90 to 90",
+                h.tilt
+            );
+            ensure!(
+                h.speed.is_finite() && h.speed > 0.0,
+                "{at}.speed is {}; it must be more than 0",
+                h.speed
+            );
+        }
+        if let Some(g) = self.gps() {
+            let at = format!("{section}.gps");
+            ensure!(
+                g.noise.is_finite() && g.noise >= 0.0,
+                "{at}.noise is {}; it must not be below 0",
+                g.noise
+            );
+            ensure!(
+                g.rate > 0.0 && g.rate <= 100.0,
+                "{at}.rate is {}; it must be more than 0 and at most 100",
+                g.rate
+            );
+            check_place(&at, g.position, None, mount)?;
+        }
+        if let Some(c) = self.compass() {
+            ensure!(
+                c.noise.is_finite() && c.noise >= 0.0,
+                "{section}.compass.noise is {}; it must not be below 0",
+                c.noise
+            );
+        }
+        if let Some(b) = self.barometer() {
+            ensure!(
+                b.noise.is_finite() && b.noise >= 0.0,
+                "{section}.barometer.noise is {}; it must not be below 0",
+                b.noise
+            );
+        }
+        let touches = self.all_touches();
+        let mut names = Vec::new();
+        for t in &touches {
+            let table = format!("{section}.touch");
+            check_name(&table, &t.name, true, &names)?;
+            names.push(t.name.as_str());
+            let at = thing_at(&table, touches.len(), &t.name);
+            check_place(&at, t.position, t.on.as_deref(), mount)?;
+            ensure!(
+                t.radius.is_finite() && t.radius > 0.0 && t.radius <= 1.0,
+                "{at}.radius is {}; it must be more than 0 and at most 1",
+                t.radius
+            );
+        }
+        self.check_sensing(section)
+    }
+}
+
+/// Where one of `count` things called `name` is in its file: `table`, and
+/// with several, also which one, as `type.mobile.light["front"]`.
+fn thing_at(table: &str, count: usize, name: &str) -> String {
+    match count {
+        1 => table.into(),
+        _ => format!("{table}[{name:?}]"),
+    }
+}
+
+/// Checks the name of one of the things in `table`: needed or not, made of
+/// letters, digits and _, and not one of `before`.
+fn check_name(table: &str, name: &str, needed: bool, before: &[&str]) -> anyhow::Result<()> {
+    if name.trim().is_empty() {
+        anyhow::ensure!(
+            !needed,
+            "{table}: one has no name; each needs one, such as name = \"front\""
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "{table}: the name \"{name}\" may only have letters, digits and _"
+    );
+    anyhow::ensure!(
+        !before.contains(&name),
+        "{table}: two are called \"{name}\"; each needs a name of its own"
+    );
+    Ok(())
+}
+
+/// Checks where a thing sits: plain numbers, and something to sit on if its
+/// `on` names something. Which links there are, the simulation checks when
+/// it reads the models.
+fn check_place(at: &str, position: [f64; 3], on: Option<&str>, mount: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        position.iter().all(|v| v.is_finite()),
+        "{at}.position is {position:?}; each of its numbers must be a plain number"
+    );
+    let Some(on) = on else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        !on.trim().is_empty(),
+        "{at}.on is empty; give a link of the robot's arm or 3D model, \"tool\" or a pan-tilt \
+         head's name, or leave it out"
+    );
+    anyhow::ensure!(
+        mount,
+        "{at}.on is \"{on}\", but the robot has nothing to put it on: no arm, no pan-tilt head \
+         and no 3D model; leave out `on`, or give the robot one"
+    );
+    Ok(())
+}
+
+/// A radar, `[[type.mobile.radar]]`: it finds what stands and moves around
+/// the robot, how far each is, which way, and how fast it comes nearer.
+/// Rain, fog and smoke do not blind it, and it sees glass.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Radar {
+    /// To tell several apart, such as "front". One alone may go without: it
+    /// is then called "radar".
+    #[serde(default)]
+    pub name: String,
+    /// Where it sits, as for sensors: x ahead, y left, z up, in metres.
+    pub position: [f64; 3],
+    /// Which way it looks, in degrees: 0 ahead, 90 to the left.
+    #[serde(default)]
+    pub yaw: f64,
+    /// How wide it sees, in degrees.
+    #[serde(default = "Radar::default_fov")]
+    pub fov: f64,
+    /// The farthest it sees, in metres.
+    #[serde(default = "Radar::default_range")]
+    pub range: f64,
+    /// Degrees between its beams: things closer together than that are one.
+    #[serde(default = "Radar::default_resolution")]
+    pub resolution: f64,
+    /// What it sits on, as a sensor's `on`. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
+}
+
+impl Radar {
+    fn default_fov() -> f64 {
+        120.0
+    }
+
+    fn default_range() -> f64 {
+        40.0
+    }
+
+    fn default_resolution() -> f64 {
+        2.0
+    }
+
+    /// Its name: "radar" for one alone without a name.
+    pub fn called(&self) -> &str {
+        match self.name.trim() {
+            "" => "radar",
+            name => name,
+        }
+    }
+
+    /// One in the middle of the robot that looks ahead: what a simulated
+    /// robot without one in its file gets, to try it out.
+    pub fn usual() -> Self {
+        Self {
+            name: "radar".into(),
+            position: [0.0, 0.0, 0.3],
+            yaw: 0.0,
+            fov: Self::default_fov(),
+            range: Self::default_range(),
+            resolution: Self::default_resolution(),
+            on: None,
+        }
+    }
+}
+
+/// A gas sensor, `[[type.mobile.gas_sensor]]`: how much of one gas is in the
+/// air where it is, from the scene's `[[gas]]` sources, in mg/m³ above what
+/// the air has anyway.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GasSensor {
+    /// The gas that it measures, as the scene's sources name it, such as
+    /// "co2" or "methane".
+    pub kind: String,
+    /// Where it sits, as for sensors.
+    #[serde(default = "GasSensor::default_position")]
+    pub position: [f64; 3],
+    /// Standard deviation of what it reads, in mg/m³.
+    #[serde(default = "GasSensor::default_noise")]
+    pub noise: f64,
+}
+
+impl GasSensor {
+    fn default_position() -> [f64; 3] {
+        [0.0, 0.0, 0.3]
+    }
+
+    /// One for `kind` in the middle of the robot: what a simulated robot
+    /// without one in its file gets, to try it out.
+    pub fn usual(kind: &str) -> Self {
+        Self {
+            kind: kind.trim().to_owned(),
+            position: Self::default_position(),
+            noise: Self::default_noise(),
+        }
+    }
+
+    fn default_noise() -> f64 {
+        0.5
+    }
+}
+
+/// A microphone, `[[type.mobile.microphone]]`: how loud the scene's
+/// `[[sound]]` sources are where it is, and which way the loudest is.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Microphone {
+    /// Where it sits, as for sensors.
+    #[serde(default = "Microphone::default_position")]
+    pub position: [f64; 3],
+    /// Standard deviation of the loudness, in decibels.
+    #[serde(default = "Microphone::default_noise")]
+    pub noise: f64,
+}
+
+impl Microphone {
+    fn default_position() -> [f64; 3] {
+        [0.0, 0.0, 0.4]
+    }
+
+    /// One on top of the robot: what a simulated robot without one in its
+    /// file gets, to try it out.
+    pub fn usual() -> Self {
+        Self {
+            position: Self::default_position(),
+            noise: Self::default_noise(),
+        }
+    }
+
+    fn default_noise() -> f64 {
+        1.0
+    }
+}
+
+impl RobotConfig {
+    /// The robot's radars. An arm has none.
+    pub fn radars(&self) -> &[Radar] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.radars,
+            RobotKind::Drone(d) => &d.radars,
+            RobotKind::Legged(l) => &l.radars,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's gas sensors. An arm has none.
+    pub fn gas_sensors(&self) -> &[GasSensor] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.gas_sensors,
+            RobotKind::Drone(d) => &d.gas_sensors,
+            RobotKind::Legged(l) => &l.gas_sensors,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// The robot's microphones, which hear the scene's sounds. An arm has
+    /// none.
+    pub fn microphones(&self) -> &[Microphone] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.microphones,
+            RobotKind::Drone(d) => &d.microphones,
+            RobotKind::Legged(l) => &l.microphones,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// Checks the radars, gas sensors and microphones. `section`: such as
+    /// `type.mobile`.
+    fn check_sensing(&self, section: &str) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let mount = self.can_mount();
+        let radars = self.radars();
+        let mut names = Vec::new();
+        for r in radars {
+            let table = format!("{section}.radar");
+            check_name(&table, &r.name, radars.len() > 1, &names)?;
+            names.push(r.name.as_str());
+            let at = thing_at(&table, radars.len(), r.called());
+            check_place(&at, r.position, r.on.as_deref(), mount)?;
+            ensure!(
+                r.fov > 0.0 && r.fov <= 360.0,
+                "{at}.fov is {}; it must be more than 0 and at most 360",
+                r.fov
+            );
+            ensure!(
+                r.range.is_finite() && r.range > 0.0 && r.range <= 500.0,
+                "{at}.range is {}; it must be more than 0 and at most 500",
+                r.range
+            );
+            ensure!(
+                r.resolution >= 0.1 && r.resolution <= r.fov,
+                "{at}.resolution is {}; it must be at least 0.1 and at most its fov",
+                r.resolution
+            );
+            ensure!(r.yaw.is_finite(), "{at}.yaw must be a plain number");
+        }
+        for g in self.gas_sensors() {
+            let at = format!("{section}.gas_sensor");
+            let kind = g.kind.trim();
+            ensure!(
+                !kind.is_empty(),
+                "{at}: kind is empty; give the gas that it measures, such as kind = \"co2\""
+            );
+            ensure!(
+                kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "{at}: the kind \"{kind}\" may only have letters, digits and _"
+            );
+            check_place(&at, g.position, None, mount)?;
+            ensure!(
+                g.noise.is_finite() && g.noise >= 0.0,
+                "{at}.noise is {}; it must not be below 0",
+                g.noise
+            );
+        }
+        for m in self.microphones() {
+            let at = format!("{section}.microphone");
+            check_place(&at, m.position, None, mount)?;
+            ensure!(
+                m.noise.is_finite() && m.noise >= 0.0,
+                "{at}.noise is {}; it must not be below 0",
+                m.noise
+            );
+        }
+        Ok(())
+    }
+}

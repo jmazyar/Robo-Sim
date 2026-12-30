@@ -23,7 +23,7 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, PrimaryEguiContext, egui, input::EguiWantsInput};
 use robo_link::Costmap;
 use robo_msgs::{Pose, RobotKind};
-use robo_sim::scene::{Place, Zone};
+use robo_sim::scene::{Place, Zone, daylight, sun_direction};
 use robo_sim::suite::Goal;
 use robo_sim::{Simulation, Visual};
 use std::collections::HashMap;
@@ -255,6 +255,112 @@ pub fn graphics(
     if **msaa != edges {
         **msaa = edges;
     }
+}
+
+/// How bright the sun and the light from the other side are by day.
+const SUN: f32 = 9_000.0;
+const FILL: f32 = 2_500.0;
+/// How bright a scene's lamp is with power 1, in lumens.
+const LAMP: f32 = 200_000.0;
+
+/// A lamp of the scene, which a `[[light]]` with `at` puts there.
+#[derive(Component)]
+pub struct SceneLamp;
+
+/// The scene's sun at its time of day, and its lamps. Set only when another
+/// simulation was loaded: they do not move.
+pub fn scene_lights(
+    mut commands: Commands,
+    session: Res<Session>,
+    mut made: Local<Option<u32>>,
+    sun: Single<(&mut DirectionalLight, &mut Transform), With<Sun>>,
+    mut fill: Query<&mut DirectionalLight, Without<Sun>>,
+    lamps: Query<Entity, With<SceneLamp>>,
+) {
+    if *made == Some(session.generation) {
+        return;
+    }
+    *made = Some(session.generation);
+    for lamp in &lamps {
+        commands.entity(lamp).despawn();
+    }
+    let lights = session.sim().scene_lights();
+    let hours = lights.iter().find_map(|l| l.sun);
+    let (mut light, mut placed) = sun.into_inner();
+    let (share, colour, way) = match hours {
+        Some(hours) => {
+            let share = daylight(hours);
+            // By night, the moon's light is bluish.
+            let colour = match share < 0.2 {
+                true => Color::srgb(0.7, 0.75, 1.0),
+                false => Color::WHITE,
+            };
+            let way = to_bevy() * Vec3::from_array(sun_direction(hours));
+            (share, colour, way * 15.0)
+        }
+        None => (1.0, Color::WHITE, Vec3::new(6.0, 14.0, 5.0)),
+    };
+    light.illuminance = SUN * share;
+    light.color = colour;
+    *placed = Transform::from_translation(way).looking_at(Vec3::ZERO, Vec3::Y);
+    for mut other in &mut fill {
+        other.illuminance = FILL * share;
+    }
+    for lamp in lights {
+        let Some(at) = lamp.at else {
+            continue;
+        };
+        let [r, g, b] = lamp.color.unwrap_or([1.0; 3]);
+        let point = PointLight {
+            color: Color::srgb(r, g, b),
+            intensity: LAMP * lamp.power,
+            range: lamp.range,
+            shadow_maps_enabled: false,
+            ..default()
+        };
+        let place = Transform::from_translation(to_bevy() * Vec3::from_array(at));
+        commands.spawn((SceneLamp, point, place));
+    }
+}
+
+/// The surface of the scene's water.
+#[derive(Component)]
+pub struct WaterSurface;
+
+/// Draws the scene's water, see-through, when another scene was loaded.
+pub fn scene_water(
+    mut commands: Commands,
+    session: Res<Session>,
+    mut made: Local<Option<u32>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    old: Query<Entity, With<WaterSurface>>,
+) {
+    if *made == Some(session.generation) {
+        return;
+    }
+    *made = Some(session.generation);
+    for surface in &old {
+        commands.entity(surface).despawn();
+    }
+    let Some(water) = session.sim().water() else {
+        return;
+    };
+    let [x, y] = session.sim().floor();
+    let material = StandardMaterial {
+        base_color: Color::srgba(0.15, 0.4, 0.6, 0.55),
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.2,
+        ..default()
+    };
+    let at = to_bevy() * Vec3::new(0.0, 0.0, water.level);
+    commands.spawn((
+        WaterSurface,
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(x, y))),
+        MeshMaterial3d(materials.add(material)),
+        Transform::from_translation(at),
+        NotShadowCaster,
+    ));
 }
 
 /// Builds the 3D objects when another robot or scene was loaded. When only
@@ -830,7 +936,8 @@ pub const ADD_STOP: &str = "Ctrl+Shift+click";
 /// Right button turns, middle button moves, wheel zooms. A drag with the left
 /// button turns too, and moves with Shift: easier on a touchpad. A click
 /// without a drag is left to [`click_goal`]; a double-click shows the whole
-/// scene again, as at the start.
+/// scene again, as at the start. How fast, and which way, is set in
+/// File > Settings > Camera.
 #[allow(clippy::too_many_arguments)]
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &Camera), With<Camera3d>>,
@@ -845,8 +952,7 @@ pub fn move_camera(
     seen: Res<Seen>,
     session: Res<Session>,
     show: Res<Show>,
-    mount: Res<Mount>,
-    route: Res<Route>,
+    (mount, route, files): (Res<Mount>, Res<Route>, Res<Files>),
     mut pressed: Local<Option<(Vec2, bool)>>,
     mut clicked: Local<Option<(Instant, Vec2)>>,
 ) {
@@ -890,12 +996,18 @@ pub fn move_camera(
     if over && !busy {
         let left = matches!(*pressed, Some((_, true)));
         let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        // As chosen in the settings.
+        let chosen = &files.1;
+        let speed = |factor: f32| factor.clamp(0.25, 3.0);
         if buttons.pressed(MouseButton::Right) || (left && !shift) {
-            orbit.yaw -= motion.delta.x * 0.006;
-            orbit.pitch = (orbit.pitch + motion.delta.y * 0.006).clamp(0.05, FRAC_PI_2 - 0.01);
+            let turn = 0.006 * speed(chosen.turn_speed);
+            let tilt = if chosen.invert_drag { -turn } else { turn };
+            orbit.yaw -= motion.delta.x * turn;
+            orbit.pitch = (orbit.pitch + motion.delta.y * tilt).clamp(0.05, FRAC_PI_2 - 0.01);
         }
         if buttons.pressed(MouseButton::Middle) || (left && shift) {
-            let shift = Vec3::new(-motion.delta.x, 0.0, -motion.delta.y) * orbit.distance * 0.0012;
+            let pan = 0.0012 * speed(chosen.move_speed);
+            let shift = Vec3::new(-motion.delta.x, 0.0, -motion.delta.y) * orbit.distance * pan;
             let turn = Quat::from_rotation_y(orbit.yaw);
             orbit.target += turn * shift;
         }
@@ -903,7 +1015,11 @@ pub fn move_camera(
             MouseScrollUnit::Line => scroll.delta.y,
             MouseScrollUnit::Pixel => scroll.delta.y / 50.0,
         };
-        orbit.distance = (orbit.distance * (-0.12 * lines).exp()).clamp(0.15, 80.0);
+        let mut zoom = -0.12 * speed(chosen.zoom_speed);
+        if chosen.invert_zoom {
+            zoom = -zoom;
+        }
+        orbit.distance = (orbit.distance * (zoom * lines).exp()).clamp(0.15, 80.0);
     }
     let turn = Quat::from_euler(EulerRot::YXZ, orbit.yaw, -orbit.pitch, 0.0);
     // Written only when it changes, so that a still view costs nothing.

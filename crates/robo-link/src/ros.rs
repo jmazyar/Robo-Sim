@@ -2,6 +2,7 @@
 //! a ROS 2 robot behind the Zenoh bridge.
 
 use crate::arm::ArmPart;
+use crate::devices::{Devices, Readings};
 use crate::{
     Address, Answer, Audio, Cloud, Frames, Navigation, Offer, Picture, RobotLink, Traffic,
 };
@@ -49,6 +50,12 @@ pub(crate) struct Latest<T>(Arc<Mutex<Option<T>>>);
 impl<T> Latest<T> {
     pub fn take(&self) -> Option<T> {
         self.0.lock().ok()?.take()
+    }
+
+    /// One that nothing comes to.
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self(Arc::new(Mutex::new(None)))
     }
 }
 
@@ -636,6 +643,9 @@ pub struct ToRobot {
     moveit: Option<(Latest<GoalStatusArray>, String, f64)>,
     goal: Latest<PoseStamped>,
     offers: Offers,
+    /// Satellite positioning, compass and barometer, and the lights and
+    /// heads that the app may command.
+    devices: Devices,
 }
 
 impl ToRobot {
@@ -744,6 +754,7 @@ impl ToRobot {
             },
             goal: link.latest(&topics.goal)?,
             offers: Offers::listen(&link)?,
+            devices: Devices::listen(&link, cfg)?,
             link,
             topics,
         })
@@ -1091,6 +1102,31 @@ impl RobotLink for ToRobot {
         // Nothing replaces the last one.
         self.velocity(&robo_msgs::Twist::default(), true)
     }
+
+    fn readings(&mut self) -> Option<Readings> {
+        self.devices.readings()
+    }
+
+    fn light(
+        &mut self,
+        name: &str,
+        on: Option<bool>,
+        colour: Option<[u8; 3]>,
+    ) -> anyhow::Result<bool> {
+        self.devices.light(&self.link, name, on, colour)
+    }
+
+    fn turn_head(&mut self, name: &str, pan: f64, tilt: f64) -> anyhow::Result<bool> {
+        self.devices.turn_head(&self.link, name, pan, tilt)
+    }
+
+    fn hold_heads(&mut self) {
+        self.devices.hold_heads(&self.link);
+    }
+
+    fn other_arm_tool(&mut self, arm: &str, cmd: &Command) -> anyhow::Result<()> {
+        self.arm.send_to(&self.link, arm, cmd)
+    }
 }
 
 impl ToRobot {
@@ -1201,6 +1237,9 @@ pub struct ToBrain {
     /// The topics of the connected 2D lidars and range sensors, by name.
     scans: Named<String>,
     ranges: Named<String>,
+    /// For each arm beside the first: "<name>/", before its joints' names
+    /// and its topics, and its moves.
+    more: Vec<(String, Latest<JointTrajectory>)>,
 }
 
 impl ToBrain {
@@ -1223,6 +1262,13 @@ impl ToBrain {
             },
             scans: cfg.sensor_topics(SensorKind::Lidar),
             ranges: cfg.sensor_topics(SensorKind::Range),
+            more: (cfg.more_arms().iter())
+                .map(|a| {
+                    let prefix = format!("{}/", a.name.trim());
+                    let moves = link.latest(&format!("{prefix}joint_trajectory"))?;
+                    anyhow::Ok((prefix, moves))
+                })
+                .collect::<anyhow::Result<_>>()?,
             link,
             topics,
         })
@@ -1242,7 +1288,7 @@ impl ToBrain {
             }
         }
         if let Some(m) = &sensors.joints {
-            self.link.publish(&self.topics.joint_states, m, false)?;
+            self.joints(m)?;
         }
         if let Some(m) = &sensors.imu
             && !self.topics.imu.trim().is_empty()
@@ -1270,6 +1316,15 @@ impl ToBrain {
         {
             return Some(Command::Trajectory(t));
         }
+        // The other arms' joints go by their names.
+        for (prefix, moves) in &self.more {
+            if let Some(mut t) = moves.take() {
+                for name in &mut t.joint_names {
+                    name.insert_str(0, prefix);
+                }
+                return Some(Command::Trajectory(t));
+            }
+        }
         if self.is_arm {
             return None;
         }
@@ -1278,6 +1333,55 @@ impl ToBrain {
             Velocity::Stamped(stamped) => stamped.take().map(|m| Command::Velocity(m.twist)),
         }
     }
+}
+
+impl ToBrain {
+    /// Sends the arms' joints: each arm's on its own topic, those beside
+    /// the first under their names, with the names that their drivers give
+    /// them.
+    fn joints(&self, m: &JointState) -> anyhow::Result<()> {
+        if self.more.is_empty() {
+            return self.link.publish(&self.topics.joint_states, m, false);
+        }
+        let others = |n: &str| self.more.iter().any(|(p, _)| n.starts_with(p.as_str()));
+        let first = part_of(m, |n| (!others(n)).then_some(n));
+        self.link.publish(&self.topics.joint_states, &first, false)?;
+        for (prefix, _) in &self.more {
+            let own = part_of(m, |n| n.strip_prefix(prefix.as_str()));
+            if !own.name.is_empty() {
+                let topic = format!("{prefix}joint_states");
+                self.link.publish(&topic, &own, false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The joints of `m` that `keep` gives a name, by that name, with their
+/// values.
+fn part_of<'a>(m: &'a JointState, keep: impl Fn(&'a str) -> Option<&'a str>) -> JointState {
+    let count = m.name.len();
+    let mut part = JointState {
+        header: m.header.clone(),
+        ..Default::default()
+    };
+    for (i, name) in m.name.iter().enumerate() {
+        let Some(own) = keep(name) else {
+            continue;
+        };
+        part.name.push(own.to_owned());
+        // ROS leaves out the values that a robot does not measure.
+        if m.position.len() == count {
+            part.position.push(m.position[i]);
+        }
+        if m.velocity.len() == count {
+            part.velocity.push(m.velocity[i]);
+        }
+        if m.effort.len() == count {
+            part.effort.push(m.effort[i]);
+        }
+    }
+    part
 }
 
 #[cfg(test)]

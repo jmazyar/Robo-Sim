@@ -13,8 +13,8 @@ use robo_link::{
 };
 use robo_models::serve::Body;
 use robo_msgs::{
-    Arm, Camera, Cameras, Imu, LaserScan, Lidar3d, Odometry, Pose, RobotConfig, RobotKind, Sensors,
-    Step, Twist, Words,
+    Arm, Camera, Cameras, HAND_POSE, HOME_POSE, Imu, LaserScan, Lidar3d, Odometry, Pose,
+    RobotConfig, RobotKind, Sensors, Step, ToolName, Twist, Words,
 };
 use robo_sim::scene::{MAIN, Place, SceneRobot, Zone};
 use robo_sim::suite::{Goal, Suite};
@@ -44,6 +44,13 @@ const LOST_AFTER: f64 = 2.0;
 /// Why an arm that a robot carries does not move to a place yet.
 const UNPLACED: &str = "The robot does not know where it stands yet, so its arm cannot reach for \
                         a place. Try again in a moment.";
+
+/// Why the arm did not move, when its brain does not say more.
+const REFUSED: &str = "The arm cannot take this pose.";
+
+/// Why the arms of a real robot beside its first do not move.
+pub const SIMULATED_ONLY: &str = "Simulated only: this robot's connection moves only its first \
+                                  arm.";
 
 /// The orientation of a tool that points straight down: x, y, z and w.
 const DOWN: [f64; 4] = [0.0, 1.0, 0.0, 0.0];
@@ -157,6 +164,9 @@ pub struct RealRobot {
     pub steps_left: usize,
     /// It does a step that goes nowhere now, such as waiting.
     pub doing: bool,
+    /// What its satellite positioning, compass and barometer said last, and
+    /// where its heads that the app turns are.
+    pub readings: robo_link::Readings,
 }
 
 #[derive(Clone, Copy)]
@@ -241,6 +251,9 @@ pub struct Session {
     /// What is known of each robot, by its number, while another one is
     /// chosen. Empty with only one robot.
     crew: Vec<Member>,
+    /// The robot, by its number, and its `orders` just after Poses or Move
+    /// the arm last moved its arm: whether nothing else was asked since.
+    arm_order: Option<(usize, u32)>,
 }
 
 /// What the session knows of a robot while another one is chosen: the
@@ -585,6 +598,7 @@ impl Session {
             thermals: &about.thermals,
             microphone: about.microphone,
             sound: about.sound.as_ref(),
+            readings: &about.readings,
         })
     }
 
@@ -703,6 +717,7 @@ impl Session {
             names: vec![MAIN.to_owned()],
             chosen: 0,
             crew: Vec::new(),
+            arm_order: None,
         })
     }
 
@@ -1257,6 +1272,7 @@ impl Session {
                 self.go_later(at);
             } else {
                 self.go(at);
+                self.arm_order = Some((self.chosen, self.orders));
             }
             return;
         };
@@ -1269,31 +1285,227 @@ impl Session {
             self.then(Goal::Line { line });
         } else {
             self.go_to(Goal::Line { line });
+            self.arm_order = Some((self.chosen, self.orders));
         }
     }
 
-    /// Moves the arm's tool to `pose`, from the arm's base and turned as the
-    /// pose says, as when its joints are moved by hand. An arm that a robot
-    /// carries goes there along a straight line.
-    pub fn move_tool_to(&mut self, pose: Pose) {
-        let Some(arm) = self.cfg.carried_arm() else {
-            self.go_pose(pose);
-            return;
-        };
-        let Some(robot) = self.pose() else {
-            self.notice = Some(UNPLACED.into());
-            return;
-        };
-        let goal = on_robot(robot, arm, pose);
+    /// Moves the arm, the robot's own or the one that it carries, to joint
+    /// angles `q`, joint by joint, around what it knows of, as a pose with a
+    /// name does: also back over the robot, where a straight line of the
+    /// tool could not go. `tool` is where that puts the tool, from the arm's
+    /// base, to show and to record. A robot that carries the arm stands
+    /// still meanwhile.
+    pub fn move_arm_to(&mut self, q: &[f64], tool: Pose) {
         if !self.can_move() {
             return;
         }
-        self.record(Goal::Line {
-            line: goal.position,
-        });
+        let added = match &mut self.mode {
+            Mode::Simulated { run, .. } => run.pilot_mut(self.chosen).add_pose(HAND_POSE, q),
+            Mode::Real { links, .. } => {
+                links[self.chosen].driver.add_pose(HAND_POSE, q);
+                Ok(())
+            }
+        };
+        match added {
+            Ok(()) => self.arm_to(HAND_POSE, tool),
+            Err(why) => self.notice = Some(why),
+        }
+    }
+
+    /// Moves the arm to the pose that it starts in, joint by joint, as
+    /// `move_arm_to` does. `tool`: where that puts the tool.
+    pub fn arm_home(&mut self, tool: Pose) {
+        if self.can_move() {
+            self.arm_to(HOME_POSE, tool);
+        }
+    }
+
+    /// Sends the arm to its pose called `name`, which puts the tool at
+    /// `tool`, from the arm's base.
+    fn arm_to(&mut self, name: &str, tool: Pose) {
+        let Ok(words) = Words::new(name) else {
+            return;
+        };
+        // Where the tool goes: in the world, for an arm that a robot carries.
+        let carried = self.cfg.carried_arm();
+        let goal = match (carried, self.pose()) {
+            (Some(arm), Some(robot)) => Some(on_robot(robot, arm, tool)),
+            (Some(_), None) => None,
+            (None, _) => Some(tool),
+        };
+        let carried = carried.is_some();
+        // Home is the same on every run; other angles go where the tool went.
+        let record = match goal {
+            _ if name == HOME_POSE => Some(Goal::Pose { pose: words }),
+            Some(g) if carried => Some(Goal::Line { line: g.position }),
+            Some(g) => Some(Goal::At(g.position)),
+            None => None,
+        };
+        if let Some(record) = record {
+            self.record(record);
+        }
         self.start_over(Vec::new());
-        self.goal = Some(goal);
-        self.send(vec![Step::Line(goal)]);
+        self.goal = goal.or(self.goal);
+        self.send(vec![Step::Pose(words)]);
+        self.arm_order = Some((self.chosen, self.orders));
+    }
+
+    /// What the robot's arms are called, the first one first: by its
+    /// `name`, or "arm", then those of its `more_arms`.
+    pub fn arm_names(&self) -> Vec<&str> {
+        self.cfg.arm_names()
+    }
+
+    /// Whether the robot's arm number `arm` moves only in the simulation:
+    /// those beside the first one of a real robot whose connection cannot
+    /// move them. Nothing moves them there.
+    pub fn simulated_only(&self, arm: usize) -> bool {
+        arm > 0 && self.is_real() && !robo_link::moves_other_arms(&self.cfg)
+    }
+
+    /// The name of the robot's arm number `arm`, one of those beside its
+    /// first, if it has that many; on a real robot, says that it moves only
+    /// in the simulation, and gives none.
+    fn other_arm(&mut self, arm: usize) -> Option<String> {
+        let name = self.cfg.more_arms().get(arm.checked_sub(1)?)?.name.clone();
+        if self.simulated_only(arm) {
+            self.notice = Some(SIMULATED_ONLY.into());
+            return None;
+        }
+        Some(name)
+    }
+
+    /// Moves the robot's arm number `arm`, 0 for the first, to joint angles
+    /// `q`, as `move_arm_to` moves the first. `tool` is where that puts the
+    /// tool, from the arm's base. On a real robot, the others move when its
+    /// connection can move them.
+    pub fn move_arm_of(&mut self, arm: usize, q: &[f64], tool: Pose) {
+        if arm == 0 {
+            return self.move_arm_to(q, tool);
+        }
+        if !self.can_move() {
+            return;
+        }
+        let Some(name) = self.other_arm(arm) else {
+            return;
+        };
+        let pose = format!("{name}/{HAND_POSE}");
+        let added = match &mut self.mode {
+            Mode::Simulated { run, .. } => run.pilot_mut(self.chosen).add_pose(&pose, q),
+            Mode::Real { links, .. } => {
+                links[self.chosen].driver.add_pose(&pose, q);
+                Ok(())
+            }
+        };
+        match added {
+            Ok(()) => self.other_arm_to(&pose, false),
+            Err(why) => self.notice = Some(why),
+        }
+    }
+
+    /// Moves the robot's arm number `arm` to the pose that it starts in, as
+    /// `arm_home` moves the first. `tool`: where that puts the tool.
+    pub fn arm_home_of(&mut self, arm: usize, tool: Pose) {
+        if arm == 0 {
+            return self.arm_home(tool);
+        }
+        if self.can_move()
+            && let Some(name) = self.other_arm(arm)
+        {
+            self.other_arm_to(&format!("{name}/{HOME_POSE}"), true);
+        }
+    }
+
+    /// Sends one of the arms beside the first to its pose called `pose`,
+    /// "<arm>/<pose>", joint by joint, while the robot stands still. With
+    /// `record`, a recording keeps it: home is the same on every run.
+    fn other_arm_to(&mut self, pose: &str, record: bool) {
+        let Ok(words) = Words::new(pose) else {
+            return;
+        };
+        if record {
+            self.record(Goal::Pose { pose: words });
+        }
+        self.start_over(Vec::new());
+        self.send(vec![Step::Pose(words)]);
+        self.arm_order = Some((self.chosen, self.orders));
+    }
+
+    /// The tool on the robot's arm number `arm` in the simulation, as `tool`
+    /// gives the first one's.
+    pub fn arm_tool(&self, arm: usize) -> Option<ToolView> {
+        self.sim().arm_tool_of(self.chosen, arm)
+    }
+
+    /// Turns the tool of the robot's arm number `arm`, one of those beside
+    /// its first, on or off at once: on a real robot when its connection
+    /// can, and its digital twin with it. The first one's goes as a step:
+    /// see `then`.
+    pub fn other_arm_tool_on(&mut self, arm: usize, on: bool) {
+        if arm == 0 || !self.can_move() {
+            return;
+        }
+        let Some(name) = self.other_arm(arm) else {
+            return;
+        };
+        let done = match &mut self.mode {
+            Mode::Simulated { run, .. } => run.sim.arm_tool_on_of(self.chosen, arm, on),
+            Mode::Real { links, twin, .. } => {
+                let real = &links[self.chosen].driver;
+                real.other_arm_tool(&name, robo_msgs::Command::Gripper(on));
+                twin.arm_tool_on_of(self.chosen, arm, on)
+            }
+        };
+        if let Err(e) = done {
+            self.notice = Some(format!("{e:#}"));
+        }
+    }
+
+    /// Fits the robot's arm number `arm`, one of those beside its first,
+    /// with its tool called `tool`, at once: on a real robot, where somebody
+    /// fitted it by hand, too.
+    pub fn other_arm_use_tool(&mut self, arm: usize, tool: ToolName) {
+        if arm == 0 || !self.can_move() {
+            return;
+        }
+        let Some(name) = self.other_arm(arm) else {
+            return;
+        };
+        let done = match &mut self.mode {
+            Mode::Simulated { run, .. } => run.sim.arm_use_tool_of(self.chosen, arm, tool),
+            Mode::Real { links, twin, .. } => {
+                let real = &links[self.chosen].driver;
+                real.other_arm_tool(&name, robo_msgs::Command::UseTool(tool));
+                twin.arm_use_tool_of(self.chosen, arm, tool)
+            }
+        };
+        if let Err(e) = done {
+            self.notice = Some(format!("{e:#}"));
+        }
+    }
+
+    /// Turns the chosen real robot's pan-tilt head called `name` to `pan`
+    /// and `tilt`, in degrees: a real move, which only a head whose table in
+    /// the robot file has `command = true` makes, while the app drives the
+    /// robot. STOP stops it.
+    pub fn turn_real_head(&mut self, name: &str, pan: f64, tilt: f64) {
+        if !self.can_move() {
+            return;
+        }
+        if let Some(Link { driver, .. }) = self.link() {
+            driver.turn_head(name, pan, tilt);
+        }
+    }
+
+    /// Why the arm did not take the move that Poses or Move the arm gave it
+    /// last, while the robot was told nothing else since: such as a pose
+    /// that something is in the way of. None while it moves, or got there.
+    pub fn arm_refused(&self) -> Option<&str> {
+        let asked = self.arm_order == Some((self.chosen, self.orders));
+        if !asked || self.view.state != State::Blocked {
+            return None;
+        }
+        Some(self.view.reason.as_deref().unwrap_or(REFUSED))
     }
 
     /// Whether the joint named `joint` slides, so that its position is in
@@ -1391,18 +1603,6 @@ impl Session {
         }
         self.send_steps(steps);
         true
-    }
-
-    /// Moves an arm's tool to `pose`, turned as the pose says, as when its
-    /// joints are moved by hand. A real arm, too, avoids obstacles on its way.
-    pub fn go_pose(&mut self, pose: Pose) {
-        if !self.can_move() {
-            return;
-        }
-        self.record(Goal::At(pose.position));
-        self.start_over(Vec::new());
-        self.goal = Some(pose);
-        self.send(vec![Step::Go(pose)]);
     }
 
     /// Gives the robot these steps, instead of what it does now.
@@ -2105,6 +2305,7 @@ fn keep(about: &mut RealRobot, report: &mut Report) {
         speaker: report.speaker,
         steps_left: report.later.len(),
         doing: (report.goal.as_ref()).is_some_and(|s| s.pose().is_none()),
+        readings: take(&mut report.readings),
     };
 }
 

@@ -1,0 +1,52 @@
+# Hills: a gentle hill that wheeled and walking robots go up and over, and a
+# steep mound that they keep away from, as it slopes more than 20 degrees.
+# The ground is `[terrain]`: a grid of heights, 2 m apart, over the floor.
+name = "Hills"
+floor = [30.0, 24.0]
+start = [-10.0, -6.0, 0.0]   # x, y, heading in degrees: on flat ground
+
+[terrain]
+size = [24.0, 20.0]          # metres along x and y, around the middle
+cells = [13, 11]             # heights along x, and along y
+color = [0.40, 0.52, 0.30]
+# Row by row from the south (lowest y), each from the west (lowest x).
+heights = [
+    0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.01, 0.02, 0.03, 0.02, 0.01, 0.00, 0.00,
+    0.00, 0.00, 0.00, 0.00, 0.00, 0.02, 0.06, 0.11, 0.14, 0.11, 0.06, 0.02, 0.00,
+    0.00, 0.00, 0.00, 0.00, 0.01, 0.06, 0.17, 0.33, 0.41, 0.33, 0.17, 0.06, 0.01,
+    0.00, 0.00, 0.00, 0.00, 0.02, 0.11, 0.33, 0.64, 0.80, 0.64, 0.33, 0.11, 0.02,
+    0.00, 0.00, 0.00, 0.00, 0.03, 0.14, 0.41, 0.80, 1.00, 0.80, 0.41, 0.14, 0.03,
+    0.00, 0.00, 0.00, 0.00, 0.03, 0.11, 0.33, 0.64, 0.80, 0.64, 0.33, 0.11, 0.02,
+    0.00, 0.00, 0.00, 0.08, 0.22, 0.13, 0.17, 0.33, 0.41, 0.33, 0.17, 0.06, 0.01,
+    0.00, 0.00, 0.03, 0.57, 1.56, 0.59, 0.08, 0.11, 0.14, 0.11, 0.06, 0.02, 0.00,
+    0.00, 0.00, 0.03, 0.57, 1.56, 0.58, 0.04, 0.02, 0.03, 0.02, 0.01, 0.00, 0.00,
+    0.00, 0.00, 0.00, 0.08, 0.21, 0.08, 0.01, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+    0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+]
+
+[[place]]
+name = "Hilltop"
+at = [4.0, -2.0, 0.0]
+
+[[place]]
+name = "Meadow"
+at = [8.0, 6.0, 0.0]
+
+[[place]]
+name = "Gate"
+at = [-10.0, 6.0, 0.0]
+
+# Trees
+[[cylinder]]
+pos = [9.0, -7.0, 1.5]
+radius = 0.3
+height = 3.0
+color = [0.35, 0.25, 0.15]
+name = "tree"
+
+[[cylinder]]
+pos = [-6.0, -2.0, 1.5]
+radius = 0.3
+height = 3.0
+color = [0.35, 0.25, 0.15]
+name = "tree"

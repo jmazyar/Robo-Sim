@@ -66,15 +66,30 @@ enum View {
     Scan,
     /// 3D points, which the mouse turns.
     Cloud,
+    /// Where satellite positioning, a compass and a barometer put it.
+    Position,
+    /// Which of its touch sensors touch something.
+    Touch,
+    /// A camera's labelled picture: each kind of thing in its own colour.
+    Labels,
+    /// What a radar sees, from above.
+    Radar,
+    /// What its gas sensors smell and its microphone hears.
+    Air,
 }
 
 impl View {
-    const ALL: [View; 5] = [
+    const ALL: [View; 10] = [
         Self::Camera,
         Self::Depth,
+        Self::Labels,
         Self::Thermal,
         Self::Scan,
+        Self::Radar,
         Self::Cloud,
+        Self::Position,
+        Self::Touch,
+        Self::Air,
     ];
 
     fn name(self) -> &'static str {
@@ -84,17 +99,28 @@ impl View {
             Self::Thermal => "Thermal",
             Self::Scan => "Laser scan",
             Self::Cloud => "3D points",
+            Self::Position => "Position",
+            Self::Touch => "Touch",
+            Self::Labels => "Labels",
+            Self::Radar => "Radar",
+            Self::Air => "Gas and sound",
         }
     }
 
-    /// The kind of sensor that it shows.
-    fn kind(self) -> SensorKind {
+    /// The kind of sensor that it shows. None for a readout of several.
+    fn kind(self) -> Option<SensorKind> {
         match self {
-            Self::Camera | Self::Depth => SensorKind::Camera,
-            Self::Thermal => SensorKind::Thermal,
-            Self::Scan => SensorKind::Lidar,
-            Self::Cloud => SensorKind::Lidar3d,
+            Self::Camera | Self::Depth | Self::Labels => Some(SensorKind::Camera),
+            Self::Thermal => Some(SensorKind::Thermal),
+            Self::Scan => Some(SensorKind::Lidar),
+            Self::Cloud => Some(SensorKind::Lidar3d),
+            Self::Position | Self::Touch | Self::Radar | Self::Air => None,
         }
+    }
+
+    /// Whether it shows numbers and words, not a picture or points.
+    fn reads(self) -> bool {
+        matches!(self, Self::Position | Self::Touch | Self::Air)
     }
 }
 
@@ -222,6 +248,8 @@ type Looked = (u32, Arc<Picture>, Pose);
 struct Shown {
     /// What it shows, once measured.
     of: Option<Tile>,
+    /// What a readout shows: what is measured, and its value.
+    readout: Vec<(String, String)>,
     picture: Option<Arc<Picture>>,
     /// What it measured, in the world, for the 3D view. z is up.
     points: Arc<Vec<[f32; 3]>>,
@@ -333,6 +361,9 @@ pub struct Seen {
     mouse: bool,
     /// Robo-Sim's data folder, where pictures and recordings are saved.
     data: PathBuf,
+    /// A real pan-tilt head's name, and the pan and tilt that it is to turn
+    /// to, in degrees, while that waits for Move.
+    head_goal: Option<(String, [f64; 2])>,
 }
 
 impl Seen {
@@ -533,7 +564,8 @@ fn seeing(cfg: &RobotConfig, tile: &Tile) -> Option<robo_msgs::Camera> {
     let (all, kind) = match tile.view {
         View::Camera | View::Depth => (cfg.cameras(), "camera"),
         View::Thermal => (cfg.thermals(), "thermal camera"),
-        View::Scan | View::Cloud => return None,
+        View::Scan | View::Cloud | View::Radar | View::Labels => return None,
+        View::Position | View::Touch | View::Air => return None,
     };
     match pick(all, &tile.sensor, kind) {
         Ok(Some(camera)) => Some(camera.clone()),
@@ -580,6 +612,7 @@ fn simulate(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) -> 
     shown.points = Arc::default();
     shown.dots = Arc::default();
     shown.things = Vec::new();
+    shown.readout = Vec::new();
     match tile.view {
         View::Camera | View::Depth => {
             let camera = match pick(cfg.cameras(), &tile.sensor, "camera") {
@@ -619,6 +652,28 @@ fn simulate(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) -> 
             let heat = session.feel_of(robot, &thermal);
             shown.picture = Some(Arc::new(thermal_picture(&heat)));
         }
+        View::Labels => {
+            let camera = match pick(cfg.cameras(), &tile.sensor, "camera") {
+                Ok(Some(c)) => c.clone(),
+                Ok(None) => cfg.camera().0,
+                Err(problem) => return none(shown, problem),
+            };
+            let labels = session.sim().labels_of(robot, &camera);
+            shown.readout = legend(&labels);
+            shown.picture = Some(Arc::new(Picture {
+                width: labels.width,
+                height: labels.height,
+                rgba: labels.rgba(),
+                metres: Vec::new(),
+            }));
+        }
+        View::Radar => radar(session, robot, tile, shown),
+        View::Air => {
+            shown.readout = air(session.sim(), robot, cfg);
+            if shown.readout.is_empty() {
+                return none(shown, NO_AIR.to_owned());
+            }
+        }
         View::Scan => scan(session, robot, tile, shown),
         View::Cloud => {
             let lidar = match pick(cfg.lidars_3d(), &tile.sensor, "3D lidar") {
@@ -632,8 +687,203 @@ fn simulate(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) -> 
             shown.points = Arc::new(session.sweep_of(robot, &lidar));
             dots_of(session, robot, shown);
         }
+        View::Position => {
+            shown.readout = position(session.sim(), robot);
+            if shown.readout.is_empty() {
+                return none(shown, NO_POSITION.to_owned());
+            }
+        }
+        View::Touch => {
+            let touches = session.sim().touches_of(robot);
+            if touches.is_empty() {
+                return none(shown, NO_TOUCH.to_owned());
+            }
+            let felt = |on: bool| if on { "touches" } else { "free" };
+            shown.readout = (touches.into_iter())
+                .map(|(name, on)| (name, felt(on).to_owned()))
+                .collect();
+        }
     }
     None
+}
+
+/// What the `i`th robot's satellite positioning, compass and barometer
+/// tell now. Empty without any.
+fn position(sim: &robo_sim::Simulation, i: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some([lat, lon, height]) = sim.gps_of(i) {
+        out.push(("Latitude".to_owned(), format!("{lat:.6}°")));
+        out.push(("Longitude".to_owned(), format!("{lon:.6}°")));
+        out.push(("Height above the sea".to_owned(), format!("{height:.1} m")));
+    }
+    if let Some(heading) = sim.compass_of(i) {
+        out.push(("Compass".to_owned(), format!("{heading:.0}° from north")));
+    }
+    if let Some(height) = sim.barometer_of(i) {
+        out.push(("Barometer".to_owned(), format!("{height:.1} m above the sea")));
+    }
+    out
+}
+
+/// What a real robot's satellite positioning, compass and barometer said
+/// last. Empty before any of them said something.
+fn real_position(readings: &robo_link::Readings) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some([lat, lon, height]) = readings.gps {
+        out.push(("Latitude".to_owned(), format!("{lat:.6}°")));
+        out.push(("Longitude".to_owned(), format!("{lon:.6}°")));
+        // A receiver may not know it.
+        if height.is_finite() {
+            out.push(("Height above the sea".to_owned(), format!("{height:.1} m")));
+        }
+    }
+    if let Some(heading) = readings.heading {
+        out.push(("Compass".to_owned(), format!("{heading:.0}° from north")));
+    }
+    if let Some(height) = readings.height {
+        out.push(("Barometer".to_owned(), format!("{height:.1} m above the sea")));
+    }
+    out
+}
+
+/// Why a real robot's Position view shows nothing yet: the topics that it
+/// waits on.
+fn waiting_for_position(cfg: &RobotConfig) -> String {
+    let t = &cfg.topics;
+    let devices = [
+        (cfg.gps().is_some(), &t.gps),
+        (cfg.compass().is_some(), &t.compass),
+        (cfg.barometer().is_some(), &t.barometer),
+    ];
+    let topics: Vec<&str> = (devices.iter())
+        .filter(|(has, _)| *has)
+        .map(|(_, topic)| topic.trim())
+        .collect();
+    format!(
+        "Waiting for '{}'. Change the topics under [topics] in the robot's file: gps, compass \
+         and barometer.",
+        topics.join("', '")
+    )
+}
+
+/// The views of each camera that gives labelled pictures, or of each
+/// radar, by name: one without a name for a robot that has none, which the
+/// simulation makes up. None for the other views.
+fn own_tiles(cfg: &RobotConfig, view: View) -> Option<Vec<Tile>> {
+    let names: Vec<String> = match view {
+        View::Labels => (cfg.cameras().iter())
+            .filter(|c| c.connected && c.labels)
+            .map(|c| c.name.clone())
+            .collect(),
+        View::Radar => (cfg.radars().iter())
+            .map(|r| r.called().to_owned())
+            .collect(),
+        _ => return None,
+    };
+    let names = if names.is_empty() {
+        vec![String::new()]
+    } else {
+        names
+    };
+    let tiles = names.into_iter().map(|sensor| Tile { view, sensor });
+    Some(tiles.collect())
+}
+
+/// Whether a camera of the robot gives labelled pictures, or the simulation
+/// makes one up, as for a robot without a camera.
+fn gives_labels(cfg: &RobotConfig) -> bool {
+    let cameras = cfg.cameras();
+    cameras.is_empty() || cameras.iter().any(|c| c.connected && c.labels)
+}
+
+/// Whether the robot has gas sensors or a microphone.
+fn has_air(cfg: &RobotConfig) -> bool {
+    !cfg.gas_sensors().is_empty() || !cfg.microphones().is_empty()
+}
+
+/// The things that a labelled picture shows most, with their kinds and
+/// numbers, for the words beside it.
+fn legend(labels: &robo_sim::Labels) -> Vec<(String, String)> {
+    let mut things: Vec<&robo_sim::Label> = labels.things.iter().collect();
+    things.sort_by_key(|t| std::cmp::Reverse(t.pixels));
+    (things.iter().take(MOST_LABELS))
+        .map(|t| {
+            let what = format!("{}: {}", t.kind, t.name);
+            (what, format!("number {}", t.id))
+        })
+        .collect()
+}
+
+/// What the radar that `tile` is for sees: each echo as a dot from above,
+/// red when it comes nearer and blue when it goes away, and the nearest in
+/// words.
+fn radar(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) {
+    let Some(cfg) = radar_for(session.cfg_of(robot), tile) else {
+        shown.problem = Some(format!("It has no radar called '{}'.", tile.sensor));
+        return;
+    };
+    let echoes = session.sim().radar_of(robot, &cfg);
+    let [x, y, z] = cfg.position.map(|v| v as f32);
+    let dots = (echoes.iter())
+        .map(|e| {
+            let a = (cfg.yaw + e.bearing).to_radians() as f32;
+            let r = e.range as f32;
+            let colour = match e.closing {
+                c if c > MOVING => COMING,
+                c if c < -MOVING => GOING,
+                _ => STANDING,
+            };
+            ([x + r * a.cos(), y + r * a.sin(), z], colour)
+        })
+        .collect();
+    set_dots(shown, dots);
+    shown.readout = (echoes.iter().take(MOST_LABELS))
+        .map(|e| {
+            let at = format!("{:.1} m, {}", e.range, side(e.bearing));
+            (at, format!("{:+.1} m/s nearer", e.closing))
+        })
+        .collect();
+}
+
+/// The radar that `tile` is for: the robot's of its name, or its first, or
+/// the one that the simulation makes up for a robot without one.
+fn radar_for(cfg: &RobotConfig, tile: &Tile) -> Option<robo_msgs::Radar> {
+    let all = cfg.radars();
+    if tile.sensor.is_empty() {
+        let first = all.first().cloned();
+        return Some(first.unwrap_or_else(robo_msgs::Radar::usual));
+    }
+    all.iter().find(|r| r.called() == tile.sensor).cloned()
+}
+
+/// Which way something is, in words: `bearing` in degrees, + to the left.
+fn side(bearing: f64) -> String {
+    match bearing {
+        b if b.abs() < 1.0 => "ahead".to_owned(),
+        b if b > 0.0 => format!("{b:.0}° to the left"),
+        b => format!("{:.0}° to the right", -b),
+    }
+}
+
+/// What the `i`th robot's gas sensors and its microphone tell now. Empty
+/// without any.
+fn air(sim: &robo_sim::Simulation, i: usize, cfg: &RobotConfig) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for g in cfg.gas_sensors() {
+        if let Some(value) = sim.gas_of(i, g) {
+            out.push((format!("Gas: {}", g.kind), format!("{value:.1} mg/m³")));
+        }
+    }
+    let heard = cfg.microphones().first().and_then(|m| sim.hear_of(i, m));
+    if let Some(heard) = heard {
+        out.push(("Loudness".to_owned(), format!("{:.0} dB", heard.loudness)));
+        let loudest = match (heard.kind, heard.bearing) {
+            (Some(kind), Some(bearing)) => format!("{kind}, {}", side(bearing)),
+            _ => "nothing louder than the room".to_owned(),
+        };
+        out.push(("Loudest sound".to_owned(), loudest));
+    }
+    out
 }
 
 /// Nothing to show, and why.
@@ -668,11 +918,12 @@ fn named<'a, T: Sensor>(all: &'a [T], name: &str, kind: &str) -> Result<Option<&
 fn picked<'a>(cfg: &'a RobotConfig, tile: &Tile) -> Result<Option<&'a str>, String> {
     let name = &tile.sensor;
     match tile.view.kind() {
-        SensorKind::Camera => named(cfg.cameras(), name, "camera"),
-        SensorKind::Thermal => named(cfg.thermals(), name, "thermal camera"),
-        SensorKind::Lidar => named(cfg.lidars(), name, "laser scanner"),
-        SensorKind::Lidar3d => named(cfg.lidars_3d(), name, "3D lidar"),
-        SensorKind::Range => named(cfg.ranges(), name, "range sensor"),
+        Some(SensorKind::Camera) => named(cfg.cameras(), name, "camera"),
+        Some(SensorKind::Thermal) => named(cfg.thermals(), name, "thermal camera"),
+        Some(SensorKind::Lidar) => named(cfg.lidars(), name, "laser scanner"),
+        Some(SensorKind::Lidar3d) => named(cfg.lidars_3d(), name, "3D lidar"),
+        Some(SensorKind::Range) => named(cfg.ranges(), name, "range sensor"),
+        None => Ok(None),
     }
 }
 
@@ -680,11 +931,12 @@ fn picked<'a>(cfg: &'a RobotConfig, tile: &Tile) -> Result<Option<&'a str>, Stri
 /// that a robot with only one has.
 fn first(cfg: &RobotConfig, tile: &Tile) -> bool {
     let name = match tile.view.kind() {
-        SensorKind::Camera => first_connected(cfg.cameras()).map(Sensor::name),
-        SensorKind::Thermal => first_connected(cfg.thermals()).map(Sensor::name),
-        SensorKind::Lidar => first_connected(cfg.lidars()).map(Sensor::name),
-        SensorKind::Lidar3d => first_connected(cfg.lidars_3d()).map(Sensor::name),
-        SensorKind::Range => first_connected(cfg.ranges()).map(Sensor::name),
+        Some(SensorKind::Camera) => first_connected(cfg.cameras()).map(Sensor::name),
+        Some(SensorKind::Thermal) => first_connected(cfg.thermals()).map(Sensor::name),
+        Some(SensorKind::Lidar) => first_connected(cfg.lidars()).map(Sensor::name),
+        Some(SensorKind::Lidar3d) => first_connected(cfg.lidars_3d()).map(Sensor::name),
+        Some(SensorKind::Range) => first_connected(cfg.ranges()).map(Sensor::name),
+        None => None,
     };
     tile.sensor.is_empty() || name == Some(tile.sensor.as_str())
 }
@@ -798,6 +1050,21 @@ fn from_robot(
         }
         return;
     }
+    if tile.view == View::Position {
+        shown.readout = real_position(&robot.readings);
+        if shown.readout.is_empty() {
+            shown.problem = Some(waiting_for_position(cfg));
+        }
+        return;
+    }
+    if matches!(tile.view, View::Labels | View::Radar | View::Air) {
+        shown.problem = Some(SIMULATED_VIEW.to_owned());
+        return;
+    }
+    if tile.view.reads() {
+        shown.problem = Some(REAL_READOUT.to_owned());
+        return;
+    }
     // The first of a kind comes as from a robot with only one.
     let own = match picked(cfg, tile) {
         Ok(name) => name.filter(|_| !first(cfg, tile)),
@@ -816,11 +1083,13 @@ fn from_robot(
             shown.problem = Some(NO_DEPTH.to_owned());
             return;
         }
-        (view, Some(name)) => topic_of(cfg, view.kind(), name),
+        (view, Some(name)) => (view.kind()).map_or_else(String::new, |k| topic_of(cfg, k, name)),
         (View::Camera, None) => cfg.topics.camera.clone(),
         (View::Depth, None) => cfg.topics.depth.clone(),
         (View::Thermal, None) => cfg.topics.thermal.clone(),
         (View::Cloud | View::Scan, None) => cfg.topics.cloud.clone(),
+        (View::Position | View::Touch, None) => String::new(),
+        (View::Labels | View::Radar | View::Air, None) => String::new(),
     };
     if topic.trim().is_empty() {
         shown.problem = Some(NO_TOPIC.to_owned());
@@ -943,6 +1212,15 @@ pub fn tab(
     let can_tick = !session.is_real() && options.replay.is_none();
     if let Some(i) = robot_choice(ui, &session) {
         session.choose(i);
+    }
+    if let Some((name, pan, tilt)) = head_sliders(ui, &session, &mut seen.head_goal) {
+        let chosen = session.chosen();
+        if session.is_real() {
+            session.turn_real_head(&name, pan, tilt);
+        } else if let Some((run, _)) = session.for_program_of(chosen) {
+            // Within its range, as the sliders are.
+            let _ = run.sim.aim_head_of(chosen, &name, pan, tilt);
+        }
     }
     match contents(ui, &session, &mut seen, can_tick) {
         Some(Asked::Move) => show.properties = true,
@@ -1103,13 +1381,30 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
         let skip = match view {
             View::Scan => arm || (cfg.lidars().is_empty() && !real),
             View::Cloud => arm,
+            // A real robot's comes on its topics.
+            View::Position => !has_position(cfg),
+            View::Touch => real || !has_touch(cfg),
+            View::Labels => real || !gives_labels(cfg),
+            View::Radar => real || arm,
+            View::Air => real || !has_air(cfg),
             _ => false,
         };
         if skip {
             continue;
         }
+        if let Some(tiles) = own_tiles(cfg, view) {
+            all.extend(tiles);
+            continue;
+        }
+        if view.reads() {
+            all.push(Tile {
+                view,
+                sensor: String::new(),
+            });
+            continue;
+        }
         let mut names: Vec<&str> = (sensors.iter())
-            .filter(|s| s.kind == view.kind() && s.connected)
+            .filter(|s| Some(s.kind) == view.kind() && s.connected)
             .map(|s| s.name.as_str())
             .collect();
         // Cameras that see only colours have no depth to show.
@@ -1140,6 +1435,16 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
         }
     }
     all
+}
+
+/// Whether the robot has satellite positioning, a compass or a barometer.
+fn has_position(cfg: &RobotConfig) -> bool {
+    cfg.gps().is_some() || cfg.compass().is_some() || cfg.barometer().is_some()
+}
+
+/// Whether the robot has touch sensors: its own, or on its arm.
+fn has_touch(cfg: &RobotConfig) -> bool {
+    !cfg.touches().is_empty() || cfg.arm().is_some_and(|a| !a.touches.is_empty())
 }
 
 /// Whether the camera called `name` measures depth. One that the robot's
@@ -1201,8 +1506,10 @@ fn view(
             stop_recording(recording, around.data, shown, Some(CHANGED.to_owned()));
         }
         let fit = match tile.view {
-            View::Scan | View::Cloud => shown.orbit == Orbit::BEHIND,
+            View::Scan | View::Cloud | View::Radar => shown.orbit == Orbit::BEHIND,
             View::Camera | View::Depth | View::Thermal => shown.lens == Lens::default(),
+            View::Labels => shown.lens == Lens::default(),
+            View::Position | View::Touch | View::Air => true,
         };
         if !fit && ui.small_button("Fit").on_hover_text(FIT).clicked() {
             shown.orbit = Orbit::BEHIND;
@@ -1220,7 +1527,9 @@ fn view(
                 shown.hide_things = !on;
             }
         }
-        capture_buttons(ui, around.data, tile, shown);
+        if !tile.view.reads() {
+            capture_buttons(ui, around.data, tile, shown);
+        }
         if removable {
             let take = ui.small_button("×").on_hover_text("Take this view away");
             gone = take.clicked();
@@ -1251,7 +1560,19 @@ fn view(
     }
     match tile.view {
         View::Scan => cloud(ui, shown, false),
+        View::Radar => {
+            readout(ui, i, shown);
+            cloud(ui, shown, false);
+        }
+        View::Labels => {
+            readout(ui, i, shown);
+            if let Some(picture) = shown.picture.clone() {
+                let (fov, _) = camera_lens(cfg, &tile.sensor);
+                show_picture(ui, shown, &picture, fov, None, None);
+            }
+        }
         View::Cloud => cloud(ui, shown, true),
+        View::Position | View::Touch | View::Air => readout(ui, i, shown),
         View::Camera | View::Depth | View::Thermal => {
             if let Some(picture) = shown.picture.clone() {
                 let (fov, depth) = camera_lens(cfg, &tile.sensor);
@@ -1277,6 +1598,41 @@ const NO_LIDAR: &str = "Arms have no 3D lidar.";
 const MADE_UP_LIDAR: &str =
     "The robot's file has no 3D lidar, so this is what one on top of it would measure.";
 const SCAN: &str = "From above: up is ahead.";
+const POSITION: &str = "Where satellite positioning puts the robot, which way its compass says it \
+                        faces, and how high its barometer says it is, with their noise. The \
+                        scene's [geo] says where on the Earth it is.";
+const TOUCH: &str = "Which of the robot's touch sensors touch something now, the floor too.";
+const NO_POSITION: &str = "The robot's file has no positioning, compass or barometer, or none is \
+                           connected.";
+const NO_TOUCH: &str = "The robot's file has no touch sensors.";
+const LABELS: &str = "Each kind of thing in its own colour, as a labelled picture to learn from: \
+    the floor grey, robots green, people red, boxes orange. Each thing has its own shade.";
+const RADAR: &str = "From above: up is ahead. Red comes nearer, blue goes away; rain does not \
+    blind it.";
+const MADE_UP_RADAR: &str = "The robot's file has no radar, so this is what one on top of it, \
+    looking ahead, would see. From above: red comes nearer, blue goes away.";
+const AIR: &str = "What its gas sensors smell, in milligrams in each cubic metre of air, and how \
+    loud it is around it.";
+const NO_AIR: &str = "The robot's file has no gas sensors or microphone.";
+const SIMULATED_VIEW: &str = "Simulated only: Robo-Sim makes this up in the simulation, and does \
+    not read it from a real robot.";
+/// Things at most in a list beside a labelled picture or radar view.
+const MOST_LABELS: usize = 8;
+/// How fast something must come nearer or go away, in metres a second, to
+/// show it as moving on the radar.
+const MOVING: f64 = 0.2;
+const COMING: Color32 = Color32::from_rgb(255, 70, 50);
+const GOING: Color32 = Color32::from_rgb(70, 140, 255);
+const STANDING: Color32 = Color32::from_rgb(200, 200, 200);
+const REAL_READOUT: &str = "Simulated only: Robo-Sim does not read a real robot's touch sensors \
+                            yet.";
+const HEAD: &str = "Turns the robot's pan-tilt head, and what sits on it, such as a camera. \
+                    Programs turn it with robot.head.pan_tilt() and robot.head.look_at().";
+const SIMULATED_ONLY: &str = "Simulated only: the app turns a real robot's head only when its \
+                              table in the robot file has command = true.";
+const HEAD_WAITS: &str = "Not sent yet: press Move.";
+const HEAD_MOVE: &str = "Turns the real head. Space stops it.";
+const HEAD_LATER: &str = "It turns once the app drives the robot.";
 const NO_TOPIC: &str = "No topic is chosen for it yet. Choose it in Real robot > Connect to a real \
                         robot…, on the Check page under Topics, or in the robot's file.";
 const FIT: &str = "See all of it again, as large as the room allows.";
@@ -1309,8 +1665,93 @@ fn about(cfg: &RobotConfig, view: View, real: bool) -> Option<&'static str> {
         View::Cloud if !real && cfg.lidars_3d().is_empty() => Some(MADE_UP_LIDAR),
         View::Depth => Some(DEPTH),
         View::Scan => Some(SCAN),
+        View::Position => Some(POSITION),
+        View::Touch => Some(TOUCH),
+        View::Labels => Some(LABELS),
+        View::Radar if cfg.radars().is_empty() => Some(MADE_UP_RADAR),
+        View::Radar => Some(RADAR),
+        View::Air => Some(AIR),
         View::Camera | View::Thermal | View::Cloud => None,
     }
+}
+
+/// What a Position or Touch view measured: each thing, and its value.
+fn readout(ui: &mut egui::Ui, i: usize, shown: &Shown) {
+    egui::Grid::new(("sensor readout", i))
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            for (what, value) in &shown.readout {
+                ui.label(what.as_str());
+                ui.label(RichText::new(value.as_str()).monospace());
+                ui.end_row();
+            }
+        });
+}
+
+/// Sliders that turn the chosen robot's pan-tilt heads. In a simulation
+/// the head turns at once. A real one turns only when its table in the
+/// robot file has command = true, and as a real arm does, only after Move:
+/// `held` keeps what waits for it. What they asked for, if anything: a
+/// head's name, and its pan and tilt in degrees.
+fn head_sliders(
+    ui: &mut egui::Ui,
+    session: &Session,
+    held: &mut Option<(String, [f64; 2])>,
+) -> Option<(String, f64, f64)> {
+    let heads = session.sim().heads_of(session.chosen());
+    let real = session.real_robot();
+    let mut asked = None;
+    let pan_tilts = session.cfg.pan_tilts();
+    for head in heads {
+        let commanded = pan_tilts.iter().any(|h| h.name == head.name && h.command);
+        let moves = real.is_none() || (commanded && session.can_move());
+        // A real head shows what waits for Move, or else where it is.
+        let waiting = (held.as_ref())
+            .filter(|(name, _)| *name == head.name)
+            .map(|(_, at)| *at);
+        let now = real.and_then(|r| r.readings.head(&head.name));
+        let [mut pan, mut tilt] = waiting.or(now).unwrap_or(head.goal);
+        let [left, right] = head.pan_range;
+        let [up, down] = head.tilt_range;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Head {}:", head.name)).on_hover_text(HEAD);
+            let pans = egui::Slider::new(&mut pan, left..=right)
+                .suffix("°")
+                .text("pan");
+            let tilts = egui::Slider::new(&mut tilt, up..=down)
+                .suffix("°")
+                .text("tilt");
+            let panned = ui.add_enabled(moves, pans).changed();
+            let tilted = ui.add_enabled(moves, tilts).changed();
+            if panned || tilted {
+                match real {
+                    None => asked = Some((head.name.clone(), pan, tilt)),
+                    Some(_) => *held = Some((head.name.clone(), [pan, tilt])),
+                }
+            }
+            if real.is_some() && !commanded {
+                ui.weak(SIMULATED_ONLY);
+            } else if !moves {
+                ui.weak(HEAD_LATER);
+            }
+        });
+        if real.is_none() || waiting.is_none() {
+            continue;
+        }
+        ui.horizontal(|ui| {
+            ui.colored_label(orange(), HEAD_WAITS);
+            let go = ui.add_enabled(moves, egui::Button::new(RichText::new("Move").strong()));
+            if go.on_hover_text(HEAD_MOVE).clicked() {
+                asked = Some((head.name.clone(), pan, tilt));
+                *held = None;
+            }
+            if ui.button("Cancel").clicked() {
+                *held = None;
+            }
+        });
+    }
+    asked
 }
 
 /// Starts the simulation again with a sensor ticked on or off. The robot's
@@ -1793,11 +2234,14 @@ impl Frame {
     fn of(view: View, shown: &Shown) -> Option<Self> {
         let picture = |depth| shown.picture.clone().map(|p| Self::Picture(p, depth));
         match view {
-            View::Camera | View::Thermal => picture(false),
+            View::Camera | View::Thermal | View::Labels => picture(false),
             View::Depth => picture(true),
-            View::Scan if !shown.dots.is_empty() => Some(Self::Scan(shown.dots.clone())),
+            View::Scan | View::Radar if !shown.dots.is_empty() => {
+                Some(Self::Scan(shown.dots.clone()))
+            }
             View::Cloud if !shown.points.is_empty() => Some(Self::Points(shown.points.clone())),
-            View::Scan | View::Cloud => None,
+            View::Scan | View::Cloud | View::Radar => None,
+            View::Position | View::Touch | View::Air => None,
         }
     }
 
@@ -1994,9 +2438,10 @@ fn free(folder: &Path, name: &str, ending: &str) -> PathBuf {
 /// The buttons that save what a view shows: once, or as a recording.
 fn capture_buttons(ui: &mut egui::Ui, data: &Path, tile: &Tile, shown: &mut Shown) {
     let tip = match tile.view {
-        View::Scan => SAVE_SCAN,
+        View::Scan | View::Radar => SAVE_SCAN,
         View::Cloud => SAVE_POINTS,
-        View::Camera | View::Depth | View::Thermal => SAVE_PICTURE,
+        View::Camera | View::Depth | View::Thermal | View::Labels => SAVE_PICTURE,
+        View::Position | View::Touch | View::Air => "A readout is not saved.",
     };
     let frame = Frame::of(tile.view, shown);
     let save = egui::Button::new("📷 Save").small();
@@ -2065,7 +2510,10 @@ fn start_recording(data: &Path, tile: &Tile) -> Recording {
             }
         }
     });
-    let pictures = matches!(tile.view, View::Camera | View::Depth | View::Thermal);
+    let pictures = matches!(
+        tile.view,
+        View::Camera | View::Depth | View::Thermal | View::Labels
+    );
     Recording {
         folder,
         frames: 0,

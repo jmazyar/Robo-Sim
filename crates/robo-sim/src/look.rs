@@ -124,9 +124,10 @@ impl Simulation {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
         let turn = aim(rotation, camera);
-        let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
-        let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
+        let optics = Optics::of(camera, width, height);
         let light = Vector::from(LIGHT).normalize();
+        // Darker at night: the scene's sun and lamps.
+        let dim = self.things.brightness();
         let range = camera.range as f32;
         let measures = camera.depth;
         let rows = |rows: Range<usize>| {
@@ -137,15 +138,20 @@ impl Simulation {
             for v in rows {
                 for u in 0..width {
                     // x ahead, y left, z up.
-                    let (left, up) = (half_w - u as f32 - 0.5, half_h - v as f32 - 0.5);
-                    let pixel = Vector::new(focal, left, up);
-                    let along = pixel.normalize();
+                    let Some(along) = optics.ray(u, v) else {
+                        // Outside a fisheye's circle.
+                        part.rgba.extend(DARK);
+                        if measures {
+                            part.depth.push(0.0);
+                        }
+                        continue;
+                    };
                     let dir = turn * along;
                     let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);
                     match hit {
                         Some((id, hit)) => {
                             let color = self.palette.get(id).unwrap_or([0.6; 3]);
-                            let lit = 0.4 + 0.6 * hit.normal.dot(light).max(0.0);
+                            let lit = (0.4 + 0.6 * hit.normal.dot(light).max(0.0)) * dim;
                             let distance = hit.time_of_impact;
                             part.rgba.extend(color.map(|c| (c * lit * 255.0) as u8));
                             part.rgba.push(255);
@@ -156,7 +162,7 @@ impl Simulation {
                                 continue;
                             }
                             if self.reflects(id) {
-                                part.depth.push(distance * along.x);
+                                part.depth.push(optics.depth(along, distance));
                                 part.points.push((origin + dir * distance).to_array());
                             } else {
                                 part.depth.push(0.0);
@@ -239,11 +245,10 @@ impl Simulation {
         if self.is_live_of(i, camera) {
             return None;
         }
-        let [width, height] = camera.size.map(|v| v.clamp(1, 1024) as f32);
+        let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
         let back = aim(rotation, camera).inverse();
-        let wide = (camera.fov.to_radians() as f32 / 2.0).tan();
-        let high = wide * height / width;
+        let optics = Optics::of(camera, width, height);
         let range = camera.range as f32;
         let stops = |h: ColliderHandle, c: &Collider| self.stops_light(i, h, c);
         let filter = QueryFilter::new().predicate(&stops);
@@ -257,11 +262,7 @@ impl Simulation {
                 // x ahead, y left, z up.
                 let seen = back * to;
                 let far = to.length();
-                if seen.x <= 0.0
-                    || seen.y.abs() > wide * seen.x
-                    || seen.z.abs() > high * seen.x
-                    || far > range
-                {
+                if !optics.shows(seen) || far > range {
                     return None;
                 }
                 let ray = Ray::new(origin, to / far);
@@ -335,8 +336,7 @@ impl Simulation {
         let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
         let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
         let turn = aim(rotation, camera);
-        let focal = width as f32 / 2.0 / (camera.fov.to_radians() as f32 / 2.0).tan();
-        let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
+        let optics = Optics::of(camera, width, height);
         let range = camera.range as f32;
         let own = self.bodies[i].mark;
         let rows = |rows: Range<usize>| {
@@ -346,8 +346,12 @@ impl Simulation {
             let mut part = Vec::new();
             for v in rows {
                 for u in 0..width {
-                    let (left, up) = (half_w - u as f32 - 0.5, half_h - v as f32 - 0.5);
-                    let dir = turn * Vector::new(focal, left, up).normalize();
+                    // Outside a fisheye's circle, nothing is felt.
+                    let Some(along) = optics.ray(u, v) else {
+                        part.push(ROOM);
+                        continue;
+                    };
+                    let dir = turn * along;
                     let hit = query.cast_ray(&Ray::new(origin, dir), range, true);
                     let warm = hit.and_then(|(id, _)| self.warmth.get(id));
                     part.push(warm.unwrap_or(ROOM));
@@ -364,12 +368,13 @@ impl Simulation {
 
     /// Where something at `place` on the `i`th robot is in the world, and
     /// how it is turned: as the robot's body, or with `on`, as that link of
-    /// the robot's arm, or its tool point with "tool". Then `place` is in the
-    /// link's frame.
+    /// one of the robot's arms, or its tool point with "tool", as the
+    /// pan-tilt head of that name, turned as it is now, or as that link of
+    /// the robot's 3D model. Then `place` is in that frame.
     pub(crate) fn mount(&self, i: usize, on: Option<&str>, place: [f64; 3]) -> (Vector, Rotation) {
         let p = place.map(|v| v as f32);
         let robot = &self.bodies[i].robot;
-        let link = on.and_then(|name| robot.arm()?.frame(&self.world, name));
+        let link = on.and_then(|name| self.frame_of(i, name));
         if let Some(link) = link {
             return (link * Vector::from(p), link.rotation);
         }
@@ -377,6 +382,97 @@ impl Simulation {
         let pose = *self.world.bodies[body].position();
         let at = pose * Vector::new(p[0], p[1], p[2] - height);
         (at, pose.rotation)
+    }
+}
+
+impl Simulation {
+    /// Where the thing called `name` that sensors may sit on is now, on the
+    /// `i`th robot: a link of one of its arms, its tool point, a pan-tilt
+    /// head, or a link of its 3D model, in that order.
+    pub(crate) fn frame_of(&self, i: usize, name: &str) -> Option<Pose> {
+        let robot = &self.bodies.get(i)?.robot;
+        (robot.arm_frame(&self.world, name))
+            .or_else(|| self.head_frame(i, name))
+            .or_else(|| self.model_link(i, name))
+    }
+}
+
+/// Where a fisheye camera sees nothing.
+const DARK: [u8; 4] = [0, 0, 0, 255];
+
+/// How a camera's lens bends the light to its pixels.
+struct Optics {
+    /// Equidistant, as most fisheye lenses: a pixel's distance from the
+    /// middle grows as the angle from straight ahead. Else as usual lenses,
+    /// with straight lines.
+    fisheye: bool,
+    /// Pixels from the middle per tangent of the angle, or for a fisheye,
+    /// per radian.
+    focal: f32,
+    /// Half its field of view, in radians: a fisheye sees nothing past it.
+    half: f32,
+    half_w: f32,
+    half_h: f32,
+}
+
+impl Optics {
+    fn of(camera: &Camera, width: usize, height: usize) -> Self {
+        let half = camera.fov.to_radians() as f32 / 2.0;
+        let half_w = width as f32 / 2.0;
+        let focal = if camera.fisheye {
+            half_w / half
+        } else {
+            half_w / half.tan()
+        };
+        Self {
+            fisheye: camera.fisheye,
+            focal,
+            half,
+            half_w,
+            half_h: height as f32 / 2.0,
+        }
+    }
+
+    /// Which way the pixel `u`, `v` looks from the camera, x ahead, y left
+    /// and z up, of unit length. None outside a fisheye's circle.
+    fn ray(&self, u: usize, v: usize) -> Option<Vector> {
+        let (left, up) = (self.half_w - u as f32 - 0.5, self.half_h - v as f32 - 0.5);
+        if !self.fisheye {
+            return Some(Vector::new(self.focal, left, up).normalize());
+        }
+        let out = left.hypot(up);
+        let angle = out / self.focal;
+        if angle > self.half {
+            return None;
+        }
+        let (sin, cos) = angle.sin_cos();
+        let k = if out > 0.0 { sin / out } else { 0.0 };
+        Some(Vector::new(cos, left * k, up * k))
+    }
+
+    /// The depth of a pixel that looks `along` and sees something `distance`
+    /// away: how far ahead of the camera it is, or for a fisheye, which sees
+    /// to the side and behind, how far it is.
+    fn depth(&self, along: Vector, distance: f32) -> f32 {
+        if self.fisheye {
+            distance
+        } else {
+            distance * along.x
+        }
+    }
+
+    /// Whether the picture shows what is at `seen` from the camera, x ahead,
+    /// y left and z up.
+    fn shows(&self, seen: Vector) -> bool {
+        if !self.fisheye {
+            let (wide, high) = (self.half_w / self.focal, self.half_h / self.focal);
+            return seen.x > 0.0 && seen.y.abs() <= wide * seen.x && seen.z.abs() <= high * seen.x;
+        }
+        let side = seen.y.hypot(seen.z);
+        let angle = side.atan2(seen.x);
+        let k = angle * self.focal / side.max(1e-9);
+        let inside = (seen.y * k).abs() <= self.half_w && (seen.z * k).abs() <= self.half_h;
+        angle <= self.half && inside
     }
 }
 
@@ -491,4 +587,189 @@ pub(crate) fn each_in_parallel<T: Send>(
             run(0, slots);
         }
     });
+}
+
+/// A camera's labelled picture, as segmentation cameras give it: which thing
+/// each pixel shows. See `Simulation::labels_of`.
+#[derive(Clone, Debug, Default)]
+pub struct Labels {
+    pub width: usize,
+    pub height: usize,
+    /// The number of the thing that each pixel shows, row by row from the
+    /// top left: 0 where it shows nothing.
+    pub ids: Vec<u32>,
+    /// What the picture shows, by number, the lowest first.
+    pub things: Vec<Label>,
+}
+
+/// One thing in a labelled picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Label {
+    /// Its number: the same in every picture of the same simulation. The
+    /// robots have the lowest, from 1.
+    pub id: u32,
+    /// What kind of thing it is: "floor", "box", "cylinder", "person",
+    /// "model", "robot", or the kind of one of the scene's things, such as
+    /// "door".
+    pub kind: &'static str,
+    /// Its name in the scene, or else its kind and number, such as "box 27".
+    pub name: String,
+    /// How many pixels show it.
+    pub pixels: usize,
+}
+
+/// The lowest number of the scene's things in labelled pictures: those
+/// below it are the robots'.
+const FIRST_THING: usize = crate::MOST_ROBOTS + 1;
+
+impl Labels {
+    /// The picture in colour: each kind of thing in its own colour, each
+    /// thing of a kind a little lighter or darker, and black where it shows
+    /// nothing. Red, green, blue and opacity, row by row.
+    pub fn rgba(&self) -> Vec<u8> {
+        let kinds: HashMap<u32, &str> = self.things.iter().map(|t| (t.id, t.kind)).collect();
+        (self.ids.iter())
+            .flat_map(|id| {
+                let [r, g, b] = kinds
+                    .get(id)
+                    .map_or([0; 3], |kind| shade(kind_colour(kind), *id));
+                [r, g, b, 255]
+            })
+            .collect()
+    }
+}
+
+/// The colour of a kind of thing in labelled pictures: red, green and blue.
+pub fn kind_colour(kind: &str) -> [u8; 3] {
+    match kind {
+        "floor" => [90, 90, 96],
+        "box" => [230, 140, 40],
+        "cylinder" => [220, 200, 50],
+        "person" => [220, 40, 60],
+        "model" => [70, 130, 200],
+        "robot" => [40, 190, 90],
+        "door" | "drawer" => [150, 90, 50],
+        "valve" | "gauge" | "button" => [170, 80, 200],
+        "conveyor" | "lift" | "stairs" | "ramp" => [100, 200, 210],
+        _ => [200, 200, 200],
+    }
+}
+
+/// `colour`, a little lighter or darker for the thing numbered `id`.
+fn shade(colour: [u8; 3], id: u32) -> [u8; 3] {
+    let k = 0.7 + 0.3 * f32::from((id.wrapping_mul(2_654_435_761) >> 24) as u8) / 255.0;
+    colour.map(|c| (f32::from(c) * k) as u8)
+}
+
+/// What kind of object a collider's shape makes, for one that is neither a
+/// robot, a person nor one of the scene's things.
+fn shape_kind(c: Option<&Collider>) -> &'static str {
+    use rapier3d::parry::shape::TypedShape;
+    match c.map(|c| c.shape().as_typed_shape()) {
+        Some(TypedShape::Cuboid(_)) => "box",
+        // Upright cylinders are compounds of one turned cylinder.
+        Some(TypedShape::Compound(_)) => "cylinder",
+        Some(TypedShape::TriMesh(_)) => "model",
+        _ => "thing",
+    }
+}
+
+impl Simulation {
+    /// The labelled picture of `camera` on the `i`th robot, as segmentation
+    /// cameras give it: which thing each pixel shows, by a number of its own,
+    /// with the kind and the name of each. The robot itself is not seen.
+    /// Only of the simulated scene, also for a camera with a live picture.
+    pub fn labels_of(&self, i: usize, camera: &Camera) -> Labels {
+        let [width, height] = camera.size.map(|v| v.clamp(1, 1024));
+        let (origin, rotation) = self.mount(i, camera.on.as_deref(), camera.position);
+        let turn = aim(rotation, camera);
+        let optics = Optics::of(camera, width, height);
+        let range = camera.range as f32;
+        let rows = |rows: Range<usize>| {
+            let stops = |h: ColliderHandle, c: &Collider| self.stops_light(i, h, c);
+            let filter = QueryFilter::new().predicate(&stops);
+            let query = self.world.query_pipeline_with_filter(filter);
+            let mut part = Vec::with_capacity(rows.len() * width);
+            for v in rows {
+                for u in 0..width {
+                    let hit = optics.ray(u, v).and_then(|along| {
+                        let ray = Ray::new(origin, turn * along);
+                        query.cast_ray(&ray, range, true)
+                    });
+                    part.push(hit.map(|(h, _)| h));
+                }
+            }
+            part
+        };
+        let hits = in_parallel(height, width, rows).concat();
+        let things = self.thing_readings();
+        let mut known: HashMap<ColliderHandle, u32> = HashMap::new();
+        let mut found: std::collections::BTreeMap<u32, Label> = Default::default();
+        let mut ids = Vec::with_capacity(hits.len());
+        for hit in hits {
+            let Some(h) = hit else {
+                ids.push(0);
+                continue;
+            };
+            let id = *known.entry(h).or_insert_with(|| {
+                let label = self.label(h, &things);
+                let id = label.id;
+                found.entry(id).or_insert(label);
+                id
+            });
+            if let Some(label) = found.get_mut(&id) {
+                label.pixels += 1;
+            }
+            ids.push(id);
+        }
+        Labels {
+            width,
+            height,
+            ids,
+            things: found.into_values().collect(),
+        }
+    }
+
+    /// The label of what the collider `h` is part of, whole: a robot, a
+    /// person, one of the scene's things, or another object.
+    fn label(&self, h: ColliderHandle, things: &[crate::scene::ThingReading]) -> Label {
+        let collider = self.world.colliders.get(h);
+        let robot = collider.and_then(|c| {
+            let own = |b: &crate::Body| b.mark == c.user_data || b.parts.contains(&h);
+            self.bodies.iter().position(own)
+        });
+        if let Some(k) = robot {
+            return Label {
+                id: k as u32 + 1,
+                kind: "robot",
+                name: format!("robot {}", k + 1),
+                pixels: 0,
+            };
+        }
+        // The first collider of its body stands for all of it, such as for
+        // the parts of a person or of a 3D model.
+        let body = collider.and_then(Collider::parent);
+        let first = body.and_then(|b| self.world.bodies.get(b)?.colliders().first().copied());
+        let at = (self.colors.iter()).position(|(c, _)| *c == first.unwrap_or(h));
+        let id = at.map_or(u32::MAX, |k| (FIRST_THING + k) as u32);
+        let name = self.names.get(&self.whole(h)).cloned();
+        let thing = name
+            .as_deref()
+            .and_then(|n| things.iter().find(|t| t.name == n));
+        let kind = if h == self.colors[0].0 {
+            "floor"
+        } else if self.warmth.get(h).is_some() {
+            "person"
+        } else if let Some(t) = thing {
+            t.kind.name()
+        } else {
+            shape_kind(collider)
+        };
+        Label {
+            id,
+            kind,
+            name: name.unwrap_or_else(|| format!("{kind} {id}")),
+            pixels: 0,
+        }
+    }
 }

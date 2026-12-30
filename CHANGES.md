@@ -5,6 +5,39 @@ version.
 
 ## Unreleased
 
+- **Start fresh.** **Settings → Reset** has a new last step, **Start fresh**: it moves all your data (scenes, robots, maps, runs, programs and settings) into a backup folder beside it, such as *Robo-Sim Data backup 2026-12-30 14-05*, and starts the app again as on its first day. Nothing is deleted. Python can stay installed. It asks you to type RESET first, and waits while a real robot is connected, a program runs, a run is being recorded or the scene has unsaved changes.
+- **An arm on a walking robot moves as you ask.** Joint moves and **Home** go joint by joint now, so they work for an arm carried by a robot dog too. The arm may reach below its base, beside the robot, down to the floor, and it keeps clear of its robot's body. When the arm can't go somewhere, the reason shows in red.
+- **A camera on the arm.** A camera or sensor can be added straight onto an arm's link, such as the wrist, from **Add** in the sensors window. Its picture and its 3D points move with the arm. A new preset is there for an Orbbec Gemini depth camera; check its numbers against your camera's data sheet.
+- **Robots → Mount….** One tree of everything fitted to the chosen robot: its sensors, lights, pan-tilt heads, GPS, compass, barometer, touch sensors, arms, and their tools. Add, move, change or take off anything, with **Undo**. **Choose sensors** and **Add an arm…** have an **Open Mount…** button. While a real robot is connected, Mount… only shows, with a dot on each row: green while its topic arrives, red when nothing came for 2 s, grey for what is simulated only.
+- **Several arms on one robot.** A wheeled or walking robot can carry more arms (`more_arms`, each with a `name`). **Move the arm** has an **Arm:** chooser, **Poses** a section per arm, and programs use `robot.arms["left"]`. On a real robot, each extra arm moves on its own topics, such as `left/joint_trajectory`, by the same rules as the first.
+- **Every laser scanner counts.** A robot with several laser scanners maps, finds itself and avoids obstacles with all of them, each from where it sits.
+- **New devices.**
+  - Lights and LEDs, pan-tilt heads that can look at a point, GPS, a compass, a barometer, touch sensors, a wrist force-torque sensor, radar, gas sensors and microphones.
+  - Cameras can have a fisheye lens, or label every object (`labels = true`).
+  - Sensors and lights can sit on a head or on a part of the robot's 3D model, such as a dog's head.
+  - All are in the 3D view, the Sensors window and programs.
+  - On real robots, GPS, compass and barometer are read over ROS 2. Lights and heads are commanded only with `command = true`.
+- **Things to work with in scenes.**
+  - Doors, drawers, valves with gauges, buttons, conveyors, lifts, stairs, ramps and trigger zones.
+  - A sun with a time of day, and lamps.
+  - Gas and sound sources, water with a current, wind with gusts, and hills (`[terrain]`).
+  - The scene editor adds them, programs use them, such as `sim.door("main").open()`, and test suites check them, such as `state = "door main open"`.
+  - New samples: **Inspection**, **Harbour** and **Hills**.
+- **More vehicles.** Cars that steer (`drive = "car"`; they back up to turn tightly), robots on tracks (`drive = "tracks"`), and boats (`drive = "boat"`) that float on a scene's water. A Boat robot is in the samples.
+- **Arms do more.**
+  - An arm too far from a point drives closer first.
+  - Every arm has a **stow** pose (**Stow** button, `stow_to_drive`, `robot.arm.stow()`).
+  - An arm refuses loads heavier than its `payload`.
+  - Programs and routes can follow a person: `robot.follow("person")` and **Follow a person**.
+- **Learning from the simulation.** **Randomize** in the scene editor changes colours, light and loose things a little at every start. In **Runs**, **Export as dataset…** writes a run as frames, pictures and scans.
+- **Settings.**
+  - Text size (100–200%).
+  - A **Camera** section: invert drag and zoom; turn, move and zoom speed.
+  - A battery saver.
+  - A **Recording** section: record every run (now on by default), the longest recording, and saving programs every few minutes.
+
+## v0.0.6
+
 - **A new menu bar, and Find an action.** The menus are **File**, **Robots**, **Scene**, **Navigate**, **Program**, **Simulation** (was **Run**), **Real robot**, **View** and **Help**. Nothing was taken away, only moved or renamed: **Add a robot here** is in **Robots**, mapping, runs, graphs and sensors are in **Navigate** (**Map and make a scene from it** is now **Map this scene**), **Settings…** is in **File** (**Ctrl+,**), and the graphics are in **Settings → Look**. **View → Windows** lists every window, and every greyed-out entry says why. **Ctrl+K**, or **Help → Find an action…**, finds any action by a word, such as *map* or *pose*, with where it is in the menus.
 - **One frame for a route's steps.** The **Route** tab lists the route in a **Steps** frame, each stop in a frame of its own with going there and each thing done there, all changed in place. While a route runs, each line shows ✔ done, ▶ now or ✖ failed, with why; the separate box of steps is gone.
 - **Replay a route with its ghost.** Each route run is recorded by itself, saved with "route" in its name, and **▶ Replay with ghost** in the Route tab plays it again: a ghost robot in the 3D view, a tick on the timeline for each step, and the step at each moment. Replay speeds are now ½×, 1×, 2× and 4×.

@@ -408,6 +408,55 @@ fn above(chain: &Chain, q: &[f64], floor: f64) -> bool {
     frames.iter().all(|f| f.translation.vector.z >= floor)
 }
 
+/// How many values of each joint `stow` tries, between its limits.
+const STOW_TRIES: usize = 24;
+/// How often `stow` goes over all the joints.
+const STOW_ROUNDS: usize = 3;
+
+/// The joint values of the arm's pose "stow": its `poses`' "stow" if its
+/// robot file gives one, or else folded in from `home`. Then each joint but
+/// the first, from the base out, turns to where the joints and the tool are
+/// lowest and nearest to the upright line through the base, while the arm
+/// touches neither itself nor the plane that its base stands on.
+pub fn stow(arm: &Arm, chain: &Chain) -> Vec<f64> {
+    if let Some(q) = arm.pose(robo_msgs::STOW_POSE) {
+        return q.to_vec();
+    }
+    let n = chain.limits.len();
+    let home = |k: usize| arm.home.get(k).copied().unwrap_or(0.0);
+    let mut q: Vec<f64> = (0..n).map(home).collect();
+    let room = Room::new(arm, chain, &[], true).ok();
+    let size = |q: &[f64]| -> Option<f64> {
+        if room.as_ref().is_some_and(|r| !r.is_free(q)) || !above(chain, q, 0.0) {
+            return None;
+        }
+        let frames = chain.frames(q);
+        let spread = frames.iter().map(|f| {
+            let p = f.translation.vector;
+            p.x.hypot(p.y) + p.z
+        });
+        Some(spread.sum())
+    };
+    for _ in 0..STOW_ROUNDS {
+        for k in 1..n {
+            let l = &chain.limits[k];
+            let (low, high) = (l.min.max(-PI), l.max.min(PI));
+            let mut best = (size(&q), q[k]);
+            for s in 0..=STOW_TRIES {
+                let was = q[k];
+                q[k] = low + (high - low) * s as f64 / STOW_TRIES as f64;
+                let now = size(&q);
+                if now.is_some_and(|v| best.0.is_none_or(|b| v < b - 1e-9)) {
+                    best = (now, q[k]);
+                }
+                q[k] = was;
+            }
+            q[k] = best.1;
+        }
+    }
+    q
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

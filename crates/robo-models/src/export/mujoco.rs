@@ -133,7 +133,7 @@ impl Export<'_> {
             }
         }
         if let RobotKind::Mobile(m) = &self.cfg.kind
-            && m.drive == Drive::Omni
+            && matches!(m.drive, Drive::Omni | Drive::Car | Drive::Boat)
         {
             // Its wheels are not simulated, so it is pushed.
             let force = m.mass * m.max_accel;

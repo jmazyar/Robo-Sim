@@ -225,14 +225,30 @@ pub fn make_brain(cfg: &RobotConfig) -> anyhow::Result<Box<dyn Brain>> {
         RobotKind::Mobile(m) => navigator::Navigator::for_mobile(m).with(nav),
         RobotKind::Drone(d) => navigator::Navigator::for_drone(d).with(nav),
         RobotKind::Legged(l) => navigator::Navigator::for_legged(l).with(nav),
-        RobotKind::Arm(a) => return Ok(Box::new(arm::ArmBrain::new(a)?.with(nav.arm_planner))),
+        RobotKind::Arm(a) => {
+            let mut brain = arm::ArmBrain::new(a)?.with(nav.arm_planner);
+            carrier::add_stow(&mut brain, a, &kinematics::Chain::of(a)?)?;
+            return Ok(Box::new(brain));
+        }
     };
-    // A robot that carries an arm drives as the others, and moves its arm as
-    // an arm robot does.
-    Ok(match cfg.carried_arm() {
-        Some(a) => Box::new(carrier::Carrier::new(base, a, nav.arm_planner)?),
-        None => Box::new(base),
-    })
+    // A robot that carries arms drives as the others, and moves each arm as
+    // an arm robot does, around the robot's own body and its other arms.
+    if cfg.carried_arm().is_none() {
+        return Ok(Box::new(base));
+    }
+    let arms: Vec<_> = cfg.all_arms().collect();
+    let carrier = carrier::Carrier::new(base, &arms, nav.arm_planner, body(cfg))?;
+    Ok(Box::new(carrier))
+}
+
+/// The space that a robot on the ground takes up: its length, its width and
+/// how high its top is, as its navigator has them. Zero for others.
+fn body(cfg: &RobotConfig) -> [f64; 3] {
+    match &cfg.kind {
+        RobotKind::Mobile(m) => [m.size[0], m.size[1], m.size[2] + 0.4 * m.wheel_radius],
+        RobotKind::Legged(l) => l.size,
+        RobotKind::Drone(_) | RobotKind::Arm(_) => [0.0; 3],
+    }
 }
 
 #[cfg(test)]

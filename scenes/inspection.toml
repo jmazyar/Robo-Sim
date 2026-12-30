@@ -1,0 +1,147 @@
+# An inspection round: a door to push open, a valve with a gauge that shows it, a lift that a button calls, stairs, a ramp, and a conveyor that starts when a robot comes to the dock. Evening light.
+name = "Inspection"
+floor = [20.0, 14.0]
+start = [-8.0, 0.0, 0.0]   # x, y, heading in degrees
+
+# Outer walls
+[[box]]
+pos = [0.0, 7.0, 1.0]
+size = [20.0, 0.15, 2.0]
+[[box]]
+pos = [0.0, -7.0, 1.0]
+size = [20.0, 0.15, 2.0]
+[[box]]
+pos = [10.0, 0.0, 1.0]
+size = [0.15, 13.85, 2.0]
+[[box]]
+pos = [-10.0, 0.0, 1.0]
+size = [0.15, 13.85, 2.0]
+
+# The wall between the two rooms, with a doorway in its middle
+[[box]]
+pos = [0.0, 3.775, 1.0]
+size = [0.15, 6.45, 2.0]
+[[box]]
+pos = [0.0, -3.775, 1.0]
+size = [0.15, 6.45, 2.0]
+
+# A robot that drives into it from the west pushes it open.
+[[door]]
+name = "main"
+at = [0.0, -0.45]
+yaw = 90.0
+width = 0.9
+swing = -90.0
+
+# Plant room: a valve on a pipe, and a gauge that shows how far it is open
+[[box]]
+pos = [6.5, -6.85, 1.0]
+size = [3.0, 0.12, 0.12]
+color = [0.55, 0.57, 0.6]
+name = "pipe"
+
+[[valve]]
+name = "v1"
+at = [6.0, -6.6, 1.0]
+yaw = 90.0
+turns = 0.25
+
+[[gauge]]
+name = "pressure"
+at = [7.2, -6.85, 1.4]
+yaw = 90.0
+max = 10.0
+unit = "bar"
+follows = "v1"
+
+# A conveyor with a crate on it, which starts when a robot comes to the dock
+[[conveyor]]
+name = "line"
+at = [6.0, 2.0]
+size = [4.0, 0.6, 0.8]
+speed = 0.3
+running = false
+
+[[box]]
+pos = [4.5, 2.0, 0.95]
+size = [0.3, 0.3, 0.3]
+color = [0.76, 0.58, 0.36]
+name = "crate"
+mass = 2.0
+
+[[trigger]]
+name = "dock"
+at = [2.0, -1.5]
+size = [1.5, 1.5]
+starts = "line"
+
+# A goods lift, and the button on the wall that calls it
+[[lift]]
+name = "goods"
+at = [5.5, 5.0]
+size = [1.5, 1.5]
+stops = [0.0, 1.2]
+speed = 0.3
+
+[[button]]
+name = "call lift"
+at = [3.5, 6.9, 1.0]
+yaw = -90.0
+lift = "goods"
+
+# Stairs and a ramp up to nowhere, to try climbing. Walking robots climb
+# ramps up to about 20 degrees, but not stairs.
+[[stairs]]
+at = [-6.0, -5.0]
+steps = 5
+rise = 0.17
+run = 0.3
+width = 1.2
+
+[[ramp]]
+at = [-6.0, 4.0]
+length = 3.0
+width = 1.2
+height = 0.5
+
+# A summer evening, and a lamp in the plant room
+[[light]]
+sun = 18.5
+
+[[light]]
+at = [6.0, -3.0, 2.6]
+color = [1.0, 0.9, 0.75]
+
+[[place]]
+name = "Door"
+at = [-1.5, 0.0, 0.0]
+heading = 0.0
+
+[[place]]
+name = "Valve"
+at = [6.0, -5.6, 0.0]
+heading = -90.0
+
+[[place]]
+name = "Gauge"
+at = [7.2, -5.6, 0.0]
+heading = -90.0
+
+[[place]]
+name = "Lift button"
+at = [3.5, 5.9, 0.0]
+heading = 90.0
+
+[[place]]
+name = "Dock"
+at = [2.0, -1.5, 0.0]
+
+[[place]]
+name = "Stairs"
+at = [-7.5, -5.0, 0.0]
+heading = 0.0
+
+[[place]]
+name = "Ramp"
+at = [-7.5, 4.0, 0.0]
+heading = 0.0

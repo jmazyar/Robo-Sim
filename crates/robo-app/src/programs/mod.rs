@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Programs to start from.
 const EXAMPLES: [Example; 7] = [
@@ -211,6 +212,8 @@ const SAVE_AS: &str = "Choose a folder and a name to save the program under";
 const UNDO: &str = "Brings back the program as it was before the AI wrote or fixed it. \
                     It is offered until you change the program.";
 const CLEAR: &str = "Clears what the program printed. The program and its error mark stay.";
+/// Where a program without a file is kept every few minutes, in programs.
+const AUTOSAVE: &str = "autosave.py";
 const RECORD: &str = "Choose Record, then send the robot as usual: clicks in the view, \
                       places, the drive pad, the arm picture and the gripper. Each goal \
                       becomes a line of the program. An arm's tool comes back pointing down.";
@@ -251,6 +254,8 @@ pub struct Programs {
     /// AI missions window took it: true when somebody stopped a robot that
     /// it moved, or took it over, false when the AI's leave was taken back.
     mission_ended: Option<bool>,
+    /// The program as it was last saved by itself, every few minutes.
+    autosaved: String,
 }
 
 /// See `Programs::coloured`.
@@ -1115,6 +1120,32 @@ impl Programs {
         self.saved.clone_from(&self.code);
     }
 
+    /// Saves the program shown, if it changed since it was saved: into its
+    /// file, or into programs/autosave.py while it has none. Not while the
+    /// AI writes it.
+    fn autosave(&mut self, folder: &Path) {
+        if !self.unsaved() || self.writes() || self.code == self.autosaved {
+            return;
+        }
+        self.autosaved.clone_from(&self.code);
+        if !self.file.trim().is_empty() {
+            if let Err(e) = self.save(folder) {
+                self.say(format!("Saving by itself failed: {e:#}"));
+            }
+            return;
+        }
+        let file = folder.join("programs").join(AUTOSAVE);
+        let kept = std::fs::create_dir_all(folder.join("programs"))
+            .and_then(|()| write_atomic(&file, &self.code));
+        match kept {
+            Ok(()) => self.say(format!(
+                "The program has no file yet: a copy is kept in {}.",
+                file.display()
+            )),
+            Err(e) => self.say(format!("The program could not be kept by itself: {e}")),
+        }
+    }
+
     /// Saves the program, and returns its file.
     fn save(&mut self, folder: &Path) -> anyhow::Result<PathBuf> {
         if self.file.trim().is_empty() {
@@ -1225,6 +1256,29 @@ impl Programs {
 /// Answers the running program, and notices when Python is done. The AI
 /// stops driving real robots once it may no longer, and a program that
 /// drives real robots stops once somebody stopped one that it moved.
+/// Saves the program shown every few minutes, as File > Settings >
+/// Recording asks, if it has changes. Costs nothing in between.
+pub fn autosave(
+    mut programs: ResMut<Programs>,
+    files: Res<Files>,
+    mut since: Local<Option<Instant>>,
+) {
+    let minutes = files.1.autosave_minutes;
+    if minutes == 0 {
+        *since = None;
+        return;
+    }
+    let start = *since.get_or_insert_with(Instant::now);
+    if start.elapsed().as_secs() < u64::from(minutes) * 60 {
+        return;
+    }
+    *since = Some(Instant::now());
+    // Only a program with changes counts as changed.
+    if programs.unsaved() {
+        programs.autosave(files.0.folder());
+    }
+}
+
 pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut ai: ResMut<Ai>) {
     let programs = &mut *programs;
     let Some(job) = &mut programs.job else {

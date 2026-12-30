@@ -210,6 +210,7 @@ impl RealWindow {
                     thing: "robot".into(),
                     ends_in: None,
                     never_in: Some(z.name.clone()),
+                    state: None,
                 })
                 .collect(),
             others: Vec::new(),

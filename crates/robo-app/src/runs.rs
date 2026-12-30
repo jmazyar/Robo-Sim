@@ -10,6 +10,7 @@
 //! make the simulation answer the same.
 
 mod calibrate;
+mod dataset;
 mod diagnose;
 mod replay;
 mod told;
@@ -43,8 +44,6 @@ use told::{Listener, Seen, Senders, Sent, Told};
 
 /// Seconds between two frames of a run.
 const EVERY: f64 = 0.1;
-/// The longest run, in seconds: half an hour.
-const LONGEST: f64 = 1800.0;
 /// Seconds that the robot rests before a run that started by itself ends.
 const REST: f64 = 3.0;
 /// How fast a run can play.
@@ -64,7 +63,8 @@ const BOX: f32 = 0.08;
 const RECORD: &str = "Keeps what the robot does from now on, ten times a second, to play it \
                       back and to compare other runs with it";
 const EVERY_RUN: &str = "Starts recording by itself when the robot is sent somewhere or a \
-                         program starts, and stops a few seconds after the robot rests";
+                         program starts, and stops a few seconds after the robot rests. Also \
+                         in File > Settings > Recording";
 const OPEN: &str = "Show this run on the timeline";
 const GHOST: &str = "A see-through copy of the robot as it was then, and the way it went, in \
                      the 3D view";
@@ -107,7 +107,8 @@ const MATCHED_REAL: &str = "Saved in the robot's file. The real robot goes on as
                             simulated robot answers as measured when you switch back to the \
                             simulation.";
 const RESTARTED: &str = "Recording ended, as the run started again.";
-const TOO_LONG: &str = "Recording ended, as runs are 30 minutes long at most.";
+/// A run reached the longest recording: see [`too_long`].
+const TOO_LONG: &str = "Recording ended, as it reached the longest recording.";
 const GONE: &str = "Recording ended, as the robot left the scene.";
 const REPLAY: &str = "Plays the route's last run again: a see-through ghost of the robot shows \
                       it in the 3D view, and the marks on the timeline are the route's steps";
@@ -532,13 +533,14 @@ impl Recorder {
     }
 
     /// Why the run ends at `time` in session `generation`, if it does: the
-    /// simulation started again, or the run is long enough. Choosing
-    /// another robot does not end it: it keeps to its own robot.
-    fn ends(&self, generation: u32, time: f64) -> Option<&'static str> {
+    /// simulation started again, or the run is `longest` seconds long, as
+    /// the settings ask. Choosing another robot does not end it: it keeps
+    /// to its own robot.
+    fn ends(&self, generation: u32, time: f64, longest: f64) -> Option<&'static str> {
         let back = self.last.is_some_and(|last| time < last - 1e-9);
         if generation != self.generation || back {
             Some(RESTARTED)
-        } else if time - self.start >= LONGEST - 1e-9 {
+        } else if time - self.start >= longest - 1e-9 {
             Some(TOO_LONG)
         } else {
             None
@@ -706,6 +708,8 @@ enum Done {
     Saved(PathBuf, String),
     Opened(PathBuf, Arc<Tape>),
     Failed(String),
+    /// A run was written as a dataset into this folder.
+    Exported(PathBuf),
 }
 
 /// A saved run that is being renamed, with its new name, or deleted.
@@ -737,8 +741,10 @@ pub struct Runs {
     speed: f64,
     ghost: bool,
     in_step: bool,
-    /// Record each run by itself.
+    /// Record each run by itself, as the settings say.
     every_run: bool,
+    /// "Record every run" was ticked in the Runs tab: the settings keep it.
+    every_run_ticked: Option<bool>,
     /// The saved runs, the newest first, and whether the list is up to
     /// date.
     saved: Vec<PathBuf>,
@@ -762,6 +768,8 @@ pub struct Runs {
     /// The robot whose route's last run the Route tab replays, by its
     /// name.
     route_open: Option<String>,
+    /// A dataset of a run has a picture at every so many frames.
+    export_every: usize,
 }
 
 impl Default for Runs {
@@ -776,7 +784,8 @@ impl Default for Runs {
             speed: 1.0,
             ghost: true,
             in_step: false,
-            every_run: false,
+            every_run: true,
+            every_run_ticked: None,
             saved: Vec::new(),
             listed: false,
             editing: None,
@@ -789,11 +798,17 @@ impl Default for Runs {
             why: None,
             matched: None,
             route_open: None,
+            export_every: 5,
         }
     }
 }
 
 impl Runs {
+    /// Whether a run of any robot is being recorded now.
+    pub fn recording(&self) -> bool {
+        self.robots.values().any(|robot| robot.recorder.is_some())
+    }
+
     /// The live clock, in seconds: the simulated time, or for a real robot
     /// the time since the app started.
     fn clock(&self, session: &Session) -> f64 {
@@ -993,6 +1008,9 @@ impl Runs {
                     self.choose(Some(file), tape);
                 }
                 Done::Failed(e) => self.message = e,
+                Done::Exported(folder) => {
+                    self.message = format!("Written as a dataset in {}.", folder.display());
+                }
             }
         }
     }
@@ -1065,6 +1083,15 @@ fn name_of(session: &Session, i: usize) -> &str {
     session.names.get(i).map_or(MAIN, String::as_str)
 }
 
+/// Why a run ended when it reached the `longest` recording, in seconds,
+/// that the settings ask for.
+fn too_long(longest: f64) -> String {
+    let minutes = (longest / 60.0).round();
+    format!(
+        "Recording ended after {minutes} minutes, the longest set in File > Settings > Recording."
+    )
+}
+
 /// A new recording of the session's chosen robot, which starts at `now` on
 /// the live clock.
 fn new_recorder(session: &Session, now: f64, auto: bool, drive: Option<[f64; 4]>) -> Recorder {
@@ -1095,6 +1122,8 @@ struct Now<'a> {
     chats: &'a Chats,
     /// The robot that is chosen, by its number.
     chosen: usize,
+    /// The longest recording, in seconds, as the settings ask.
+    longest: f64,
 }
 
 /// Notes when each robot's live run starts, and records a frame of each
@@ -1105,9 +1134,17 @@ fn record(
     mut session: ResMut<Session>,
     programs: Res<Programs>,
     chats: Res<Chats>,
-    files: Res<Files>,
+    mut files: ResMut<Files>,
 ) {
     let runs = &mut *runs;
+    // "Record every run", ticked in the Runs tab, is kept in the settings;
+    // changed in the settings, the Runs tab shows it.
+    if let Some(every) = runs.every_run_ticked.take() {
+        let Files(library, settings) = &mut *files;
+        settings.record_every_run = every;
+        library.save_settings(settings);
+    }
+    runs.every_run = files.1.record_every_run;
     // Each robot is swapped in to be looked at, and back: nothing changes.
     let session = session.bypass_change_detection();
     let now = Now {
@@ -1116,6 +1153,7 @@ fn record(
         programs: &programs,
         chats: &chats,
         chosen: session.chosen(),
+        longest: f64::from(files.1.longest_recording.max(1)) * 60.0,
     };
     // Another session: started again, another robot or scene, or a real
     // robot.
@@ -1157,8 +1195,13 @@ impl Runs {
         let live = i == now.chosen;
         let drive = driven(session, now.programs, now.chats);
         let recorder = robot.recorder.as_ref();
-        if let Some(why) = recorder.and_then(|r| r.ends(session.generation, time)) {
-            self.stop(robot, data, why);
+        let ends = recorder.and_then(|r| r.ends(session.generation, time, now.longest));
+        if let Some(why) = ends {
+            let why = match why {
+                TOO_LONG => too_long(now.longest),
+                why => why.to_owned(),
+            };
+            self.stop(robot, data, &why);
         }
         // A route's run, by itself: it ends only when the route does, as
         // the robot rests at the route's stops.
@@ -1578,6 +1621,8 @@ enum Ask {
     StopTry,
     /// Write these into the chosen robot's file, measured from the run.
     Match(Motors),
+    /// Write the chosen run as a dataset.
+    Export,
 }
 
 /// The Runs tab of the Navigation window.
@@ -1637,6 +1682,7 @@ pub fn page(
                 Err(e) => runs.message = format!("The robot's file was not changed: {e:#}"),
             }
         }
+        Some(Ask::Export) => dataset::begin(runs, session, options, data),
         None => {}
     }
 }
@@ -1686,7 +1732,9 @@ fn recording(
         }
     }
     let every = ui.checkbox(&mut runs.every_run, "Record every run");
-    every.on_hover_text(EVERY_RUN);
+    if every.on_hover_text(EVERY_RUN).changed() {
+        runs.every_run_ticked = Some(runs.every_run);
+    }
     if !runs.message.is_empty() {
         ui.label(&runs.message);
     }
@@ -1811,13 +1859,14 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) -> Option<Ask
     let tried = try_it(ui, runs, &tape, session);
     why(ui, runs, &tape, id);
     let matched = matching(ui, runs, &tape, id, session);
+    let export = dataset::button(ui, runs).then_some(Ask::Export);
     if let Some(frame) = tape.nearest(runs.time) {
         egui::Grid::new("run values")
             .num_columns(2)
             .striped(true)
             .show(ui, |ui| values(ui, &tape, frame, session));
     }
-    tried.or(matched)
+    tried.or(matched).or(export)
 }
 
 /// Play, or Pause while it plays: not while the timeline keeps in step with
@@ -2436,10 +2485,48 @@ mod tests {
     }
 
     #[test]
-    fn runs_end_after_half_an_hour() {
+    fn runs_end_at_the_longest_recording() {
         let recorder = Recorder::new(1, 5.0, Tape::new("AMR", "Empty", 1, false));
-        assert_eq!(recorder.ends(1, 5.0 + LONGEST - 1.0), None);
-        assert_eq!(recorder.ends(1, 5.0 + LONGEST), Some(TOO_LONG));
+        // Half an hour, as in a new app.
+        assert_eq!(recorder.ends(1, 5.0 + 1799.0, 1800.0), None);
+        assert_eq!(recorder.ends(1, 5.0 + 1800.0, 1800.0), Some(TOO_LONG));
+        // Two minutes, as set in the settings.
+        assert_eq!(recorder.ends(1, 5.0 + 119.0, 120.0), None);
+        assert_eq!(recorder.ends(1, 5.0 + 120.0, 120.0), Some(TOO_LONG));
+        assert_eq!(recorder.ends(2, 6.0, 120.0), Some(RESTARTED));
+        assert!(too_long(120.0).starts_with("Recording ended after 2 minutes"));
+    }
+
+    #[test]
+    fn the_longest_recording_stops_a_recording() {
+        let mut runs = Runs::default();
+        let mut robot = Robot {
+            recorder: Some(Recorder::new(1, 0.0, Tape::new("AMR", "Empty", 1, false))),
+            ..Robot::default()
+        };
+        let name = format!("robo-sim-longest-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let longest = 60.0;
+        let mut time = 0.0;
+        while let Some(recorder) = robot.recorder.as_mut() {
+            if let Some(why) = recorder.ends(1, time, longest) {
+                assert_eq!(why, TOO_LONG);
+                runs.stop(&mut robot, &folder, &too_long(longest));
+                break;
+            }
+            if recorder.due(time) {
+                recorder.add(time, Frame::default());
+            }
+            time += 0.05;
+        }
+        assert!(robot.recorder.is_none(), "stopped");
+        assert!((time - longest).abs() < 0.1, "{time}");
+        assert!(runs.message.starts_with("Recording ended after 1 minutes"));
+        // Saved on another thread, with the note.
+        let wait = std::time::Duration::from_secs(10);
+        let saved = locked(&runs.done).recv_timeout(wait);
+        assert!(matches!(saved, Ok(Done::Saved(_, why)) if why == too_long(longest)));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

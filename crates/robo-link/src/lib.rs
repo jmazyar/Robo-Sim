@@ -4,6 +4,7 @@
 mod arm;
 mod audio;
 mod camera;
+mod devices;
 mod driver;
 mod feed;
 mod frames;
@@ -20,6 +21,7 @@ mod ur;
 
 pub use audio::Audio;
 pub use camera::{Cloud, Picture};
+pub use devices::Readings;
 pub use driver::{Costmap, Driver, Frame, Report, Terms};
 pub use feed::{Feed, FeedControl, Kind as FeedKind, Playing, Source, offer, withdraw};
 pub use frames::Frames;
@@ -224,6 +226,36 @@ pub trait RobotLink: Send + Sync {
     fn land(&mut self) -> anyhow::Result<()> {
         anyhow::bail!("this robot cannot land by itself")
     }
+    /// What the robot's satellite positioning, compass and barometer said
+    /// last, and where its heads that the app turns are, if anything new
+    /// came since the last call.
+    fn readings(&mut self) -> Option<Readings> {
+        None
+    }
+    /// Switches the light called `name` on or off, and gives it a colour,
+    /// without waiting. False if the robot file does not let the app command
+    /// it, with `command = true`: then nothing is sent.
+    fn light(
+        &mut self,
+        _name: &str,
+        _on: Option<bool>,
+        _colour: Option<[u8; 3]>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Turns the pan-tilt head called `name` to `pan` and `tilt`, in
+    /// degrees, as far as it goes. False if the robot file does not let the
+    /// app turn it, with `command = true`: then nothing is sent.
+    fn turn_head(&mut self, _name: &str, _pan: f64, _tilt: f64) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    /// Stops the heads that were turned where they are, as STOP does.
+    fn hold_heads(&mut self) {}
+    /// Sends a command for the tool of the arm called `arm`, one of those
+    /// beside the robot's first: `Command::Gripper` or `Command::UseTool`.
+    fn other_arm_tool(&mut self, _arm: &str, _cmd: &Command) -> anyhow::Result<()> {
+        anyhow::bail!("this connection moves only the robot's first arm")
+    }
     /// Calls a ROS 2 service of the robot, such as one of its SLAM, without
     /// waiting for the answer. None comes after `wait`.
     fn call(
@@ -255,6 +287,19 @@ pub fn connect(cfg: &RobotConfig, address: &Address) -> anyhow::Result<Box<dyn R
         Connection::Ur => Box::new(ur::Ur::connect(cfg, address)?),
         Connection::Json => Box::new(json::Json::connect(address)?),
     })
+}
+
+/// Whether the arms that a robot carries beside its first, its file's
+/// `more_arms`, move on the real robot too: through ROS 2, also with
+/// Unitree's connection, each on its own topics under its name, or through a
+/// JSON adapter.
+pub fn moves_other_arms(cfg: &RobotConfig) -> bool {
+    let through = match cfg.connection {
+        Connection::Ros2 | Connection::Json => true,
+        Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1 => true,
+        Connection::Ur | Connection::Mavlink => false,
+    };
+    through && !cfg.more_arms().is_empty()
 }
 
 /// Why the arm that a wheeled or walking robot carries cannot be reached on

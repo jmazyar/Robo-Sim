@@ -19,6 +19,7 @@ mod graphs;
 mod helper;
 mod icon;
 mod importer;
+mod lamps;
 mod library;
 mod lighter;
 mod mapping;
@@ -34,6 +35,7 @@ mod properties;
 mod pyenv;
 mod reach;
 mod real;
+mod rig;
 mod route;
 mod runs;
 mod sensors;
@@ -138,6 +140,12 @@ struct Args {
     /// Show the tips for the first start, even if they were seen before
     #[arg(long)]
     welcome: bool,
+    /// After Start fresh: the folder that everything was moved into
+    #[arg(long, hide = true)]
+    fresh_from: Option<PathBuf>,
+    /// After Start fresh: what went wrong
+    #[arg(long, hide = true)]
+    fresh_error: Option<String>,
 }
 
 /// What is chosen in the panel.
@@ -276,6 +284,8 @@ pub struct Show {
     navigation: bool,
     /// The window to choose the robot's sensors.
     fit: bool,
+    /// The Mount window: everything fitted to the robot, in one tree.
+    rig: bool,
     /// The window that changes the robot's size, speeds and sensor places.
     properties: bool,
     /// The window that lists what the 3D view shows.
@@ -436,6 +446,9 @@ fn main() -> anyhow::Result<()> {
         updater.check(true);
     }
 
+    // Start fresh moves the data folder's files once the app has closed.
+    let folder = library.folder().to_owned();
+    let page = settings::SettingsPage::started_fresh(args.fresh_from, args.fresh_error);
     let mut app = App::new();
     let window = WindowPlugin {
         primary_window: Some(Window {
@@ -505,6 +518,7 @@ fn main() -> anyhow::Result<()> {
             about: false,
             open_map: false,
             fit: false,
+            rig: false,
             properties: false,
             displays: false,
             program: false,
@@ -550,7 +564,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<pyenv::PythonSetup>()
         .init_resource::<navigation::Navigation>()
         .init_resource::<route::Route>()
-        .init_resource::<settings::SettingsPage>()
+        .insert_resource(page)
         .init_resource::<palette::Palette>()
         .init_resource::<projects::Projects>()
         .init_resource::<sources::Sources>()
@@ -559,6 +573,10 @@ fn main() -> anyhow::Result<()> {
             egui.auto_create_primary_context = false;
         })
         .add_systems(Startup, view::setup)
+        .add_systems(
+            Update,
+            (lamps::lamps, view::scene_lights, view::scene_water),
+        )
         .add_systems(
             Update,
             (
@@ -641,6 +659,8 @@ fn main() -> anyhow::Result<()> {
             )
                 .chain(),
         )
+        // Saves the program every few minutes, as the settings ask.
+        .add_systems(Update, programs::autosave)
         .add_systems(Last, dock::keep);
     if let Some(path) = args.screenshot {
         app.insert_resource(Picture(path))
@@ -650,6 +670,7 @@ fn main() -> anyhow::Result<()> {
         app.add_systems(Last, save_power);
     }
     app.run();
+    settings::after_quit(&folder);
     Ok(())
 }
 
@@ -932,7 +953,8 @@ fn question(ctx: &egui::Context, title: &str, text: &str, yes: &str, no: &str) -
 
 /// Draws often only while something moves, and never more often than the eye
 /// can follow. Otherwise it waits for the mouse, the keyboard, or the next
-/// moment when something can have changed.
+/// moment when something can have changed. The battery saver of the settings
+/// draws fewer frames still.
 #[allow(clippy::too_many_arguments)]
 fn save_power(
     session: Res<Session>,
@@ -945,6 +967,7 @@ fn save_power(
     mut settings: ResMut<WinitSettings>,
     terminal: Res<terminal::Terminal>,
     python: Res<pyenv::PythonSetup>,
+    files: Res<Files>,
     mut last: Local<Option<(Duration, Duration)>>,
 ) {
     let second = |part: f64| Duration::from_secs_f64(1.0 / part);
@@ -961,6 +984,19 @@ fn save_power(
         (second(10.0), second(5.0))
     } else {
         (second(1.0), second(1.0))
+    };
+    // The battery saver: at most so many frames a second, and five while
+    // another window is in front.
+    let rates = match files.1.frame_limit {
+        0 => rates,
+        limit => {
+            let least = second(f64::from(limit));
+            (rates.0.max(least), rates.1.max(least))
+        }
+    };
+    let rates = match files.1.slow_in_background {
+        true => (rates.0, rates.1.max(second(5.0))),
+        false => rates,
     };
     // Written only when the pace changes, not in every frame.
     if *last != Some(rates) {

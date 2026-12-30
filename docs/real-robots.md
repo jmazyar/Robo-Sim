@@ -241,6 +241,35 @@ A wheeled or walking robot with an arm, such as a Unitree Go2 with a D1 arm, or 
 
 On the Drive page, choose who drives, this app or Nav2, and who moves the arm, this app or MoveIt, and **Move the arm…** opens the arm window. The robot stands still while its arm moves. Without the app, `robo-brain-node robot.toml --goal 2,1 --reach 2.4,1,0.8 --once` drives there, then reaches the tool to that point.
 
+## Sensors, extra arms, lights and heads
+
+While a robot is connected, **Robots → Mount…** shows what the robot file says is mounted; disconnect to change it. A dot beside each thing is green while its topic arrives, with its rate, red when nothing came for 2 s, and grey when it is simulated only. Point at a dot for its topic. A robot with several laser scanners maps and avoids obstacles with all of them: the first on `scan`, the others on `<name>/scan`, or the `topic` in their table.
+
+| What | Topic | Message |
+|---|---|---|
+| GPS | `[topics] gps` (default `gps/fix`) | sensor_msgs/NavSatFix |
+| Compass | `[topics] compass` (default `imu/mag`) | sensor_msgs/MagneticField, or std_msgs/Float64 in degrees if the name ends in `heading` |
+| Barometer | `[topics] barometer` (default `pressure`) | sensor_msgs/FluidPressure, the height from the standard atmosphere |
+| Extra arm `left` | `left/joint_states`, `left/joint_trajectory`, `left/gripper` | as for the first arm |
+| Light `front` | `front/on`, `front/colour` | std_msgs/Bool, std_msgs/ColorRGBA |
+| Head `head` | `head/joint_trajectory` (joints `head_pan` and `head_tilt`), `head/joint_states` | trajectory_msgs/JointTrajectory, sensor_msgs/JointState |
+
+Lights and heads are switched or turned on the real robot only when their table says so:
+
+```toml
+[[type.legged.light]]
+name = "front"
+position = [0.3, 0.0, 0.1]
+command = true
+
+[[type.legged.pan_tilt]]
+name = "head"
+position = [0.2, 0.0, 0.15]
+command = true
+```
+
+Without `command = true` they stay "Simulated only". A head's move is a real move: it waits for **Move**, and **STOP** stops it where it is. Extra arms follow the same rules as the first: **Move** to confirm, **Home** asks first, **STOP** wins and the speed limits apply. With `motion = "moveit"`, MoveIt moves only the first arm, and the app moves the others itself. Radar, gas sensors, microphones, labelled pictures and touch sensors are simulated only.
+
 ## Several robots at once
 
 While one real robot is connected, **Connect another robot…**, in the panel's real-robot part and on the Connect page, leads through the same steps for one more, up to 8 in all. Choose its robot file on the first page, which may be another kind of robot than the first, then enter its address on the Connect page, or practise with a virtual robot. Robots that use ROS 2 need a namespace each, such as `robot1` and `robot2`, so that their topics are told apart. Each robot has its own Namespace field on its Connect page: the first one keeps the namespace of the settings, as with one robot, and each robot connected beside it starts empty.

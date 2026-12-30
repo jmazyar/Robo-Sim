@@ -8,7 +8,9 @@ use rapier3d::prelude::*;
 use rapier3d_urdf::urdf_rs::{self, JointType};
 use rapier3d_urdf::{UrdfLoaderOptions, UrdfMultibodyOptions, UrdfRobot};
 use robo_brain::kinematics::Chain;
-use robo_msgs::{Arm, Header, JointState, JointTrajectory, Tool, ToolKind, ToolName};
+use robo_msgs::{
+    Arm, Header, JointState, JointTrajectory, JointTrajectoryPoint, Time, Tool, ToolKind, ToolName,
+};
 use std::f32::consts::FRAC_PI_2;
 
 struct ArmJoint {
@@ -41,6 +43,18 @@ pub(crate) struct ArmSim {
     /// where on the body it is.
     mounts: Vec<(String, RigidBodyHandle, Pose)>,
     hand: Hand,
+    /// Empty for an arm robot's arm, or the first that a robot carries; for
+    /// the others that it carries, their name: then their joints and links
+    /// go by "<name>/<joint or link>".
+    name: String,
+    /// What sensors give as the link for its tool point: "tool", or
+    /// "<name>/tool".
+    tool_label: String,
+    /// Its joint angles at start-up, from the base to the tool.
+    home: Vec<f64>,
+    /// The most that it lifts, in kg, whatever the tool takes: see
+    /// `Arm::payload`.
+    payload: Option<f64>,
 }
 
 /// The tool on the arm, and what it does.
@@ -286,9 +300,71 @@ impl ArmSim {
                 note: None,
                 near: Vec::new(),
             },
+            name: String::new(),
+            tool_label: TOOL.into(),
+            home: cfg.home.clone(),
+            payload: cfg.payload,
         };
         arm.place(world);
         Ok(arm)
+    }
+
+    /// One of the arms that a robot carries beside its first, called
+    /// `name`: its joints and links go by "<name>/<joint or link>".
+    pub(super) fn call(mut self, name: &str) -> Self {
+        for (link, ..) in &mut self.mounts {
+            *link = format!("{name}/{link}");
+        }
+        self.tool_label = format!("{name}/{TOOL}");
+        self.name = name.to_owned();
+        self
+    }
+
+    /// Its name: empty for the first arm, see `call`.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What sensors give as the link for its tool point: "tool", or
+    /// "<name>/tool" for one of the other arms that a robot carries.
+    pub fn tool_label(&self) -> &str {
+        &self.tool_label
+    }
+
+    /// A move of its joints from the base to the tool to `q`, in that order,
+    /// which takes `seconds`, as a trajectory with their names, which say
+    /// which arm it is for.
+    pub fn trajectory_to(&self, q: &[f64], seconds: f64) -> anyhow::Result<JointTrajectory> {
+        let limits = &self.chain.limits;
+        anyhow::ensure!(
+            q.len() == limits.len() && q.iter().all(|v| v.is_finite()),
+            "the arm needs {} joint angles, one per joint",
+            limits.len()
+        );
+        anyhow::ensure!(
+            seconds.is_finite() && seconds > 0.0,
+            "a move must take more than 0 seconds"
+        );
+        let joint_names = (limits.iter())
+            .map(|l| match self.name.as_str() {
+                "" => l.name.clone(),
+                arm => format!("{arm}/{}", l.name),
+            })
+            .collect();
+        Ok(JointTrajectory {
+            joint_names,
+            points: vec![JointTrajectoryPoint {
+                positions: q.to_vec(),
+                time_from_start: Time::from_secs(seconds),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// Its joint angles at start-up, from the base to the tool.
+    pub fn home(&self) -> &[f64] {
+        &self.home
     }
 
     /// Puts every joint at its target at once.
@@ -313,8 +389,10 @@ impl ArmSim {
 
     /// Shows the joint angles that a real arm measured.
     pub fn show(&mut self, world: &mut PhysicsWorld, measured: &JointState) {
+        let arm = self.name.as_str();
         for j in &mut self.joints {
-            if let Some(i) = measured.name.iter().position(|n| *n == j.name)
+            let mine = |n: &String| joint_of(arm, n) == Some(j.name.as_str());
+            if let Some(i) = measured.name.iter().position(mine)
                 && let Some(v) = measured.position.get(i).filter(|v| v.is_finite())
             {
                 j.target = *v;
@@ -335,9 +413,11 @@ impl ArmSim {
             0.0,
             self.joints.iter().map(|j| j.target).collect::<Vec<_>>(),
         )];
+        let arm = self.name.as_str();
         for name in &t.joint_names {
+            let own = joint_of(arm, name);
             anyhow::ensure!(
-                self.joints.iter().any(|j| j.name == *name),
+                self.joints.iter().any(|j| Some(j.name.as_str()) == own),
                 "the arm has no joint '{name}'"
             );
         }
@@ -353,7 +433,8 @@ impl ArmSim {
             // Joints that are not mentioned stay where they are.
             let mut q = last.clone();
             for (j, v) in self.joints.iter().zip(&mut q) {
-                if let Some(i) = t.joint_names.iter().position(|n| *n == j.name) {
+                let mine = |n: &String| joint_of(arm, n) == Some(j.name.as_str());
+                if let Some(i) = t.joint_names.iter().position(mine) {
                     *v = p.positions[i];
                 }
             }
@@ -364,7 +445,7 @@ impl ArmSim {
 
     /// Turns the tool on if `on`, otherwise off: closes the gripper or opens
     /// it, and so on.
-    pub(super) fn grip(&mut self, on: bool) -> anyhow::Result<()> {
+    pub(crate) fn grip(&mut self, on: bool) -> anyhow::Result<()> {
         self.can_grip()?;
         self.hand.order = Some(on);
         Ok(())
@@ -381,7 +462,7 @@ impl ArmSim {
 
     /// Fits another tool at the next physics step: at once, as no real arm
     /// can.
-    pub(super) fn use_tool(&mut self, name: ToolName) -> anyhow::Result<()> {
+    pub(crate) fn use_tool(&mut self, name: ToolName) -> anyhow::Result<()> {
         self.hand.switch = Some(self.tool_index(name)?);
         Ok(())
     }
@@ -462,7 +543,7 @@ impl ArmSim {
     /// Where the link called `name` is now, or with "tool", the tool point.
     /// None for a link that is not there, or that nothing can sit on.
     pub fn frame(&self, world: &PhysicsWorld, name: &str) -> Option<Pose> {
-        if name == TOOL {
+        if name == self.tool_label {
             return Some(self.tool(world));
         }
         let (_, body, at) = self.mounts.iter().find(|(n, ..)| n == name)?;
@@ -604,6 +685,14 @@ impl ArmSim {
             self.hand.note = Some(too);
             return;
         }
+        // The arm itself may lift less than its tool takes.
+        if let Some(most) = self.payload
+            && f64::from(mass) > most
+        {
+            let too = format!("That weighs {mass:.1} kg; the arm lifts up to {most} kg.");
+            self.hand.note = Some(too);
+            return;
+        }
         let b = &mut world.bodies[body];
         let at = tool.inverse() * *b.position();
         b.set_body_type(RigidBodyType::KinematicPositionBased, true);
@@ -733,12 +822,25 @@ impl ArmSim {
                 continue;
             };
             let Some(link) = body.link(id) else { continue };
-            out.name.push(j.name.clone());
+            out.name.push(match self.name.as_str() {
+                "" => j.name.clone(),
+                arm => format!("{arm}/{}", j.name),
+            });
             out.position
                 .push(link.joint().coords()[j.axis as usize] as f64);
             out.velocity.push(body.joint_velocity(link)[0] as f64);
         }
         out
+    }
+}
+
+/// The name of a joint of the arm called `arm`, from its name `n` in a
+/// message: the same for the first arm, whose `arm` is empty, and without
+/// "<arm>/" in front for the others. None for a joint of another arm.
+fn joint_of<'a>(arm: &str, n: &'a str) -> Option<&'a str> {
+    match arm {
+        "" => Some(n),
+        _ => n.strip_prefix(arm)?.strip_prefix('/'),
     }
 }
 

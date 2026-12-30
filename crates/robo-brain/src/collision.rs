@@ -82,7 +82,13 @@ enum Hit {
     Held(bool),
     /// Two parts.
     Pair(usize, usize),
+    /// A part and another arm of the robot.
+    Other(usize),
 }
+
+/// Where the parts of one arm are, for another arm on the same robot to keep
+/// clear of: see `ArmBody::outline`.
+pub(crate) struct Outline(Vec<Wall>);
 
 pub struct ArmBody {
     skeleton: Skeleton,
@@ -104,6 +110,11 @@ pub struct ArmBody {
     /// finger: they keep `FINGER_MARGIN` from obstacles.
     fingers: Vec<bool>,
     walls: Vec<Wall>,
+    /// How many of the last walls count as what the arm stands on: the
+    /// floor, and the body of the robot that carries it, if one does.
+    ground: usize,
+    /// The body of the robot that carries the arm, from the arm's base.
+    own: Option<Obstacle>,
     /// Things that the gripper can take, which are not in the way, each
     /// with its place among the loose obstacles of the scene, if it has one.
     loose: Vec<(Option<usize>, Wall)>,
@@ -117,6 +128,9 @@ pub struct ArmBody {
     /// For each joint of the chain: how far it slides at most, in metres,
     /// or None if it turns.
     slides: Vec<Option<f64>>,
+    /// The parts of the other arms of the robot that carries it, where they
+    /// stood when it was last told, from its base.
+    others: Vec<Wall>,
 }
 
 impl ArmBody {
@@ -234,6 +248,8 @@ impl ArmBody {
             moving,
             fingers,
             walls: Vec::new(),
+            ground: 1,
+            own: None,
             loose: Vec::new(),
             placed: Vec::new(),
             frame: Pose::IDENTITY,
@@ -242,6 +258,7 @@ impl ArmBody {
                 .unwrap_or_default(),
             held: None,
             slides,
+            others: Vec::new(),
         };
         // Neighbours overlap at their joint by design. Parts that touch in the
         // home position are modelled too thick to be judged.
@@ -292,8 +309,19 @@ impl ArmBody {
         self.frame = pose(frame);
         let (loose, fixed): (Vec<_>, Vec<_>) = obstacles.iter().partition(|o| o.loose);
         self.walls = fixed.into_iter().filter_map(obstacle).collect();
-        // The plane that the arm stands on.
-        let floor = Pose::from_translation(Vector::new(0.0, 0.0, -0.5));
+        // The body of the robot that carries it, which it stands on as on
+        // the floor: it may go below its base beside that body, as far down
+        // as the floor.
+        let own = self.own.as_ref().and_then(obstacle);
+        self.ground = 1 + usize::from(own.is_some());
+        self.walls.extend(own.map(|w| Wall {
+            margin: FLOOR_MARGIN,
+            ..w
+        }));
+        // The plane that the arm stands on: the floor of the scene, level,
+        // as far below the base as the base is above it.
+        let below = -self.frame.translation.z;
+        let floor = Pose::from_translation(Vector::new(0.0, 0.0, below - 0.5));
         self.walls.push(wall(
             floor,
             SharedShape::cuboid(5.0, 5.0, 0.5),
@@ -321,6 +349,59 @@ impl ArmBody {
         if let Some(held) = &mut self.held {
             held.supports = supports;
         }
+    }
+
+    /// The arm is carried by a robot whose body is `body`, a box from the
+    /// arm's base: the arm keeps clear of it, as of the floor, from the next
+    /// scene on.
+    pub fn carried_by(&mut self, body: Obstacle) {
+        self.own = Some(body);
+    }
+
+    /// Where its parts are with the joints at `q`, in a frame in which its
+    /// base is at `base`: for another arm on the same robot to keep clear of.
+    pub(crate) fn outline(&self, q: &[f64], base: &Isometry3<f64>) -> Outline {
+        let (base, links) = (pose(base), self.links(q));
+        let walls = (self.parts.iter())
+            .map(|p| wall(base * links[p.link] * p.at, p.shape.clone(), MARGIN))
+            .collect();
+        Outline(walls)
+    }
+
+    /// Keeps clear of the other arms of the robot that carries it, as their
+    /// `outline`s from its base give them: of all of their parts but those
+    /// that it is too close to already, with its joints at `q`.
+    pub(crate) fn keep_clear_of(&mut self, others: Vec<Outline>, q: Option<&[f64]>) {
+        let all = others.into_iter().flat_map(|o| o.0);
+        self.others = match q {
+            Some(q) => {
+                let links = self.links(q);
+                all.filter(|w| self.near(&links, w, 1.0).is_none()).collect()
+            }
+            None => all.collect(),
+        };
+    }
+
+    /// The first part that moves and comes nearer to `w` than it keeps
+    /// from obstacles, with the links at `links`. `margin` is the part of
+    /// that distance, from 0 to 1.
+    fn near(&self, links: &[Pose], w: &Wall, margin: f32) -> Option<usize> {
+        let mut parts = self.parts.iter().enumerate();
+        let (i, _) = parts.find(|&(i, p)| {
+            let keep = if self.fingers[i] {
+                w.margin.min(FINGER_MARGIN)
+            } else {
+                w.margin
+            };
+            let keep = keep * margin;
+            let at = links[p.link];
+            let apart = (at * p.center - w.center).length();
+            self.moving[i]
+                && apart < p.radius + w.radius + keep
+                && query::distance(&(at * p.at), &*p.shape, &w.at, &*w.shape)
+                    .is_ok_and(|d| d.distance < keep)
+        })?;
+        Some(i)
     }
 
     /// The walls that a thing at `at` stands or leans on.
@@ -462,11 +543,17 @@ impl ArmBody {
     /// The same as `contact`, with the floor only if `floor`.
     fn contact_with(&self, q: &[f64], margin: f32, floor: bool) -> Option<String> {
         let name = |part: usize| &self.names[self.parts[part].link];
-        let what = |is_floor: bool| ["an obstacle", "the floor"][usize::from(is_floor)];
+        let ground = if self.own.is_some() {
+            "the robot or the floor"
+        } else {
+            "the floor"
+        };
+        let what = |is_floor: bool| if is_floor { ground } else { "an obstacle" };
         Some(match self.find(q, margin, floor)? {
             Hit::Wall(i, is_floor) => format!("{} and {}", name(i), what(is_floor)),
             Hit::Held(is_floor) => format!("what it holds and {}", what(is_floor)),
             Hit::Pair(a, b) => format!("{} and {}", name(a), name(b)),
+            Hit::Other(i) => format!("{} and another arm", name(i)),
         })
     }
 
@@ -496,7 +583,7 @@ impl ArmBody {
         {
             let at = links[p.link];
             for (n, w) in self.walls.iter().enumerate() {
-                let is_floor = n + 1 == self.walls.len();
+                let is_floor = n + self.ground >= self.walls.len();
                 if is_floor && (self.mounted[i] || !floor) {
                     continue;
                 }
@@ -515,12 +602,17 @@ impl ArmBody {
                 }
             }
         }
+        for w in &self.others {
+            if let Some(i) = self.near(links, w, margin) {
+                return Some(Hit::Other(i));
+            }
+        }
         if let Some(held) = &self.held {
             // It may touch what it stood on, and come near things: it only
             // must not go into them.
             let at = links[self.tool_link] * held.at;
             for (n, w) in self.walls.iter().enumerate() {
-                let is_floor = n + 1 == self.walls.len();
+                let is_floor = n + self.ground >= self.walls.len();
                 if held.supports.contains(&n) || (is_floor && !floor) {
                     continue;
                 }
@@ -668,6 +760,38 @@ mod tests {
         let mut closed = closed.unwrap();
         closed.set_obstacles(&[wall]);
         assert!(closed.is_free(&up));
+    }
+
+    /// An arm that a robot carries stands on that robot's body, not on a
+    /// floor as wide as the room: beside the body it reaches below its base,
+    /// down towards the floor, but not into the body.
+    #[test]
+    fn a_carried_arm_reaches_below_its_base_beside_its_robot() {
+        let (arm, chain) = arm6();
+        // Leaning far ahead, the forearm pointing down: the hand is below
+        // the base, some 0.6 to 0.8 m ahead of it.
+        let mut q = vec![0.0; chain.limits.len()];
+        (q[1], q[2]) = (1.5, 1.0);
+        let mut body = ArmBody::of(&arm, &chain).unwrap();
+        // Standing on the floor, as an arm robot does, it cannot.
+        let contact = body.contact(&q, 1.0).unwrap_or_default();
+        assert!(contact.contains("the floor"), "{contact}");
+        // 0.4 m up, on a robot whose body is behind the arm's base, it can.
+        let up = Isometry3::translation(0.0, 0.0, 0.4);
+        let robot = |x: f64| Obstacle {
+            position: [x, 0.0, -0.2],
+            yaw: 0.0,
+            shape: ObstacleShape::Box([0.7, 0.31, 0.4]),
+            loose: false,
+        };
+        body.carried_by(robot(-0.2));
+        body.set_scene(&[], &up, true, None);
+        assert!(body.is_free(&q), "{:?}", body.contact(&q, 1.0));
+        // Under the hand, the robot's body is in the way.
+        body.carried_by(robot(0.5));
+        body.set_scene(&[], &up, true, None);
+        let contact = body.contact(&q, 1.0).unwrap_or_default();
+        assert!(contact.contains("the robot"), "{contact}");
     }
 
     #[test]

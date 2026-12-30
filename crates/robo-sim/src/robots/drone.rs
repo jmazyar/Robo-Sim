@@ -17,6 +17,11 @@ pub(crate) struct DroneSim {
     /// The velocity that it is told to reach now, ahead, to the left and up,
     /// in m/s: see `ramp`.
     going: [f32; 3],
+    /// The scene has wind: it leans against what pushes it aside.
+    windy: bool,
+    /// How much it leans against the wind, as an acceleration along x and y
+    /// in m/s², learnt from how the wind pushed it.
+    lean: Vector,
 }
 
 /// Rotor positions as fractions of the arm length, and their spin direction.
@@ -29,6 +34,11 @@ const ROTORS: [([f32; 2], f32); 4] = [
 /// Yaw torque per newton of thrust, in metres.
 const ROTOR_DRAG: f32 = 0.016;
 const MAX_TILT: f32 = 0.45;
+/// How fast it learns to lean against the wind: per second, for each m/s
+/// that the wind pushes it aside.
+const LEARN: f32 = 3.0;
+/// Half the density of air, in kg/m³, times a drag coefficient of 1.
+const AIR: f32 = 0.6;
 
 impl DroneSim {
     pub fn new(
@@ -85,6 +95,8 @@ impl DroneSim {
             heading: start[2],
             cmd: None,
             going: [0.0; 3],
+            windy: false,
+            lean: Vector::ZERO,
         }
     }
 
@@ -118,7 +130,13 @@ impl DroneSim {
         let want = Rotation::from_rotation_z(pointing) * Vector::from(linear);
         let error = want - body.linvel();
         let reach = 2.0 * self.cfg.max_accel as f32;
-        let side = (Vector::new(error.x, error.y, 0.0) * 3.0).clamp_length_max(reach);
+        let aside = Vector::new(error.x, error.y, 0.0);
+        // Like real flight controllers, it learns what pushes it aside and
+        // leans against that, but not while it speeds up or slows down.
+        if self.windy && aside.length() < 0.5 {
+            self.lean = (self.lean + aside * (LEARN * dt)).clamp_length_max(reach);
+        }
+        let side = (aside * 3.0 + self.lean).clamp_length_max(reach);
         let lift = 9.81 + (error.z * 5.0).clamp(-4.0, 5.0);
         let side = side.clamp_length_max(lift * MAX_TILT.tan());
         let pull = side + Vector::Z * lift;
@@ -171,5 +189,21 @@ impl DroneSim {
     pub(super) fn halt(&mut self) {
         self.cmd = self.cmd.map(|_| (Twist::default(), f64::NEG_INFINITY));
         self.going = [0.0; 3];
+        self.lean = Vector::ZERO;
+    }
+
+    /// The wind, `wind` along x and y in m/s, pushes it while it flies.
+    /// Runs after `actuate`, in every step.
+    pub(crate) fn blow(&mut self, world: &mut PhysicsWorld, wind: [f32; 2]) {
+        self.windy = true;
+        if self.cmd.is_none() {
+            return;
+        }
+        let side = 2.0 * self.cfg.arm_length as f32;
+        let body = &mut world.bodies[self.body];
+        let v = body.linvel();
+        let air = Vector::new(wind[0] - v.x, wind[1] - v.y, 0.0);
+        // Seen from the side, a frame is about a fifth as tall as it is wide.
+        body.add_force(air * air.length() * (AIR * 0.2 * side * side), true);
     }
 }

@@ -119,10 +119,15 @@ impl Navigator {
             // Braking is always allowed at once.
             let fastest = top.min(self.velocity.x.max(0.0) + reach);
             for v in steps(0.0, fastest) {
+                // A car turns only as it moves, and no tighter than it can.
+                let most = match self.min_radius > 0.0 {
+                    true => self.max_turn.min(v / self.min_radius),
+                    false => self.max_turn,
+                };
                 for w in steps(low, high) {
                     out.push(Choice {
                         velocity: Vector2::new(v, 0.0),
-                        turn: w.clamp(-self.max_turn, self.max_turn),
+                        turn: w.clamp(-most, most),
                     });
                 }
             }

@@ -10,14 +10,14 @@ use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{Chats, Programs};
 use crate::reach::{Picture, Reach};
-use crate::session::Session;
+use crate::session::{SIMULATED_ONLY, Session};
 use crate::theme::orange;
 use crate::{Options, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Vec2};
 use robo_brain::kinematics::Chain;
-use robo_msgs::{Pose, RobotConfig, RobotKind, Tool, ToolKind, ToolName, Words};
+use robo_msgs::{Fitted, Pose, RobotConfig, RobotKind, Tool, ToolKind, ToolName, Words};
 use robo_sim::suite::{Goal, Hand};
 use std::path::PathBuf;
 
@@ -44,8 +44,16 @@ const WAITS: &str = "Not sent yet. Check the shadow arm, then press Move.";
 const MOVE_HELP: &str = "At the Max. speed set on the Drive page of the real robot window. \
                          Space stops it.";
 const ASK_HOME: &str = "Move the arm home? It moves at once.";
+const STOW: &str = "Folds the arm in, small, as to drive with: its pose \"stow\". A real arm \
+                    waits for Move.";
 const SAVE_POSE: &str = "Keep the joint angles set now under a name, in the robot's file. A \
                          route's stop can then move the arm to this pose.";
+const WHICH_ARM: &str = "The robot has several arms: choose the one to move.";
+/// For a real arm beside the first while MoveIt moves the robot's arm.
+const MOVEIT_FIRST: &str = "MoveIt moves only the robot's first arm: the app moves this one \
+                            itself, on its own topics.";
+/// The orientation of a tool that points straight down: x, y, z and w.
+const DOWN: [f64; 4] = [0.0, 1.0, 0.0, 0.0];
 
 /// For a real arm that somebody changes the tool of.
 const BY_HAND: &str = "The arm cannot change its tool itself: fit the tool by hand first, \
@@ -64,8 +72,10 @@ enum Order {
     /// The tool goes there, pointing down: now, or with `true` as the next
     /// step.
     Tool([f64; 3], bool),
-    /// The tool goes where these joint angles put it.
-    Pose(Pose),
+    /// The joints go to these angles, joint by joint.
+    Joints(Vec<f64>),
+    /// The arm goes to the pose that it starts in.
+    Home,
     /// Another tool is fitted.
     UseTool(ToolName),
     /// The tool is turned on, or off.
@@ -80,9 +90,14 @@ pub struct ArmWindow {
     /// The arm's kinematics, and the name of the robot and the arm's model
     /// that they are for: a robot may get another arm.
     chain: Option<(String, PathBuf, Chain)>,
-    /// The robot, by its number, and the simulation that the chain is for:
-    /// two robots may share a name and an arm's model, but not their tools.
-    of: (usize, u32),
+    /// The robot, by its number, the simulation, and the arm that the chain
+    /// is for: two robots may share a name and an arm's model, but not their
+    /// tools, and a robot's arms may share a model.
+    of: (usize, u32, usize),
+    /// Which of the robot's arms it shows: 0 for the first.
+    which: usize,
+    /// Whether "Save this pose…" is offered: for the first arm only.
+    saves: bool,
     /// Joint angles that are being set, before the arm moves.
     angles: Option<Vec<f64>>,
     /// Where the tool's tip is being dragged to.
@@ -106,6 +121,8 @@ pub struct ArmWindow {
     /// Where the tool can reach, under the view from above, while it is
     /// shown.
     reach: Option<Picture>,
+    /// The joint values of the arm's pose "stow", found with `chain`.
+    stow: Vec<f64>,
 }
 
 /// What the row of the tool shows.
@@ -131,22 +148,32 @@ pub fn window(
     mut state: Local<ArmWindow>,
     (mut programs, mut chats, mut reach): (ResMut<Programs>, ResMut<Chats>, ResMut<Reach>),
 ) -> Result {
-    // An arm robot, or the arm that a wheeled or legged robot carries.
-    let Some(arm) = session.cfg.arm() else {
-        return Ok(());
-    };
     if !show.arm {
         return Ok(());
     }
+    // An arm robot, or one of the arms that a wheeled or legged robot
+    // carries: the first, or the one chosen.
+    let count = 1 + session.cfg.more_arms().len();
+    if state.which >= count {
+        state.which = 0;
+    }
+    let which = state.which;
+    let Some(arm) = session.cfg.all_arms().nth(which) else {
+        return Ok(());
+    };
     let carried = session.cfg.carried_arm().is_some();
     let same = |(known, urdf, _): &(String, PathBuf, Chain)| {
         *known == session.cfg.name && *urdf == arm.urdf
     };
-    let of = (session.chosen(), session.generation);
+    let of = (session.chosen(), session.generation, which);
     if state.of != of || !state.chain.as_ref().is_some_and(same) {
         state.of = of;
         let (name, urdf) = (session.cfg.name.clone(), arm.urdf.clone());
         state.chain = Chain::of(arm).ok().map(|chain| (name, urdf, chain));
+        state.stow = match &state.chain {
+            Some((.., chain)) => robo_brain::reach::stow(arm, chain),
+            None => Vec::new(),
+        };
         state.tools = arm.tools();
         state.chain_tool = None;
         state.angles = None;
@@ -160,8 +187,21 @@ pub fn window(
     let Some((name, urdf, mut chain)) = state.chain.take() else {
         return Ok(());
     };
-    // Goals are for the tool point of the tool fitted now.
-    let fitted = session.view.tool;
+    // Goals are for the tool point of the tool fitted now. The brain knows
+    // the first arm's; the simulation the others'.
+    let other = if which > 0 {
+        session.arm_tool(which)
+    } else {
+        None
+    };
+    let fitted = match &other {
+        Some(t) => {
+            let name = ToolName::new(&t.tool.name).ok();
+            name.map(|name| Fitted { name, on: t.on })
+        }
+        None if which > 0 => None,
+        None => session.view.tool,
+    };
     if let Some(f) = fitted
         && state.chain_tool != Some(f.name)
         && let Some(tool) = state.tools.iter().find(|t| t.name == f.name.as_str())
@@ -181,10 +221,10 @@ pub fn window(
         (true, Some(_)) => (true, Some(BY_HAND)),
         (true, None) => (false, Some(robo_msgs::NO_CHANGER)),
     };
-    let note = if real {
-        None
-    } else {
-        session.tool().and_then(|t| t.note)
+    let note = match other {
+        _ if real => None,
+        Some(t) => t.note,
+        None => session.tool().and_then(|t| t.note),
     };
     let row = ToolRow {
         tools: &tools,
@@ -194,13 +234,22 @@ pub fn window(
         switches,
         advice,
     };
+    // The joints of the arms beside the first go by "<arm>/<joint>".
+    let prefix = match which {
+        0 => String::new(),
+        _ => format!("{}/", arm.name),
+    };
     let now: Vec<f64> = (chain.limits.iter().enumerate())
         .map(|(i, limit)| {
-            let known = session.joints.iter().find(|(n, _)| *n == limit.name);
+            let mine = |n: &String| n.strip_prefix(prefix.as_str()) == Some(limit.name.as_str());
+            let known = session.joints.iter().find(|(n, _)| mine(n));
             known.map_or_else(|| home.get(i).copied().unwrap_or(0.0), |(_, q)| *q)
         })
         .collect();
-    let moves = session.can_move();
+    let simulated_only = session.simulated_only(which);
+    let moves = session.can_move() && !simulated_only;
+    let moveit_first = which > 0 && real && session.cfg.motion() == robo_msgs::Motion::MoveIt;
+    state.saves = which == 0;
     let unit = files.1.angles;
     let mut open = true;
     let mut order = None;
@@ -209,10 +258,22 @@ pub fn window(
         .default_pos([PANEL_WIDTH + 60.0, MENU_HEIGHT + 60.0])
         .resizable(false)
         .show(ctx, |ui| {
+            if count > 1 {
+                choose_arm(ui, &session.arm_names(), &mut state.which);
+            }
+            if simulated_only {
+                ui.colored_label(orange(), SIMULATED_ONLY);
+            } else if moveit_first {
+                ui.weak(MOVEIT_FIRST);
+            }
             if carried {
                 ui.weak(CARRIED);
             }
             order = state.ui(ui, &chain, &now, home, moves, unit);
+            // A move that the arm did not take says why.
+            if let Some(why) = session.arm_refused() {
+                ui.colored_label(ui.visuals().error_fg_color, why);
+            }
             if let Some(o) = tool_row(ui, &row, moves) {
                 order = Some(o);
             }
@@ -221,6 +282,17 @@ pub fn window(
     show.arm = open;
     state.tools = tools;
     match order {
+        // The arms beside the first go there joint by joint.
+        Some(Order::Tool(at, _)) if which > 0 => {
+            let goal = Pose {
+                position: at,
+                orientation: DOWN,
+            };
+            match chain.solve(&goal, &now, |_| true) {
+                Some(q) => session.move_arm_of(which, &q, pose(&chain, &q)),
+                None => session.notice = Some("The arm cannot reach this point.".into()),
+            }
+        }
         Some(Order::Tool(at, later)) => {
             // The panel's tool goal is an arm robot's.
             if !carried {
@@ -228,8 +300,15 @@ pub fn window(
             }
             session.move_tool(at, later);
         }
-        Some(Order::Pose(pose)) => session.move_tool_to(pose),
+        Some(Order::Joints(q)) => session.move_arm_of(which, &q, pose(&chain, &q)),
+        Some(Order::Home) if home.len() == chain.limits.len() => {
+            let tool = pose(&chain, home);
+            session.arm_home_of(which, tool);
+        }
+        Some(Order::Home) => {}
+        Some(Order::UseTool(tool)) if which > 0 => session.other_arm_use_tool(which, tool),
         Some(Order::UseTool(tool)) => session.then(Goal::Tool { tool }),
+        Some(Order::Switch(on)) if which > 0 => session.other_arm_tool_on(which, on),
         Some(Order::Switch(on)) => {
             let hand = if on { Hand::Close } else { Hand::Open };
             session.then(Goal::Hand(hand));
@@ -284,7 +363,7 @@ impl ArmWindow {
             ui.label(format!("To x {x:.2}  y {y:.2}  z {z:.2} m"));
         }
         if self.held
-            && let Some(o) = self.waiting(ui, chain, moves)
+            && let Some(o) = self.waiting(ui, moves)
         {
             order = Some(o);
         }
@@ -323,7 +402,7 @@ impl ArmWindow {
             if done && self.hold {
                 self.held = self.angles.is_some();
             } else if done && let Some(q) = self.angles.take() {
-                order = Some(Order::Pose(pose(chain, &q)));
+                order = Some(Order::Joints(q));
             }
         }
         let fits = home.len() == chain.limits.len();
@@ -334,7 +413,7 @@ impl ArmWindow {
                 if go.on_hover_text(MOVE_HELP).clicked() {
                     self.forget();
                     self.ask_home = false;
-                    order = Some(Order::Pose(pose(chain, home)));
+                    order = Some(Order::Home);
                 }
                 if ui.button("Cancel").clicked() {
                     self.ask_home = false;
@@ -348,10 +427,27 @@ impl ArmWindow {
             if self.hold {
                 self.ask_home = true;
             } else {
-                order = Some(Order::Pose(pose(chain, home)));
+                order = Some(Order::Home);
             }
         }
-        if let Some(o) = self.save_pose(ui, now) {
+        let folds = self.stow.len() == chain.limits.len();
+        if ui
+            .add_enabled(folds, egui::Button::new("Stow"))
+            .on_hover_text(STOW)
+            .clicked()
+        {
+            // As a pose set by hand: a real arm waits for Move.
+            self.target = None;
+            if self.hold {
+                self.angles = Some(self.stow.clone());
+                self.held = true;
+            } else {
+                order = Some(Order::Joints(self.stow.clone()));
+            }
+        }
+        if self.saves
+            && let Some(o) = self.save_pose(ui, now)
+        {
             order = Some(o);
         }
         order
@@ -395,7 +491,7 @@ impl ArmWindow {
     }
 
     /// What was set for a real arm, which waits for Move or Cancel.
-    fn waiting(&mut self, ui: &mut egui::Ui, chain: &Chain, moves: bool) -> Option<Order> {
+    fn waiting(&mut self, ui: &mut egui::Ui, moves: bool) -> Option<Order> {
         let mut order = None;
         ui.colored_label(orange(), WAITS);
         ui.horizontal(|ui| {
@@ -406,7 +502,7 @@ impl ArmWindow {
             if go.clicked() {
                 order = match (self.target.take(), self.angles.take()) {
                     (Some(at), _) => Some(Order::Tool(at, false)),
-                    (None, Some(q)) => Some(Order::Pose(pose(chain, &q))),
+                    (None, Some(q)) => Some(Order::Joints(q)),
                     (None, None) => None,
                 };
                 self.held = false;
@@ -531,7 +627,7 @@ impl ArmWindow {
             let later = ui.input(|i| i.modifiers.shift);
             return match self.grab.take() {
                 Some(Grab::Tool) => (self.target.take()).map(|at| Order::Tool(at, later)),
-                Some(Grab::Joint(_)) => (self.angles.take()).map(|q| Order::Pose(pose(chain, &q))),
+                Some(Grab::Joint(_)) => self.angles.take().map(Order::Joints),
                 None => None,
             };
         }
@@ -549,6 +645,24 @@ impl ArmWindow {
         }
         None
     }
+}
+
+/// The chooser of the arm to move, for a robot with several: `names` are
+/// theirs, and `which` the one chosen.
+fn choose_arm(ui: &mut egui::Ui, names: &[&str], which: &mut usize) {
+    ui.horizontal(|ui| {
+        ui.label("Arm:");
+        let chosen = names.get(*which).copied().unwrap_or_default();
+        egui::ComboBox::from_id_salt("which arm")
+            .selected_text(chosen)
+            .show_ui(ui, |ui| {
+                for (k, name) in names.iter().enumerate() {
+                    ui.selectable_value(which, k, *name);
+                }
+            })
+            .response
+            .on_hover_text(WHICH_ARM);
+    });
 }
 
 /// The tool: which one is fitted, and a switch to turn it on and off.

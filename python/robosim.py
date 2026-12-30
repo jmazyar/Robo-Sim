@@ -74,6 +74,9 @@ __all__ = [
     "Connection",
     "Robot",
     "Arm",
+    "Light",
+    "Head",
+    "SceneThing",
     "Scan",
     "Picture",
     "Heat",
@@ -236,6 +239,79 @@ class Heat(Picture):
             return None
         i = max(range(len(self.celsius)), key=self.celsius.__getitem__)
         return i % self.width, i // self.width, self.celsius[i]
+
+
+class Labels:
+    """A camera's labelled picture, as segmentation cameras give it: which
+    thing each pixel shows, by a number of its own. Only in a simulation.
+    Pixels count from the top left: u to the right, v down."""
+
+    def __init__(self, data):
+        self.width = data["width"]
+        self.height = data["height"]
+        raw = base64.b64decode(data["ids"])
+        #: The number of the thing that each pixel shows, row by row: 0 where
+        #: it shows nothing. A thing keeps its number in every picture.
+        self.ids = list(struct.unpack(f"<{len(raw) // 4}I", raw))
+        things = data.get("things") or []
+        #: The name of each number in the picture, such as "crate", or its
+        #: kind and number, such as "box 27".
+        self.names = {t["id"]: t["name"] for t in things}
+        #: The kind of each number: "floor", "box", "cylinder", "person",
+        #: "model", "robot", or a thing's kind, such as "door".
+        self.kinds = {t["id"]: t["kind"] for t in things}
+        #: How many pixels show each number.
+        self.pixels = {t["id"]: t["pixels"] for t in things}
+        #: The picture in colour, each kind in its own colour: red, green and
+        #: blue of every pixel, row by row.
+        self.rgb = base64.b64decode(data["rgb"])
+
+    def id(self, u, v):
+        """The number of the thing that a pixel shows: 0 for nothing."""
+        return self.ids[v * self.width + u]
+
+    def name(self, u, v):
+        """The name of the thing that a pixel shows, or None."""
+        return self.names.get(self.id(u, v))
+
+    def kind(self, u, v):
+        """The kind of the thing that a pixel shows, such as "box", or None."""
+        return self.kinds.get(self.id(u, v))
+
+    def mask(self, id):
+        """Which pixels show the thing numbered `id`: True or False for each,
+        row by row."""
+        return [i == id for i in self.ids]
+
+    def png(self):
+        """The picture in colour as a PNG file's bytes."""
+        return Picture.png(self)
+
+    def save(self, path):
+        """Saves the picture in colour as a PNG file."""
+        Path(path).write_bytes(self.png())
+
+    def to_numpy(self):
+        """The numbers as a NumPy array of height x width. Needs NumPy."""
+        import numpy
+
+        return numpy.array(self.ids, numpy.uint32).reshape(self.height, self.width)
+
+
+class Echo:
+    """One thing that a radar sees."""
+
+    def __init__(self, data):
+        #: How far it is, in metres.
+        self.range = data["range"]
+        #: Which way it is, in degrees from where the radar looks: + to the
+        #: left.
+        self.bearing = data["bearing"]
+        #: How fast it comes nearer, in m/s: below 0 while it goes away.
+        self.closing = data["closing"]
+
+    def __repr__(self):
+        return f"Echo({self.range} m at {self.bearing}°, closing {self.closing} m/s)"
 
 
 class Sensor:
@@ -600,6 +676,30 @@ class Robot:
         return Arm(self) if kind in ("fixed", "carried") else None
 
     @property
+    def arms(self):
+        """Every arm of the robot, by its name, as a dict of Arm: the first
+        one, `robot.arm`, by its `name` in the robot file or as "arm", then
+        the others that a wheeled or legged robot carries, such as a left and
+        a right arm:
+
+            robot.arms["left"].move_joints({"joint_1": 0.5})
+            robot.arms["left"].home()
+
+        The others have the same methods as `robot.arm`. On a real robot
+        connected through ROS 2 or Unitree's connection, each moves on its own
+        topics under its name, such as left/joint_trajectory, as the first
+        arm does: to its poses and home, and its tool on or off; MoveIt moves
+        only the first. Empty for a robot without an arm."""
+        first = self.arm
+        if first is None:
+            return {}
+        names = list(self._state.get("arm_names") or ["arm"])
+        arms = {names[0]: first}
+        for name in names[1:]:
+            arms[name] = Arm(self, name)
+        return arms
+
+    @property
     def _carries_arm(self):
         """Whether it is a wheeled or legged robot that carries an arm."""
         return self._state.get("arm") == "carried"
@@ -644,8 +744,102 @@ class Robot:
 
     @property
     def touching(self):
-        """Whether it touched something during the last step."""
-        return self._state["touching"]
+        """Whether it touched something during the last step, as True or
+        False. Called with the name of one of its touch sensors, whether that
+        one touches something now, the floor too:
+
+            if robot.touching("front_left_foot"):
+                ...
+        """
+        return _Touching(self._state)
+
+    # Lights, pan-tilt heads, positioning, compass and barometer.
+
+    @property
+    def _devices(self):
+        return self._state.get("devices") or {}
+
+    @property
+    def lights(self):
+        """Its lights and LEDs, by name, each a Light:
+
+            robot.lights["front"].on()
+            robot.lights["status"].colour(0, 255, 0)
+
+        A real robot's light is switched only when its table in the robot
+        file has command = true, and only while the app lets it drive."""
+        return {name: Light(self, name) for name in self._devices.get("lights") or {}}
+
+    @property
+    def heads(self):
+        """Its pan-tilt heads, by name, each a Head."""
+        return {name: Head(self, name) for name in self._devices.get("heads") or {}}
+
+    @property
+    def head(self):
+        """Its first pan-tilt head, a Head, or None without one:
+
+            robot.head.pan_tilt(45, 10)
+            robot.head.look_at(2.0, 1.0, 0.5)
+
+        A real robot's head turns only when its table in the robot file has
+        command = true, only while the app lets it drive, and only with
+        pan_tilt; STOP stops it."""
+        return next(iter(self.heads.values()), None)
+
+    def gps(self):
+        """Where its satellite positioning puts it: (latitude, longitude,
+        height above the sea), in degrees and metres, with its noise. The
+        scene's [geo] says where on the Earth it is. A real robot's comes on
+        its gps topic. None without one, or before a fix."""
+        g = self._devices.get("gps")
+        return g and tuple(g)
+
+    def compass(self):
+        """Which way it faces, as its compass tells it: degrees from north,
+        clockwise. A real robot's comes on its compass topic. None without
+        one, or before it said."""
+        return self._devices.get("compass")
+
+    def barometer(self):
+        """How high it is above the sea, as its barometer tells it, in
+        metres. A real robot's comes from the air's pressure on its barometer
+        topic. None without one, or before it said."""
+        return self._devices.get("barometer")
+
+    # Labelled pictures, radar, gas and sound: only in a simulation.
+
+    def labels(self, name=None):
+        """The labelled picture of the camera called `name`, or of the first
+        one: a Labels, which tells which thing each pixel shows. The camera
+        needs labels = true in the robot file. Also robot.camera().labels().
+        Only in a simulation."""
+        answer = self._ask("labels", **_with_name(name))
+        return Labels(_value(answer, "labels"))
+
+    def radar(self, name=None):
+        """What the radar called `name`, or the first one, sees now: a list
+        of Echo, the nearest first, each with its range, bearing and closing
+        speed. A robot without a radar in its file gets one to try out. Only
+        in a simulation."""
+        answer = self._ask("radar", **_with_name(name))
+        return [Echo(e) for e in _value(answer, "radar")["echoes"]]
+
+    def gas(self, kind="co2"):
+        """How much of the gas `kind` its gas sensor smells now, in mg/m3
+        above what the air has anyway: the scene's [[gas]] sources spread it,
+        and the wind carries it. Only in a simulation."""
+        answer = self._ask("gas", kind=str(kind))
+        return _value(answer, "gas")["value"]
+
+    def hear(self):
+        """What its microphone hears of the scene's [[sound]] sources now:
+        (loudness in decibels, bearing of the loudest sound in degrees from
+        its front with + to the left, and what that sound is). The bearing
+        and the kind are None when nothing is louder than the room. Only in
+        a simulation."""
+        sound = _value(self._ask("sound"), "sound")
+        return sound["loudness"], sound["bearing"], sound["kind"]
 
     @property
     def sensors(self):
@@ -698,7 +892,10 @@ class Robot:
         [topics] of its file, and how far each pixel is from `depth`."""
         self._ask("look", **_with_name(name))
         pose = self.estimate or ((0.0, 0.0, 0.0), 0.0)
-        return Picture(self._state["picture"], pose, self.real)
+        picture = Picture(self._state["picture"], pose, self.real)
+        # Its labelled picture, asked for when wanted: picture.labels().
+        picture.labels = lambda: self.labels(name)
+        return picture
 
     def thermal(self, name=None):
         """What the thermal camera called `name` feels now, or the first one
@@ -891,6 +1088,54 @@ class Robot:
             self._ask("approach", thing=thing, distance=float(distance))
         if wait:
             self._finish(f"going to the {thing}")
+
+    def follow(self, thing="person", distance=1.5, seconds=None, detector=None, lost=5.0):
+        """Keeps about `distance` metres behind the nearest `thing` that the
+        camera sees, such as a walking person, and goes where it goes:
+
+            robot.follow("person", seconds=60)
+
+        It looks twice a second and goes to `distance` metres in front of
+        the thing, facing it. It ends after `seconds`, at the time limit, or
+        once it has not seen the thing for `lost` seconds; then it stops.
+        Returns whether it still saw the thing at the end. The app's Stop
+        ends it at any time.
+
+        detector  as for `see`. In a simulation, things are recognized by
+                  their names when none is given, such as the people of the
+                  scene called "person". A real robot needs one, such as
+                  robosim.Yolo()."""
+        thing = _without_article(str(thing))
+        if self.real and detector is None:
+            raise RoboSimError(
+                "a real robot needs a detector to follow a thing, such as "
+                f'robot.follow("{thing}", detector=robosim.Yolo())'
+            )
+        sim = self._sim
+        end = None if seconds is None else sim.time + seconds
+        seen_at = sim.time
+        while end is None or sim.time < end:
+            found = self.see(detector, name=thing)
+            if found:
+                seen_at = sim.time
+                x, y, _ = _position_of(found[0])
+                (rx, ry, _), _ = self.estimate or ((0.0, 0.0, 0.0), 0.0)
+                far = math.hypot(x - rx, y - ry)
+                heading = math.atan2(y - ry, x - rx)
+                if far > distance + 0.3:
+                    gx = x - (x - rx) / far * distance
+                    gy = y - (y - ry) / far * distance
+                    self.navigate_to(gx, gy, heading=heading)
+                elif far < distance - 0.3:
+                    # Too close: it waits for the thing to go on.
+                    self.stop()
+            elif sim.time - seen_at > lost:
+                self.stop()
+                return False
+            if not sim.step(0.5):
+                break
+        self.stop()
+        return True
 
     def body_pose(self, name, wait=True):
         """The robot's 3D model takes a body pose by its name, such as
@@ -1094,6 +1339,108 @@ class Robot:
 _EVENTS = ("bumped", "obstacle", "reached", "blocked", "every")
 
 
+class _Touching:
+    """What `robot.touching` gives: True or False as before, and called with
+    a touch sensor's name, whether that one touches something now."""
+
+    def __init__(self, state):
+        self._bumped = bool(state["touching"])
+        self._touches = (state.get("devices") or {}).get("touches") or {}
+
+    def __bool__(self):
+        return self._bumped
+
+    def __eq__(self, other):
+        return self._bumped == other
+
+    def __hash__(self):
+        return hash(self._bumped)
+
+    def __repr__(self):
+        return repr(self._bumped)
+
+    def __call__(self, name):
+        if name not in self._touches:
+            names = ", ".join(self._touches) or "none"
+            raise RoboSimError(f"it has no touch sensor called {name!r}; it has {names}")
+        return bool(self._touches[name])
+
+
+class Light:
+    """A light or LED of the robot, which `robot.lights["front"]` gives.
+    A real robot's is switched and coloured only with command = true in its
+    table in the robot file; whether it is on is not known then."""
+
+    def __init__(self, robot, name):
+        self._robot = robot
+        self.name = name
+
+    def __repr__(self):
+        return f"Light({self.name!r}, on={self.is_on})"
+
+    @property
+    def is_on(self):
+        lights = self._robot._devices.get("lights") or {}
+        return bool((lights.get(self.name) or {}).get("on"))
+
+    def on(self):
+        """Switches it on."""
+        self._robot._ask("light", name=self.name, on=True)
+
+    def off(self):
+        """Switches it off."""
+        self._robot._ask("light", name=self.name, on=False)
+
+    def colour(self, r, g, b):
+        """Gives it this colour: red, green and blue, each 0 to 255."""
+        rgb = [max(0, min(255, int(v))) for v in (r, g, b)]
+        self._robot._ask("light", name=self.name, colour=rgb)
+
+    color = colour
+
+    def brightness(self, share):
+        """Dims it: `share` from 0 to 1 of its full brightness."""
+        self._robot._ask("light", name=self.name, brightness=float(share))
+
+
+class Head:
+    """A pan-tilt head of the robot, which `robot.head` gives: it turns what
+    sits on it, such as a camera. A real robot's turns only with command =
+    true in its table in the robot file, and only with pan_tilt."""
+
+    def __init__(self, robot, name):
+        self._robot = robot
+        self.name = name
+
+    def __repr__(self):
+        return f"Head({self.name!r}, pan={self.pan}, tilt={self.tilt})"
+
+    def _now(self):
+        heads = self._robot._devices.get("heads") or {}
+        return heads.get(self.name) or {}
+
+    @property
+    def pan(self):
+        """How far it is turned to the left now, in degrees."""
+        return self._now().get("pan")
+
+    @property
+    def tilt(self):
+        """How far it is turned down now, in degrees."""
+        return self._now().get("tilt")
+
+    def pan_tilt(self, pan, tilt):
+        """Turns it `pan` degrees to the left (- to the right) and `tilt`
+        degrees down (- up), as far as it goes, at its own speed."""
+        self._robot._ask("pan_tilt", name=self.name, pan=float(pan), tilt=float(tilt))
+
+    def look_at(self, x, y, z, camera=None):
+        """Turns it to look at x, y, z in the world; with `camera`, the name
+        of a camera on it, so that that camera looks there."""
+        at = [float(x), float(y), float(z)]
+        self._robot._ask("look_at", name=camera or self.name, at=at)
+
+
 class Arm:
     """The arm of a robot, which `robot.arm` gives: an arm robot's own, or
     the arm that a wheeled or legged robot carries, such as a Unitree Go2 with
@@ -1114,46 +1461,83 @@ class Arm:
         arm.grip()
     """
 
-    def __init__(self, robot):
+    def __init__(self, robot, name=None):
         self._robot = robot
+        # None for the first arm; the name of one of the others.
+        self._name = name
 
     def __repr__(self):
         kind = "carried" if self.carried else "arm robot"
-        return f"Arm({kind}, tool={self.tool_name!r})"
+        name = "" if self._name is None else f"{self._name!r}, "
+        return f"Arm({name}{kind}, tool={self.tool_name!r})"
+
+    def _other(self, **values):
+        """Asks something of one of the arms beside the first."""
+        return self._robot._ask("other_arm", arm=self._name, **values)
+
+    @property
+    def _more(self):
+        """What the last answer said of this arm, one of those beside the
+        first."""
+        return (self._robot._state.get("more_arms") or {}).get(self._name) or {}
+
+    @property
+    def name(self):
+        """What it is called: the key of `robot.arms`."""
+        if self._name is not None:
+            return self._name
+        names = self._robot._state.get("arm_names") or ["arm"]
+        return names[0]
 
     @property
     def carried(self):
         """Whether a wheeled or legged robot carries it. False for an arm
         robot."""
-        return self._robot._carries_arm
+        return self._name is not None or self._robot._carries_arm
 
     @property
     def tool(self):
         """Where its tool is: x, y, z. For an arm robot from the arm's base,
         and for an arm that a robot carries where the robot thinks that it
-        is. None before the arm has said where its joints are."""
+        is. None before the arm has said where its joints are, and for the
+        arms beside the first."""
+        if self._name is not None:
+            return None
         t = self._robot._state["tool"]
         return t and tuple(t)
 
     @property
     def joints(self):
         """The angle of every joint of the arm, by name."""
-        return self._robot.joints
+        joints = self._robot.joints
+        if self._name is None:
+            if not self._robot._state.get("more_arms"):
+                return joints
+            # The other arms' joints are called "<arm>/<joint>".
+            return {n: q for n, q in joints.items() if "/" not in n}
+        mine = self._name + "/"
+        return {n[len(mine):]: q for n, q in joints.items() if n.startswith(mine)}
 
     @property
     def tool_name(self):
         """The name of the tool on the arm, such as "gripper" or "suction"."""
+        if self._name is not None:
+            return self._more.get("tool_name")
         return self._robot.tool_name
 
     @property
     def tool_is_on(self):
         """Whether its tool is on: a gripper closed, a suction cup sucking, a
         pen drawing."""
+        if self._name is not None:
+            return bool(self._more.get("tool_on"))
         return self._robot.tool_is_on
 
     @property
     def tools(self):
         """The names of the tools that it can use, for `use_tool`."""
+        if self._name is not None:
+            return list(self._more.get("tools") or [])
         return self._robot.tools
 
     @property
@@ -1169,7 +1553,13 @@ class Arm:
         """Moves its tool there. `down`: pointing down. `straight`: along a
         straight line, like MoveL in ABB's RAPID. An arm robot moves around
         obstacles otherwise; the arm that a robot carries always moves along
-        a straight line."""
+        a straight line. Only the first arm: the others move their joints,
+        or go to a pose."""
+        if self._name is not None:
+            raise RoboSimError(
+                f"the arm {self._name!r} moves with move_joints or pose; only the "
+                "first arm moves its tool to a point"
+            )
         self._robot.move_tool(x, y, z, down=down, straight=straight)
 
     def go_to(self, thing, above=0.1):
@@ -1185,35 +1575,97 @@ class Arm:
     def grip(self, close=True):
         """Closes its gripper, or opens it with close=False. It takes what is
         at the tool point."""
+        if self._name is not None:
+            self._other(tool_on=bool(close))
+            return
         self._robot.grip(close)
 
     def use_tool(self, name):
         """Fits it with another of its tools, such as "suction" or "pen": see
         `tools`, and `Robot.use_tool`."""
+        if self._name is not None:
+            self._other(use_tool=str(name))
+            return
         self._robot.use_tool(name)
 
     def tool_on(self):
         """Turns its tool on: see `Robot.tool_on`."""
+        if self._name is not None:
+            self._other(tool_on=True)
+            return
         self._robot.tool_on()
 
     def tool_off(self):
         """Turns its tool off: it lets go of what it holds."""
+        if self._name is not None:
+            self._other(tool_on=False)
+            return
         self._robot.tool_off()
 
     def move_joints(self, positions, seconds=2.0):
-        """Moves joints to these angles, by name. Does not avoid obstacles, so
-        only in a simulation: real arms move with `move_tool`."""
+        """Moves joints to these angles, by name, as `joints` names them.
+        Does not avoid obstacles, so only in a simulation: real arms move
+        with `move_tool`."""
+        if self._name is not None:
+            self._other(positions=dict(positions), seconds=seconds)
+            return
         self._robot.move_joints(positions, seconds)
 
     def pose(self, name, wait=True):
         """Moves it to a pose by its name: "home", or one of its poses in the
         robot file, such as up = [0, -1.2, 1.0, 0, 1.0, 0] in [type.arm.poses].
-        See `Robot.pose`."""
-        self._robot.pose(name, wait)
+        See `Robot.pose`. It keeps clear of the robot and of its other arms."""
+        if self._name is None:
+            self._robot.pose(name, wait)
+            return
+        self._other(pose=str(name))
+        if wait:
+            self._robot._finish(f"the pose {name!r} of the arm {self._name!r}")
+
+    def home(self, wait=True):
+        """Moves it back to the pose that it starts in, as `pose("home")`."""
+        self.pose("home", wait)
+
+    def stow(self, wait=True):
+        """Folds it in, small, to drive with: as `pose("stow")`. Every arm
+        has this pose: the robot file's "stow" in its poses, or else one
+        worked out from its joints. With stow_to_drive = true in the arm's
+        table, it folds by itself before the robot drives."""
+        self.pose("stow", wait)
+
+    def reach(self, x, y, z, down=True, wait=True, timeout=60.0):
+        """Moves its tool to the point x, y, z, as `move_tool`. The arm that
+        a robot carries reaches from where the robot stands; when the point
+        is too far for that, the robot first drives up to it, to a spot from
+        which the arm reaches it, and then reaches. Steps until the tool is
+        there, unless wait=False. Returns whether it got there; raises
+        RoboSimError when it cannot."""
+        self.move_tool(x, y, z, down=down)
+        if not wait:
+            return None
+        sim = self._robot._sim
+        end = sim.time + timeout
+        while sim.time < end:
+            if not sim.step(0.1):
+                return False
+            if self.reached:
+                return True
+            if self.status == "blocked":
+                raise RoboSimError(self._robot.reason or "the arm cannot reach there")
+        return False
 
     def stop(self):
         """Stops the arm, and the robot with it."""
         self._robot.stop()
+
+    def force(self):
+        """What the force-torque sensor in its wrist measures: (fx, fy, fz,
+        tx, ty, tz), the force in newtons and the torque in newton metres, in
+        the tool's frame. Approximate: the weight of what it holds, and what
+        the tool pushes against. None without one (force_torque = true in the
+        arm's table), and for a real robot."""
+        f = self._robot._devices.get("force")
+        return f and tuple(f)
 
 
 class _Event:
@@ -1274,6 +1726,113 @@ def _takes_one(handler):
     except ValueError:
         return True  # no signature to see, as of some built-in functions
     return True
+
+
+class SceneThing:
+    """A door, drawer, valve, gauge, button, conveyor, lift or trigger zone
+    of the scene, which `sim.door("main")` and the like give. Only in a
+    simulation: a real robot's surroundings are not switched from here.
+
+        sim.door("main").open()
+        sim.valve("v1").turn(math.pi / 2)
+        print(sim.gauge("pressure").value())
+        sim.lift("goods").go(3.0)
+    """
+
+    def __init__(self, program, kind, name):
+        self._program = program
+        self.kind = kind
+        self.name = name
+
+    def __repr__(self):
+        return f"{self.kind}({self.name!r})"
+
+    def _reading(self):
+        things = (self._program._state.get("things") or {}).get(self.kind) or {}
+        if self.name in things:
+            return things[self.name]
+        for name, reading in things.items():
+            if name.lower() == self.name.lower():
+                return reading
+        names = ", ".join(things) or "none"
+        raise RoboSimError(f"the scene has no {self.kind} called {self.name!r}; it has {names}")
+
+    def _use(self, act, value=None):
+        values = {"kind": self.kind, "name": self.name, "act": act}
+        if value is not None:
+            values["value"] = float(value)
+        self._program._ask("thing", **values)
+
+    def value(self):
+        """A door's or valve's angle in radians, how far a drawer is out or
+        how high a lift is in metres, a gauge's value, a conveyor's speed
+        in m/s, or how often a button was pressed."""
+        return float(self._reading()["value"])
+
+    @property
+    def is_on(self):
+        """A door or drawer is open, a valve turned open, a button on, a
+        conveyor running, a lift moving, or a robot in a trigger zone."""
+        return bool(self._reading()["on"])
+
+    def angle(self):
+        """A door's or a valve's angle, in radians."""
+        return self.value()
+
+    def height(self):
+        """How high a lift is, in metres."""
+        return self.value()
+
+    def pressed(self):
+        """Whether a button is on: pressed now, or switched on."""
+        return self.is_on
+
+    def presses(self):
+        """How often a button was pressed."""
+        return int(self.value())
+
+    def open(self):
+        """Opens a door, a drawer or a valve. A latched door opens too."""
+        self._use("open")
+
+    def close(self):
+        """Closes a door, a drawer or a valve."""
+        self._use("close")
+
+    def turn(self, angle):
+        """Turns a valve to this angle, in radians."""
+        self._use("turn", angle)
+
+    def set(self, value):
+        """Shows this value on a gauge that no valve moves."""
+        self._use("set", value)
+
+    def press(self):
+        """Presses a button, as a robot that pushes it does."""
+        self._use("press")
+
+    def speed(self, v=None):
+        """A conveyor's speed in m/s; with `v`, sets it (0 stops it)."""
+        if v is None:
+            return self.value()
+        self._use("speed", v)
+        return float(v)
+
+    def start(self):
+        """Starts a conveyor."""
+        self._use("start")
+
+    def stop(self):
+        """Stops a conveyor."""
+        self._use("stop")
+
+    def call(self):
+        """Calls a lift on to its next stop, as its button does."""
+        self._use("call")
+
+    def go(self, height):
+        """Sends a lift to this height, in metres."""
+        self._use("go", height)
 
 
 class _Program:
@@ -1368,6 +1927,40 @@ class _Program:
                 self._crew[name] = Robot(self, name)
             robots[name] = self._crew[name]
         return robots
+
+    # The scene's doors, valves, buttons and the like: only in a simulation.
+
+    def door(self, name):
+        """A door of the scene: `.angle()`, `.is_on` (open), `.open()`, `.close()`."""
+        return SceneThing(self, "door", name)
+
+    def drawer(self, name):
+        """A drawer of the scene: `.value()` (how far out), `.open()`, `.close()`."""
+        return SceneThing(self, "drawer", name)
+
+    def valve(self, name):
+        """A valve of the scene: `.angle()`, `.open()`, `.close()`, `.turn(angle)`."""
+        return SceneThing(self, "valve", name)
+
+    def gauge(self, name):
+        """A gauge of the scene: `.value()`, and `.set(value)` for one that no valve moves."""
+        return SceneThing(self, "gauge", name)
+
+    def button(self, name):
+        """A button or switch of the scene: `.pressed()`, `.presses()`, `.press()`."""
+        return SceneThing(self, "button", name)
+
+    def conveyor(self, name):
+        """A conveyor belt of the scene: `.speed()`, `.speed(v)`, `.start()`, `.stop()`."""
+        return SceneThing(self, "conveyor", name)
+
+    def lift(self, name):
+        """A lift of the scene: `.height()`, `.go(height)`, `.call()`."""
+        return SceneThing(self, "lift", name)
+
+    def zone(self, name):
+        """A trigger zone of the scene: `.is_on` while a robot is in it."""
+        return SceneThing(self, "trigger", name)
 
     def step(self, seconds=0.05):
         """Lets this much time pass. Returns False once the time limit is over."""

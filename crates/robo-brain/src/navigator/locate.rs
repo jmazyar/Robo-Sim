@@ -6,7 +6,8 @@ use crate::localize::{align, contradicts};
 use crate::particles::Particles;
 use crate::{Found, SENSOR_TIMEOUT};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2, Vector3};
-use robo_msgs::{LaserScan, Localization, MapMethod, Odometry, Pose};
+use robo_msgs::{Localization, MapMethod, Odometry, Pose, Sensors};
+use std::collections::VecDeque;
 
 /// What it says while it cannot tell where it stands.
 const UNSURE: &str = "It cannot tell where it stands on the map yet. Turn it a little, or put \
@@ -15,58 +16,78 @@ const UNSURE: &str = "It cannot tell where it stands on the map yet. Turn it a l
 /// space on the map, in metres.
 const FREE_REACH: f64 = 20.0;
 
+/// Kept between scans, so that taking them in allocates nothing.
+#[derive(Default)]
+pub(super) struct Buffers {
+    /// Where the new scans hit, in the robot's frame when the first of them
+    /// was taken.
+    points: Vec<Vector2<f64>>,
+    /// Some of them, for the quick checks.
+    few: Vec<Vector2<f64>>,
+    /// One scan's rays on the map: from where, to where, and whether they hit.
+    rays: Vec<(Vector3<f64>, Vector3<f64>, bool)>,
+}
+
 impl Navigator {
-    pub(super) fn add_scan_to_map(&mut self, scan: &LaserScan, now: f64) {
-        let Some(mount) = self.lidar.as_ref().map(|l| Vector3::from(l.position)) else {
+    /// Takes in the new scans of its scanners: finds where it is with all of
+    /// them together, then draws each on the map from where its scanner
+    /// sits.
+    pub(super) fn add_scans_to_map(&mut self, sensors: &Sensors, now: f64) {
+        let mut buffers = std::mem::take(&mut self.buffers);
+        self.add_scans(sensors, now, &mut buffers);
+        self.buffers = buffers;
+    }
+
+    fn add_scans(&mut self, sensors: &Sensors, now: f64, b: &mut Buffers) {
+        // Without odometry, it cannot tell from where they were taken.
+        if self.odoms.is_empty() {
             return;
-        };
-        // A scanner that turns measures each ray at another time, from where
-        // the robot was then.
-        let t = scan.header.stamp.secs();
-        let odoms = &self.odoms;
-        // The nearest in time: they come in the order of time, so it is the
-        // last before `when` or the first after.
-        let at = |when: f64| {
-            let after = odoms.partition_point(|o| o.header.stamp.secs() < when);
-            let off = |i: usize| (odoms[i].header.stamp.secs() - when).abs();
-            let i = match after {
-                0 => 0,
-                a if a == odoms.len() => a - 1,
-                a if off(a) < off(a - 1) => a,
-                a => a - 1,
+        }
+        // Drones have satellites or cameras to find themselves.
+        let locating = self.motion != Motion::Flying && self.map.is_some();
+        // Where the robot was when the first of them was taken.
+        let mut first: Option<Pose> = None;
+        b.points.clear();
+        for s in &self.scanners {
+            let Some(scan) = s.scan_in(sensors).filter(|_| locating) else {
+                continue;
             };
-            odoms.get(i)
-        };
-        let Some(odom) = at(t) else {
-            return;
-        };
-        let measured = odom.pose;
-        if self.motion != Motion::Flying
-            && let Some(map) = &self.map
-        {
-            // Drones have satellites or cameras for this.
+            // A scanner that turns measures each ray at another time, from
+            // where the robot was then.
+            let t = scan.header.stamp.secs();
+            let Some(odom) = nearest(&self.odoms, t) else {
+                continue;
+            };
+            let measured = odom.pose;
+            let back = flat(first.get_or_insert(measured)).inverse();
+            let mount = Vector3::from(s.mount);
             let tilt = rotation(&measured);
             let level = UnitQuaternion::from_euler_angles(0.0, 0.0, measured.yaw());
             let start = flat(&measured);
-            let points: Vec<_> = (scan.timed_rays())
-                .filter(|ray| ray.3 && ray.2.is_finite())
-                .map(|(after, a, r, _)| {
-                    let p = Vector3::new(r * a.cos(), r * a.sin(), 0.0);
-                    let p = (level.inverse() * (tilt * (p + mount))).xy();
-                    let moved = at(t + after).map_or(start, |o| flat(&o.pose));
-                    (start.inverse() * moved * Point2::from(p)).coords
-                })
-                .collect();
-            let few: Vec<_> = (points.iter())
-                .step_by(points.len() / 180 + 1)
-                .copied()
-                .collect();
+            for (after, a, r, hit) in scan.timed_rays() {
+                if !hit || !r.is_finite() {
+                    continue;
+                }
+                let p = Vector3::new(r * a.cos(), r * a.sin(), 0.0);
+                let p = (level.inverse() * (tilt * (p + mount))).xy();
+                let moved = match nearest(&self.odoms, t + after) {
+                    Some(o) => flat(&o.pose),
+                    None => start,
+                };
+                b.points.push((back * moved * Point2::from(p)).coords);
+            }
+        }
+        if let (Some(measured), Some(map)) = (first, &self.map) {
+            b.few.clear();
+            let step = b.points.len() / 180 + 1;
+            b.few.extend(b.points.iter().step_by(step).copied());
+            let (points, few) = (&b.points, &b.few);
             let odom = flat(&measured);
             if self.nav.localization == Localization::Particles {
                 let last = self.corrected_at.unwrap_or(odom);
                 let here = self.correction * last;
                 let cloud = (self.particles).get_or_insert_with(|| Particles::around(here));
-                cloud.update(map, &points, last.inverse() * odom);
+                cloud.update(map, points, last.inverse() * odom);
                 self.correction = cloud.estimate() * odom.inverse();
                 self.corrected_at = Some(odom);
                 if let Some(workings) = &mut self.workings {
@@ -89,7 +110,7 @@ impl Navigator {
                     return;
                 }
                 self.since_search = 0;
-                match map.find(&points) {
+                match map.find(points) {
                     Found::At(at) => {
                         self.correction = at * odom.inverse();
                         self.corrected_at = Some(odom);
@@ -103,7 +124,7 @@ impl Navigator {
                 }
             }
             let guess = self.correction * odom;
-            if now - self.told_at > TOLD && !self.odometry_only && contradicts(map, &few, guess) {
+            if now - self.told_at > TOLD && !self.odometry_only && contradicts(map, few, guess) {
                 self.doubts += 1;
                 if self.doubts >= DOUBTS {
                     // It stops and looks for where it stands.
@@ -120,7 +141,7 @@ impl Navigator {
             let moved = last.inverse() * odom;
             if now - self.told_at > TOLD
                 && !self.odometry_only
-                && let Some(at) = align(map, &few, guess, moved)
+                && let Some(at) = align(map, few, guess, moved)
             {
                 self.correction = at * odom.inverse();
                 self.corrected_at = Some(odom);
@@ -134,31 +155,52 @@ impl Navigator {
             // It forgets what it saw before.
             MapMethod::NoMap => self.map = None,
         }
-        let pose = self.corrected(&measured);
-        let rays: Vec<_> = (scan.timed_rays())
-            .map(|(after, angle, range, hit)| {
+        let area = self.area;
+        // The scans of several scanners at a time count as one, so that what
+        // moved is kept as long as with one scanner.
+        let mut began = false;
+        for s in &self.scanners {
+            let Some(scan) = s.scan_in(sensors) else {
+                continue;
+            };
+            let t = scan.header.stamp.secs();
+            let Some(odom) = nearest(&self.odoms, t) else {
+                continue;
+            };
+            let pose = self.corrected(&odom.pose);
+            let mount = Vector3::from(s.mount);
+            b.rays.clear();
+            for (after, angle, range, hit) in scan.timed_rays() {
                 // Nothing within an endless reach.
                 let (range, hit) = if range.is_finite() {
                     (range, hit)
                 } else {
                     (FREE_REACH, false)
                 };
-                let then = at(t + after).map_or(pose, |o| self.corrected(&o.pose));
+                let then = match nearest(&self.odoms, t + after) {
+                    Some(o) => self.corrected(&o.pose),
+                    None => pose,
+                };
                 let rot = rotation(&then);
                 let sensor = Vector3::from(then.position) + rot * mount;
                 let end = sensor + rot * Vector3::new(angle.cos(), angle.sin(), 0.0) * range;
-                (sensor, end, hit)
-            })
-            .collect();
-        let area = self.area;
-        let start = [pose.position[0], pose.position[1]];
-        let map = self.map.get_or_insert_with(|| new_map(start, area));
-        map.begin_scan(f64::from(scan.angle_increment).abs());
-        for (sensor, end, hit) in rays {
-            // A tilted drone sees the floor or looks over obstacles. Those rays
-            // say nothing about its own flight level.
-            if (end.z - sensor.z).abs() < 0.4 {
-                map.add_ray([sensor.x, sensor.y], [end.x, end.y], hit);
+                b.rays.push((sensor, end, hit));
+            }
+            let start = [pose.position[0], pose.position[1]];
+            let map = self.map.get_or_insert_with(|| new_map(start, area));
+            let step = f64::from(scan.angle_increment).abs();
+            if began {
+                map.same_turn(step);
+            } else {
+                map.begin_scan(step);
+            }
+            began = true;
+            for &(sensor, end, hit) in &b.rays {
+                // A tilted drone sees the floor or looks over obstacles. Those
+                // rays say nothing about its own flight level.
+                if (end.z - sensor.z).abs() < 0.4 {
+                    map.add_ray([sensor.x, sensor.y], [end.x, end.y], hit);
+                }
             }
         }
     }
@@ -169,7 +211,7 @@ impl Navigator {
     /// the thing is, is not known: it is drawn in the middle. Such maps are
     /// coarse, and the robot cannot find itself on them.
     pub(super) fn add_ranges_to_map(&mut self, ranges: &[robo_msgs::Range]) {
-        if self.lidar.is_some() || self.motion == Motion::Flying {
+        if !self.scanners.is_empty() || self.motion == Motion::Flying {
             return;
         }
         let Some(odom) = self.odoms.back() else {
@@ -255,4 +297,18 @@ impl Navigator {
             orientation: [q.i, q.j, q.k, q.w],
         }
     }
+}
+
+/// The odometry nearest in time to `when`. They come in the order of time, so
+/// it is the last before `when` or the first after.
+fn nearest(odoms: &VecDeque<Odometry>, when: f64) -> Option<&Odometry> {
+    let after = odoms.partition_point(|o| o.header.stamp.secs() < when);
+    let off = |i: usize| (odoms[i].header.stamp.secs() - when).abs();
+    let i = match after {
+        0 => 0,
+        a if a == odoms.len() => a - 1,
+        a if off(a) < off(a - 1) => a,
+        a => a - 1,
+    };
+    odoms.get(i)
 }

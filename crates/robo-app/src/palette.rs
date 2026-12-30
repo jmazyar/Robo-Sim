@@ -41,6 +41,8 @@ pub enum Action {
     Arm,
     Poses,
     ChooseSensors,
+    /// The Mount window: everything fitted to the robot, in one tree.
+    Mount,
     Properties,
     Faults,
     /// Another scene, by its place in the data folder.
@@ -114,6 +116,7 @@ pub enum Win {
     Displays,
     Sensors,
     Fit,
+    Rig,
     Properties,
     Voice,
     Faults,
@@ -139,6 +142,7 @@ impl Win {
             Win::Displays => "Displays",
             Win::Sensors => "Sensors",
             Win::Fit => "Choose sensors",
+            Win::Rig => crate::rig::TITLE,
             Win::Properties => "Robot properties",
             Win::Voice => "Voice",
             Win::Faults => "Faults",
@@ -252,6 +256,12 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
         A::ChooseSensors,
         "Robots › Choose sensors…",
         "Add or remove sensors, and drag them to where they sit on the robot",
+    ),
+    (
+        A::Mount,
+        "Robots › Mount…",
+        "Everything fitted to the robot in one tree: sensors, lights, pan-tilt heads, arms, \
+         tools and end-effectors. Add, move or take off any of them.",
     ),
     (
         A::Properties,
@@ -540,6 +550,11 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
         "Show or hide the Choose sensors window",
     ),
     (
+        A::Window(Win::Rig),
+        "View › Windows › Mount",
+        "Show or hide the Mount window",
+    ),
+    (
         A::Window(Win::Properties),
         "View › Windows › Robot properties",
         "Show or hide the Robot properties window",
@@ -618,7 +633,14 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     (
         A::Section("Look"),
         "Settings › Look",
-        "The style of the menus and windows, and how much the 3D view draws",
+        "The style of the menus and windows, the text size (UI scale), how much the 3D view \
+         draws, and the battery saver: a frame-rate limit",
+    ),
+    (
+        A::Section("Camera"),
+        "Settings › Camera",
+        "How the 3D camera answers the mouse: invert up and down or the zoom wheel, and how \
+         fast it turns, moves and zooms",
     ),
     (
         A::Section("Units"),
@@ -634,6 +656,11 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
         A::Section("Python"),
         "Settings › Python",
         "Which Python runs programs, the AI and listening",
+    ),
+    (
+        A::Section("Recording"),
+        "Settings › Recording",
+        "Record every run, the longest recording, and saving programs by themselves (autosave)",
     ),
     (
         A::Section("Real robots"),
@@ -658,8 +685,8 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     (
         A::Section("Reset"),
         "Settings › Reset",
-        "Put the settings back as they were when the app was new. Your files are never \
-         touched.",
+        "Put the settings back as they were when the app was new, or start fresh: \
+         everything moves into a backup folder and the app starts as on its first day.",
     ),
 ];
 
@@ -669,8 +696,8 @@ pub const SECTION: &str = "settings section";
 
 /// What the robot list of the Robots menu does.
 pub const ACT_ON: &str = "The robot that the Drive pad, Move the arm, Poses, Choose sensors, \
-                          Robot properties and Faults act on. Also at the top of the side \
-                          panel, and on the toolbar.";
+                          Mount, Robot properties and Faults act on. Also at the top of the \
+                          side panel, and on the toolbar.";
 const SWAP: &str = "Another robot model in place of this one, in this scene";
 const USE_SCENE: &str = "Another scene, with the same robot";
 
@@ -762,7 +789,7 @@ pub fn why_not(action: Action, m: &Menus<'_, '_>) -> Option<&'static str> {
         A::Pad | A::Send => editing.or(watching),
         A::Arm | A::Reach => (!session.has_arm()).then_some(NO_ARM),
         A::Poses => crate::body::why_not(&session.cfg),
-        A::ChooseSensors | A::Properties | A::Faults => real,
+        A::ChooseSensors | A::Mount | A::Properties | A::Faults => real,
         A::ReadRobot | A::AddModel | A::FloorPlan => real,
         A::UseScene(_) => free.or(m.options.edited.is_some().then_some(SCENE_CHANGED)),
         A::SceneEditor => real.or(m.editor.open.then_some(EDITOR_OPEN)),
@@ -775,7 +802,7 @@ pub fn why_not(action: Action, m: &Menus<'_, '_>) -> Option<&'static str> {
         A::Disconnect => real.is_none().then_some(NOT_CONNECTED),
         // An open window can always be closed.
         A::Window(w) if is_open(w, m) => None,
-        A::Window(Win::Fit | Win::Properties | Win::Faults) => real,
+        A::Window(Win::Fit | Win::Rig | Win::Properties | Win::Faults) => real,
         A::Window(Win::Poses) => why_not(A::Poses, m),
         A::Window(Win::Pad) => why_not(A::Pad, m),
         A::Window(Win::Arm) => why_not(A::Arm, m),
@@ -831,6 +858,7 @@ fn is_open(w: Win, m: &Menus<'_, '_>) -> bool {
         Win::Displays => show.displays,
         Win::Sensors => show.sensors,
         Win::Fit => show.fit,
+        Win::Rig => show.rig,
         Win::Properties => show.properties,
         Win::Voice => m.voice.open,
         Win::Faults => show.faults,
@@ -857,6 +885,7 @@ fn flag<'m>(w: Win, m: &'m mut Menus<'_, '_>) -> &'m mut bool {
         Win::Displays => &mut show.displays,
         Win::Sensors => &mut show.sensors,
         Win::Fit => &mut show.fit,
+        Win::Rig => &mut show.rig,
         Win::Properties => &mut show.properties,
         Win::Voice => &mut m.voice.open,
         Win::Faults => &mut show.faults,
@@ -922,6 +951,7 @@ pub fn run(action: Action, m: &mut Menus<'_, '_>, ctx: &egui::Context) {
             m.show.coverage = true;
             open(Win::Fit, m, ctx);
         }
+        A::Mount => open(Win::Rig, m, ctx),
         A::Properties => open(Win::Properties, m, ctx),
         A::Faults => open(Win::Faults, m, ctx),
         A::UseScene(i) => {

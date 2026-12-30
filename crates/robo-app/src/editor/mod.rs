@@ -1,8 +1,10 @@
 //! Changes the scene with the mouse: add, move, turn, resize, and save.
 
+mod air;
 mod changes;
 mod fields;
 mod models;
+mod things;
 mod wizard;
 
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH, SAMPLES, free_name};
@@ -14,7 +16,7 @@ use crate::{Options, restart};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui, input::EguiWantsInput};
-use changes::{Item, add, bounds, duplicate, pick, place, remove, rounded, turn};
+use changes::{Item, add, add_thing, bounds, duplicate, pick, place, remove, rounded, turn};
 pub(crate) use changes::{file_name, save};
 use egui::RichText;
 use fields::{fields, number};
@@ -411,6 +413,12 @@ pub fn outline(editor: Res<Editor>, options: Res<Options>, mut gizmos: Gizmos) {
             gizmos.line(a, root * Vec3::new(x, y, 0.03), Color::srgb(1.0, 0.6, 0.3));
         }
     }
+    for g in &scene.gases {
+        gizmos.sphere(root * Vec3::from(g.at), air::MARK, air::GAS);
+    }
+    for s in &scene.sounds {
+        gizmos.sphere(root * Vec3::from(s.at), air::MARK, air::SOUND);
+    }
     let others = scene.robots.iter().map(|r| r.start);
     for [x, y, heading] in others.chain([scene.start]) {
         let yaw = heading.to_radians();
@@ -520,6 +528,30 @@ pub fn window(
                 }
             });
             ui.horizontal(|ui| {
+                ui.label("Air").on_hover_text(air::SOURCES);
+                for what in ["Gas source", "Sound source"] {
+                    if ui.button(what).clicked() {
+                        editor.selected = Some(add(&mut scene, what, at));
+                    }
+                }
+            });
+            egui::CollapsingHeader::new("Doors, valves, lifts and light").show(ui, |ui| {
+                egui::Grid::new("things").show(ui, |ui| {
+                    for (i, (what, kind)) in things::READY_MADE.into_iter().enumerate() {
+                        let button = egui::Button::new(what).min_size(egui::vec2(72.0, 0.0));
+                        if ui.add(button).on_hover_text(things::THINGS).clicked() {
+                            editor.selected = Some(add_thing(&mut scene, kind, at));
+                        }
+                        if i % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    busy |= things::sun(ui, &mut scene);
+                });
+            });
+            ui.horizontal(|ui| {
                 ui.label("Grid").on_hover_text(SNAP);
                 for (snap, name) in [
                     (0.0, "off"),
@@ -557,6 +589,15 @@ pub fn window(
                 busy |= number(ui, length, 1.0..=200.0, " m");
                 ui.label("width");
                 busy |= number(ui, width, 1.0..=200.0, " m");
+            });
+            ui.horizontal(|ui| {
+                busy |= fields::water(ui, &mut scene);
+            });
+            ui.horizontal(|ui| {
+                busy |= fields::wind(ui, &mut scene, angles);
+            });
+            ui.horizontal_wrapped(|ui| {
+                busy |= air::randomize(ui, &mut scene);
             });
             ui.separator();
             busy |= models(ui, &mut scene, &mut editor, angles);

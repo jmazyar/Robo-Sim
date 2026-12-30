@@ -1,0 +1,420 @@
+//! What else a real robot has besides its sensors and its arms, over ROS 2:
+//! satellite positioning, a compass and a barometer, which the app reads,
+//! and the lights and pan-tilt heads that its robot file lets the app
+//! command, with `command = true`. Nothing else is ever sent to them.
+
+use crate::ros::{Latest, Link};
+use robo_msgs::{
+    Bool, ColorRgba, Float64, FluidPressure, JointState, JointTrajectory, JointTrajectoryPoint,
+    MagneticField, NavSatFix, NavSatStatus, PanTilt, RobotConfig, Time,
+};
+use serde::de::DeserializeOwned;
+
+/// The air's pressure at the sea in the standard atmosphere, in pascals.
+const SEA_LEVEL: f64 = 101_325.0;
+/// A head's move takes at least this long, in seconds.
+const QUICKEST: f64 = 0.2;
+/// How long a head takes to stop where it is, in seconds.
+const HOLD: f64 = 0.1;
+
+/// What a real robot's satellite positioning, compass and barometer said
+/// last, and where its pan-tilt heads that the app turns are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Readings {
+    /// Latitude and longitude in degrees, and the height in metres, which is
+    /// not a number when the receiver does not know it. None without a fix.
+    pub gps: Option<[f64; 3]>,
+    /// Which way the robot faces: degrees from north, clockwise, 0 to 360.
+    pub heading: Option<f64>,
+    /// How high it is above the sea, in metres, from the air's pressure.
+    pub height: Option<f64>,
+    /// Pan and tilt of each head in degrees, by its name, once known.
+    pub heads: Vec<(String, [f64; 2])>,
+}
+
+impl Readings {
+    /// Pan and tilt of the head called `name`, in degrees, once known.
+    pub fn head(&self, name: &str) -> Option<[f64; 2]> {
+        let found = self.heads.iter().find(|(n, _)| n == name);
+        found.map(|(_, at)| *at)
+    }
+}
+
+/// Where a fix puts the robot: latitude, longitude and height. None without
+/// a fix.
+pub fn fix_of(msg: &NavSatFix) -> Option<[f64; 3]> {
+    let known = msg.latitude.is_finite() && msg.longitude.is_finite();
+    let fixed = msg.status.status > NavSatStatus::NO_FIX;
+    (known && fixed).then_some([msg.latitude, msg.longitude, msg.altitude])
+}
+
+/// Which way the robot faces by the magnetic field that it measures, in
+/// degrees from (magnetic) north, clockwise, for a robot that stands about
+/// level. North lies along the field, which is ahead (x) when it faces
+/// north and to its left (y) when it faces east.
+pub fn heading_of(msg: &MagneticField) -> Option<f64> {
+    let [x, y, _] = msg.magnetic_field;
+    let known = x.is_finite() && y.is_finite() && (x != 0.0 || y != 0.0);
+    known.then(|| y.atan2(x).to_degrees().rem_euclid(360.0))
+}
+
+/// A heading that a robot sends as a number, in degrees from north.
+fn heading_in_degrees(msg: &Float64) -> Option<f64> {
+    msg.data.is_finite().then(|| msg.data.rem_euclid(360.0))
+}
+
+/// How high the air's pressure puts the robot above the sea, in metres, in
+/// the standard atmosphere.
+pub fn height_of(msg: &FluidPressure) -> Option<f64> {
+    let pa = msg.fluid_pressure;
+    let known = pa.is_finite() && pa > 0.0;
+    known.then(|| 44_330.77 * (1.0 - (pa / SEA_LEVEL).powf(0.190_263)))
+}
+
+/// Listens to `topic`, unless it is empty, and keeps what `turn` makes of
+/// each message.
+fn listen<T: DeserializeOwned, U: Send + 'static>(
+    link: &Link,
+    topic: &str,
+    turn: impl Fn(T) -> U + Send + Sync + 'static,
+) -> anyhow::Result<Option<Latest<U>>> {
+    Ok(match topic.trim() {
+        "" => None,
+        topic => Some(link.latest_with(topic, turn)?),
+    })
+}
+
+/// A pan-tilt head that the app may turn.
+struct Head {
+    name: String,
+    /// Its joints: `<name>_pan` and `<name>_tilt`.
+    joints: [String; 2],
+    /// From right to left, and from up to down, in degrees.
+    pan: [f64; 2],
+    tilt: [f64; 2],
+    /// Degrees a second.
+    speed: f64,
+    states: Latest<JointState>,
+    /// It was sent a move since it was last held, so STOP holds it.
+    moved: bool,
+}
+
+impl Head {
+    fn listen(link: &Link, head: &PanTilt) -> anyhow::Result<Self> {
+        let name = head.name.trim().to_owned();
+        Ok(Self {
+            joints: [format!("{name}_pan"), format!("{name}_tilt")],
+            pan: head.pan,
+            tilt: head.tilt,
+            speed: head.speed.max(1.0),
+            states: link.latest(&format!("{name}/joint_states"))?,
+            moved: false,
+            name,
+        })
+    }
+
+    /// The trajectory to `pan` and `tilt` in degrees, from `from` if that is
+    /// known, at the head's speed. Pan is to the left and tilt down, in
+    /// radians on the robot.
+    fn to(&self, [pan, tilt]: [f64; 2], from: Option<[f64; 2]>) -> JointTrajectory {
+        let pan = pan.clamp(self.pan[0], self.pan[1]);
+        let tilt = tilt.clamp(self.tilt[0], self.tilt[1]);
+        // From where it is, or else from as far as it could be.
+        let far = |goal: f64, range: [f64; 2], now: Option<f64>| match now {
+            Some(now) => (goal - now).abs(),
+            None => (goal - range[0]).abs().max((goal - range[1]).abs()),
+        };
+        let way = far(pan, self.pan, from.map(|f| f[0]));
+        let way = way.max(far(tilt, self.tilt, from.map(|f| f[1])));
+        let seconds = (way / self.speed).max(QUICKEST);
+        self.trajectory([pan, tilt], seconds)
+    }
+
+    fn trajectory(&self, [pan, tilt]: [f64; 2], seconds: f64) -> JointTrajectory {
+        JointTrajectory {
+            joint_names: self.joints.to_vec(),
+            points: vec![JointTrajectoryPoint {
+                positions: vec![pan.to_radians(), tilt.to_radians()],
+                time_from_start: Time::from_secs(seconds),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+}
+
+/// The robot's positioning, compass, barometer, and the lights and heads
+/// that the app may command.
+pub(crate) struct Devices {
+    gps: Option<Latest<Option<[f64; 3]>>>,
+    compass: Option<Latest<Option<f64>>>,
+    barometer: Option<Latest<Option<f64>>>,
+    /// The names of the lights that the app may switch.
+    lights: Vec<String>,
+    heads: Vec<Head>,
+    /// What they said last.
+    now: Readings,
+}
+
+impl Devices {
+    /// Listens to the robot's positioning, compass and barometer, as far as
+    /// its file has them and they are connected, and to its heads that the
+    /// app may turn.
+    pub fn listen(link: &Link, cfg: &RobotConfig) -> anyhow::Result<Self> {
+        let topics = &cfg.topics;
+        let gps = match cfg.gps().filter(|g| g.connected) {
+            Some(_) => listen(link, &topics.gps, |m: NavSatFix| fix_of(&m))?,
+            None => None,
+        };
+        let compass = match cfg.compass().filter(|c| c.connected) {
+            Some(_) if topics.compass.trim().ends_with("heading") => {
+                listen(link, &topics.compass, |m: Float64| heading_in_degrees(&m))?
+            }
+            Some(_) => listen(link, &topics.compass, |m: MagneticField| heading_of(&m))?,
+            None => None,
+        };
+        let barometer = match cfg.barometer().filter(|b| b.connected) {
+            Some(_) => listen(link, &topics.barometer, |m: FluidPressure| height_of(&m))?,
+            None => None,
+        };
+        let lights = (cfg.lights().iter())
+            .filter(|l| l.command)
+            .map(|l| l.called().to_owned())
+            .collect();
+        let heads = (cfg.pan_tilts().iter())
+            .filter(|h| h.command)
+            .map(|h| Head::listen(link, h))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
+            gps,
+            compass,
+            barometer,
+            lights,
+            heads,
+            now: Readings::default(),
+        })
+    }
+
+    /// What they all said last, if anything new came since the last call.
+    pub fn readings(&mut self) -> Option<Readings> {
+        let mut new = false;
+        if let Some(fix) = self.gps.as_ref().and_then(Latest::take) {
+            (self.now.gps, new) = (fix, true);
+        }
+        if let Some(heading) = self.compass.as_ref().and_then(Latest::take) {
+            (self.now.heading, new) = (heading, true);
+        }
+        if let Some(height) = self.barometer.as_ref().and_then(Latest::take) {
+            (self.now.height, new) = (height, true);
+        }
+        for head in &self.heads {
+            let Some(msg) = head.states.take() else {
+                continue;
+            };
+            let names = head.joints.iter().map(String::as_str);
+            let Some(q) = msg.positions_of(names) else {
+                continue;
+            };
+            let at = [q[0].to_degrees(), q[1].to_degrees()];
+            match self.now.heads.iter_mut().find(|(n, _)| *n == head.name) {
+                Some((_, was)) => *was = at,
+                None => self.now.heads.push((head.name.clone(), at)),
+            }
+            new = true;
+        }
+        new.then(|| self.now.clone())
+    }
+
+    /// Switches the light called `name` on or off, and gives it a colour.
+    /// False if the robot file does not let the app command it: then
+    /// nothing is sent.
+    pub fn light(
+        &self,
+        link: &Link,
+        name: &str,
+        on: Option<bool>,
+        colour: Option<[u8; 3]>,
+    ) -> anyhow::Result<bool> {
+        let name = name.trim();
+        if !self.lights.iter().any(|l| l == name) {
+            return Ok(false);
+        }
+        if let Some(on) = on {
+            link.publish(&format!("{name}/on"), &Bool { data: on }, true)?;
+        }
+        if let Some([r, g, b]) = colour {
+            let part = |v: u8| f32::from(v) / 255.0;
+            let msg = ColorRgba {
+                r: part(r),
+                g: part(g),
+                b: part(b),
+                a: 1.0,
+            };
+            link.publish(&format!("{name}/colour"), &msg, true)?;
+        }
+        Ok(true)
+    }
+
+    /// Turns the head called `name` to `pan` and `tilt` in degrees, as far
+    /// as it goes, at its speed. False if the robot file does not let the
+    /// app turn it: then nothing is sent.
+    pub fn turn_head(
+        &mut self,
+        link: &Link,
+        name: &str,
+        pan: f64,
+        tilt: f64,
+    ) -> anyhow::Result<bool> {
+        let name = name.trim();
+        let Some(k) = self.heads.iter().position(|h| h.name == name) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            pan.is_finite() && tilt.is_finite(),
+            "pan and tilt must be plain numbers"
+        );
+        let from = self.now.head(name);
+        let head = &mut self.heads[k];
+        let msg = head.to([pan, tilt], from);
+        link.publish(&format!("{name}/joint_trajectory"), &msg, true)?;
+        head.moved = true;
+        Ok(true)
+    }
+
+    /// Stops the heads that were turned where they are now, as STOP does:
+    /// at the place they told last, or else with an empty trajectory, which
+    /// ros2_control's controllers take as one to stop.
+    pub fn hold_heads(&mut self, link: &Link) {
+        for head in &mut self.heads {
+            if !std::mem::take(&mut head.moved) {
+                continue;
+            }
+            let msg = match self.now.head(&head.name) {
+                Some(at) => head.trajectory(at, HOLD),
+                None => JointTrajectory {
+                    joint_names: head.joints.to_vec(),
+                    ..Default::default()
+                },
+            };
+            let topic = format!("{}/joint_trajectory", head.name);
+            // The connection may end right after: it must arrive.
+            let _ = link.publish(&topic, &msg, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robo_msgs::{Header, decode, encode};
+
+    #[test]
+    fn a_fix_comes_back_the_same_and_gives_where_the_robot_is() {
+        let fix = NavSatFix {
+            header: Header::new(3.5, "gps"),
+            status: NavSatStatus {
+                status: 0,
+                service: 1,
+            },
+            latitude: 48.137,
+            longitude: 11.575,
+            altitude: 519.5,
+            position_covariance: [2.25; 9],
+            position_covariance_type: 2,
+        };
+        let back: NavSatFix = decode(&encode(&fix).unwrap()).unwrap();
+        assert_eq!(back, fix);
+        assert_eq!(fix_of(&back), Some([48.137, 11.575, 519.5]));
+        // Without a fix it says nothing.
+        let lost = NavSatFix {
+            status: NavSatStatus {
+                status: NavSatStatus::NO_FIX,
+                service: 1,
+            },
+            ..fix
+        };
+        assert_eq!(fix_of(&lost), None);
+    }
+
+    #[test]
+    fn a_fix_has_ros_layout() {
+        let fix = NavSatFix {
+            header: Header::new(0.0, ""),
+            status: NavSatStatus {
+                status: -1,
+                service: 3,
+            },
+            latitude: 1.5,
+            ..Default::default()
+        };
+        let bytes = encode(&fix).unwrap();
+        // The stamp, then the empty frame with its length and ending zero,
+        // which ends at 13; the status, then the service at 14.
+        assert_eq!(bytes[4 + 13], -1i8 as u8);
+        assert_eq!(bytes[4 + 14..4 + 16], 3u16.to_le_bytes());
+        // The latitude at the next multiple of 8.
+        assert_eq!(bytes[4 + 16..4 + 24], 1.5f64.to_le_bytes());
+        // Nine variances and their kind.
+        assert_eq!(bytes.len(), 4 + 16 + 3 * 8 + 9 * 8 + 1);
+    }
+
+    #[test]
+    fn the_magnetic_field_gives_the_heading() {
+        let field = |x: f64, y: f64| MagneticField {
+            header: Header::new(1.0, "imu"),
+            magnetic_field: [x, y, -4e-5],
+            magnetic_field_covariance: [0.0; 9],
+        };
+        let north = field(2e-5, 0.0);
+        let back: MagneticField = decode(&encode(&north).unwrap()).unwrap();
+        assert_eq!(back, north);
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
+        assert!(near(heading_of(&back), 0.0));
+        // Facing east, north is to its left; facing west, to its right.
+        assert!(near(heading_of(&field(0.0, 2e-5)), 90.0));
+        assert!(near(heading_of(&field(0.0, -2e-5)), 270.0));
+        assert!(near(heading_of(&field(-2e-5, 0.0)), 180.0));
+        assert_eq!(heading_of(&field(0.0, 0.0)), None);
+        // Or as a number, in degrees.
+        let told = decode::<Float64>(&encode(&Float64 { data: -90.0 }).unwrap()).unwrap();
+        assert!(near(heading_in_degrees(&told), 270.0));
+    }
+
+    #[test]
+    fn the_air_pressure_gives_the_height() {
+        let air = |pa: f64| FluidPressure {
+            header: Header::new(2.0, "baro"),
+            fluid_pressure: pa,
+            variance: 4.0,
+        };
+        let sea = air(SEA_LEVEL);
+        let back: FluidPressure = decode(&encode(&sea).unwrap()).unwrap();
+        assert_eq!(back, sea);
+        assert!(height_of(&back).is_some_and(|h| h.abs() < 1e-6));
+        // In the standard atmosphere, 89 875 Pa is at 1000 m.
+        let high = height_of(&air(89_874.6)).unwrap();
+        assert!((high - 1000.0).abs() < 1.0, "{high} m");
+        assert_eq!(height_of(&air(0.0)), None);
+    }
+
+    #[test]
+    fn a_head_turns_within_its_range_at_its_speed() {
+        let head = |name: &str| Head {
+            name: name.into(),
+            joints: [format!("{name}_pan"), format!("{name}_tilt")],
+            pan: [-90.0, 90.0],
+            tilt: [-30.0, 60.0],
+            speed: 45.0,
+            states: Latest::empty(),
+            moved: false,
+        };
+        let h = head("head");
+        let t = h.to([120.0, 10.0], Some([0.0, 10.0]));
+        assert_eq!(t.joint_names, ["head_pan", "head_tilt"]);
+        let point = &t.points[0];
+        // As far as it goes: 90° to the left, in 2 s.
+        assert!((point.positions[0] - 90f64.to_radians()).abs() < 1e-9);
+        assert!((point.positions[1] - 10f64.to_radians()).abs() < 1e-9);
+        assert!((point.time_from_start.secs() - 2.0).abs() < 1e-6);
+    }
+}

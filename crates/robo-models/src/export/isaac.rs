@@ -103,10 +103,11 @@ impl Export<'_> {
         // As the drive pad of the app has them.
         let (kind, drive, [forward, sideways, turn, up]) = match &cfg.kind {
             RobotKind::Mobile(m) => {
-                let (drive, aside) = match m.drive {
-                    Drive::Differential => ("differential", 0.0),
-                    Drive::Omni => ("omni", m.max_speed),
+                let aside = match m.drive {
+                    Drive::Omni => m.max_speed,
+                    _ => 0.0,
                 };
+                let drive = m.drive.name();
                 let limits = [m.max_speed, aside, m.max_turn, 0.0];
                 ("mobile", Some(drive), limits)
             }

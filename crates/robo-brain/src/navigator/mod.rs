@@ -6,11 +6,11 @@ mod dwa;
 mod locate;
 
 use crate::particles::Particles;
-use crate::{Brain, GridMap, NoWay, State, Workings};
+use crate::{Brain, GridMap, NoWay, SENSOR_TIMEOUT, State, Workings};
 use nalgebra::{Isometry2, Quaternion, UnitQuaternion, Vector2};
 use robo_msgs::{
     Command, Drive, Drone, Legged, Lidar, Mobile, Obstacle, ObstacleShape, Odometry, Pose,
-    RangeSensor, Sensors, first_connected,
+    RangeSensor, Sensors,
 };
 use robo_msgs::{Localization, MapMethod, Navigation};
 use std::collections::VecDeque;
@@ -70,9 +70,17 @@ pub struct Navigator {
     max_sideways: f64,
     max_accel: f64,
     max_turn: f64,
+    /// The tightest turn that it can make, as a radius in metres: 0 for
+    /// robots that turn on the spot. Cars turn only while they move.
+    min_radius: f64,
+    /// A car backs up, steering the other way, to turn towards a point too
+    /// close beside it.
+    reversing: bool,
     max_climb: f64,
     cruise_height: f64,
-    lidar: Option<Lidar>,
+    /// The laser scanners that it maps, finds itself and avoids obstacles
+    /// with. Empty: it has none.
+    scanners: Vec<Scanner>,
     /// How tall the robot is, to know what it can hit.
     height: f64,
     /// Only used without a laser scanner.
@@ -94,9 +102,8 @@ pub struct Navigator {
     gyro: Option<Gyro>,
     /// The last odometry as it came, and with the turns from the gyro.
     fused: Option<(Isometry2<f64>, Isometry2<f64>)>,
-    /// Where the last laser scan hit something, in the scanner's frame.
-    /// Worked out once per scan, as `LaserScan::hits` gives them.
-    hits: Option<Vec<[f64; 2]>>,
+    /// Kept between scans, so that taking them in allocates nothing.
+    buffers: locate::Buffers,
     odom_at: f64,
     scan_at: f64,
     map: Option<GridMap>,
@@ -145,11 +152,13 @@ pub struct Navigator {
 
 impl Navigator {
     pub fn for_mobile(m: &Mobile) -> Self {
+        // Cars, tracks and boats, too, must point where they drive.
         let motion = match m.drive {
-            Drive::Differential => Motion::Differential,
             Drive::Omni => Motion::Omni,
+            _ => Motion::Differential,
         };
         Self {
+            min_radius: m.min_turn_radius(),
             height: m.size[2] + 0.4 * m.wheel_radius,
             range_sensors: connected(&m.ranges),
             half: Some([m.size[0] / 2.0, m.size[1] / 2.0]),
@@ -160,7 +169,7 @@ impl Navigator {
                 m.max_speed,
                 m.max_accel,
                 m.max_turn,
-                &first_connected(&m.lidars).cloned(),
+                &m.lidars,
             )
         }
     }
@@ -185,7 +194,7 @@ impl Navigator {
                 l.max_speed,
                 l.max_accel,
                 l.max_turn,
-                &first_connected(&l.lidars).cloned(),
+                &l.lidars,
             )
         }
     }
@@ -201,7 +210,7 @@ impl Navigator {
                 d.max_speed,
                 d.max_accel,
                 1.0,
-                &first_connected(&d.lidars).cloned(),
+                &d.lidars,
             )
         }
     }
@@ -212,7 +221,7 @@ impl Navigator {
         speed: f64,
         accel: f64,
         turn: f64,
-        lidar: &Option<Lidar>,
+        lidars: &[Lidar],
     ) -> Self {
         Self {
             motion,
@@ -222,9 +231,11 @@ impl Navigator {
             max_sideways: f64::INFINITY,
             max_accel: accel,
             max_turn: turn,
+            min_radius: 0.0,
+            reversing: false,
             max_climb: 0.0,
             cruise_height: 0.0,
-            lidar: lidar.clone(),
+            scanners: scanners(lidars),
             height: 0.3,
             obstacles: Vec::new(),
             keep_out: Vec::new(),
@@ -235,7 +246,7 @@ impl Navigator {
             odoms: VecDeque::new(),
             gyro: None,
             fused: None,
-            hits: None,
+            buffers: locate::Buffers::default(),
             odom_at: f64::NEG_INFINITY,
             scan_at: f64::NEG_INFINITY,
             map: None,
@@ -308,7 +319,10 @@ impl Navigator {
     }
 
     fn lookahead(&self) -> f64 {
-        (1.7 * self.radius).clamp(LOOKAHEAD[0], LOOKAHEAD[1])
+        // A car aims farther, beyond the circle that it turns on.
+        (1.7 * self.radius)
+            .clamp(LOOKAHEAD[0], LOOKAHEAD[1])
+            .max(self.min_radius)
     }
 }
 
@@ -344,12 +358,20 @@ impl Brain for Navigator {
                 self.particles = None;
             }
         }
-        if let Some(scan) = &sensors.scan {
+        if self.scanners.iter().any(|s| s.scan_in(sensors).is_some()) {
             self.scan_at = now;
-            self.add_scan_to_map(scan, now);
-            let hits = self.hits.get_or_insert_with(Vec::new);
-            hits.clear();
-            hits.extend(scan.hits());
+            self.add_scans_to_map(sensors, now);
+            for s in &mut self.scanners {
+                if let Some(scan) = s.scan_in(sensors) {
+                    s.hits.clear();
+                    s.hits.extend(scan.hits());
+                    s.heard = now;
+                }
+            }
+        }
+        // What a scanner that went silent saw is not in the way any more.
+        for s in &mut self.scanners {
+            s.fresh = now - s.heard < SENSOR_TIMEOUT;
         }
         if !sensors.ranges.is_empty() {
             // Only what is within reach counts. A sensor not heard from yet
@@ -394,7 +416,7 @@ impl Brain for Navigator {
     }
 
     fn find_position(&mut self) {
-        if self.lidar.is_none() {
+        if self.scanners.is_empty() {
             return;
         }
         match (self.nav.localization, &self.map) {
@@ -432,7 +454,7 @@ impl Brain for Navigator {
     fn set_goal(&mut self, goal: Pose) {
         self.goal = Some(goal);
         self.path.clear();
-        if self.lidar.is_none() {
+        if self.scanners.is_empty() {
             self.map = None;
         }
         self.planned_at = f64::NEG_INFINITY;
@@ -463,8 +485,12 @@ impl Brain for Navigator {
     }
 
     fn same_scan(&mut self, now: f64) {
-        if self.lidar.is_some() {
+        if !self.scanners.is_empty() {
             self.scan_at = now;
+        }
+        // Their last scans still hold.
+        for s in self.scanners.iter_mut().filter(|s| s.fresh) {
+            s.heard = now;
         }
     }
 
@@ -511,6 +537,47 @@ fn new_map(at: [f64; 2], area: Option<[f64; 4]>) -> GridMap {
         Some(area) => GridMap::covering(at, area),
         None => GridMap::around(at),
     }
+}
+
+/// A laser scanner on the robot's body, and what it saw last.
+struct Scanner {
+    /// Where it sits on the robot.
+    mount: [f64; 3],
+    /// Its name among `Sensors::scans`. None: the first connected scanner,
+    /// whose scans come as `Sensors::scan`.
+    name: Option<String>,
+    /// Where its last scan hit something, in its own frame, as
+    /// `LaserScan::hits` gives them.
+    hits: Vec<[f64; 2]>,
+    /// When its last scan came, by the brain's clock.
+    heard: f64,
+    /// Whether that was lately.
+    fresh: bool,
+}
+
+impl Scanner {
+    /// Its new scan among `sensors`, if one came.
+    fn scan_in<'a>(&self, sensors: &'a Sensors) -> Option<&'a robo_msgs::LaserScan> {
+        match &self.name {
+            None => sensors.scan.as_ref(),
+            Some(name) => sensors.scans.get(name),
+        }
+    }
+}
+
+/// The connected laser scanners on the robot's body, each at its own place.
+/// One on an arm moves with it, so it is left out.
+fn scanners(all: &[Lidar]) -> Vec<Scanner> {
+    (all.iter().filter(|l| l.connected).enumerate())
+        .filter(|(_, l)| l.on.is_none())
+        .map(|(k, l)| Scanner {
+            mount: l.position,
+            name: (k > 0).then(|| l.name.clone()),
+            hits: Vec::new(),
+            heard: f64::NEG_INFINITY,
+            fresh: false,
+        })
+        .collect()
 }
 
 /// What the gyro measured since the last odometry.
@@ -564,7 +631,11 @@ mod tests {
     use robo_msgs::{Header, LaserScan};
 
     fn brain() -> Navigator {
-        Navigator::for_mobile(&Mobile {
+        Navigator::for_mobile(&mobile())
+    }
+
+    fn mobile() -> Mobile {
+        Mobile {
             drive: Drive::Differential,
             size: [0.6, 0.4, 0.3],
             mass: 40.0,
@@ -573,6 +644,9 @@ mod tests {
             max_speed: 1.0,
             max_accel: 1.0,
             max_turn: 1.5,
+            wheelbase: 0.0,
+            max_steer: 30.0,
+            track_slip: 0.2,
             skin: Default::default(),
             bumper: false,
             cameras: Vec::new(),
@@ -595,7 +669,17 @@ mod tests {
                 made_from: None,
             }],
             arm: None,
-        })
+            more_arms: Vec::new(),
+            lights: Vec::new(),
+            pan_tilts: Vec::new(),
+            gps: None,
+            compass: None,
+            barometer: None,
+            touches: Vec::new(),
+            radars: Vec::new(),
+            gas_sensors: Vec::new(),
+            microphones: Vec::new(),
+        }
     }
 
     fn sensors(t: f64, range: f32) -> Sensors {
@@ -619,6 +703,91 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// A scan of a scanner that looks `fov` degrees wide, a ray a degree.
+    /// `range` gives each ray's distance.
+    fn scan_of(t: f64, fov: usize, range: impl Fn(usize) -> f32) -> LaserScan {
+        let rays = if fov == 360 { 360 } else { fov + 1 };
+        LaserScan {
+            header: Header::new(t, "laser"),
+            angle_min: -(fov as f32).to_radians() / 2.0,
+            angle_increment: 1f32.to_radians(),
+            range_min: 0.1,
+            range_max: 8.0,
+            ranges: (0..rays).map(range).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A robot with a scanner at the front, which looks ahead, and another
+    /// at the back, which looks all around.
+    fn front_and_back() -> Navigator {
+        let mut m = mobile();
+        let one = m.lidars[0].clone();
+        m.lidars = vec![
+            Lidar {
+                position: [0.25, 0.0, 0.2],
+                fov: 180.0,
+                rays: 181,
+                name: "front".into(),
+                ..one.clone()
+            },
+            Lidar {
+                position: [-0.25, 0.0, 0.2],
+                name: "back".into(),
+                ..one
+            },
+        ];
+        Navigator::for_mobile(&m)
+    }
+
+    #[test]
+    fn a_scanner_at_the_back_maps_and_avoids_what_is_behind() {
+        let mut b = front_and_back();
+        // Something 0.5 m behind the scanner at the back, which the one at
+        // the front cannot see.
+        let behind = |k: usize| match k {
+            5..=355 => f32::INFINITY,
+            _ => 0.5,
+        };
+        for i in 0..5 {
+            let t = i as f64 * 0.1;
+            let mut seen = sensors(t, f32::INFINITY);
+            seen.scan = Some(scan_of(t, 180, |_| f32::INFINITY));
+            seen.scans.insert("back".into(), scan_of(t, 360, behind));
+            b.sense(&seen, t);
+        }
+        // Where it is, from where that scanner sits.
+        let map = b.map().expect("a map");
+        let there = |[x, y]: [f64; 2]| (x + 0.75).abs() < 0.15 && y.abs() < 0.15;
+        assert!(map.occupied().any(there));
+        assert!(map.occupied().all(|[x, _]| x < -0.5));
+        let seen = b.seen(&UnitQuaternion::identity()).unwrap();
+        let back = b.speed_limit(Some(&seen[..]), Vector2::new(-1.0, 0.0));
+        let ahead = b.speed_limit(Some(&seen[..]), Vector2::new(1.0, 0.0));
+        // It may back up only slowly, and drive ahead as fast as it likes.
+        assert!(
+            back < 0.7 && ahead.is_infinite(),
+            "back {back}, ahead {ahead}"
+        );
+    }
+
+    #[test]
+    fn a_scanner_that_goes_silent_is_not_in_the_way() {
+        let mut b = front_and_back();
+        let mut seen = sensors(0.0, f32::INFINITY);
+        seen.scans.insert("back".into(), scan_of(0.0, 360, |_| 0.5));
+        b.sense(&seen, 0.0);
+        assert!(!b.seen(&UnitQuaternion::identity()).unwrap().is_empty());
+        // Only the front one goes on.
+        for i in 1..10 {
+            let t = i as f64 * 0.1;
+            let mut seen = sensors(t, f32::INFINITY);
+            seen.scan = Some(scan_of(t, 180, |_| f32::INFINITY));
+            b.sense(&seen, t);
+        }
+        assert!(b.seen(&UnitQuaternion::identity()).unwrap().is_empty());
     }
 
     fn speed(c: Option<Command>) -> f64 {
@@ -685,7 +854,7 @@ mod tests {
     #[test]
     fn range_sensors_draw_a_map_without_a_scanner() {
         let mut b = brain();
-        b.lidar = None;
+        b.scanners.clear();
         b.range_sensors = vec![sonar()];
         let seen = Sensors {
             scan: None,
@@ -711,7 +880,7 @@ mod tests {
     #[test]
     fn range_sensors_stop_it_without_a_scanner() {
         let mut b = brain();
-        b.lidar = None;
+        b.scanners.clear();
         b.range_sensors = vec![sonar()];
         let reading = |t: f64, range: f32| Sensors {
             scan: None,
@@ -751,7 +920,7 @@ mod tests {
     #[test]
     fn a_range_sensor_that_looks_at_the_floor_does_not_stop_it() {
         let mut b = brain();
-        b.lidar = None;
+        b.scanners.clear();
         // It looks down at the floor 10 cm ahead of it.
         b.range_sensors = vec![RangeSensor {
             position: [0.3, 0.0, 0.07],
@@ -771,7 +940,7 @@ mod tests {
     #[test]
     fn range_sensors_keep_the_obstacles_that_were_given() {
         let mut b = brain();
-        b.lidar = None;
+        b.scanners.clear();
         b.range_sensors = vec![sonar()];
         b.set_obstacles(&[Obstacle {
             position: [3.0, 2.0, 0.2],

@@ -92,6 +92,8 @@ fn slow(brain: &dyn Brain) -> &str {
 /// `[[expect]]` with `thing = "crate"` and `ends_in = "Zone B"`, or with
 /// `never_in = "Aisle"`. The thing is the robot unless it says another: the
 /// name of things in the scene, such as "crate". Zones are the scene's.
+/// Or, with `state = "door main open"`, how one of the scene's doors,
+/// valves, gauges, buttons, conveyors or lifts must be at the end.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
@@ -99,6 +101,9 @@ pub struct Expect {
     pub thing: String,
     pub ends_in: Option<String>,
     pub never_in: Option<String>,
+    /// Such as "door main open", "valve v1 at 90" in degrees or "lift
+    /// platform at 1.2" in metres: see `Simulation::thing_holds`.
+    pub state: Option<String>,
 }
 
 fn robot() -> String {
@@ -140,6 +145,17 @@ fn broken(expect: &[(&Expect, &Zone, bool)], sim: &Simulation, end: bool) -> Opt
             _ => None,
         }
     })
+}
+
+/// The first of `states`, such as "door main open", that does not hold for
+/// the scene's things at the end, if any.
+fn unmet(states: &[&str], sim: &Simulation) -> anyhow::Result<Option<String>> {
+    for words in states {
+        if !sim.thing_holds(words)? {
+            return Ok(Some(format!("'{words}' did not hold at the end")));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -460,9 +476,10 @@ impl Suite {
         );
         suite.check()?;
         for e in &suite.expect {
+            let [ends, never, state] = [&e.ends_in, &e.never_in, &e.state].map(Option::is_some);
             ensure!(
-                e.ends_in.is_some() != e.never_in.is_some(),
-                "each [[expect]] needs either ends_in or never_in"
+                usize::from(ends) + usize::from(never) + usize::from(state) == 1,
+                "each [[expect]] needs either ends_in, never_in or state"
             );
         }
         suite.faults.check()?;
@@ -544,6 +561,11 @@ impl Suite {
     pub fn prepare(&self, robot: &RobotConfig, scene: &Scene, seed: u64) -> anyhow::Result<Run> {
         let mut random = Noise::new(seed);
         let mut scene = scene.clone();
+        // A scene with [randomize] differs in each run, the same way for the
+        // same seed, so that a run can be repeated exactly.
+        if let Some(r) = scene.randomize.as_mut() {
+            r.seed = Some(r.seed.unwrap_or(0) ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
         let arm = matches!(robot.kind, RobotKind::Arm(_));
         ensure!(
             !arm || self.vary.boxes == 0,
@@ -721,11 +743,20 @@ impl Suite {
             lost: 0,
         };
         let expect = (self.expect.iter())
+            .filter(|e| e.state.is_none())
             .map(|e| e.zone(scene).map(|(zone, never)| (e, zone, never)))
             .collect::<anyhow::Result<Vec<_>>>()?;
         for (e, ..) in &expect {
             let thing = &e.thing;
             ensure!(!e.spots(&run.sim).is_empty(), "nothing is called '{thing}'");
+        }
+        // How the scene's things must be at the end: checked now that they
+        // are there.
+        let states: Vec<&str> = (self.expect.iter())
+            .filter_map(|e| e.state.as_deref())
+            .collect();
+        for words in &states {
+            run.sim.thing_holds(words)?;
         }
         let mut joints = None;
         // Whether each robot touched something, and which one began to last.
@@ -842,12 +873,16 @@ impl Suite {
             out.problem = why;
         }
         out.time = run.sim.time();
-        if out.problem.is_none() && !expect.is_empty() {
+        let checks = !expect.is_empty() || !states.is_empty();
+        if out.problem.is_none() && checks {
             // What was let go of comes to rest.
             for _ in 0..STEPS_PER_SECOND {
                 run.step()?;
             }
             out.problem = broken(&expect, &run.sim, true);
+            if out.problem.is_none() {
+                out.problem = unmet(&states, &run.sim)?;
+            }
         }
         out.success = out.problem.is_none();
         Ok(out)

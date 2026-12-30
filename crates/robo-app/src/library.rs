@@ -5,6 +5,7 @@ use crate::files::write_atomic;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -21,12 +22,16 @@ const BUILT_IN: &[(&str, &str)] = built_in![
     "robots/amr.toml",
     "robots/arm6.toml",
     "robots/arm6.urdf",
+    "robots/boat.toml",
     "robots/quadcopter.toml",
     "scenes/drone_course.toml",
     "scenes/empty.toml",
     "scenes/factory.toml",
+    "scenes/harbour.toml",
+    "scenes/hills.toml",
     "scenes/home.toml",
     "scenes/hospital.toml",
+    "scenes/inspection.toml",
     "scenes/office.toml",
     "scenes/warehouse.toml",
     "scenes/workcell.toml",
@@ -73,6 +78,29 @@ pub struct Settings {
     /// the simulation: a webcam, say. By robot, sensor kind and name, as
     /// `sources::key` makes them.
     pub live_sources: BTreeMap<String, crate::sources::Source>,
+    // Settings added later: files without them get the values of
+    // `Settings::default`, by the `serde(default)` of the whole struct.
+    /// The size of the text and the controls: 1.0 to 2.0.
+    pub ui_scale: f32,
+    /// A drag up or down in the 3D view tilts the camera the other way.
+    pub invert_drag: bool,
+    /// The mouse wheel zooms the other way.
+    pub invert_zoom: bool,
+    /// How fast the 3D camera turns, moves and zooms: 1.0 as when new.
+    pub turn_speed: f32,
+    pub move_speed: f32,
+    pub zoom_speed: f32,
+    /// The most frames a second the app draws: 0 for no limit.
+    pub frame_limit: u32,
+    /// Draws few frames while another window is in front, to save power.
+    pub slow_in_background: bool,
+    /// Runs are recorded by themselves when the robot is sent somewhere or a
+    /// program starts.
+    pub record_every_run: bool,
+    /// A recording ends after this many minutes.
+    pub longest_recording: u32,
+    /// The program shown is saved every this many minutes: 0 for never.
+    pub autosave_minutes: u32,
 }
 
 /// Which Python the app uses.
@@ -207,6 +235,17 @@ impl Default for Settings {
             toolbar_folded: false,
             toolbar_hidden: false,
             live_sources: BTreeMap::new(),
+            ui_scale: 1.0,
+            invert_drag: false,
+            invert_zoom: false,
+            turn_speed: 1.0,
+            move_speed: 1.0,
+            zoom_speed: 1.0,
+            frame_limit: 0,
+            slow_in_background: false,
+            record_every_run: true,
+            longest_recording: 30,
+            autosave_minutes: 0,
         }
     }
 }
@@ -419,6 +458,63 @@ fn beside_the_app() -> anyhow::Result<PathBuf> {
     Ok(app.parent().context("The app has no folder")?.to_owned())
 }
 
+/// Where Start fresh moves everything: a new folder beside the data
+/// `folder`, named after it and the time, such as "Robo-Sim Data backup
+/// 2026-12-30 14-05". No colons, which Windows does not take in names.
+pub fn backup_folder(folder: &Path) -> PathBuf {
+    let absolute = std::path::absolute(folder);
+    let folder = absolute.unwrap_or_else(|_| folder.to_owned());
+    let name = folder.file_name().unwrap_or_default().to_string_lossy();
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M").to_string();
+    let beside = folder.parent().unwrap_or(folder.as_path());
+    let mut backup = beside.join(format!("{name} backup {stamp}"));
+    for n in 2.. {
+        if !backup.exists() {
+            break;
+        }
+        backup = beside.join(format!("{name} backup {stamp} ({n})"));
+    }
+    backup
+}
+
+/// Moves everything in the data `folder` into the new folder `backup`, but
+/// for the entries named in `keep`, so that the app starts as new. Nothing
+/// is deleted. When the folder beside cannot be made, such as for want of
+/// permission, it is made inside the data folder instead. Returns where
+/// everything went, and what stayed because it could not be moved, such as
+/// a file that another program has open on Windows.
+pub fn move_all(
+    folder: &Path,
+    backup: &Path,
+    keep: &[&OsStr],
+) -> anyhow::Result<(PathBuf, Vec<String>)> {
+    let name = backup.file_name().context("the backup folder has no name")?;
+    let backup = match fs::create_dir(backup) {
+        Ok(()) => backup.to_owned(),
+        Err(_) => {
+            let inside = folder.join(name);
+            if let Err(e) = fs::create_dir(&inside) {
+                anyhow::bail!("{} could not be made: {e}", inside.display());
+            }
+            inside
+        }
+    };
+    let mut stayed = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let from = entry?.path();
+        let Some(file) = from.file_name() else {
+            continue;
+        };
+        if from == backup || keep.contains(&file) {
+            continue;
+        }
+        if let Err(e) = fs::rename(&from, backup.join(file)) {
+            stayed.push(format!("{} ({e})", file.to_string_lossy()));
+        }
+    }
+    Ok((backup, stayed))
+}
+
 /// Moves `file` into `folder`, under a name that no file there has yet.
 /// Returns where it went.
 fn move_into(file: &Path, folder: &Path) -> anyhow::Result<PathBuf> {
@@ -541,6 +637,38 @@ amr = "tcp/192.168.1.20:7447"
         assert!(settings.recent_addresses.is_empty());
         // The toolbar shows, unfolded, until it is folded or hidden.
         assert!(!settings.toolbar_folded && !settings.toolbar_hidden);
+        // Settings added later take the values of a new app.
+        assert_eq!(settings.ui_scale, 1.0);
+        assert!(!settings.invert_drag && !settings.invert_zoom);
+        let speeds = [settings.turn_speed, settings.move_speed, settings.zoom_speed];
+        assert_eq!(speeds, [1.0; 3]);
+        assert_eq!(settings.frame_limit, 0);
+        assert!(!settings.slow_in_background);
+        assert!(settings.record_every_run, "on unless turned off");
+        assert_eq!(settings.longest_recording, 30);
+        assert_eq!(settings.autosave_minutes, 0);
+    }
+
+    #[test]
+    fn new_settings_are_kept() {
+        let settings = Settings {
+            ui_scale: 1.5,
+            invert_zoom: true,
+            zoom_speed: 2.0,
+            frame_limit: 30,
+            record_every_run: false,
+            longest_recording: 5,
+            autosave_minutes: 2,
+            ..Settings::default()
+        };
+        let text = toml::to_string(&settings).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.ui_scale, 1.5);
+        assert!(back.invert_zoom && !back.invert_drag);
+        assert_eq!(back.zoom_speed, 2.0);
+        assert_eq!(back.frame_limit, 30);
+        assert!(!back.record_every_run);
+        assert_eq!((back.longest_recording, back.autosave_minutes), (5, 2));
     }
 
     #[test]
@@ -621,6 +749,35 @@ amr = "tcp/192.168.1.20:7447"
         assert_eq!(with_name("floor = 1\n", "A"), "name = \"A\"\nfloor = 1\n");
         let table = "[x]\nname = \"b\"\n";
         assert_eq!(with_name(table, "A"), format!("name = \"A\"\n{table}"));
+    }
+
+    #[test]
+    fn starting_fresh_moves_everything_but_what_is_kept() {
+        let name = format!("robo-sim-fresh-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join("Robo-Sim Data");
+        Library::open(Some(folder.clone())).unwrap();
+        fs::create_dir_all(folder.join("python").join("env")).unwrap();
+        fs::write(folder.join("settings.toml"), "welcomed = true\n").unwrap();
+        let backup = backup_folder(&folder);
+        let backup_name = backup.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(backup_name.starts_with("Robo-Sim Data backup "));
+        assert!(!backup_name.contains(':'), "Windows takes no colons");
+        let keep = [OsStr::new("python")];
+        let (moved, stayed) = move_all(&folder, &backup, &keep).unwrap();
+        assert_eq!(moved, backup);
+        assert!(stayed.is_empty());
+        assert!(backup.join("settings.toml").is_file() && backup.join("scenes").is_dir());
+        let left: Vec<String> = (fs::read_dir(&folder).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["python"]);
+        // The app starts as new: the sample robots and scenes are back.
+        let library = Library::open(Some(folder.clone())).unwrap();
+        assert!(!library.robots.is_empty() && !library.scenes.is_empty());
+        assert!(!library.settings().0.welcomed);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
