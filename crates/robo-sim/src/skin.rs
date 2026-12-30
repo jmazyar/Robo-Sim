@@ -50,6 +50,9 @@ pub struct BodyJoint {
     /// Its angle now, in rad, and its limits from the model if it has them.
     pub angle: f64,
     pub limits: Option<[f64; 2]>,
+    /// The name of the nearest moving joint above it in the model, past
+    /// any fixed ones: None for a joint at the top.
+    pub parent: Option<String>,
 }
 
 /// How a joint of the skeleton moves: its axis in its child link, and its
@@ -335,19 +338,33 @@ impl Skin {
     pub fn joints(&self, body: &Pose, height: f32, sunk: f32) -> Vec<BodyJoint> {
         let angles = self.angles(sunk);
         let links = self.links(body, height, &angles);
-        let steps = self.skeleton.names().zip(self.skeleton.joints());
-        (steps.zip(&self.hinges).zip(&angles))
-            .filter_map(|(((name, (_, child, _)), hinge), &angle)| {
+        let names: Vec<&str> = self.skeleton.names().collect();
+        let tree: Vec<(usize, usize, bool)> = self.skeleton.joints().collect();
+        // The nearest moving joint above the link `link`. The joint that
+        // places a link comes before those below it, so this ends.
+        let above = |mut link: usize| -> Option<String> {
+            loop {
+                let j = tree.iter().position(|&(_, child, _)| child == link)?;
+                if self.hinges[j].is_some() {
+                    return Some(names[j].to_owned());
+                }
+                link = tree[j].0;
+            }
+        };
+        let steps = names.iter().zip(&tree).zip(&self.hinges).zip(&angles);
+        steps
+            .filter_map(|(((name, &(parent, child, _)), hinge), &angle)| {
                 let hinge = (*hinge)?;
                 let link = links[child];
                 let axis = hinge.axis.cast::<f32>();
                 let axis = link.rotation * Vector::new(axis.x, axis.y, axis.z);
                 Some(BodyJoint {
-                    name: name.to_owned(),
+                    name: (*name).to_owned(),
                     at: link.translation.to_array(),
                     axis: axis.normalize_or_zero().to_array(),
                     angle,
                     limits: hinge.limits,
+                    parent: above(parent),
                 })
             })
             .collect()

@@ -4,6 +4,9 @@
 //! pose. A body pose moves only the model: the simulated body keeps its
 //! shape. Poses are made on the simulated robot: a real robot is not moved
 //! from here.
+//!
+//! With several robots, each keeps the pose being made on it: choosing
+//! another robot neither loses it nor lets the one left rest.
 
 use crate::editor::Editor;
 use crate::files::write_atomic;
@@ -50,6 +53,20 @@ const SAVE: &str = "Keep the joint angles set now under a name, in the robot's f
                     step can then take this pose.";
 const SAME_AS_REST: &str = "Turn a joint first: this is the pose the model rests in";
 const WAITS: &str = "It moves once the app drives the robot.";
+const PAUSED: &str = "The simulation is paused: the model's joints turn, but the arm moves only \
+                      once it runs again.";
+const BOTH_ABOUT: &str = "One name for the model's pose and the arm's: a route's step that takes \
+                          it moves both.";
+const SHOW_BOTH: &str = "Turn the model's joints to this pose, and move the arm to its pose";
+const SAVE_BOTH: &str = "Keep the model's joint angles and the arm's, as they are set now, under \
+                         one name in the robot's file. A route's step can then take both.";
+const DELETE_BOTH: &str = "Deletes the pose of this name for the body and for the arm";
+const FOLD: &str = "Close every section and joint group";
+const UNFOLD: &str = "Open every section and joint group";
+/// For how many frames Fold all and Unfold all hold.
+const FOLD_FRAMES: u8 = 30;
+/// The group of joints whose names tell neither a side nor a limb.
+const OTHER: &str = "Other";
 
 /// What the mouse is told it can do with a handle.
 const HINT: &str = "Drag to turn it";
@@ -101,6 +118,50 @@ pub struct Posing {
     /// How long the model still eases to its pose while the simulation is
     /// paused, in seconds.
     ease: f32,
+    /// The chosen robot's name, and how many robots there are.
+    who: String,
+    crew: usize,
+    /// The poses being made on the other robots, by their names: each keeps
+    /// its own while another one is chosen.
+    kept: BTreeMap<String, BTreeMap<String, f64>>,
+    /// The model's joints as a tree, built when they change.
+    tree: Tree,
+}
+
+/// The model's joints as a tree: under the joint above them, or else in
+/// groups by their names, such as Left leg.
+#[derive(Default)]
+struct Tree {
+    /// The names of the joints that it was built for, in their order.
+    of: Vec<String>,
+    top: Vec<Branch>,
+}
+
+impl Tree {
+    /// Whether it was built for these joints.
+    fn fits(&self, joints: &[BodyJoint]) -> bool {
+        self.of.len() == joints.len() && self.of.iter().zip(joints).all(|(n, j)| *n == j.name)
+    }
+
+    fn of(joints: &[BodyJoint]) -> Self {
+        let top = if joints.iter().any(|j| j.parent.is_some()) {
+            by_parent(joints)
+        } else {
+            by_name(joints)
+        };
+        Tree {
+            of: joints.iter().map(|j| j.name.clone()).collect(),
+            top,
+        }
+    }
+}
+
+/// A joint, by its place in the list, with the joints below it; or a group
+/// of joints, without one.
+struct Branch {
+    joint: Option<usize>,
+    label: String,
+    kids: Vec<Branch>,
 }
 
 impl Posing {
@@ -173,15 +234,25 @@ enum Part {
     Arm,
 }
 
+/// Which poses: the model's, the arm's, or those of one name for both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Body,
+    Arm,
+    Both,
+}
+
 /// What the window remembers while it is open.
 #[derive(Default)]
 pub struct Asked {
     /// The name of a pose to save, while it is typed.
-    naming: Option<(Part, String)>,
+    naming: Option<(List, String)>,
     /// The pose to delete, while Delete waits for an answer.
-    deleting: Option<(Part, String)>,
+    deleting: Option<(List, String)>,
     /// The arm's joint angles while a slider is dragged.
     arm_angles: Option<Vec<f64>>,
+    /// Fold all or Unfold all, and for how many frames more.
+    fold: Option<(bool, u8)>,
 }
 
 /// What the window's buttons ask for.
@@ -190,11 +261,15 @@ enum Order {
     Hold,
     /// The model's pose is saved, with these angles.
     Save(String, BTreeMap<String, f64>),
-    Delete(Part, String),
+    Delete(List, String),
     /// The arm moves to these joint angles.
     ArmTo(Vec<f64>),
     /// The arm's pose is saved, with these joint angles.
     ArmSave(String, Vec<f64>),
+    /// The model takes its angles, as `Hold`, and the arm moves to these.
+    Both(Vec<f64>),
+    /// One pose for both is saved: the model's angles and the arm's.
+    BothSave(String, BTreeMap<String, f64>, Vec<f64>),
 }
 
 /// Why the menu entry cannot be chosen for this robot, if it cannot.
@@ -252,11 +327,16 @@ fn hold_all(session: &mut Session, i: usize, posing: &mut Posing) {
     posing.ease = EASE;
 }
 
-/// Lets the robot whose joints were turned rest again, and forgets them.
+/// Lets every robot whose joints were turned rest again, and forgets them.
 fn release(session: &mut Session, posing: &mut Posing) {
-    let (i, generation) = posing.of;
-    if !posing.angles.is_empty() && generation == session.generation && !session.is_real() {
-        hold(session, i, None);
+    if posing.of.1 == session.generation && !session.is_real() {
+        let held = posing.open && !posing.angles.is_empty();
+        let chosen = held.then_some(&posing.who);
+        for name in chosen.into_iter().chain(posing.kept.keys()) {
+            if let Some(j) = session.index_of(name) {
+                hold(session, j, None);
+            }
+        }
     }
     *posing = Posing::default();
 }
@@ -275,7 +355,7 @@ pub fn window(
     time: Res<Time<Real>>,
 ) -> Result {
     if !show.body {
-        if posing.open {
+        if posing.open || !posing.kept.is_empty() {
             release(&mut session, &mut posing);
             *asked = Asked::default();
         }
@@ -285,7 +365,9 @@ pub fn window(
     let of = (i, session.generation);
     let real = session.is_real();
     let posable = !real && why_not(&session.cfg).is_none();
-    if posing.open != posable || (posable && posing.of != of) {
+    let who = session.names.get(i).map_or("", String::as_str);
+    let crew = session.names.len();
+    if posing.open != posable || posing.of != of || posing.crew != crew || posing.who != who {
         sync(&mut session, &mut posing, posable, of);
     }
     // While the simulation is paused, the model still eases to its pose.
@@ -337,33 +419,53 @@ pub fn window(
                 return;
             }
             ui.weak(ABOUT);
+            if session.paused && session.cfg.arm().is_some() {
+                ui.colored_label(crate::theme::orange(), PAUSED);
+            }
+            let fold = folds(ui, &mut asked);
             let skin = skin_of(&session.cfg);
             let arm = session.cfg.arm();
-            let both = skin.is_some() && arm.is_some();
             let posing = &mut *posing;
+            if !posing.tree.fits(&posing.joints) {
+                posing.tree = Tree::of(&posing.joints);
+            }
+            let now = arm.zip(arm_chain);
+            let now = now.map(|(arm, chain)| arm_now(chain, &arm.home, &session.joints));
+            // One pose for both: when the model has joints that turn and
+            // the arm's model could be read.
+            let moving = !posing.joints.is_empty() && now.is_some();
+            let one = match (skin, arm) {
+                (Some(skin), Some(arm)) if moving => Some((skin, arm)),
+                _ => None,
+            };
+            let both = |name: &str| in_both(one, name);
             if let Some(skin) = skin {
-                if both {
-                    ui.separator();
-                    ui.heading("Body");
-                }
-                let angles = &mut posing.angles;
-                order = body_part(ui, skin, &posing.joints, angles, &mut asked);
+                let part = section(ui, "Body", fold, |ui| {
+                    body_part(ui, skin, &mut *posing, &mut asked, fold, &both)
+                });
+                order = part.flatten();
             }
             if let Some(arm) = arm {
-                ui.separator();
-                if both {
-                    ui.heading("Arm");
-                }
-                match arm_chain {
-                    Some(chain) => {
-                        let now = arm_now(chain, &arm.home, &session.joints);
-                        if let Some(o) = arm_part(ui, arm, chain, &now, moves, &mut asked) {
-                            order = Some(o);
-                        }
+                let part = section(ui, "Arm", fold, |ui| match (arm_chain, &now) {
+                    (Some(chain), Some(now)) => {
+                        arm_part(ui, arm, chain, now, moves, &mut asked, &both)
                     }
-                    None => {
+                    _ => {
                         ui.weak("The arm's model could not be read.");
+                        None
                     }
+                });
+                if let Some(o) = part.flatten() {
+                    order = Some(o);
+                }
+            }
+            if let (Some((skin, arm)), Some(now)) = (one, &now) {
+                let angles = &mut posing.angles;
+                let part = section(ui, "Body and arm", fold, |ui| {
+                    both_part(ui, skin, arm, now, angles, &mut asked)
+                });
+                if let Some(o) = part.flatten() {
+                    order = Some(o);
                 }
             }
         });
@@ -387,6 +489,21 @@ pub fn window(
         Some(Order::ArmSave(name, q)) => {
             if crate::arm::save_pose(&mut session, &options, &name, &q) {
                 crate::programs::add_pose(&mut programs, &mut chats, i, &name, &q);
+            }
+        }
+        Some(Order::Both(q)) => {
+            hold_all(&mut session, i, &mut posing);
+            if let Some(chain) = arm_chain.filter(|c| c.limits.len() == q.len()) {
+                session.move_tool_to(crate::arm::pose(chain, &q));
+            }
+        }
+        Some(Order::BothSave(name, pose, q)) => {
+            let (arm, body) = save_both(&mut session, &options, &name, &pose, &q);
+            if arm {
+                crate::programs::add_pose(&mut programs, &mut chats, i, &name, &q);
+            }
+            if body {
+                crate::programs::add_body_pose(&mut programs, &mut chats, i, &name, &pose);
             }
         }
         None => {}
@@ -425,81 +542,112 @@ fn axes_of(chain: &Chain) -> Vec<(usize, bool, Vec3)> {
 }
 
 /// Keeps what the window knows for the robot chosen now, in the simulation
-/// running now: as it opens, when another robot is chosen, and after the
-/// simulation starts again.
+/// running now: as it opens, when another robot is chosen, when one is added
+/// or taken away, and after the simulation starts again. The robot left
+/// keeps its pose, and the window keeps it for when it is chosen again.
 fn sync(session: &mut Session, posing: &mut Posing, posable: bool, of: (usize, u32)) {
-    let i = of.0;
-    if !posable {
-        if posing.open {
-            release(session, posing);
+    let (i, generation) = of;
+    if posing.open {
+        let angles = std::mem::take(&mut posing.angles);
+        let who = std::mem::take(&mut posing.who);
+        if !angles.is_empty() {
+            posing.kept.insert(who, angles);
         }
-        return;
     }
-    if !posing.open {
-        posing.open = true;
-        posing.of = of;
-        posing.joints = session.sim().body_joints_of(i);
-        // A pose that a route's step holds shows on the sliders.
-        posing.angles = session.sim().held_body_of(i);
-        return;
-    }
-    if posing.of == of {
-        return;
-    }
-    let (was, generation) = posing.of;
-    let again = generation != session.generation;
-    if was != i && !again && !posing.angles.is_empty() {
-        // Another robot is chosen: the one before rests.
-        hold(session, was, None);
+    // A robot taken away takes its pose with it.
+    let names = &session.names;
+    posing.kept.retain(|name, _| names.contains(name));
+    posing.crew = names.len();
+    if posing.of.1 != generation && !posing.kept.is_empty() {
+        // Started again, as after a save: each robot takes its pose again.
+        for (name, angles) in &posing.kept {
+            if let Some(j) = session.index_of(name) {
+                hold(session, j, Some(angles.clone()));
+            }
+        }
+        posing.ease = EASE;
     }
     posing.of = of;
-    if was != i {
-        posing.angles = session.sim().held_body_of(i);
-    } else if again {
-        // Started again, as after a save: it takes the pose again.
-        hold_all(session, i, posing);
-    }
-    posing.joints = session.sim().body_joints_of(i);
+    posing.who = session.names.get(i).cloned().unwrap_or_default();
     (posing.hover, posing.drag) = (None, None);
+    posing.open = posable;
+    if !posable {
+        posing.joints.clear();
+        return;
+    }
+    // Its own pose being made, else one that a route's step holds.
+    let kept = posing.kept.remove(&posing.who);
+    posing.angles = kept.unwrap_or_else(|| session.sim().held_body_of(i));
+    posing.joints = session.sim().body_joints_of(i);
 }
 
-/// The 3D model's joints, Rest, its poses and Save as….
+/// Fold all and Unfold all: whether every section and group is to close or
+/// to open, in this frame, if one was pressed a moment ago. It holds for a
+/// few frames: a group inside another shows once the one around it opened.
+fn folds(ui: &mut egui::Ui, asked: &mut Asked) -> Option<bool> {
+    ui.horizontal(|ui| {
+        if ui.small_button("Fold all").on_hover_text(FOLD).clicked() {
+            asked.fold = Some((false, FOLD_FRAMES));
+        }
+        if ui.small_button("Unfold all").on_hover_text(UNFOLD).clicked() {
+            asked.fold = Some((true, FOLD_FRAMES));
+        }
+    });
+    let (open, left) = asked.fold.as_mut()?;
+    let open = *open;
+    *left = left.saturating_sub(1);
+    if *left == 0 {
+        asked.fold = None;
+    }
+    Some(open)
+}
+
+/// A section that folds, called `title`, open at first: what `add` gives,
+/// while it is open. Opens or closes as `fold` says, if it says.
+fn section<R>(
+    ui: &mut egui::Ui,
+    title: &str,
+    fold: Option<bool>,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    let header = egui::CollapsingHeader::new(RichText::new(title).strong())
+        .id_salt(("poses section", title))
+        .default_open(true)
+        .open(fold);
+    header.show(ui, add).body_returned
+}
+
+/// Whether the model and the arm both have a pose called `name`, when one
+/// pose for both is offered: `one` has the model and the arm then.
+fn in_both(one: Option<(&Skin, &Arm)>, name: &str) -> bool {
+    let Some((skin, arm)) = one else {
+        return false;
+    };
+    skin.poses.contains_key(name) && arm.poses.contains_key(name)
+}
+
+/// The 3D model's joints, Rest, its poses and Save as…. The poses that the
+/// arm has too, by `both`, show in the section for both instead.
 fn body_part(
     ui: &mut egui::Ui,
     skin: &Skin,
-    joints: &[BodyJoint],
-    angles: &mut BTreeMap<String, f64>,
+    posing: &mut Posing,
     asked: &mut Asked,
+    fold: Option<bool>,
+    both: impl Fn(&str) -> bool,
 ) -> Option<Order> {
     let mut order = None;
     ui.label(RichText::new("Joints").strong());
-    if joints.is_empty() {
+    if posing.joints.is_empty() {
         ui.weak(NO_JOINTS);
     }
+    let (joints, tree, angles) = (&posing.joints, &posing.tree, &mut posing.angles);
     egui::ScrollArea::vertical()
         .id_salt("body joints")
         .max_height(JOINTS_HEIGHT)
         .show(ui, |ui| {
-            // Joints of one side or limb under its name, such as left.
-            let mut group = "";
-            for joint in joints {
-                let prefix = joint.name.split_once('_').map_or("", |(p, _)| p);
-                if prefix != group {
-                    group = prefix;
-                    if !prefix.is_empty() {
-                        ui.weak(prefix);
-                    }
-                }
-                let [lo, hi] = limits_of(joint);
-                let now = angles.get(&joint.name).copied();
-                let now = now.unwrap_or_else(|| rest(Some(skin), &joint.name));
-                let mut degrees = now.to_degrees();
-                let slider = egui::Slider::new(&mut degrees, lo.to_degrees()..=hi.to_degrees())
-                    .text(joint.name.as_str())
-                    .suffix("°")
-                    .max_decimals(1);
-                if ui.add(slider).changed() {
-                    angles.insert(joint.name.clone(), degrees.to_radians());
+            for top in &tree.top {
+                if branch(ui, top, joints, skin, angles, fold) {
                     order = Some(Order::Hold);
                 }
             }
@@ -510,31 +658,248 @@ fn body_part(
         order = Some(Order::Hold);
     }
     ui.label(RichText::new("Saved poses").strong());
-    if skin.poses.is_empty() {
-        ui.weak(NO_POSES);
-    }
+    let mut listed = false;
     for (name, pose) in &skin.poses {
-        let (shown, deleted) = saved(ui, Part::Body, name, SHOW, asked);
+        if both(name.as_str()) {
+            continue;
+        }
+        listed = true;
+        let (shown, deleted) = saved(ui, List::Body, name, SHOW, asked);
         if shown {
             angles.clone_from(pose);
             order = Some(Order::Hold);
         }
         if deleted {
-            order = Some(Order::Delete(Part::Body, name.clone()));
+            order = Some(Order::Delete(List::Body, name.clone()));
         }
+    }
+    if !listed {
+        ui.weak(NO_POSES);
     }
     let check = |name: &str| -> Result<String, &'static str> {
         let key = pose_name(name, |k| has(skin.poses.keys(), k))?;
         let any = angles.iter().any(|(n, a)| turned(Some(skin), n, *a));
         if any { Ok(key) } else { Err(SAME_AS_REST) }
     };
-    if let Some(key) = save_as(ui, Part::Body, asked, check) {
+    if let Some(key) = save_as(ui, List::Body, asked, check) {
         order = Some(Order::Save(key, moved(Some(skin), angles)));
     }
     order
 }
 
-/// The arm's joints, as in Move the arm, Home, its poses and Save as….
+/// A joint's slider, under the joints above it, with the joints below it
+/// under its own name, which folds; or a group of joints that folds. True
+/// if a slider was moved.
+fn branch(
+    ui: &mut egui::Ui,
+    at: &Branch,
+    joints: &[BodyJoint],
+    skin: &Skin,
+    angles: &mut BTreeMap<String, f64>,
+    fold: Option<bool>,
+) -> bool {
+    let joint = at.joint.and_then(|k| joints.get(k));
+    if at.kids.is_empty() {
+        return joint.is_some_and(|joint| slider(ui, skin, joint, angles));
+    }
+    let mut changed = false;
+    let header = egui::CollapsingHeader::new(at.label.as_str())
+        .id_salt(("pose joints", &at.label))
+        .default_open(true)
+        .open(fold);
+    header.show(ui, |ui| {
+        if let Some(joint) = joint {
+            changed |= slider(ui, skin, joint, angles);
+        }
+        for kid in &at.kids {
+            changed |= branch(ui, kid, joints, skin, angles, fold);
+        }
+    });
+    changed
+}
+
+/// A joint's slider, in degrees. True if it was moved: the joint then holds
+/// its new angle.
+fn slider(
+    ui: &mut egui::Ui,
+    skin: &Skin,
+    joint: &BodyJoint,
+    angles: &mut BTreeMap<String, f64>,
+) -> bool {
+    let [lo, hi] = limits_of(joint);
+    let now = angles.get(&joint.name).copied();
+    let now = now.unwrap_or_else(|| rest(Some(skin), &joint.name));
+    let mut degrees = now.to_degrees();
+    let slider = egui::Slider::new(&mut degrees, lo.to_degrees()..=hi.to_degrees())
+        .text(joint.name.as_str())
+        .suffix("°")
+        .max_decimals(1);
+    let changed = ui.add(slider).changed();
+    if changed {
+        angles.insert(joint.name.clone(), degrees.to_radians());
+    }
+    changed
+}
+
+/// The joints under the joint above each, in the model's tree. One whose
+/// joint above is not among them is at the top.
+fn by_parent(joints: &[BodyJoint]) -> Vec<Branch> {
+    let place: BTreeMap<&str, usize> = (joints.iter().enumerate())
+        .map(|(k, j)| (j.name.as_str(), k))
+        .collect();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
+    let mut top = Vec::new();
+    for (k, joint) in joints.iter().enumerate() {
+        let above = joint.parent.as_deref().and_then(|p| place.get(p).copied());
+        match above.filter(|&p| p != k) {
+            Some(p) => kids[p].push(k),
+            None => top.push(k),
+        }
+    }
+    let mut seen = vec![false; joints.len()];
+    let mut tree: Vec<Branch> = Vec::new();
+    for k in top {
+        tree.push(grow(k, joints, &kids, &mut seen));
+    }
+    // Joints above one another in a ring, which no model should have: at
+    // the top, one by one.
+    for (k, joint) in joints.iter().enumerate() {
+        if !seen[k] {
+            tree.push(leaf(k, joint));
+        }
+    }
+    tree
+}
+
+/// The `k`th joint with the joints below it, and theirs.
+fn grow(k: usize, joints: &[BodyJoint], kids: &[Vec<usize>], seen: &mut [bool]) -> Branch {
+    seen[k] = true;
+    let mut branch = leaf(k, &joints[k]);
+    for &kid in &kids[k] {
+        if !seen[kid] {
+            branch.kids.push(grow(kid, joints, kids, seen));
+        }
+    }
+    branch
+}
+
+/// The `k`th joint, alone.
+fn leaf(k: usize, joint: &BodyJoint) -> Branch {
+    Branch {
+        joint: Some(k),
+        label: joint.name.clone(),
+        kids: Vec::new(),
+    }
+}
+
+/// The joints in groups by what their names tell, such as Left leg, for a
+/// model that does not tell which joint is above which. The others are in
+/// Other; when no name tells anything, they are not grouped.
+fn by_name(joints: &[BodyJoint]) -> Vec<Branch> {
+    let mut groups: Vec<Branch> = Vec::new();
+    let mut other = Vec::new();
+    for (k, joint) in joints.iter().enumerate() {
+        let Some(label) = group_of(&joint.name) else {
+            other.push(leaf(k, joint));
+            continue;
+        };
+        match groups.iter().position(|g| g.label == label) {
+            Some(g) => groups[g].kids.push(leaf(k, joint)),
+            None => groups.push(Branch {
+                joint: None,
+                label,
+                kids: vec![leaf(k, joint)],
+            }),
+        }
+    }
+    if groups.is_empty() {
+        return other;
+    }
+    if !other.is_empty() {
+        groups.push(Branch {
+            joint: None,
+            label: OTHER.to_owned(),
+            kids: other,
+        });
+    }
+    groups
+}
+
+/// The group of a joint, by its name: its side, front or rear, and limb,
+/// such as "Front left leg". None if the name tells neither.
+fn group_of(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let words = lower.split(|c: char| !c.is_ascii_alphanumeric());
+    let (mut end, mut side, mut limb) = (None, None, None);
+    for word in words.filter(|w| !w.is_empty()) {
+        // Short marks such as FL, for front left, or l for left.
+        let (e, s) = match word {
+            "fl" | "lf" => (Some("front"), Some("left")),
+            "fr" | "rf" => (Some("front"), Some("right")),
+            "rl" | "hl" | "lh" | "bl" => (Some("rear"), Some("left")),
+            "rr" | "hr" | "rh" | "br" => (Some("rear"), Some("right")),
+            "l" => (None, Some("left")),
+            "r" => (None, Some("right")),
+            _ => (None, None),
+        };
+        end = end.or(e).or_else(|| end_of(word));
+        side = side.or(s).or_else(|| side_of(word));
+        limb = limb.or_else(|| limb_of(word));
+    }
+    let place = match (end, side) {
+        (Some(e), Some(s)) => format!("{e} {s}"),
+        (Some(one), None) | (None, Some(one)) => one.to_owned(),
+        (None, None) => String::new(),
+    };
+    let label = match (place.is_empty(), limb) {
+        (true, None) => return None,
+        (true, Some(limb)) => limb.to_owned(),
+        (false, None) => place,
+        (false, Some(limb)) => format!("{place} {limb}"),
+    };
+    let mut letters = label.chars();
+    let first = letters.next()?.to_ascii_uppercase();
+    Some(first.to_string() + letters.as_str())
+}
+
+/// Front or rear, if a word of a joint's name tells it.
+fn end_of(word: &str) -> Option<&'static str> {
+    if word.starts_with("front") || word == "fore" {
+        Some("front")
+    } else if word.starts_with("rear") || word == "back" || word == "hind" {
+        Some("rear")
+    } else {
+        None
+    }
+}
+
+/// Left or right, if a word of a joint's name tells it.
+fn side_of(word: &str) -> Option<&'static str> {
+    if word.starts_with("left") {
+        Some("left")
+    } else if word.starts_with("right") {
+        Some("right")
+    } else {
+        None
+    }
+}
+
+/// The limb that a word of a joint's name is part of, if it tells one.
+fn limb_of(word: &str) -> Option<&'static str> {
+    const LIMBS: [(&str, &str); 5] = [
+        ("head", "head neck"),
+        ("arm", "arm shoulder elbow wrist hand finger"),
+        ("leg", "leg hip knee ankle thigh calf shin foot toe"),
+        ("waist", "waist torso trunk spine"),
+        ("wheel", "wheel"),
+    ];
+    let names = |(_, parts): &&(&str, &str)| parts.split(' ').any(|p| word.contains(p));
+    LIMBS.iter().find(names).map(|(limb, _)| *limb)
+}
+
+/// The arm's joints, as in Move the arm, Home, its poses and Save as…. The
+/// poses that the model has too, by `both`, show in the section for both
+/// instead.
 fn arm_part(
     ui: &mut egui::Ui,
     arm: &Arm,
@@ -542,6 +907,7 @@ fn arm_part(
     now: &[f64],
     moves: bool,
     asked: &mut Asked,
+    both: impl Fn(&str) -> bool,
 ) -> Option<Order> {
     let mut order = None;
     ui.label(RichText::new("Joints").strong());
@@ -578,25 +944,75 @@ fn arm_part(
         order = Some(Order::ArmTo(arm.home.clone()));
     }
     ui.label(RichText::new("Saved poses").strong());
-    if arm.poses.is_empty() {
-        ui.weak(NO_POSES);
-    }
+    let mut listed = false;
     for (name, q) in &arm.poses {
-        let (shown, deleted) = saved(ui, Part::Arm, name, SHOW_ARM, asked);
+        if both(name.as_str()) {
+            continue;
+        }
+        listed = true;
+        let (shown, deleted) = saved(ui, List::Arm, name, SHOW_ARM, asked);
         if shown {
             order = Some(Order::ArmTo(q.clone()));
         }
         if deleted {
-            order = Some(Order::Delete(Part::Arm, name.clone()));
+            order = Some(Order::Delete(List::Arm, name.clone()));
         }
+    }
+    if !listed {
+        ui.weak(NO_POSES);
     }
     let check = |name: &str| {
         let home = |k: &str| k.eq_ignore_ascii_case(robo_msgs::HOME_POSE);
         pose_name(name, |k| home(k) || has(arm.poses.keys(), k))
     };
-    if let Some(key) = save_as(ui, Part::Arm, asked, check) {
+    if let Some(key) = save_as(ui, List::Arm, asked, check) {
         let q = asked.arm_angles.clone().unwrap_or_else(|| now.to_vec());
         order = Some(Order::ArmSave(key, q));
+    }
+    order
+}
+
+/// The poses of one name for the model and the arm: each shows once, Show
+/// takes both, and Delete deletes both. Save body and arm as one pose…
+/// saves the model's angles and the arm's under one name.
+fn both_part(
+    ui: &mut egui::Ui,
+    skin: &Skin,
+    arm: &Arm,
+    now: &[f64],
+    angles: &mut BTreeMap<String, f64>,
+    asked: &mut Asked,
+) -> Option<Order> {
+    let mut order = None;
+    ui.weak(BOTH_ABOUT);
+    let mut listed = false;
+    for (name, pose) in &skin.poses {
+        let Some(q) = arm.poses.get(name) else {
+            continue;
+        };
+        listed = true;
+        let (shown, deleted) = saved(ui, List::Both, name, SHOW_BOTH, asked);
+        if shown {
+            angles.clone_from(pose);
+            order = Some(Order::Both(q.clone()));
+        }
+        if deleted {
+            order = Some(Order::Delete(List::Both, name.clone()));
+        }
+    }
+    if !listed {
+        ui.weak(NO_POSES);
+    }
+    let check = |name: &str| -> Result<String, &'static str> {
+        let home = |k: &str| k.eq_ignore_ascii_case(robo_msgs::HOME_POSE);
+        let taken = |k: &str| home(k) || has(skin.poses.keys(), k) || has(arm.poses.keys(), k);
+        let key = pose_name(name, taken)?;
+        let any = angles.iter().any(|(n, a)| turned(Some(skin), n, *a));
+        if any { Ok(key) } else { Err(SAME_AS_REST) }
+    };
+    if let Some(key) = save_as(ui, List::Both, asked, check) {
+        let q = asked.arm_angles.clone().unwrap_or_else(|| now.to_vec());
+        order = Some(Order::BothSave(key, moved(Some(skin), angles), q));
     }
     order
 }
@@ -617,10 +1033,11 @@ fn arm_angle(name: &str, k: usize, home: &[f64], joints: &[(String, f64)]) -> f6
 }
 
 /// One saved pose: its name, Show, and Delete, which asks first. Whether
-/// Show was pressed, and Delete answered.
+/// Show was pressed, and Delete answered. One for both is marked so, and
+/// Delete deletes both.
 fn saved(
     ui: &mut egui::Ui,
-    part: Part,
+    list: List,
     name: &str,
     show_tip: &str,
     asked: &mut Asked,
@@ -628,17 +1045,29 @@ fn saved(
     let (mut shown, mut deleted) = (false, false);
     ui.horizontal(|ui| {
         ui.label(name);
+        if list == List::Both {
+            ui.weak("(body and arm)");
+        }
         shown = ui.button("Show").on_hover_text(show_tip).clicked();
         let asking = asked.deleting.as_ref();
-        let asking = asking.is_some_and(|(p, n)| *p == part && n == name);
+        let asking = asking.is_some_and(|(l, n)| *l == list && n == name);
+        let delete = |ui: &mut egui::Ui| {
+            let button = ui.button("Delete");
+            let button = if list == List::Both {
+                button.on_hover_text(DELETE_BOTH)
+            } else {
+                button
+            };
+            button.clicked()
+        };
         if asking {
             ui.colored_label(orange(), "Delete it?");
-            deleted = ui.button("Delete").clicked();
+            deleted = delete(ui);
             if deleted || ui.button("Cancel").clicked() {
                 asked.deleting = None;
             }
-        } else if ui.button("Delete").clicked() {
-            asked.deleting = Some((part, name.to_owned()));
+        } else if delete(ui) {
+            asked.deleting = Some((list, name.to_owned()));
         }
     });
     (shown, deleted)
@@ -648,20 +1077,24 @@ fn saved(
 /// once Save is pressed. `check` says whether the name will do.
 fn save_as(
     ui: &mut egui::Ui,
-    part: Part,
+    list: List,
     asked: &mut Asked,
     check: impl Fn(&str) -> Result<String, &'static str>,
 ) -> Option<String> {
-    let naming = asked.naming.as_mut().filter(|(p, _)| *p == part);
+    let naming = asked.naming.as_mut().filter(|(l, _)| *l == list);
     let Some((_, name)) = naming else {
-        if ui.button("Save as…").on_hover_text(SAVE).clicked() {
-            asked.naming = Some((part, String::new()));
+        let (text, tip) = match list {
+            List::Body | List::Arm => ("Save as…", SAVE),
+            List::Both => ("Save body and arm as one pose…", SAVE_BOTH),
+        };
+        if ui.button(text).on_hover_text(tip).clicked() {
+            asked.naming = Some((list, String::new()));
         }
         return None;
     };
-    let hint = match part {
-        Part::Body => "wave",
-        Part::Arm => "reach up",
+    let hint = match list {
+        List::Body | List::Both => "wave",
+        List::Arm => "reach up",
     };
     let (mut key, mut done) = (None, false);
     ui.horizontal(|ui| {
@@ -787,18 +1220,62 @@ fn save(
     write(session, options, edit, done, "The body pose was not saved")
 }
 
-/// Takes the model's or the arm's pose out of the robot's file and starts
-/// the simulation again.
-fn delete(session: &mut Session, options: &Options, part: Part, name: &str) {
-    let table = match part {
-        Part::Body => skin_table(&session.cfg.kind),
-        Part::Arm => crate::arm::arm_table(&session.cfg.kind),
+/// Saves one pose for both, as `name`: the model's `pose` and the arm's
+/// joint angles `q`. Whether the arm's was saved, and the model's.
+fn save_both(
+    session: &mut Session,
+    options: &Options,
+    name: &str,
+    pose: &BTreeMap<String, f64>,
+    q: &[f64],
+) -> (bool, bool) {
+    // That the robot gets a file of its own, if it does, stays told.
+    let earlier = session.notice.take();
+    if let Err(e) = crate::crew::own_file(session, options) {
+        session.notice = earlier;
+        session.error = Some(format!("The pose was not saved: {e:#}"));
+        return (false, false);
+    }
+    let copied = session.notice.take();
+    let arm = crate::arm::save_pose(session, options, name, q);
+    let body = arm && save(session, options, name, pose);
+    if body {
+        let done = format!("The pose '{name}' is saved for the body and the arm.");
+        session.notice = Some(match copied {
+            Some(copied) => format!("{copied} {done}"),
+            None => done,
+        });
+    } else if session.notice.is_none() {
+        session.notice = copied;
+    }
+    (arm, body)
+}
+
+/// Takes the model's or the arm's pose out of the robot's file, or both of
+/// one name, and starts the simulation again.
+fn delete(session: &mut Session, options: &Options, list: List, name: &str) {
+    let kind = &session.cfg.kind;
+    let (body, arm) = (skin_table(kind), crate::arm::arm_table(kind));
+    let tables = match list {
+        List::Body => [body, None],
+        List::Arm => [arm, None],
+        List::Both if body.is_some() && arm.is_some() => [body, arm],
+        List::Both => [None, None],
     };
-    let Some(table) = table else {
+    if tables[0].is_none() {
         return;
+    }
+    let edit = |text: &str| -> anyhow::Result<String> {
+        let mut text = text.to_owned();
+        for table in tables.into_iter().flatten() {
+            text = RobotConfig::remove(&text, &format!("{table}.poses"), name)?;
+        }
+        Ok(text)
     };
-    let edit = |text: &str| RobotConfig::remove(text, &format!("{table}.poses"), name);
-    let done = format!("The pose '{name}' is deleted.");
+    let done = match list {
+        List::Both => format!("The pose '{name}' is deleted, for the body and the arm."),
+        List::Body | List::Arm => format!("The pose '{name}' is deleted."),
+    };
     write(session, options, edit, done, "The pose was not deleted");
 }
 
@@ -907,13 +1384,16 @@ fn place_arm(session: &Session, dots: &mut ArmDots) {
     }
     dots.moves = Some(moves);
     if dots.joints.len() != chain.limits.len() {
-        dots.joints = (chain.limits.iter())
-            .map(|limit| BodyJoint {
+        // Each under the one before it in the chain.
+        let above = |k: usize| k.checked_sub(1).map(|j| chain.limits[j].name.clone());
+        dots.joints = (chain.limits.iter().enumerate())
+            .map(|(k, limit)| BodyJoint {
                 name: limit.name.clone(),
                 at: [0.0; 3],
                 axis: [0.0, 0.0, 1.0],
                 angle: 0.0,
                 limits: Some([limit.min, limit.max]),
+                parent: above(k),
             })
             .collect();
     }
@@ -1280,6 +1760,44 @@ mod tests {
     fn joint_names_are_quoted_when_they_need_it() {
         assert_eq!(file_key("left_knee"), "left_knee");
         assert_eq!(file_key("knee.left"), "\"knee.left\"");
+    }
+
+    fn joint(name: &str, parent: Option<&str>) -> BodyJoint {
+        BodyJoint {
+            name: name.to_owned(),
+            at: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 0.0,
+            limits: None,
+            parent: parent.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn joints_are_grouped_by_their_names() {
+        assert_eq!(group_of("left_knee_joint").as_deref(), Some("Left leg"));
+        assert_eq!(group_of("FR_calf_joint").as_deref(), Some("Front right leg"));
+        assert_eq!(group_of("head_yaw").as_deref(), Some("Head"));
+        assert_eq!(group_of("joint_3"), None);
+        let joints = [joint("joint_1", None), joint("l_elbow", None)];
+        let tree = Tree::of(&joints);
+        let labels: Vec<_> = tree.top.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Left arm", OTHER]);
+    }
+
+    #[test]
+    fn joints_are_under_the_joint_above_them() {
+        let joints = [
+            joint("hip", None),
+            joint("knee", Some("hip")),
+            joint("ankle", Some("knee")),
+            joint("neck", Some("gone")),
+        ];
+        let tree = Tree::of(&joints);
+        assert_eq!(tree.top.len(), 2);
+        assert_eq!(tree.top[0].kids[0].kids[0].label, "ankle");
+        assert_eq!(tree.top[1].joint, Some(3));
+        assert!(tree.fits(&joints) && !tree.fits(&joints[..2]));
     }
 
     #[test]

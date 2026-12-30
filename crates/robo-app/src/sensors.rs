@@ -254,6 +254,10 @@ struct Shown {
     recording: Option<Recording>,
     /// The last recording, once stopped.
     recorded: Option<Recorded>,
+    /// The number of the robot whose sensor it shows: the chosen one, or
+    /// while it records, the one that it records, also once another robot
+    /// is chosen.
+    robot: usize,
 }
 
 /// Something that the robot's detection sees in a picture, as `see` and
@@ -327,8 +331,6 @@ pub struct Seen {
     changed: Option<Instant>,
     /// The mouse was over the window when it was drawn last.
     mouse: bool,
-    /// The number of the robot that the views showed last: the chosen one.
-    robot: Option<usize>,
     /// Robo-Sim's data folder, where pictures and recordings are saved.
     data: PathBuf,
 }
@@ -362,7 +364,7 @@ impl Seen {
 #[derive(Clone, PartialEq)]
 pub(crate) struct Moment {
     generation: u32,
-    /// The chosen robot, whose sensors measure.
+    /// The robot whose sensors measure.
     robot: usize,
     time: f64,
     /// The simulation's count of what may have moved: the same, and nothing
@@ -374,11 +376,17 @@ pub(crate) struct Moment {
 }
 
 impl Moment {
+    /// Of the chosen robot.
     pub(crate) fn of(session: &Session) -> Self {
+        Self::of_robot(session, session.chosen())
+    }
+
+    /// Of the `robot`th robot.
+    fn of_robot(session: &Session, robot: usize) -> Self {
         let sim = session.sim();
         Self {
             generation: session.generation,
-            robot: session.chosen(),
+            robot,
             time: sim.time(),
             moves: sim.moves(),
             live: sim.live().map_or(0, robo_sim::Live::count),
@@ -404,32 +412,40 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
     }
     seen.shown.resize_with(seen.tiles.len(), Shown::default);
     let due = seen.made.is_none_or(|at| at.elapsed() >= EVERY);
-    let real = session.real_robot().filter(|_| !session.is_practice());
-    // Another robot was chosen: the views show its sensors from now on.
-    let chosen = session.chosen();
-    let switched = seen.robot.replace(chosen).is_some_and(|was| was != chosen);
-    let (mut now, mut measured, mut camera) = (None, false, None);
+    let real = session.real_robot().is_some() && !session.is_practice();
+    let (chosen, robots) = (session.chosen(), session.names.len());
+    let (mut measured, mut camera) = (false, None);
     for (tile, shown) in seen.tiles.iter().zip(&mut seen.shown) {
-        let other = switched || shown.of.as_ref() != Some(tile);
+        // A view shows the chosen robot's sensor, and one that records goes
+        // on with its own robot when another one is chosen.
+        let keeps = shown.recording.is_some() && shown.robot < robots;
+        let robot = if keeps { shown.robot } else { chosen };
+        let gone = shown.robot != robot;
+        let other = gone || shown.of.as_ref() != Some(tile);
         if other {
-            let why = if switched { OTHER_ROBOT } else { CHANGED };
+            let why = if gone { ROBOT_GONE } else { CHANGED };
             start_over(shown, Some(tile.clone()), &seen.data, why);
+            shown.robot = robot;
         }
-        if let Some(robot) = real {
+        let practice = session.is_practice_of(robot);
+        if let Some(real_one) = session.real_robot_of(robot).filter(|_| !practice) {
             // Pictures are only passed on; points are placed when due.
-            from_robot(&session, robot, tile, shown, due || other);
+            from_robot(&session, robot, real_one, tile, shown, due || other);
             measured |= due || other;
         } else if due || other {
-            let moment: &Moment = now.get_or_insert_with(|| Moment::of(&session));
-            if other || shown.moment.as_ref() != Some(moment) {
-                camera = simulate(&session, tile, shown).or(camera);
-                shown.moment = Some(moment.clone());
+            let moment = Moment::of_robot(&session, robot);
+            if other || shown.moment.as_ref() != Some(&moment) {
+                let looked = simulate(&session, robot, tile, shown);
+                if robot == chosen {
+                    camera = looked.or(camera);
+                }
+                shown.moment = Some(moment);
                 measured = true;
             }
         }
     }
-    if measured && real.is_none() {
-        borrow_things(&session.cfg, &seen.tiles, &mut seen.shown);
+    if measured && !real {
+        borrow_things(&session, &seen.tiles, &mut seen.shown);
     }
     if due {
         seen.made = Some(Instant::now());
@@ -440,7 +456,7 @@ pub fn update(session: Res<Session>, show: Res<Show>, mut seen: ResMut<Seen>) {
             .find(|s| !s.points.is_empty())
             .map_or_else(Arc::default, |s| s.points.clone());
         let first_camera = |t: &Tile| t.view == View::Camera && first(&session.cfg, t);
-        if camera.is_some() || real.is_some() || !seen.tiles.iter().any(first_camera) {
+        if camera.is_some() || real || !seen.tiles.iter().any(first_camera) {
             seen.camera = camera;
         }
     }
@@ -483,12 +499,14 @@ fn start_over(shown: &mut Shown, of: Option<Tile>, data: &Path, why: &str) {
 /// second look would cost as much as a camera's, so a thermal view shows
 /// what a camera or depth view beside it found at the same moment, when that
 /// camera sits where the thermal camera does and looks the same way.
-fn borrow_things(cfg: &RobotConfig, tiles: &[Tile], shown: &mut [Shown]) {
+fn borrow_things(session: &Session, tiles: &[Tile], shown: &mut [Shown]) {
     let size = |s: &Shown| s.picture.as_ref().map(|p| [p.width, p.height]);
     for (i, tile) in tiles.iter().enumerate() {
         let Some(to) = size(&shown[i]).filter(|_| tile.view == View::Thermal) else {
             continue;
         };
+        // A view beside it at the same moment is of the same robot.
+        let cfg = session.cfg_of(shown[i].robot);
         let Some(thermal) = seeing(cfg, tile) else {
             continue;
         };
@@ -553,10 +571,10 @@ fn scaled(things: &[Spotted], from: [usize; 2], to: [usize; 2]) -> Vec<Spotted> 
     out
 }
 
-/// Measures what `tile` shows in the simulation. For the first camera's own
-/// picture, also gives it with its distances.
-fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked> {
-    let cfg = &session.cfg;
+/// Measures what `tile` shows in the simulation, of the `robot`th robot.
+/// For the first camera's own picture, also gives it with its distances.
+fn simulate(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) -> Option<Looked> {
+    let cfg = session.cfg_of(robot);
     shown.problem = None;
     shown.picture = None;
     shown.points = Arc::default();
@@ -572,7 +590,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
             if tile.view == View::Depth && !camera.depth {
                 return none(shown, NO_DEPTH.to_owned());
             }
-            let look = session.look(&camera);
+            let look = session.look_of(robot, &camera);
             shown.things = spotted(&look.things, &look.depth, look.width);
             // The simulated camera also knows how far each pixel is.
             let picture = Arc::new(Picture {
@@ -588,7 +606,7 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 return None;
             }
             shown.picture = Some(picture.clone());
-            let pose = session.true_pose();
+            let pose = session.true_pose_of(robot);
             return first(cfg, tile).then_some((session.generation, picture, pose));
         }
         View::Thermal => {
@@ -598,9 +616,10 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 Ok(None) => cfg.camera().0,
                 Err(problem) => return none(shown, problem),
             };
-            shown.picture = Some(Arc::new(thermal_picture(&session.feel(&thermal))));
+            let heat = session.feel_of(robot, &thermal);
+            shown.picture = Some(Arc::new(thermal_picture(&heat)));
         }
-        View::Scan => scan(session, tile, shown),
+        View::Scan => scan(session, robot, tile, shown),
         View::Cloud => {
             let lidar = match pick(cfg.lidars_3d(), &tile.sensor, "3D lidar") {
                 Ok(Some(l)) => l.clone(),
@@ -610,8 +629,8 @@ fn simulate(session: &Session, tile: &Tile, shown: &mut Shown) -> Option<Looked>
                 },
                 Err(problem) => return none(shown, problem),
             };
-            shown.points = Arc::new(session.sweep(&lidar));
-            dots_of(session, shown);
+            shown.points = Arc::new(session.sweep_of(robot, &lidar));
+            dots_of(session, robot, shown);
         }
     }
     None
@@ -670,14 +689,14 @@ fn first(cfg: &RobotConfig, tile: &Tile) -> bool {
     tile.sensor.is_empty() || name == Some(tile.sensor.as_str())
 }
 
-/// The newest scan of the laser scanner that `tile` is for, as the robot
-/// sees it.
-fn scan(session: &Session, tile: &Tile, shown: &mut Shown) {
-    let cfg = &session.cfg;
+/// The newest scan of the laser scanner that `tile` is for, as the
+/// `robot`th robot sees it.
+fn scan(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) {
+    let (cfg, seen) = (session.cfg_of(robot), session.seen_of(robot));
     let (at, scan) = match pick(cfg.lidars(), &tile.sensor, "laser scanner") {
-        Ok(None) => ([0.0; 3], session.seen.scan.as_ref()),
-        Ok(Some(l)) if first(cfg, tile) => (l.position, session.seen.scan.as_ref()),
-        Ok(Some(l)) => (l.position, session.seen.scans.get(&l.name)),
+        Ok(None) => ([0.0; 3], seen.scan.as_ref()),
+        Ok(Some(l)) if first(cfg, tile) => (l.position, seen.scan.as_ref()),
+        Ok(Some(l)) => (l.position, seen.scans.get(&l.name)),
         Err(problem) => {
             shown.problem = Some(problem);
             return;
@@ -697,10 +716,10 @@ fn scan_dots(scan: &LaserScan, at: [f64; 3]) -> Vec<Dot> {
         .collect()
 }
 
-/// The points to draw of `shown`'s points in the world: as the robot sees
-/// them, coloured by height, at most MOST_DRAWN.
-fn dots_of(session: &Session, shown: &mut Shown) {
-    let Some((base, turn)) = robot_pose(session) else {
+/// The points to draw of `shown`'s points in the world: as the `robot`th
+/// robot sees them, coloured by height, at most MOST_DRAWN.
+fn dots_of(session: &Session, robot: usize, shown: &mut Shown) {
+    let Some((base, turn)) = robot_pose(session, robot) else {
         return;
     };
     let back = turn.inverse();
@@ -756,10 +775,18 @@ fn thermal_picture(heat: &robo_sim::Heat) -> Picture {
     }
 }
 
-/// What `tile` shows of the real robot: its newest picture, or its points,
-/// which are placed in the world only when `due`, because that takes long.
-fn from_robot(session: &Session, robot: &RealRobot, tile: &Tile, shown: &mut Shown, due: bool) {
-    let cfg = &session.cfg;
+/// What `tile` shows of the `i`th robot, a real one: its newest picture, or
+/// its points, which are placed in the world only when `due`, because that
+/// takes long.
+fn from_robot(
+    session: &Session,
+    i: usize,
+    robot: &RealRobot,
+    tile: &Tile,
+    shown: &mut Shown,
+    due: bool,
+) {
+    let cfg = session.cfg_of(i);
     shown.problem = None;
     // Only the simulation tells what is in a picture.
     if !shown.things.is_empty() {
@@ -767,7 +794,7 @@ fn from_robot(session: &Session, robot: &RealRobot, tile: &Tile, shown: &mut Sho
     }
     if tile.view == View::Scan {
         if due {
-            scan(session, tile, shown);
+            scan(session, i, tile, shown);
         }
         return;
     }
@@ -808,8 +835,8 @@ fn from_robot(session: &Session, robot: &RealRobot, tile: &Tile, shown: &mut Sho
             None => shown.problem = Some(format!("Waiting for points on '{topic}'.")),
             Some(Err(problem)) => shown.problem = Some(problem.clone()),
             Some(Ok(cloud)) if due => {
-                shown.points = Arc::new(place(session, cloud));
-                dots_of(session, shown);
+                shown.points = Arc::new(place_of(session, i, cloud));
+                dots_of(session, i, shown);
             }
             Some(Ok(_)) => {}
         }
@@ -840,25 +867,31 @@ fn topic_of(cfg: &RobotConfig, kind: SensorKind, name: &str) -> String {
 /// A real robot's points in the world. They are measured from the sensor,
 /// which sits where the robot's tf says, or else where the robot file says.
 pub(crate) fn place(session: &Session, cloud: &Cloud) -> Vec<[f32; 3]> {
-    let Some(pose) = session.pose() else {
+    place_of(session, session.chosen(), cloud)
+}
+
+/// The same for the `i`th robot, chosen or not.
+fn place_of(session: &Session, i: usize, cloud: &Cloud) -> Vec<[f32; 3]> {
+    let Some(pose) = session.pose_of(i) else {
         return Vec::new();
     };
+    let cfg = session.cfg_of(i);
     let robot = Quat::from_array(pose.orientation.map(|v| v as f32));
     let base = Vec3::from(pose.position.map(|v| v as f32));
     let at = |p: [f64; 3]| Vec3::from(p.map(|v| v as f32));
     let frame = cloud.frame.to_lowercase();
-    let (mount, turn) = if let Some((spot, turn)) = session.frame(&cloud.frame) {
+    let (mount, turn) = if let Some((spot, turn)) = session.frame_of(i, &cloud.frame) {
         // The robot's tf knows best.
         let [x, y, z, w] = turn.map(|v| v as f32);
         (at(spot), Quat::from_xyzw(x, y, z, w))
     } else if frame.starts_with("base") {
         (Vec3::ZERO, Quat::IDENTITY)
     } else if frame.contains("camera") || frame.contains("optical") {
-        let (camera, _) = session.cfg.camera();
+        let (camera, _) = cfg.camera();
         let tilt = Quat::from_rotation_y(camera.tilt.to_radians() as f32);
         (at(camera.position), tilt)
     } else {
-        let lidar = session.cfg.lidar_3d();
+        let lidar = cfg.lidar_3d();
         let mount = lidar.map_or(Vec3::ZERO, |(l, _)| at(l.position));
         (mount, Quat::IDENTITY)
     };
@@ -1198,7 +1231,19 @@ fn view(
         keep_recording(ui, around.data, shown, frame);
     }
     capture_notes(ui, around.data, shown);
-    if let Some(about) = about(&session.cfg, tile.view, real) {
+    // The robot that it records, which may no longer be the chosen one.
+    let robot = match shown.robot < session.names.len() {
+        true => shown.robot,
+        false => session.chosen(),
+    };
+    let cfg = session.cfg_of(robot);
+    if shown.recording.is_some()
+        && robot != session.chosen()
+        && let Some(name) = session.names.get(robot)
+    {
+        ui.weak(format!("It records {name}, which goes on until Stop."));
+    }
+    if let Some(about) = about(cfg, tile.view, real) {
         ui.weak(about);
     }
     if let Some(problem) = &shown.problem {
@@ -1209,7 +1254,7 @@ fn view(
         View::Cloud => cloud(ui, shown, true),
         View::Camera | View::Depth | View::Thermal => {
             if let Some(picture) = shown.picture.clone() {
-                let (fov, depth) = camera_lens(&session.cfg, &tile.sensor);
+                let (fov, depth) = camera_lens(cfg, &tile.sensor);
                 let colour_only = tile.view == View::Camera && !depth;
                 let why = colour_only.then_some(COLOUR_ONLY);
                 show_picture(ui, shown, &picture, fov, why, around.looking);
@@ -1244,9 +1289,9 @@ const SEES_THERMAL: &str = "Boxes around the things that the robot recognizes, w
                             way. A thermal picture alone tells no names.";
 const CLOSED: &str = "The recording stopped when the Sensors window closed.";
 const CHANGED: &str = "The recording stopped when its view changed to show something else.";
-const OTHER_ROBOT: &str = "The recording stopped when another robot was chosen.";
+const ROBOT_GONE: &str = "The recording stopped: its robot is no longer there.";
 const WHOSE: &str = "The robot whose sensors the views show: the same one that the panel and \
-                     the drive pad act on.";
+                     the drive pad act on. A view that records goes on with its own robot.";
 const ADD: &str = "Another view beside these, of another sensor or the same one: four at most.";
 const MOVE: &str = "Robot properties moves the sensors and writes their places into the \
                     robot's file. Robot > Choose sensors… adds and takes them away.";
@@ -1706,12 +1751,12 @@ fn wheel(input: &egui::InputState) -> f32 {
     input.events.iter().filter_map(points).sum()
 }
 
-/// Where the robot is and how it is turned, in the world.
-fn robot_pose(session: &Session) -> Option<(Vec3, Quat)> {
-    let pose = if session.real_robot().is_some() && !session.is_practice() {
-        session.pose()?
+/// Where the `i`th robot is and how it is turned, in the world.
+fn robot_pose(session: &Session, i: usize) -> Option<(Vec3, Quat)> {
+    let pose = if session.real_robot_of(i).is_some() && !session.is_practice_of(i) {
+        session.pose_of(i)?
     } else {
-        session.true_pose()
+        session.true_pose_of(i)
     };
     let turn = Quat::from_array(pose.orientation.map(|v| v as f32));
     Some((Vec3::from(pose.position.map(|v| v as f32)), turn))

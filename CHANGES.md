@@ -5,6 +5,21 @@ version.
 
 ## Unreleased
 
+- **One frame for a route's steps.** The **Route** tab lists the route in a **Steps** frame, each stop in a frame of its own with going there and each thing done there, all changed in place. While a route runs, each line shows ✔ done, ▶ now or ✖ failed, with why; the separate box of steps is gone.
+- **Replay a route with its ghost.** Each route run is recorded by itself, saved with "route" in its name, and **▶ Replay with ghost** in the Route tab plays it again: a ghost robot in the 3D view, a tick on the timeline for each step, and the step at each moment. Replay speeds are now ½×, 1×, 2× and 4×.
+- **Poses in the Robot menu.** **Poses…** moved from **View** to **Robot**.
+- **Poses window as a tree.** Foldable **Body** and **Arm** sections; the body's joints sit under the joint they hang from, or in groups by name such as **Front right leg**; **Fold all** and **Unfold all**.
+- **Body and arm as one pose.** A robot with a moving 3D model and an arm, such as a robot dog carrying an arm, saves both under one name, listed once as **(body and arm)**. A route's **Take a pose** and `robot.body_pose(name)` move both; a name only the arm has moves the arm. A real robot moves the arm part, never the body.
+- **Every robot is equal.** Each robot's route run is recorded at the same time as the others'; recordings stay with their robot when another is chosen; a run is tried on its own robot; each robot keeps its own map file (`scene__robot.yaml`; the first keeps `scene.yaml`), mapping steps, failure counts and photos; programs, the AI and missions drive the chosen robot; a Sensors recording keeps its robot.
+- **Runs is a tab of Navigation.** Navigation has **Route**, **Map**, **Runs** and **Settings**; **Runs and ghost…** opens it there. Saved window layouts still load.
+- **Styles.** Settings and View offer **Dark**, **Light**, **Blue dark**, **Blue light**, **Green dark**, **Warm light** and **High contrast**. Older settings keep their choice.
+- **Reset settings.** **Settings → Reset** puts chosen groups of settings back as new, after asking, and keeps the old ones as `settings.toml.before-reset`.
+- **Fixed: posing did nothing while the simulation ran.** The model now turns to the pose while the simulation runs, not only while it is paused.
+- **Fixed: Sensor coverage stayed after turning it off** while Choose sensors or Robot properties was open; the button now always decides.
+- **An arm on a walking robot** goes on the middle of its back, as a Go2 carries a D1, instead of near its head.
+
+## v0.0.5
+
 - **The steps of a route, in a box.** While a route runs, the **Route** tab lists every step of the round: ✔ done, ▶ now, ✖ failed with the reason, and the rest to come. It stays after the route ends, until you change the route or start it again.
 - **Finding a thing says so, and can go to it.** A **Find a thing** step that finds it shows **Found the printer**, with where it is, and a notice. Tick **then go up to it** to have the robot stop a number of metres in front of it, facing it, 2 m at first. Programs do the same with `robot.approach("printer", distance=2.0)`; a real robot needs a detector, such as `robosim.Yolo()`. Test suites take `{ approach = "crate", distance = 1.5 }`. The 3D view marks what was found with a ring, an arrow and its name, in the colour of the robot that found it when there are several, until the route starts again or changes.
 - **Poses for any robot with joints.** **View → Poses…** turns the joints of the robot's 3D model, of a humanoid, a robot dog, or any robot whose model has joints, with sliders or by dragging the dots on the robot in the 3D view, and the joints of its arm, by its sliders or its own light blue dots; the arm moves when you let go. Save a pose with a name, and a route's **Take a pose**, a program's `robot.body_pose("wave")` or a suite's `{ body = "wave" }` takes it. A pose of the 3D model moves only the picture of the robot, and a real robot's joints are never moved by it. **Sit down** and **Stand up** are offered only for walking robots whose maker's connection can do them; older routes with them still run.

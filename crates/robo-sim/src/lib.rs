@@ -1096,6 +1096,12 @@ impl Simulation {
         self.body_skin(i).is_none_or(Skin::arrived)
     }
 
+    /// Whether every robot's 3D model is where its joints are held: none is
+    /// still on its way to a body pose.
+    pub fn bodies_arrived(&self) -> bool {
+        (0..self.bodies.len()).all(|i| self.body_arrived_of(i))
+    }
+
     /// The thing that the `i`th robot's last `Step::Find` found, by its
     /// name, and where its middle is: x, y and z. None before one did, and
     /// while it looks again.

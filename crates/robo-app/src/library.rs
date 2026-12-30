@@ -150,13 +150,22 @@ impl Angles {
     }
 }
 
-/// The colours of the panels and menus.
+/// The colours of the panels and menus. Their names, hints and colours are in
+/// theme.rs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Theme {
+    /// Also for a style this version does not know, so that settings from a
+    /// newer version still load.
     #[default]
+    #[serde(other)]
     Dark,
     Light,
+    BlueDark,
+    BlueLight,
+    GreenDark,
+    WarmLight,
+    HighContrast,
 }
 
 /// How much the 3D view draws.

@@ -551,7 +551,7 @@ fn carrying(
         ui.label(format!("• {advice}"));
     }
     ui.add_space(4.0);
-    let file = options.map_file();
+    let file = options.map_file_for(session);
     let drawn = !session.view.map.is_empty();
     ui.horizontal(|ui| {
         if ui.button("Show the map").clicked() {

@@ -94,6 +94,9 @@ pub(super) struct Link {
     /// How the program drives each simulated robot by hand, by its number,
     /// as long as that robot is driven so: see [`Link::driven`].
     driving: Vec<Option<Twist>>,
+    /// The robot that a request without a robot's name is for: the one that
+    /// was chosen when the link was made.
+    lead: usize,
 }
 
 impl Link {
@@ -125,6 +128,7 @@ impl Link {
             orders: Vec::new(),
             moved: Vec::new(),
             driving: Vec::new(),
+            lead: session.chosen(),
         };
         link.skip_failures(session);
         Ok(link)
@@ -283,7 +287,7 @@ impl Link {
     /// Draws what the program plotted in the Graphs window.
     pub(super) fn plot(&mut self, session: &mut Session) {
         let time = if session.is_real() {
-            let Some(body) = session.body_of(0) else {
+            let Some(body) = session.body_of(self.lead) else {
                 return;
             };
             body.time
@@ -562,8 +566,10 @@ fn listen(mut reader: BufReader<TcpStream>, lines: &Mutex<VecDeque<String>>, clo
     closed.store(true, Ordering::Relaxed);
 }
 
-/// What answers a program: the robot and the scene shown now. Its photos go
-/// in the `captures` folder of Robo-Sim's data `folder`.
+/// What answers a program: the robots and the scene shown now. A request
+/// that names no robot is for the chosen one; one that names a robot is for
+/// that one. Its photos go in the `captures` folder of Robo-Sim's data
+/// `folder`.
 pub(super) fn new_guest(
     session: &Session,
     options: &Options,
@@ -573,6 +579,7 @@ pub(super) fn new_guest(
     for (i, name) in session.names.iter().enumerate().skip(1) {
         guest.add_robot(name, session.cfg_of(i).clone())?;
     }
+    guest.lead_by(session.chosen());
     guest.save_photos_in(folder);
     Ok(guest)
 }
@@ -761,7 +768,7 @@ pub fn serve_chats(
                 return;
             }
             match new_guest(&session, &options, &chats.folder) {
-                Ok(guest) => link.guest = guest,
+                Ok(guest) => (link.guest, link.lead) = (guest, session.chosen()),
                 Err(e) => {
                     // It connects again, and starts afresh, when it next
                     // uses a tool.
@@ -784,7 +791,7 @@ pub fn serve_chats(
         // Each chat starts afresh, with the robot and scene shown now.
         link.skip_failures(&session);
         match new_guest(&session, &options, &chats.folder) {
-            Ok(guest) => link.guest = guest,
+            Ok(guest) => (link.guest, link.lead) = (guest, session.chosen()),
             Err(e) => chats.said = format!("{e:#}"),
         }
         chats.moved.clear();

@@ -207,7 +207,8 @@ pub struct Session {
     pub recording: Option<Vec<(usize, Goal)>>,
     /// Whether it is driven by hand.
     by_hand: bool,
-    /// The speed that the chosen robot is driven at by hand now, if it is.
+    /// The speed that the chosen robot is driven at by hand now, if it is:
+    /// each robot's own, as are the fields below up to `failures`.
     hand: Option<Twist>,
     /// How the app shows angles, as the settings say: the panel keeps it so.
     pub angles: Angles,
@@ -218,19 +219,21 @@ pub struct Session {
     said: Vec<Words>,
     /// The thing that a Find step of the simulated robot looks for now.
     finding: Option<Words>,
-    /// The cameras that Photo steps asked to take pictures with, until
-    /// taken.
+    /// The cameras that Photo steps of the chosen robot asked to take
+    /// pictures with, until taken.
     photos: Vec<Cameras>,
     /// Counts up each time the robot is given something else to do, or is
     /// stopped: a route sees so that it was taken over.
     pub orders: u32,
-    /// Counts up each time a step of the chosen robot fails.
+    /// Counts up each time a step of the chosen robot fails: its own count,
+    /// which goes with it when another robot is chosen, and counts on while
+    /// another one is.
     pub failures: u32,
     /// The same for each robot, by its number, whichever is chosen, and why
     /// its last step that failed did.
     failed: Vec<(u32, String)>,
     /// The names of the robots, the first one first: "main", then those that
-    /// the scene adds. Only one for a real robot.
+    /// the scene adds, or the real robots connected beside the first.
     pub names: Vec<String>,
     /// Which robot the panel, the drive pad and the windows act on: its
     /// fields above are its own.
@@ -257,8 +260,11 @@ struct Member {
     history: History,
     seen: Sensors,
     by_hand: bool,
+    hand: Option<Twist>,
     finding: Option<Words>,
+    photos: Vec<Cameras>,
     orders: u32,
+    failures: u32,
     /// Its laser scanner measured since its view was last updated.
     fresh: bool,
 }
@@ -281,8 +287,11 @@ impl Member {
             history: History::default(),
             seen: Sensors::default(),
             by_hand: false,
+            hand: None,
             finding: None,
+            photos: Vec::new(),
             orders: 0,
+            failures: 0,
             fresh: false,
         })
     }
@@ -504,6 +513,27 @@ impl Session {
             Mode::Real { links, .. } => links.get(i).map(|link| link.file.as_path()),
             Mode::Simulated { .. } => None,
         }
+    }
+
+    /// The robot file of the `i`th robot: the real robot's, or in the
+    /// simulation `first_file` for the first one, and for each other one the
+    /// file in `robots` that `scene` names for it. None if it is not known.
+    pub fn file_of(
+        &self,
+        i: usize,
+        first_file: &Path,
+        scene: &Scene,
+        robots: &Path,
+    ) -> Option<PathBuf> {
+        if self.is_real() {
+            return self.real_file_of(i).map(Path::to_path_buf);
+        }
+        if i == 0 {
+            return Some(first_file.to_path_buf());
+        }
+        let name = self.names.get(i)?;
+        let other = scene.robots.iter().find(|r| r.name.trim() == name)?;
+        robot_file(robots, &other.file)
     }
 
     /// How each real robot was connected, the first one first. Empty in the
@@ -753,13 +783,19 @@ impl Session {
         self.chosen
     }
 
+    /// The chosen robot's name: "main" for the first.
+    pub fn chosen_name(&self) -> &str {
+        self.names.get(self.chosen).map_or(MAIN, String::as_str)
+    }
+
     /// Lets the panel, the drive pad and the windows act on the `i`th robot.
-    /// The others go on with what they were told.
+    /// The others go on with what they were told, and each keeps what is its
+    /// own: its steps, its counts and the photos that it asked for.
     pub fn choose(&mut self, i: usize) {
         if i == self.chosen || i >= self.crew.len() {
             return;
         }
-        // The one driven by hand stops: the drive pad leaves it.
+        // The one driven by hand stops, for safety: the drive pad leaves it.
         self.manual(None);
         self.swap_in(i);
         // As it measured while another one was chosen.
@@ -780,7 +816,7 @@ impl Session {
     /// Does `f` with the `i`th robot's fields in the session's place, as if
     /// it were chosen, and then chooses the one that was again. Only its
     /// fields trade: nothing else changes.
-    fn as_robot<T>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub(crate) fn as_robot<T>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> T) -> T {
         let was = self.chosen;
         if i == was || i >= self.crew.len() {
             return f(self);
@@ -881,8 +917,11 @@ impl Session {
         swap(&mut self.history, &mut member.history);
         swap(&mut self.seen, &mut member.seen);
         swap(&mut self.by_hand, &mut member.by_hand);
+        swap(&mut self.hand, &mut member.hand);
         swap(&mut self.finding, &mut member.finding);
+        swap(&mut self.photos, &mut member.photos);
         swap(&mut self.orders, &mut member.orders);
+        swap(&mut self.failures, &mut member.failures);
     }
 
     /// The robot file of the `i`th robot, as it runs.
@@ -916,14 +955,43 @@ impl Session {
         self.sim().look_of(i, camera)
     }
 
-    /// The same for a thermal camera.
-    pub fn feel(&self, camera: &Camera) -> Heat {
-        self.sim().feel_of(self.chosen, camera)
-    }
-
     /// What a 3D lidar on the chosen robot measures now.
     pub fn sweep(&self, lidar: &Lidar3d) -> Vec<[f32; 3]> {
         self.sim().sweep_of(self.chosen, lidar)
+    }
+
+    /// Where the `i`th robot really is, chosen or not.
+    pub fn true_pose_of(&self, i: usize) -> Pose {
+        self.sim().pose_of(i)
+    }
+
+    /// What a thermal camera on the `i`th robot, chosen or not, feels now.
+    pub fn feel_of(&self, i: usize, camera: &Camera) -> Heat {
+        self.sim().feel_of(i, camera)
+    }
+
+    /// `sweep` for the `i`th robot, chosen or not.
+    pub fn sweep_of(&self, i: usize, lidar: &Lidar3d) -> Vec<[f32; 3]> {
+        self.sim().sweep_of(i, lidar)
+    }
+
+    /// What the `i`th robot's sensors measured last, chosen or not.
+    pub fn seen_of(&self, i: usize) -> &Sensors {
+        match self.crew.get(i) {
+            Some(member) if i != self.chosen => &member.seen,
+            _ => &self.seen,
+        }
+    }
+
+    /// `pose` for the `i`th robot, chosen or not.
+    pub fn pose_of(&self, i: usize) -> Option<Pose> {
+        match self.crew.get(i) {
+            Some(member) if i != self.chosen => {
+                let measured = member.seen.odom.as_ref().map(|o| o.pose);
+                member.view.pose.or(measured)
+            }
+            _ => self.pose(),
+        }
     }
 
     /// The tool on the chosen robot's arm, if it has one.
@@ -982,6 +1050,14 @@ impl Session {
     /// Whether the chosen robot is a virtual one, to practise with.
     pub fn is_practice(&self) -> bool {
         self.link().is_some_and(|link| link.practice.is_some())
+    }
+
+    /// The same for the `i`th robot, chosen or not.
+    pub fn is_practice_of(&self, i: usize) -> bool {
+        match &self.mode {
+            Mode::Real { links, .. } => links.get(i).is_some_and(|l| l.practice.is_some()),
+            Mode::Simulated { .. } => false,
+        }
     }
 
     /// Whether goals have any effect: not while it only listens.
@@ -1048,14 +1124,23 @@ impl Session {
 
     /// The same for the `i`th robot, chosen or not.
     pub fn take_photos_of(&mut self, i: usize) -> Vec<Cameras> {
-        match &mut self.mode {
-            Mode::Simulated { run, .. } if i != self.chosen => run.pilot_mut(i).take_photos(),
-            Mode::Real { links, .. } if i != self.chosen => match links.get_mut(i) {
-                Some(link) => std::mem::take(&mut link.photos),
-                None => Vec::new(),
-            },
-            _ => self.take_photos(),
+        if i == self.chosen {
+            return self.take_photos();
         }
+        // Those that it asked for while it was chosen, if not taken then.
+        let mut photos = match self.crew.get_mut(i) {
+            Some(member) => std::mem::take(&mut member.photos),
+            None => Vec::new(),
+        };
+        match &mut self.mode {
+            Mode::Simulated { run, .. } => photos.append(&mut run.pilot_mut(i).take_photos()),
+            Mode::Real { links, .. } => {
+                if let Some(link) = links.get_mut(i) {
+                    photos.append(&mut link.photos);
+                }
+            }
+        }
+        photos
     }
 
     /// What the real robot's microphone heard since this was last asked.
@@ -1077,8 +1162,13 @@ impl Session {
     /// Where `frame` is on the real robot, from its tf: the position and the
     /// rotation (x, y, z, w) from its body.
     pub fn frame(&self, frame: &str) -> Option<([f64; 3], [f64; 4])> {
-        let frames = self.real_robot()?.frames.as_ref()?;
-        let odom = self.odom.as_ref();
+        self.frame_of(self.chosen, frame)
+    }
+
+    /// `frame` for the `i`th real robot, chosen or not.
+    pub fn frame_of(&self, i: usize, frame: &str) -> Option<([f64; 3], [f64; 4])> {
+        let frames = self.real_robot_of(i)?.frames.as_ref()?;
+        let odom = self.seen_of(i).odom.as_ref();
         let base = odom.map_or("", |o| o.child_frame_id.as_str());
         let place = frames.place(frame, frames.base(base))?;
         let t = place.translation.vector;
@@ -1550,6 +1640,7 @@ impl Session {
         // A route of another robot sees that it was stopped too.
         for member in &mut self.crew {
             member.orders = member.orders.wrapping_add(1);
+            member.hand = None;
         }
         match &mut self.mode {
             Mode::Simulated { run, .. } => {
@@ -1758,9 +1849,9 @@ impl Session {
                     }
                     // The driver ends the steps when one fails, and says why
                     // once. Every robot's failure counts in `failed`, which a
-                    // route of its own watches. Only the chosen one's pops up
-                    // and counts in `failures` too, for a running program
-                    // that drives it: another one's is a notice.
+                    // route of its own watches, and in its own `failures`.
+                    // Only the chosen one's pops up: another one's is a
+                    // notice.
                     if let Some(why) = report.failed {
                         let text = named(crate::programs::stopped(&why));
                         if mine {
@@ -1768,6 +1859,9 @@ impl Session {
                             self.error = Some(text);
                         } else {
                             self.notice = Some(text);
+                            if let Some(member) = self.crew.get_mut(i) {
+                                member.failures = member.failures.wrapping_add(1);
+                            }
                         }
                         count(&mut self.failed, i, why);
                     }
@@ -1854,6 +1948,9 @@ impl Session {
                     let name = self.names.get(i).map_or(MAIN, String::as_str);
                     self.notice = Some(format!("{name}: {text}"));
                     count(&mut self.failed, i, why);
+                    if let Some(member) = self.crew.get_mut(i) {
+                        member.failures = member.failures.wrapping_add(1);
+                    }
                 }
             }
             let lead = run.pilot_mut(self.chosen);
@@ -2023,7 +2120,10 @@ fn at_rest(run: &Runner, view: &View, chosen: usize) -> bool {
         let pilot = run.pilot(i);
         !pilot.goals.is_empty() || pilot.manual.is_some() || pilot.busy()
     });
-    done && others && !told && run.sim.time() > 1.0 && run.sim.at_rest()
+    // A 3D model on its way to a body pose, as the Poses window holds it,
+    // moves only while the simulation steps.
+    let posed = run.sim.bodies_arrived();
+    done && others && !told && run.sim.time() > 1.0 && run.sim.at_rest() && posed
 }
 
 /// Counts a failed step of the `i`th robot in `failed`, and keeps `why`.
@@ -2249,6 +2349,10 @@ mod tests {
         session.advance_anyway(0.001);
         assert_eq!((session.failures_of(0), session.failures_of(1)), (0, 1));
         assert_eq!(session.failure_of(1), "found no 'piano'");
+        // Each robot's own count goes with it when it is chosen.
+        assert_eq!(session.failures, 0);
+        session.choose(1);
+        assert_eq!(session.failures, 1);
         let told = session.notice.unwrap_or_default();
         assert!(told.starts_with("helper: "), "{told}");
         Ok(())

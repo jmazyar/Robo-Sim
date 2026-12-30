@@ -776,7 +776,7 @@ const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make
 const BY_HAND: &str = "Map a room with a 2D lidar, such as an RPLIDAR, carried by hand and \
                        plugged into this computer: no robot needed";
 const REPLAY: &str = "Play a ROS 2 recording of a robot, a bag, as if the robot were connected now";
-const SETTINGS: &str = "Theme, graphics, updates, data folder and robot addresses, in one place";
+const SETTINGS: &str = "Style, graphics, updates, data folder and robot addresses, in one place";
 const RESET_LAYOUT: &str = "Programs, navigation, graphs and the terminal go below the 3D view \
                             again, and the other windows float";
 const NAVIGATION: &str = "A route of spots and places to go to, and the map that it draws";
@@ -859,7 +859,6 @@ impl Menus<'_, '_> {
             (&mut show.navigation, "Navigation"),
             (&mut show.missions, "AI missions"),
             (&mut self.graphs.open, "Graphs"),
-            (&mut show.runs, "Runs"),
             (&mut show.terminal, "Terminal"),
             (&mut show.python, "Python setup"),
             (&mut self.shop.open, "Get robots"),
@@ -1009,12 +1008,20 @@ impl Menus<'_, '_> {
             }
             if tip(ui, not_real, "Choose sensors…", "Add or remove sensors") {
                 self.show.fit = true;
+                // Its sensors' coverage shows; the toolbar button hides it.
+                self.show.coverage = true;
                 front(ui, "Choose sensors");
             }
             let hover = "Size, speeds and where its sensors are, without editing its file";
             if tip(ui, not_real, "Robot properties…", hover) {
                 self.show.properties = true;
                 front(ui, "Robot properties");
+            }
+            // Any robot with joints: of its 3D model, or of its arm.
+            let why_not = crate::body::why_not(&self.session.cfg);
+            if tip(ui, why_not, "Poses…", crate::body::MENU_TIP) {
+                self.show.body = true;
+                front(ui, crate::body::TITLE);
             }
             if tip(ui, not_real, "Faults…", FAULTS_TIP) {
                 self.show.faults = true;
@@ -1026,8 +1033,10 @@ impl Menus<'_, '_> {
             }
             let hover = "Record what the robot does, play it back, and compare it with a ghost";
             if tip(ui, None, "Runs and ghost…", hover) {
+                // The Runs tab of the Navigation window.
                 self.show.runs = true;
-                front(ui, "Runs");
+                self.show.navigation = true;
+                front(ui, "Navigation");
             }
         });
         ui.menu_button("Scene", |ui| {
@@ -1177,12 +1186,6 @@ impl Menus<'_, '_> {
             let moves = egui::Checkbox::new(&mut self.show.arm, "Move the arm");
             let moves = ui.add_enabled(has_arm, moves).on_hover_text(ARM);
             moves.on_disabled_hover_text(NO_ARM);
-            // Any robot with joints: of its 3D model, or of its arm.
-            let why_not = crate::body::why_not(&self.session.cfg);
-            if tip(ui, why_not, "Poses…", crate::body::MENU_TIP) {
-                self.show.body = true;
-                front(ui, crate::body::TITLE);
-            }
             ui.separator();
             ui.label("Graphics");
             let mut graphics = self.files.1.graphics;
@@ -1197,10 +1200,11 @@ impl Menus<'_, '_> {
                 self.files.1.graphics = graphics;
                 self.files.0.save_settings(&self.files.1);
             }
-            ui.label("Panels");
+            ui.label("Style");
             let mut theme = self.files.1.theme;
-            ui.radio_value(&mut theme, Theme::Dark, "Dark");
-            ui.radio_value(&mut theme, Theme::Light, "Light");
+            for this in Theme::ALL {
+                ui.radio_value(&mut theme, this, this.name());
+            }
             if theme != self.files.1.theme {
                 self.files.1.theme = theme;
                 self.files.0.save_settings(&self.files.1);
@@ -2120,7 +2124,7 @@ pub const FROM_MAP: &str = " from its map";
 /// Makes a scene from the map that the robot drew now, or else from the saved
 /// one, and simulates it. Says why when it cannot, and returns whether it did.
 pub fn make_scene(session: &mut Session, options: &mut Options, files: &mut Files) -> bool {
-    let file = options.map_file();
+    let file = options.map_file_for(session);
     let drawn = !session.view.map.is_empty();
     // What the simulated robot drew now, and not an older file.
     let now = session.drawn_map().filter(|_| drawn);

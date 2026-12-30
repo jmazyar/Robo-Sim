@@ -150,7 +150,9 @@ enum Request {
         distance: f64,
     },
     /// The robot's 3D model takes its body pose called `name`, one of its
-    /// skin's `poses`, as a step. A real robot is not moved by it.
+    /// skin's `poses`, and its arm goes to its pose of that name, either or
+    /// both, as a step. A real robot's body is not moved by it, but its arm
+    /// is, as with `Pose`.
     Body {
         name: String,
     },
@@ -256,7 +258,7 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
         request => match running.as_mut().context("nothing was started")? {
             Run::Sim(run) => run.answer(request, robot.as_deref())?,
             Run::Real(run) => {
-                robot_index(&[MAIN.to_owned()], robot.as_deref())?;
+                robot_index(&[MAIN.to_owned()], robot.as_deref(), 0)?;
                 run.answer(request)?;
             }
         },
@@ -376,20 +378,30 @@ fn skin_of(robot: &RobotConfig) -> Option<&robo_msgs::Skin> {
     }
 }
 
-/// The step that turns the robot's 3D model to its body pose called `name`,
-/// or why it cannot.
+/// The step that turns the robot's 3D model to its body pose called `name`
+/// and moves its arm, its own or one it carries, to its pose of that name:
+/// either or both, as the robot has them. Or why it cannot: it has neither.
 fn body_step(robot: &RobotConfig, name: &str) -> anyhow::Result<Step> {
     let name = name.trim();
-    let Some(skin) = skin_of(robot) else {
-        bail!("an arm has no body poses: robot.pose moves it to one of its poses");
+    let body: Vec<&str> = match skin_of(robot) {
+        Some(skin) => skin.poses.keys().map(String::as_str).collect(),
+        None => Vec::new(),
     };
-    if !skin.poses.contains_key(name) {
-        let names: Vec<&str> = skin.poses.keys().map(String::as_str).collect();
-        ensure!(!names.is_empty(), "this robot has no body poses yet");
-        let names = names.join(", ");
-        bail!("this robot has no body pose '{name}'; its body poses are {names}");
+    let arm = robot.arm().map(|a| a.pose_names()).unwrap_or_default();
+    if body.contains(&name) || arm.contains(&name) {
+        return Ok(Step::Body(robo_msgs::Words::new(name)?));
     }
-    Ok(Step::Body(robo_msgs::Words::new(name)?))
+    let (body, arm) = (body.join(", "), arm.join(", "));
+    let why = match (body.is_empty(), arm.is_empty()) {
+        (true, true) => "this robot has no body poses yet".to_owned(),
+        (false, true) => format!("this robot has no body pose '{name}'; its body poses are {body}"),
+        (true, false) => format!("this robot has no pose '{name}'; its arm's poses are {arm}"),
+        (false, false) => format!(
+            "this robot has no pose '{name}'; its body poses are {body}, and its arm's poses \
+             are {arm}"
+        ),
+    };
+    bail!(why)
 }
 
 /// How many steps the `i`th robot has yet to do, with the one it does now.
@@ -422,10 +434,10 @@ fn addressed(line: &str) -> anyhow::Result<(Request, Option<String>)> {
 }
 
 /// The number of the robot called `name` among `names`, the first one first:
-/// 0 without a name.
-fn robot_index(names: &[String], name: Option<&str>) -> anyhow::Result<usize> {
+/// `lead` without a name.
+fn robot_index(names: &[String], name: Option<&str>, lead: usize) -> anyhow::Result<usize> {
     let Some(name) = name else {
-        return Ok(0);
+        return Ok(lead);
     };
     let same = |n: &String| n.eq_ignore_ascii_case(name.trim());
     match names.iter().position(same) {
@@ -1030,7 +1042,8 @@ fn failed(error: &anyhow::Error) -> String {
 /// Answers a program, such as one with `python/robosim.py`, with a
 /// simulation that the caller owns and runs, as the app does with the one
 /// that it shows. A request may name the robot that it is for, as
-/// `"robot": "helper"`; without, it is for the first one.
+/// `"robot": "helper"`; without, it is for the lead robot: the first one,
+/// unless [`Guest::lead_by`] chose another.
 pub struct Guest {
     /// What it knows of each robot, the first one first.
     seats: Vec<Seat>,
@@ -1038,6 +1051,8 @@ pub struct Guest {
     names: Vec<String>,
     /// The robot that the last request was for.
     asked: usize,
+    /// The robot that a request without a name is for.
+    lead: usize,
     /// When the program last asked something of a real robot, or its step
     /// ended.
     asked_at: Instant,
@@ -1051,6 +1066,7 @@ impl Guest {
             seats: vec![Seat::new(0, robot, scene)?],
             names: vec![MAIN.to_owned()],
             asked: 0,
+            lead: 0,
             asked_at: Instant::now(),
             waiting: false,
         })
@@ -1065,6 +1081,16 @@ impl Guest {
         self.seats.push(seat);
         self.names.push(name.to_owned());
         Ok(())
+    }
+
+    /// Makes the `i`th robot the one that a request without a name is for,
+    /// such as the robot chosen in the app. Nothing if there is no such
+    /// robot.
+    pub fn lead_by(&mut self, i: usize) {
+        if i < self.seats.len() {
+            self.lead = i;
+            self.asked = i;
+        }
     }
 
     /// Tells the program why a step of the `robot`th robot failed, when the
@@ -1108,7 +1134,7 @@ impl Guest {
     /// name it gives.
     pub fn robot_for(&self, line: &str) -> Result<usize, String> {
         let (_, name) = addressed(line).map_err(|e| failed(&e))?;
-        let asked = robot_index(&self.names, name.as_deref());
+        let asked = robot_index(&self.names, name.as_deref(), self.lead);
         asked.map_err(|e| failed(&e))
     }
 
@@ -1120,7 +1146,7 @@ impl Guest {
     /// Takes the robot called `name` for what the program asks now, or the
     /// first without a name. Returns its number.
     fn ask_for(&mut self, name: Option<&str>) -> anyhow::Result<usize> {
-        self.asked = robot_index(&self.names, name)?;
+        self.asked = robot_index(&self.names, name, self.lead)?;
         Ok(self.asked)
     }
 
@@ -1822,10 +1848,16 @@ impl Seat {
                 );
                 bail!(why);
             }
-            // Nothing moves: the program hears so.
+            // The body never moves: the program hears so. An arm with a pose
+            // of that name goes to it, as with `Pose`.
             Request::Body { name: pose } => {
-                body_step(&self.robot, &pose)?;
-                self.note = Some(NO_BODY.to_owned());
+                let step = body_step(&self.robot, &pose)?;
+                let arm = self.robot.arm();
+                if arm.is_some_and(|a| a.pose(pose.trim()).is_some()) {
+                    self.real_later(body, name, step)?;
+                } else {
+                    self.note = Some(NO_BODY.to_owned());
+                }
             }
             Request::State => {}
         }
@@ -2974,6 +3006,27 @@ name = "crate"
         let reply = ask(&mut guest, r#"{"do":"body","name":"bow"}"#);
         let error = reply["error"].as_str().unwrap_or_default();
         assert!(error.contains("its body poses are wave"), "{reply}");
+    }
+
+    /// A body pose with the name of a pose of the arm that the robot carries
+    /// is a step too: the arm goes to its pose.
+    #[test]
+    fn a_body_pose_can_name_a_pose_of_the_arm() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let robot = RobotConfig::load(format!("{root}/robots/amr_arm.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+        let mut runner = Runner::new(&robot, &scene).unwrap();
+        let mut guest = Guest::new(robot, scene).unwrap();
+        let mut seen = Sensors::default();
+        let mut ask = |g: &mut Guest, line: &str| match g.answer(&mut runner, &mut seen, line) {
+            Answer::Now(reply) => serde_json::from_str::<Value>(&reply).unwrap(),
+            Answer::After(_) => panic!("{line} waited"),
+        };
+        let reply = ask(&mut guest, r#"{"do":"body","name":"home"}"#);
+        assert_eq!(reply["state"]["steps"], 1, "{reply}");
+        let reply = ask(&mut guest, r#"{"do":"body","name":"bow"}"#);
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("its arm's poses are home"), "{reply}");
     }
 
     #[test]

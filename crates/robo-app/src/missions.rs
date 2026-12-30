@@ -48,9 +48,9 @@ const REMEMBER: &str = "It notes where it saw things, so that it looks there fir
 const START: &str = "Makes the plan and carries it out with the robot in the view";
 const REAL: &str = "Real robots are connected: tick \"Let the AI drive the real robot\" above \
                     first.";
-const LISTENS: &str = "The mission drives the first robot, which only listens: choose Let it \
+const LISTENS: &str = "The mission drives the chosen robot, which only listens: choose Let it \
                        drive for it in the Real robot window first.";
-const REAL_MISSIONS: &str = "On a real robot, a mission drives the first robot. To find or \
+const REAL_MISSIONS: &str = "On a real robot, a mission drives the chosen robot. To find or \
                              photograph things, it needs something that recognizes things in \
                              its camera's pictures: an AI service that sees pictures, or a \
                              model on this computer. Without one, only missions that go to \
@@ -401,9 +401,9 @@ struct Now {
     real: bool,
     /// The user lets the AI drive the real robots connected now.
     leave: bool,
-    /// The first robot, which the mission drives, may move: always so in
+    /// The chosen robot, which the mission drives, may move: always so in
     /// the simulation.
-    first_drives: bool,
+    chosen_drives: bool,
     /// Python writes or runs a program, maybe a mission.
     busy: bool,
     /// Python runs a mission or a test of one.
@@ -469,7 +469,7 @@ impl Missions {
             Some(OTHER)
         } else if live && now.real && !now.leave {
             Some(REAL)
-        } else if live && now.real && !now.first_drives {
+        } else if live && now.real && !now.chosen_drives {
             Some(LISTENS)
         } else if self.task.trim().is_empty() {
             Some(NO_TASK)
@@ -810,7 +810,7 @@ impl Missions {
     ) -> anyhow::Result<()> {
         let task = self.task.trim().to_owned();
         ensure!(!task.is_empty(), NO_TASK);
-        let robot = options.robot.display().to_string();
+        let robot = crate::programs::chosen_file(session, options);
         let scene = options.scene.display().to_string();
         let photos = self.photos.to_string();
         let mut args = vec!["--mission", task.as_str(), "--robot", robot.as_str()];
@@ -838,7 +838,7 @@ impl Missions {
     ) -> anyhow::Result<()> {
         let task = self.task.trim().to_owned();
         ensure!(!task.is_empty(), NO_TASK);
-        let robot = options.robot.display().to_string();
+        let robot = crate::programs::chosen_file(session, options);
         let scene = options.scene.display().to_string();
         let runs = self.runs.to_string();
         let mut args = vec!["--test", task.as_str(), "--seeds", runs.as_str()];
@@ -949,7 +949,7 @@ pub fn tab(
     let now = Now {
         real,
         leave: assist.leave.given(&session),
-        first_drives: !real || session.real_robot_of(0).is_some_and(|r| r.driving),
+        chosen_drives: !real || session.real_robot().is_some_and(|r| r.driving),
         busy: programs.busy(),
         mine: programs.on_mission(),
         live: programs.runs(),

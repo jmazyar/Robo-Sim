@@ -14,6 +14,8 @@ use egui::RichText;
 
 const ABOUT: &str = "Every change is saved at once, in settings.toml in the data folder.";
 const THEME: &str = "The colours of the panels, menus and windows.";
+const STYLE_HINT: &str = "Click a style to use it at once. Light styles suit bright rooms; High \
+                          contrast is the easiest to read.";
 const GRAPHICS: &str = "How much the 3D view draws. Light uses the least power and suits slow \
                         computers and laptops on battery.";
 const ANGLES: &str = "How the app shows angles, and how its fields take them. Files keep \
@@ -33,6 +35,9 @@ const AI: &str = "Which AI writes programs, answers about runs and drives, and i
 const PYTHON: &str = "Which Python runs programs, the AI and listening: Robo-Sim's own, which \
                       it can set up in its data folder, or this computer's.";
 const RECENT: &str = "The robots and scenes used last, which the welcome window offers.";
+const RESET: &str = "Puts the chosen settings back as they were when the app was new. Your \
+                     robots, scenes, maps, programs and recordings are never touched.";
+const BEFORE_RESET: &str = "settings.toml.before-reset";
 const WELCOME: &str = "The window with the first steps. It shows at the next start, and closing \
                        it there turns this off again. Help > Welcome shows it at any time.";
 
@@ -44,7 +49,7 @@ const GROUPS: [(&str, &[Section]); 4] = [
     ("Appearance", &[Section::Look, Section::Units]),
     ("Programs", &[Section::Ai, Section::Python]),
     ("Robots", &[Section::RealRobots, Section::Start]),
-    ("App", &[Section::Updates, Section::Folder]),
+    ("App", &[Section::Updates, Section::Folder, Section::Reset]),
 ];
 
 /// One section of the settings window.
@@ -59,6 +64,7 @@ enum Section {
     Start,
     Updates,
     Folder,
+    Reset,
 }
 
 impl Section {
@@ -72,13 +78,42 @@ impl Section {
             Section::Start => "Start",
             Section::Updates => "Updates",
             Section::Folder => "Data folder",
+            Section::Reset => "Reset",
         }
     }
 }
 
-/// The section the settings window shows.
+/// The section the settings window shows, and what Reset puts back.
 #[derive(Resource, Default)]
-pub struct SettingsPage(Section);
+pub struct SettingsPage {
+    section: Section,
+    reset: Reset,
+}
+
+/// What Reset puts back, and whether it asks to be sure.
+struct Reset {
+    look: bool,
+    lists: bool,
+    real: bool,
+    programs: bool,
+    sources: bool,
+    welcome: bool,
+    asking: bool,
+}
+
+impl Default for Reset {
+    fn default() -> Self {
+        Self {
+            look: true,
+            lists: true,
+            real: false,
+            programs: false,
+            sources: false,
+            welcome: false,
+            asking: false,
+        }
+    }
+}
 
 pub fn window(
     mut contexts: EguiContexts,
@@ -109,11 +144,11 @@ pub fn window(
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.set_width(TREE_WIDTH);
-                    tree(ui, &mut page.0);
+                    tree(ui, &mut page.section);
                 });
                 ui.separator();
                 ui.vertical(|ui| {
-                    let section = page.0;
+                    let section = page.section;
                     egui::ScrollArea::vertical()
                         .id_salt("settings section")
                         .auto_shrink(false)
@@ -136,6 +171,9 @@ pub fn window(
                                 Section::Folder => {
                                     folder(ui, library);
                                     false
+                                }
+                                Section::Reset => {
+                                    reset(ui, library, settings, &mut page.reset)
                                 }
                             };
                         });
@@ -176,10 +214,17 @@ fn tree(ui: &mut egui::Ui, chosen: &mut Section) {
 fn look(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     let mut changed = false;
     let theme = settings.theme;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Panels").on_hover_text(THEME);
-        ui.radio_value(&mut settings.theme, Theme::Dark, "Dark");
-        ui.radio_value(&mut settings.theme, Theme::Light, "Light");
+    ui.label("Style").on_hover_text(THEME);
+    ui.weak(STYLE_HINT);
+    egui::Grid::new("styles").show(ui, |ui| {
+        for (i, this) in Theme::ALL.into_iter().enumerate() {
+            if style_choice(ui, this, settings.theme == this) {
+                settings.theme = this;
+            }
+            if i % 2 == 1 {
+                ui.end_row();
+            }
+        }
     });
     if settings.theme != theme {
         set_theme(ui.ctx(), settings.theme);
@@ -197,6 +242,23 @@ fn look(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     }
     changed |= settings.graphics != graphics;
     changed
+}
+
+/// A small square in the style's colours and its name. True when clicked.
+fn style_choice(ui: &mut egui::Ui, theme: Theme, chosen: bool) -> bool {
+    ui.horizontal(|ui| {
+        let size = egui::vec2(16.0, 16.0);
+        let (rect, square) = ui.allocate_exact_size(size, egui::Sense::click());
+        let (panel, accent) = theme.swatch();
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, panel);
+        let border = egui::Stroke::new(2.0, accent);
+        painter.rect_stroke(rect, 3.0, border, egui::StrokeKind::Inside);
+        let name = ui.add(egui::Button::selectable(chosen, theme.name()));
+        let name = name.on_hover_text(theme.hint());
+        square.on_hover_text(theme.hint()).clicked() || name.clicked()
+    })
+    .inner
 }
 
 /// The units of angles.
@@ -339,6 +401,112 @@ fn start(ui: &mut egui::Ui, settings: &mut Settings, welcome_now: &mut bool) -> 
         }
     }
     changed
+}
+
+/// Puts the chosen groups of settings back as they were when the app was
+/// new, after asking to be sure. The settings as they were are kept beside
+/// them first. Returns whether they changed.
+fn reset(ui: &mut egui::Ui, library: &Library, settings: &mut Settings, what: &mut Reset) -> bool {
+    ui.weak(RESET);
+    let choices = [
+        (
+            &mut what.look,
+            "Look and layout",
+            "Style, graphics, units, the side panel, the toolbar and where the windows are",
+        ),
+        (
+            &mut what.lists,
+            "Recent lists",
+            "The recent robots, scenes and folders, and the robot and scene to start with",
+        ),
+        (
+            &mut what.real,
+            "Real robots",
+            "The namespace and the addresses kept for real robots",
+        ),
+        (
+            &mut what.programs,
+            "AI and Python",
+            "Which AI and which Python are used. Keys are not deleted",
+        ),
+        (
+            &mut what.sources,
+            "Live sources",
+            "The webcams and other sources that sensors take their measurements from",
+        ),
+        (
+            &mut what.welcome,
+            "Welcome window",
+            "Shows the first steps again at the next start",
+        ),
+    ];
+    for (on, name, about) in choices {
+        ui.checkbox(on, name).on_hover_text(about);
+    }
+    let any = what.look || what.lists || what.real || what.programs || what.sources || what.welcome;
+    if !what.asking {
+        let button = ui.add_enabled(any, egui::Button::new("Reset the chosen settings…"));
+        if button.on_disabled_hover_text("Choose at least one").clicked() {
+            what.asking = true;
+        }
+        return false;
+    }
+    ui.colored_label(crate::theme::orange(), "This cannot be undone from the app. Reset?");
+    ui.weak(format!("The settings as they are now are kept as {BEFORE_RESET}."));
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.button("Yes, reset").clicked() {
+            let folder = library.folder();
+            let kept = std::fs::copy(folder.join("settings.toml"), folder.join(BEFORE_RESET));
+            if let Err(e) = kept {
+                warn!("The settings could not be kept before the reset: {e}");
+            }
+            put_back(ui.ctx(), settings, what);
+            what.asking = false;
+            changed = true;
+        }
+        if ui.button("Cancel").clicked() {
+            what.asking = false;
+        }
+    });
+    changed
+}
+
+/// Puts the chosen groups back as they are in a new app.
+fn put_back(ctx: &egui::Context, settings: &mut Settings, what: &Reset) {
+    let new = Settings::default();
+    if what.look {
+        settings.theme = new.theme;
+        settings.graphics = new.graphics;
+        settings.angles = new.angles;
+        settings.panel_width = new.panel_width;
+        settings.panel_hidden = new.panel_hidden;
+        settings.toolbar_folded = new.toolbar_folded;
+        settings.toolbar_hidden = new.toolbar_hidden;
+        set_theme(ctx, settings.theme);
+        crate::dock::reset_layout();
+    }
+    if what.lists {
+        settings.recent = new.recent;
+        settings.recent_folders = new.recent_folders;
+        settings.last_robot = new.last_robot;
+        settings.last_scene = new.last_scene;
+    }
+    if what.real {
+        settings.namespace = new.namespace;
+        settings.addresses = new.addresses;
+        settings.recent_addresses = new.recent_addresses;
+    }
+    if what.programs {
+        settings.ai = new.ai;
+        settings.python = new.python;
+    }
+    if what.sources {
+        settings.live_sources = new.live_sources;
+    }
+    if what.welcome {
+        settings.welcomed = new.welcomed;
+    }
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {

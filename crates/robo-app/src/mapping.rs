@@ -76,7 +76,8 @@ const RUN: &str = "Test a mission here, then run it on the real robot. On its Dr
                    choose the map saved for this scene as Map, so that the robot starts from \
                    it.";
 
-/// What the steps remember between frames.
+/// What the steps remember between frames: each robot's own, so that
+/// mapping with one robot does not tick the steps of another.
 #[derive(Default)]
 pub struct Guide {
     /// The step that is open, from 0, if one is.
@@ -85,12 +86,38 @@ pub struct Guide {
     made: bool,
     /// Open the first step that is not done yet, when they show next.
     jump: bool,
+    /// The robot that `open` and `made` are of, by its name.
+    robot: String,
+    /// The same of each other robot, by its name, while it is not chosen.
+    kept: Vec<(String, Option<usize>, bool)>,
 }
 
 impl Guide {
     /// Opens the first step that is not done yet, when the steps show next.
     pub fn jump(&mut self) {
         self.jump = true;
+    }
+
+    /// Puts what the steps remember of `robot`, the chosen one, in place,
+    /// and keeps that of the one before.
+    fn follow(&mut self, robot: &str) {
+        if self.robot == robot {
+            return;
+        }
+        let at = self.kept.iter().position(|(name, ..)| name == robot);
+        let (open, made) = match at {
+            Some(k) => {
+                let (_, open, made) = self.kept.swap_remove(k);
+                (open, made)
+            }
+            None => (None, false),
+        };
+        let was = std::mem::replace(&mut self.robot, robot.to_owned());
+        let open = std::mem::replace(&mut self.open, open);
+        let made = std::mem::replace(&mut self.made, made);
+        if !was.is_empty() {
+            self.kept.push((was, open, made));
+        }
     }
 }
 
@@ -113,9 +140,10 @@ fn first_to_do(done: &[bool]) -> usize {
 }
 
 /// The steps, as a numbered list: a click on one opens it, under its title.
-/// `saved`: the map of this scene is saved.
+/// `saved`: the chosen robot's map of this scene is saved.
 pub fn steps(ui: &mut egui::Ui, guide: &mut Guide, reach: &mut Reach<'_>, saved: bool) {
     let session = &*reach.session;
+    guide.follow(session.chosen_name());
     let drawn = !session.view.map.is_empty();
     let made = guide.made || session.scene_name.contains(FROM_MAP);
     let done = [
@@ -228,7 +256,7 @@ fn drive(ui: &mut egui::Ui, reach: &mut Reach<'_>, drawn: bool) {
 }
 
 fn save(ui: &mut egui::Ui, reach: &mut Reach<'_>, drawn: bool, saved: bool) {
-    let file = reach.options.map_file();
+    let file = reach.options.map_file_for(reach.session);
     ui.label(SAVE);
     ui.weak(SAVE_WHY);
     let button = ui.add_enabled(drawn, egui::Button::new("Save map"));
@@ -290,5 +318,20 @@ mod tests {
         assert_eq!(first_to_do(&[true, true, false, true, false]), 2);
         assert_eq!(first_to_do(&[true; 5]), 4, "the last, when all are done");
         assert_eq!(first_to_do(&[]), 0);
+    }
+
+    #[test]
+    fn each_robot_keeps_its_own_steps() {
+        let mut guide = Guide::default();
+        guide.follow("main");
+        guide.open = Some(2);
+        guide.made = true;
+        guide.follow("helper");
+        assert_eq!((guide.open, guide.made), (None, false));
+        guide.open = Some(1);
+        guide.follow("main");
+        assert_eq!((guide.open, guide.made), (Some(2), true));
+        guide.follow("helper");
+        assert_eq!((guide.open, guide.made), (Some(1), false));
     }
 }

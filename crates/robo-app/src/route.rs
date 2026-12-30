@@ -8,6 +8,7 @@ use crate::Options;
 use crate::editor::Editor;
 use crate::library::Angles;
 use crate::panel::Files;
+use crate::runs::Runs;
 use crate::session::Session;
 use crate::theme::{green, orange, red};
 use crate::view::to_bevy;
@@ -56,6 +57,7 @@ const TAKEN_OVER: &str = "The route stopped, as the robot was stopped or given s
 const FAILED: &str = "The route stopped, as a step could not be done.";
 const RESTARTED: &str = "The route stopped, as the simulation started again.";
 const NOT_SENT: &str = "The robot did not take the route's steps.";
+const CLOSED: &str = "The route stopped, as a project was opened.";
 const RUNS: &str = "Stop the route first.";
 const OUTSIDE: &str = "That is outside the scene.";
 const MARKING: &str = "In the scene editor, Marks > Place adds a place. Save the scene to keep \
@@ -88,8 +90,8 @@ const SETTLE: f64 = 1.5;
 const APPROACH: f64 = 2.0;
 const NEAREST: f64 = 0.3;
 const FARTHEST: f64 = 10.0;
-/// The most height of the box of steps, in points: it scrolls beyond.
-const STEPS_HEIGHT: f32 = 180.0;
+/// How far the lines of a stop are set in, in points.
+const INDENT: f32 = 18.0;
 
 /// The colours of the map's picture.
 const WALL: Color32 = Color32::from_rgb(191, 115, 255);
@@ -479,11 +481,12 @@ fn action_step(action: &Action, cfg: &RobotConfig) -> Result<(Step, Option<Step>
         Action::Sit => Step::Sit,
         Action::Stand => Step::Stand,
         Action::Body(pose) => {
-            let skin = skin_of(cfg);
-            let known = skin.is_some_and(|s| s.poses.contains_key(pose.trim()));
-            if !known {
-                let pose = pose.trim();
-                return Err(format!("The robot has no body pose called '{pose}'."));
+            // The model's body pose, the arm's pose of that name, or both.
+            let name = pose.trim();
+            let body = skin_of(cfg).is_some_and(|s| s.poses.contains_key(name));
+            let arm = cfg.arm().is_some_and(|a| a.pose(name).is_some());
+            if !body && !arm {
+                return Err(format!("The robot has no pose called '{name}'."));
             }
             Step::Body(words(pose, "Taking a body pose")?)
         }
@@ -555,6 +558,15 @@ enum Asked {
     MarkPlace,
     /// Turn the spot at this stop into a place with this name.
     Keep(usize, String),
+}
+
+/// What a route's run tells the Runs tab, which records it: [`follow`]
+/// tells it, as only that has the Runs tab.
+enum Told<'a> {
+    /// The route of this robot, by its number, started.
+    Started(usize),
+    /// The route of this robot ended, or of any robot with None: why.
+    Ended(Option<usize>, &'a str),
 }
 
 /// What the mouse holds on the map.
@@ -745,9 +757,11 @@ pub struct Route {
     run: Option<Run>,
     /// Why the last run ended.
     ended: Option<String>,
-    /// The box of steps of the last run, as it ended: kept until the route
-    /// changes or starts again.
+    /// The steps of the last run, as it ended: kept until the route changes
+    /// or starts again.
     last: Option<Board>,
+    /// What the routes' runs tell the Runs tab, until [`follow`] does.
+    told: Vec<Told<'static>>,
     /// "Make a new pose…" was chosen: [`follow`] opens the Poses window.
     new_pose: bool,
     photos: Photos,
@@ -769,6 +783,10 @@ impl Route {
     /// Takes the routes of a project: the first robot's, and the others' by
     /// their names. The routes that run stop.
     pub fn set_plans(&mut self, first: RoutePlan, others: BTreeMap<String, RoutePlan>) {
+        let ran = self.others.values().any(|own| own.run.is_some());
+        if ran || self.run.is_some() {
+            self.told.push(Told::Ended(None, CLOSED));
+        }
         let own = |plan| Own {
             plan,
             ..Own::default()
@@ -836,6 +854,8 @@ impl Route {
         name.clone_into(&mut self.robot);
         self.naming = None;
         self.grab = None;
+        // Its own map shows at once.
+        self.picture = None;
         self.changed();
     }
 
@@ -967,6 +987,7 @@ impl Route {
         self.photos.saved = None;
         self.photos.problem = None;
         if run.send(session) {
+            self.told.push(Told::Started(run.robot));
             self.run = Some(run);
             self.ended = None;
         } else {
@@ -1022,7 +1043,7 @@ struct Run {
     photos: usize,
     /// Where its photos go.
     folder: PathBuf,
-    /// The box of steps of this round.
+    /// How far the steps of this round are, as the Route tab lists them.
     board: Board,
 }
 
@@ -1186,7 +1207,7 @@ fn doing(step: &Step, stop: &str) -> String {
     format!("{what} at {stop}")
 }
 
-/// A step as the box of steps lists it: "Go to Spot 1", "Take a photo".
+/// A step as the list of steps has it: "Go to Spot 1", "Take a photo".
 fn step_text(step: &Step, stop: &str) -> String {
     match step {
         Step::Go(_) | Step::Line(_) => format!("Go to {stop}"),
@@ -1205,7 +1226,7 @@ fn step_text(step: &Step, stop: &str) -> String {
     }
 }
 
-/// How far a step of the box of steps is.
+/// How far a line of the list of steps is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
     ToCome,
@@ -1214,49 +1235,44 @@ enum Progress {
     Failed,
 }
 
-/// One step in the box of steps.
+/// One line of a stop in the list of steps: going there, or one thing done
+/// there.
 struct Line {
-    /// "At Stop 3:", above the first step of a stop where the robot does
-    /// not move.
-    head: Option<String>,
-    /// Set in, under the step that goes to its stop.
-    indent: bool,
+    stop: usize,
+    /// What is done there, by its place in the stop's list: None for going
+    /// to the stop.
+    action: Option<usize>,
+    /// Its last step in the round: a Find that then goes up to the thing
+    /// has two steps.
+    last: usize,
+    /// "Go to Kitchen", "Find the printer": the Runs tab marks it.
     text: String,
-    /// The text once a Find found its thing: "Found the printer".
+    /// What a Find found: "Found the printer, at x 1.0  y 2.0".
     found: Option<String>,
     /// Why it failed.
     why: String,
     progress: Progress,
-    /// What shows: the mark and the text, made again when they change.
-    shown: String,
 }
 
-impl Line {
-    fn show(&mut self) {
-        let mark = match self.progress {
-            Progress::ToCome => "•",
-            Progress::Now => "▶",
-            Progress::Done => "✔",
-            Progress::Failed => "✖",
-        };
-        let text = self.found.as_deref().unwrap_or(self.text.as_str());
-        self.shown = format!("{mark} {text}");
-    }
-}
-
-/// The steps of a round, as the Route tab lists them in a box: done, being
-/// done, failed or to come. Its texts are made when a step changes, not each
-/// frame.
+/// How far the steps of a round are, line by line, as the Route tab marks
+/// its stops' lines: done, being done, failed or to come. Made once, when
+/// the round starts, and changed when a step changes, not each frame.
 struct Board {
     /// The stops that it was made for: once the route changes, it goes.
     stops: Vec<Stop>,
-    /// "Steps of round 2 of 3".
+    /// "Steps", or "Round 2 of 3".
     title: String,
     lines: Vec<Line>,
+    /// The line of each step of a round.
+    of: Vec<usize>,
+    /// The first line of each stop: the next stop's when it has none.
+    first: Vec<usize>,
     /// The step being done: the number of steps once the round is done.
     at: usize,
-    /// The step being done changed: the box scrolls to it.
+    /// The line being done changed: the list scrolls to it.
     scroll: bool,
+    /// The lines that began, in order, for the Runs tab to mark.
+    told: Vec<usize>,
     /// The robot, by its number, once a Find of this run was done: the 3D
     /// view marks what it found until the route starts again or changes.
     found: Option<usize>,
@@ -1264,77 +1280,126 @@ struct Board {
 
 impl Board {
     fn new(steps: &Planned, names: &[String], stops: Vec<Stop>, rounds: Option<u32>) -> Self {
-        let mut lines = Vec::with_capacity(steps.len());
-        let mut last = None;
-        for (stop, step) in steps {
-            let name = names.get(*stop).map_or("", String::as_str);
-            let goes = matches!(step, Step::Go(_) | Step::Line(_));
-            let first = last != Some(*stop);
-            let head = (first && !goes).then(|| format!("At {name}:"));
-            last = Some(*stop);
-            lines.push(Line {
-                head,
-                indent: !goes,
-                text: step_text(step, name),
-                found: None,
-                why: String::new(),
-                progress: Progress::ToCome,
-                shown: String::new(),
-            });
+        let mut lines: Vec<Line> = Vec::with_capacity(steps.len());
+        let mut of = Vec::with_capacity(steps.len());
+        let mut done = 0;
+        for (k, (stop, step)) in steps.iter().enumerate() {
+            let same = lines.last().is_some_and(|line| line.stop == *stop);
+            if !same {
+                done = 0;
+            }
+            // A Find's going up to the thing is on the Find's line.
+            let approach = same && matches!(step, Step::Approach(..));
+            if approach && let Some(line) = lines.last_mut() {
+                line.last = k;
+            } else {
+                let action = match step {
+                    Step::Go(_) | Step::Line(_) => None,
+                    _ => {
+                        done += 1;
+                        Some(done - 1)
+                    }
+                };
+                let name = names.get(*stop).map_or("", String::as_str);
+                lines.push(Line {
+                    stop: *stop,
+                    action,
+                    last: k,
+                    text: step_text(step, name),
+                    found: None,
+                    why: String::new(),
+                    progress: Progress::ToCome,
+                });
+            }
+            of.push(lines.len().saturating_sub(1));
+        }
+        let mut first = Vec::with_capacity(stops.len());
+        for i in 0..stops.len() {
+            let at = lines.iter().position(|l| l.stop >= i);
+            first.push(at.unwrap_or(lines.len()));
         }
         let mut board = Self {
             stops,
             title: String::new(),
             lines,
+            of,
+            first,
             at: 0,
             scroll: true,
+            told: Vec::new(),
             found: None,
         };
         board.restart(1, rounds);
         board
     }
 
-    /// Every step to come again, for this round.
+    /// The line of the stop `stop` that goes there, with None, or that does
+    /// its `action`th thing.
+    fn line(&self, stop: usize, action: Option<usize>) -> Option<&Line> {
+        let start = *self.first.get(stop)?;
+        let goes = matches!(self.lines.get(start), Some(l) if l.stop == stop && l.action.is_none());
+        let k = match action {
+            None => start,
+            Some(k) => start + usize::from(goes) + k,
+        };
+        let line = self.lines.get(k)?;
+        (line.stop == stop && line.action == action).then_some(line)
+    }
+
+    /// Every line to come again, for this round.
     fn restart(&mut self, round: u32, rounds: Option<u32>) {
         self.title = match rounds {
             Some(1) => "Steps".to_owned(),
-            Some(n) => format!("Steps of round {round} of {n}"),
-            None => format!("Steps of round {round}"),
+            Some(n) => format!("Round {round} of {n}"),
+            None => format!("Round {round}"),
         };
         for line in &mut self.lines {
             line.progress = Progress::ToCome;
             line.found = None;
             line.why.clear();
-            line.show();
         }
         self.reach(0);
     }
 
     /// The `k`th step is done: with the text of what it found, for a Find.
+    /// Its line is done with its last step.
     fn done(&mut self, k: usize, found: Option<String>) {
-        if let Some(line) = self.lines.get_mut(k) {
-            line.progress = Progress::Done;
-            line.found = found;
-            line.show();
+        let Some(&n) = self.of.get(k) else {
+            return;
+        };
+        if let Some(line) = self.lines.get_mut(n) {
+            if found.is_some() {
+                line.found = found;
+            }
+            if line.last == k {
+                line.progress = Progress::Done;
+            }
         }
     }
 
     /// The `k`th step is the one being done.
     fn reach(&mut self, k: usize) {
         self.at = k;
-        if let Some(line) = self.lines.get_mut(k) {
+        let Some(&n) = self.of.get(k) else {
+            return;
+        };
+        if let Some(line) = self.lines.get_mut(n)
+            && line.progress != Progress::Now
+        {
             line.progress = Progress::Now;
-            line.show();
+            self.told.push(n);
+            self.scroll = true;
         }
-        self.scroll = true;
     }
 
     /// The step being done failed, for this reason.
     fn fail(&mut self, why: &str) {
-        if let Some(line) = self.lines.get_mut(self.at) {
+        let Some(&n) = self.of.get(self.at) else {
+            return;
+        };
+        if let Some(line) = self.lines.get_mut(n) {
             line.progress = Progress::Failed;
             why.clone_into(&mut line.why);
-            line.show();
         }
         self.scroll = true;
     }
@@ -1349,9 +1414,11 @@ fn capital(text: &str) -> String {
     }
 }
 
-/// Runs the route, saves the photos that its steps ask for, and opens the
-/// scene editor or the Poses window when the Route tab asks. It does
-/// little while no route runs.
+/// Runs the route, saves the photos that its steps ask for, opens the
+/// scene editor or the Poses window when the Route tab asks, and tells the
+/// Runs tab, which records a route's run, its steps. It does little
+/// while no route runs.
+#[allow(clippy::too_many_arguments)] // a system, which gets what it needs
 pub fn follow(
     mut route: ResMut<Route>,
     mut session: ResMut<Session>,
@@ -1360,9 +1427,13 @@ pub fn follow(
     mut editor: ResMut<Editor>,
     mut options: ResMut<Options>,
     mut show: ResMut<crate::Show>,
+    mut runs: ResMut<Runs>,
 ) {
     let route = &mut *route;
     let session = &mut *session;
+    for told in route.told.drain(..) {
+        tell(told, session, &mut runs);
+    }
     route.refresh(session);
     if let Some(asked) = route.asked.take() {
         ask(asked, route, session, &mut editor, &mut options);
@@ -1380,23 +1451,62 @@ pub fn follow(
     if !session.is_real() {
         dt *= session.pace;
     }
-    if let Some(run) = &mut route.run
-        && let Some(why) = run.follow(session, dt)
-    {
-        route.ended = Some(why);
-        route.last = route.run.take().map(|run| run.board);
+    if let Some(run) = &mut route.run {
+        let ended = run.follow(session, dt);
+        tell_steps(run, session, &mut runs);
+        if let Some(why) = ended {
+            tell(Told::Ended(Some(run.robot), &why), session, &mut runs);
+            route.ended = Some(why);
+            route.last = route.run.take().map(|run| run.board);
+        }
     }
     // The other robots' routes run too, and say when they end.
     for (name, own) in &mut route.others {
         let Some(run) = &mut own.run else {
             continue;
         };
-        if let Some(why) = run.follow(session, dt) {
+        let ended = run.follow(session, dt);
+        tell_steps(run, session, &mut runs);
+        if let Some(why) = ended {
+            tell(Told::Ended(Some(run.robot), &why), session, &mut runs);
             session.notice = Some(format!("{name}: {why}"));
             own.ended = Some(why);
             own.last = own.run.take().map(|run| run.board);
         }
     }
+}
+
+/// Tells the Runs tab that a route started or ended: it records each
+/// robot's route's run by itself, several at the same time.
+fn tell(told: Told<'_>, session: &Session, runs: &mut ResMut<Runs>) {
+    match told {
+        Told::Started(robot) => runs.route_started(robot_name(session, robot)),
+        Told::Ended(robot, why) => {
+            let robot = robot.map(|i| robot_name(session, i));
+            // Empty when it was simply done.
+            runs.route_ended(robot, if why == DONE { "" } else { why });
+        }
+    }
+}
+
+/// Tells the Runs tab each step of `run` that began, for its robot's
+/// recording.
+fn tell_steps(run: &mut Run, session: &Session, runs: &mut ResMut<Runs>) {
+    if run.board.told.is_empty() {
+        return;
+    }
+    let robot = robot_name(session, run.robot);
+    let board = &mut run.board;
+    for n in board.told.drain(..) {
+        if let Some(line) = board.lines.get(n) {
+            runs.route_step(robot, &line.text);
+        }
+    }
+}
+
+/// The name of the `i`th robot: "main" for the first.
+fn robot_name(session: &Session, i: usize) -> &str {
+    session.names.get(i).map_or(MAIN, String::as_str)
 }
 
 /// A ring on the floor around each thing that a route found, in the run
@@ -1547,8 +1657,8 @@ fn take_photos(route: &mut Route, session: &mut Session, data: &Path) {
     }
 }
 
-/// The same for the `i`th robot. Another robot than the first has its name
-/// before its photos' names.
+/// The same for the `i`th robot. While there are several robots, each one's
+/// photos have its name before theirs, the first one's too.
 fn take_photos_of(route: &mut Route, session: &mut Session, i: usize, data: &Path) {
     let asked = session.take_photos_of(i);
     if asked.is_empty() {
@@ -1556,10 +1666,10 @@ fn take_photos_of(route: &mut Route, session: &mut Session, i: usize, data: &Pat
     }
     let mut shots = Vec::new();
     let mut folder = None;
-    let robot = match i {
-        0 => String::new(),
+    let robot = match session.names.len() > 1 {
         // Cleaned as the rest of the name: a file name takes no '/' or ':'.
-        _ => format!("{} ", photo_name(None, &session.names[i], "")),
+        true => format!("{} ", photo_name(None, robot_name(session, i), "")),
+        false => String::new(),
     };
     let run = match i == session.chosen() {
         true => route.run.as_mut(),
@@ -1666,9 +1776,16 @@ fn shot(
     }
 }
 
-/// The Route tab: the map with the spots, the places, the stops with what is
-/// done at each, how often, Start and Stop, and where the photos went.
-pub fn ui(ui: &mut egui::Ui, route: &mut Route, session: &mut Session, files: &Files) {
+/// The Route tab: the map with the spots, the places, the steps of the
+/// route, stop by stop, with how far a run of it is, the replay of its last
+/// run, how often, Start and Stop, and where the photos went.
+pub fn ui(
+    ui: &mut egui::Ui,
+    route: &mut Route,
+    session: &mut Session,
+    files: &Files,
+    runs: &mut ResMut<Runs>,
+) {
     route.refresh(session);
     let running = route.run.is_some();
     let is_arm = session.is_arm();
@@ -1677,15 +1794,18 @@ pub fn ui(ui: &mut egui::Ui, route: &mut Route, session: &mut Session, files: &F
         map_picture(ui, route, session);
         ui.add_enabled_ui(!running, |ui| places_row(ui, route, session));
     }
-    ui.add_enabled_ui(!running, |ui| {
-        add_row(ui, route, session);
-        route.refresh(session);
-        stops(ui, route, files.1.angles);
-        how_often(ui, &mut route.plan);
-    });
+    ui.add_enabled_ui(!running, |ui| add_row(ui, route, session));
+    route.refresh(session);
+    stops(ui, route, files.1.angles, running);
+    // Only then: it shows in the 3D view while it is open.
+    // The chosen robot's own route's last run.
+    let robot = route.robot();
+    if !running && runs.has_route_run(robot) {
+        crate::runs::route_replay(ui, runs, robot);
+    }
+    ui.add_enabled_ui(!running, |ui| how_often(ui, &mut route.plan));
     ui.separator();
     controls(ui, route, session, files.0.folder());
-    steps_box(ui, route);
     photos_note(ui, &mut route.photos);
 }
 
@@ -1732,25 +1852,70 @@ enum Change {
     Remove(usize),
 }
 
-/// The stops, in order, each with what is done there.
-fn stops(ui: &mut egui::Ui, route: &mut Route, angles: Angles) {
-    if route.plan.stops.is_empty() {
-        let empty = if route.choices.is_arm {
-            NO_STOPS_ARM
-        } else {
-            NO_STOPS
-        };
-        ui.weak(empty);
-        return;
+/// What the lines of a stop need, besides the stop.
+struct List<'a> {
+    /// How far the run of the route is, or the last run, line by line.
+    board: Option<&'a Board>,
+    /// The line being done changed: the list scrolls to it.
+    scroll: bool,
+    /// While the route runs, it cannot be changed.
+    running: bool,
+    angles: Angles,
+    names: &'a [String],
+    choices: &'a Choices,
+    new_pose: &'a mut bool,
+    naming: &'a mut Option<(usize, String)>,
+    asked: &'a mut Option<Asked>,
+}
+
+/// The steps of the route in one frame: each stop in a frame of its own,
+/// with its lines, going there, then what is done there. While the route
+/// runs, and after it ended, each line has a mark at its start: done (✔),
+/// being done (▶), failed (✖, with why under it) or to come (•).
+fn stops(ui: &mut egui::Ui, route: &mut Route, angles: Angles, running: bool) {
+    let planned = &route.plan.stops;
+    if route.last.as_ref().is_some_and(|b| b.stops != *planned) {
+        route.last = None;
     }
+    let mut scroll = false;
+    let run = route.run.as_mut().map(|run| &mut run.board);
+    if let Some(board) = run.or(route.last.as_mut()) {
+        scroll = std::mem::take(&mut board.scroll);
+    }
+    let board = route.run.as_ref().map(|run| &run.board);
+    let board = board.or(route.last.as_ref());
+    let title = board.map_or("Steps", |b| b.title.as_str());
+    let empty = match route.choices.is_arm {
+        true => NO_STOPS_ARM,
+        false => NO_STOPS,
+    };
+    let mut list = List {
+        board,
+        scroll,
+        running,
+        angles,
+        names: &route.names,
+        choices: &route.choices,
+        new_pose: &mut route.new_pose,
+        naming: &mut route.naming,
+        asked: &mut route.asked,
+    };
+    let stops = &mut route.plan.stops;
     let mut change = None;
-    for i in 0..route.plan.stops.len() {
-        ui.push_id(i, |ui| {
-            if let Some(c) = stop_row(ui, route, i, angles) {
-                change = Some(c);
-            }
-        });
-    }
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).strong());
+        if stops.is_empty() {
+            ui.weak(empty);
+        }
+        for (i, stop) in stops.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                if let Some(c) = stop_frame(ui, &mut list, i, stop) {
+                    change = Some(c);
+                }
+            });
+        }
+    });
     match change {
         Some(Change::Earlier(i)) if i > 0 => route.plan.stops.swap(i - 1, i),
         Some(Change::Remove(i)) if i < route.plan.stops.len() => {
@@ -1762,36 +1927,55 @@ fn stops(ui: &mut egui::Ui, route: &mut Route, angles: Angles) {
     route.changed();
 }
 
-/// One stop: its name, where it is, buttons to move it up or remove it, and
-/// what is done there.
-fn stop_row(ui: &mut egui::Ui, route: &mut Route, i: usize, angles: Angles) -> Option<Change> {
+/// One stop, in a frame: its name, where it is, buttons to move it up or
+/// remove it, then its lines: going there, unless the robot stays where it
+/// is, and what is done there.
+fn stop_frame(ui: &mut egui::Ui, list: &mut List, i: usize, stop: &mut Stop) -> Option<Change> {
     let mut change = None;
-    let name = route.names.get(i).map_or("", String::as_str);
-    let stop = &route.plan.stops[i];
-    let spot = matches!(stop.place_of(), Where::Spot(..));
-    let mut keep = false;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("{}. {name}", i + 1)).strong());
-        ui.weak(where_text(stop, angles));
-        let up = ui.add_enabled(i > 0, egui::Button::new("⏶").small());
-        if up.on_hover_text("Earlier in the route").clicked() {
-            change = Some(Change::Earlier(i));
+    let name = list.names.get(i).map_or("", String::as_str);
+    let (spot, here) = match stop.place_of() {
+        Where::Spot(..) => (true, false),
+        Where::Place(_) => (false, false),
+        Where::Here => (false, true),
+    };
+    let at = where_text(stop, list.angles);
+    ui.group(|ui| {
+        ui.set_width(ui.available_width());
+        let mut keep = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}. {name}", i + 1)).strong());
+            ui.weak("—");
+            ui.weak(at);
+            if list.running {
+                ui.disable();
+            }
+            let up = ui.add_enabled(i > 0, egui::Button::new("⏶").small());
+            if up.on_hover_text("Earlier in the route").clicked() {
+                change = Some(Change::Earlier(i));
+            }
+            let remove = ui.small_button("✖").on_hover_text("Remove this stop");
+            if remove.clicked() {
+                change = Some(Change::Remove(i));
+            }
+            if spot {
+                let named = ui.small_button("Keep as a place…").on_hover_text(KEEP);
+                keep = named.clicked();
+            }
+        });
+        if keep {
+            *list.naming = Some((i, String::new()));
         }
-        let remove = ui.small_button("✖").on_hover_text("Remove this stop");
-        if remove.clicked() {
-            change = Some(Change::Remove(i));
+        ui.add_enabled_ui(!list.running, |ui| {
+            naming_row(ui, list.naming, list.asked, i);
+        });
+        if !here {
+            let line = list.board.and_then(|b| b.line(i, None));
+            line_row(ui, line, list.scroll, list.running, |ui| {
+                ui.label(format!("Go to {name}"));
+            });
         }
-        if spot {
-            let named = ui.small_button("Keep as a place…").on_hover_text(KEEP);
-            keep = named.clicked();
-        }
+        actions(ui, list, i, &mut stop.actions);
     });
-    if keep {
-        route.naming = Some((i, String::new()));
-    }
-    naming_row(ui, route, i);
-    let stop = &mut route.plan.stops[i];
-    actions(ui, &mut stop.actions, &route.choices, &mut route.new_pose);
     change
 }
 
@@ -1807,9 +1991,15 @@ fn where_text(stop: &Stop, angles: Angles) -> String {
     }
 }
 
-/// The name for a spot that becomes a place, while it is asked for.
-fn naming_row(ui: &mut egui::Ui, route: &mut Route, i: usize) {
-    let Some((at, name)) = &mut route.naming else {
+/// The name for a spot that becomes a place, while it is asked for: for
+/// the stop `i`.
+fn naming_row(
+    ui: &mut egui::Ui,
+    naming: &mut Option<(usize, String)>,
+    asked: &mut Option<Asked>,
+    i: usize,
+) {
+    let Some((at, name)) = naming else {
         return;
     };
     if *at != i {
@@ -1827,23 +2017,82 @@ fn naming_row(ui: &mut egui::Ui, route: &mut Route, i: usize) {
         keep = ui.add_enabled(named, egui::Button::new("Keep")).clicked();
         cancel = ui.button("Cancel").clicked();
     });
-    if keep && let Some((i, name)) = route.naming.take() {
-        route.asked = Some(Asked::Keep(i, name.trim().to_owned()));
+    if keep && let Some((i, name)) = naming.take() {
+        *asked = Some(Asked::Keep(i, name.trim().to_owned()));
     } else if cancel {
-        route.naming = None;
+        *naming = None;
     }
 }
 
-/// What is done at a stop, in order, each to change or remove, and a menu
-/// that adds more. `new_pose`: "Make a new pose…" was chosen.
-fn actions(ui: &mut egui::Ui, actions: &mut Vec<Action>, choices: &Choices, new_pose: &mut bool) {
+/// One line of a stop, set in: its mark while there is a run to show, then
+/// `body`, which cannot be changed while the route runs. The line being
+/// done has a bright background; under a line is why it failed, or what it
+/// found.
+fn line_row(
+    ui: &mut egui::Ui,
+    line: Option<&Line>,
+    scroll: bool,
+    running: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) {
+    let progress = line.map(|l| l.progress);
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal_wrapped(|ui| {
+        ui.add_space(INDENT);
+        if let Some(progress) = progress {
+            ui.label(mark(progress));
+        }
+        if running {
+            ui.disable();
+        }
+        body(ui);
+    });
+    let rect = row.response.rect.expand(2.0);
+    if progress == Some(Progress::Now) {
+        let fill = ui.visuals().selection.bg_fill;
+        let shape = egui::Shape::rect_filled(rect, 3.0, fill);
+        ui.painter().set(behind, shape);
+    }
+    let current = matches!(progress, Some(Progress::Now | Progress::Failed));
+    if scroll && current {
+        row.response.scroll_to_me(Some(egui::Align::Center));
+    }
+    let Some(line) = line else {
+        return;
+    };
+    let under = match (&line.found, line.progress) {
+        (_, Progress::Failed) if !line.why.is_empty() => Some((red(), line.why.as_str())),
+        (Some(found), _) => Some((green(), found.as_str())),
+        _ => None,
+    };
+    if let Some((colour, text)) = under {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(INDENT + 16.0);
+            ui.colored_label(colour, text);
+        });
+    }
+}
+
+/// The mark at the start of a line: done, being done, failed or to come.
+fn mark(progress: Progress) -> RichText {
+    match progress {
+        Progress::ToCome => RichText::new("•").weak(),
+        Progress::Now => RichText::new("▶").strong(),
+        Progress::Done => RichText::new("✔").color(green()),
+        Progress::Failed => RichText::new("✖").strong().color(red()),
+    }
+}
+
+/// What is done at the stop `i`, in order, each to change or remove, with
+/// its mark while there is a run to show, and a menu that adds more.
+fn actions(ui: &mut egui::Ui, list: &mut List, i: usize, actions: &mut Vec<Action>) {
     let mut remove = None;
     let mut earlier = None;
     for (k, action) in actions.iter_mut().enumerate() {
+        let line = list.board.and_then(|b| b.line(i, Some(k)));
         ui.push_id(k, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(18.0);
-                action_editor(ui, action, choices);
+            line_row(ui, line, list.scroll, list.running, |ui| {
+                action_editor(ui, action, list.choices);
                 let up = ui.add_enabled(k > 0, egui::Button::new("⏶").small());
                 if up.on_hover_text("Do it earlier").clicked() {
                     earlier = Some(k);
@@ -1862,12 +2111,15 @@ fn actions(ui: &mut egui::Ui, actions: &mut Vec<Action>, choices: &Choices, new_
         actions.remove(k);
     }
     ui.horizontal(|ui| {
-        ui.add_space(18.0);
+        ui.add_space(INDENT);
+        if list.running {
+            ui.disable();
+        }
         ui.menu_button("+ Do…", |ui| {
             let mut new = false;
-            let chosen = add_menu(ui, choices, &mut new);
+            let chosen = add_menu(ui, list.choices, &mut new);
             if new {
-                *new_pose = true;
+                *list.new_pose = true;
                 ui.close();
             }
             if let Some(action) = chosen {
@@ -1888,13 +2140,23 @@ fn add_menu(ui: &mut egui::Ui, choices: &Choices, new_pose: &mut bool) -> Option
     let can_make = choices.model || choices.arm;
     if can_make || !choices.body.is_empty() {
         let poses = ui.menu_button("Take a pose", |ui| {
+            // A name that both have is one pose of the body and the arm.
             for pose in &choices.body {
-                if ui.button(pose.as_str()).clicked() {
+                let both = choices.poses.contains(pose);
+                let text = match both {
+                    true => format!("{pose} (body and arm)"),
+                    false => pose.clone(),
+                };
+                if ui.button(text).clicked() {
                     chosen = Some(Action::Body(pose.clone()));
                 }
             }
             if choices.arm {
                 for pose in &choices.poses {
+                    // Above, as one pose with the body's.
+                    if choices.body.contains(pose) {
+                        continue;
+                    }
                     let text = format!("Arm: {}", pose_text(pose));
                     if ui.button(text).clicked() {
                         chosen = Some(Action::Arm(pose.clone()));
@@ -2107,6 +2369,7 @@ fn controls(ui: &mut egui::Ui, route: &mut Route, session: &mut Session, data: &
             if stop.on_hover_text(STOP).clicked() {
                 session.stop();
                 if let Some(mut run) = route.run.take() {
+                    route.told.push(Told::Ended(Some(run.robot), STOPPED));
                     run.board.fail("you stopped it");
                     route.last = Some(run.board);
                 }
@@ -2126,64 +2389,6 @@ fn controls(ui: &mut egui::Ui, route: &mut Route, session: &mut Session, data: &
         ui.label(RichText::new(run.status(session)).strong());
     } else if let Some(ended) = &route.ended {
         ui.weak(ended.as_str());
-    }
-}
-
-/// The box with the steps of the round, while the route runs and after it
-/// ended: each done (✔), being done (▶), failed (✖, with why) or to come.
-fn steps_box(ui: &mut egui::Ui, route: &mut Route) {
-    let stops = &route.plan.stops;
-    if route.last.as_ref().is_some_and(|b| b.stops != *stops) {
-        route.last = None;
-    }
-    let board = match (&mut route.run, &mut route.last) {
-        (Some(run), _) => &mut run.board,
-        (None, Some(board)) => board,
-        (None, None) => return,
-    };
-    let scroll = std::mem::take(&mut board.scroll);
-    let now = ui.visuals().selection.bg_fill;
-    ui.group(|ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(board.title.as_str()).strong());
-        egui::ScrollArea::vertical()
-            .id_salt("route steps")
-            .max_height(STEPS_HEIGHT)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for line in &board.lines {
-                    step_line(ui, line, now, scroll);
-                }
-            });
-    });
-}
-
-/// One step in the box of steps, with why it failed under it.
-fn step_line(ui: &mut egui::Ui, line: &Line, now: Color32, scroll: bool) {
-    if let Some(head) = &line.head {
-        ui.weak(head.as_str());
-    }
-    let text = RichText::new(line.shown.as_str());
-    let text = match line.progress {
-        Progress::ToCome => text.weak(),
-        Progress::Now => text.strong().background_color(now),
-        Progress::Done => text.color(green()),
-        Progress::Failed => text.strong().color(red()),
-    };
-    let indent = if line.indent { 16.0 } else { 0.0 };
-    let shown = ui.horizontal_wrapped(|ui| {
-        ui.add_space(indent);
-        ui.label(text)
-    });
-    let current = matches!(line.progress, Progress::Now | Progress::Failed);
-    if scroll && current {
-        shown.inner.scroll_to_me(Some(egui::Align::Center));
-    }
-    if line.progress == Progress::Failed && !line.why.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(indent + 16.0);
-            ui.colored_label(red(), line.why.as_str());
-        });
     }
 }
 
@@ -2739,43 +2944,60 @@ mod tests {
     }
 
     #[test]
-    fn the_box_lists_the_steps_and_how_far_they_are() {
+    fn each_line_of_a_stop_shows_how_far_the_run_is() {
+        let mut stops = route();
+        let find = Action::Find("printer".into(), Some(2.0));
+        stops[2].actions.insert(0, find);
         let places = [place("Kitchen", [5.0, 5.0, 0.0], None)];
-        let steps = round_steps(&route(), &places, &dog()).unwrap();
-        let mut board = Board::new(&steps, &stop_names(&route()), route(), Some(2));
-        let texts: Vec<&str> = board.lines.iter().map(|l| l.text.as_str()).collect();
+        let steps = round_steps(&stops, &places, &dog()).unwrap();
+        let names = stop_names(&stops);
+        let mut board = Board::new(&steps, &names, stops, Some(2));
+        let lines: Vec<_> = (board.lines.iter())
+            .map(|l| (l.stop, l.action, l.text.as_str()))
+            .collect();
         let expected = [
-            "Go to Spot 1",
-            "Sit down",
-            "Take a photo",
-            "Go to Kitchen",
-            "Go to Spot 2",
-            "Wait 2.0 s",
-            "Stand up",
+            (0, None, "Go to Spot 1"),
+            (0, Some(0), "Sit down"),
+            (0, Some(1), "Take a photo"),
+            (1, None, "Go to Kitchen"),
+            (2, None, "Go to Spot 2"),
+            (2, Some(0), "Find the printer"),
+            (2, Some(1), "Wait 2.0 s"),
+            (3, Some(0), "Stand up"),
         ];
-        assert_eq!(texts, expected);
-        assert_eq!(board.lines[6].head.as_deref(), Some("At Stop 4:"));
-        assert!(board.lines[1].indent && !board.lines[3].indent);
-        assert_eq!(board.title, "Steps of round 1 of 2");
-        assert_eq!(board.lines[0].shown, "▶ Go to Spot 1");
-        board.done(0, None);
-        board.done(1, Some("Found the crate".into()));
-        board.reach(2);
+        assert_eq!(lines, expected);
+        // The Find and the going up to it are one line.
+        assert_eq!(board.of, [0, 1, 2, 3, 4, 5, 5, 6, 7]);
+        let stand = board.line(3, Some(0)).map(|l| l.text.as_str());
+        assert_eq!(stand, Some("Stand up"));
+        assert!(board.line(1, Some(0)).is_none(), "Kitchen does nothing");
+        assert!(board.line(3, None).is_none(), "the robot stays there");
+        assert_eq!(board.title, "Round 1 of 2");
+        assert_eq!(board.lines[0].progress, Progress::Now);
+        assert_eq!(board.told, [0]);
+        board.told.clear();
+        for k in 0..5 {
+            board.done(k, None);
+            board.reach(k + 1);
+        }
+        let printer = "Found the printer, at x 1.0  y 2.0";
+        board.done(5, Some(printer.into()));
+        board.reach(6);
+        assert_eq!(board.lines[5].progress, Progress::Now, "going up to it");
+        assert_eq!(board.told, [1, 2, 3, 4, 5], "each line once");
+        board.done(6, None);
+        board.reach(7);
         board.fail("no picture yet");
-        let progress: Vec<Progress> = board.lines.iter().take(4).map(|l| l.progress).collect();
-        let expected = [
-            Progress::Done,
-            Progress::Done,
-            Progress::Failed,
-            Progress::ToCome,
-        ];
-        assert_eq!(progress, expected);
-        assert_eq!(board.lines[1].shown, "✔ Found the crate");
-        assert_eq!(board.lines[2].why, "no picture yet");
+        let progress: Vec<Progress> = board.lines.iter().map(|l| l.progress).collect();
+        assert!(progress[..6].iter().all(|p| *p == Progress::Done));
+        assert_eq!(progress[6..], [Progress::Failed, Progress::ToCome]);
+        assert_eq!(board.lines[5].found.as_deref(), Some(printer));
+        assert_eq!(board.lines[6].why, "no picture yet");
         // The next round starts over.
         board.restart(2, Some(2));
-        assert_eq!(board.title, "Steps of round 2 of 2");
-        assert_eq!(board.lines[1].shown, "• Sit down");
+        assert_eq!(board.title, "Round 2 of 2");
+        assert!(board.lines[5].found.is_none());
+        assert_eq!(board.lines[1].progress, Progress::ToCome);
         assert_eq!((board.at, board.lines[0].progress), (0, Progress::Now));
     }
 

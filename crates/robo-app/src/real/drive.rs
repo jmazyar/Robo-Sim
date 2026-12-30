@@ -57,7 +57,7 @@ pub(super) fn drive(
             "Goals then lead to the same places as in the simulation. Without this, positions count from the robot's own origin. Each robot connected beside the first stands a metre to the left of the one before, or where the scene's robot of its number starts.",
         );
     }
-    let map_file = o.map_file();
+    let map_file = o.map_file_for(session);
     let has_map = !session.is_arm() && map_file.exists();
     if session.is_arm() {
         who_moves_the_arm(ui, this, session, options);

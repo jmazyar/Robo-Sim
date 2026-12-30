@@ -1,6 +1,7 @@
 //! A robot's 3D model takes a body pose with a name, and a robot goes to
 //! what it found and faces it.
 
+use robo_brain::State;
 use robo_msgs::{RobotConfig, Step, Words};
 use robo_sim::scene::{BoxItem, Surface};
 use robo_sim::suite::Goal;
@@ -105,6 +106,11 @@ fn a_body_pose_turns_the_models_joints() {
     assert_eq!(shoulder.limits, Some([-2.2, 2.2]));
     let [x, y, z] = shoulder.axis;
     assert!((x * x + y * y + z * z - 1.0).abs() < 1e-4);
+    // Each knows the moving joint above it.
+    assert_eq!(joint(&run, "joint_1").parent, None);
+    assert_eq!(shoulder.parent.as_deref(), Some("joint_1"));
+    let finger = joint(&run, "finger_left_joint");
+    assert_eq!(finger.parent.as_deref(), Some("joint_6"));
 
     run_steps(&mut run, vec![Step::Body(words("wave"))], 5.0);
     assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
@@ -164,6 +170,81 @@ fn body_poses_that_cannot_be_taken_fail() {
     run_steps(&mut run, vec![Step::Body(words("wave"))], 5.0);
     let why = run.lead.failed.take().unwrap_or_default();
     assert!(why.starts_with("an arm"), "{why}");
+    assert!(run.sim.body_joints_of(0).is_empty());
+}
+
+/// The joints of the arm, once the runner has measured them.
+fn arm_joints(run: &mut Runner) -> Vec<f64> {
+    let names: Vec<String> = (1..=6).map(|i| format!("joint_{i}")).collect();
+    for _ in 0..STEPS_PER_SECOND {
+        let Some(seen) = run.step().unwrap().and_then(|s| s.joints) else {
+            continue;
+        };
+        if let Some(q) = seen.positions_of(names.iter().map(String::as_str)) {
+            return q;
+        }
+    }
+    panic!("no joint states within a second");
+}
+
+/// Whether the arm's joints are at `pose`.
+fn arm_at(run: &mut Runner, pose: &[f64]) {
+    let q = arm_joints(run);
+    for (a, b) in q.iter().zip(pose) {
+        assert!((a - b).abs() < 0.02, "the joints are {q:?}, not {pose:?}");
+    }
+}
+
+/// One name saved as a body pose and as a pose of the arm that the robot
+/// carries moves both the 3D model and the arm. A name that only the arm
+/// has moves the arm; one that neither has fails.
+#[test]
+fn a_body_pose_moves_the_arm_to_its_pose_of_the_same_name() {
+    let (mut cfg, _) = load("amr_arm", "empty");
+    let reach = vec![0.5, -0.3, 2.4, 0.0, 1.0, 1.0];
+    let home = cfg.arm().expect("an arm").home.clone();
+    let arm = cfg.arm_mut().unwrap();
+    arm.poses.insert("wave".into(), reach.clone());
+    let skin = cfg.skin_mut().unwrap();
+    skin.model = Some(format!("{}/robots/arm6.urdf", root()).into());
+    let wave = [("joint_4".to_owned(), 0.6)].into_iter().collect();
+    skin.poses.insert("wave".into(), wave);
+    let mut run = Runner::new(&cfg, &empty()).unwrap();
+
+    run_steps(&mut run, vec![Step::Body(words("wave"))], 30.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    assert!((joint(&run, "joint_4").angle - 0.6).abs() < 1e-9);
+    arm_at(&mut run, &reach);
+
+    // Only the arm has "home": the model keeps its pose.
+    run_steps(&mut run, vec![Step::Body(words("home"))], 30.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    assert_eq!(run.lead.brain.state(), State::Reached);
+    assert!((joint(&run, "joint_4").angle - 0.6).abs() < 1e-9);
+    arm_at(&mut run, &home);
+
+    run_steps(&mut run, vec![Step::Body(words("dance"))], 5.0);
+    let why = run.lead.failed.as_deref();
+    let neither = "this robot has no body pose or arm pose named 'dance'";
+    assert_eq!(why, Some(neither));
+}
+
+/// An arm robot takes a "body pose" with the name of one of its poses: the
+/// arm goes to that pose.
+#[test]
+fn an_arm_takes_a_body_pose_with_the_name_of_its_pose() {
+    let (mut cfg, _) = load("arm6", "empty");
+    let up = vec![0.8, 0.5, 1.4, 0.0, 1.2, 0.0];
+    let arm = cfg.arm_mut().unwrap();
+    arm.poses.insert("up".into(), up.clone());
+    let mut run = Runner::new(&cfg, &empty()).unwrap();
+    run_steps(&mut run, vec![Step::Body(words("up"))], 30.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    arm_at(&mut run, &up);
     assert!(run.sim.body_joints_of(0).is_empty());
 }
 

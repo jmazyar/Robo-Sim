@@ -822,6 +822,8 @@ impl Work {
             self.fail(UNHEARD_ORDER);
             return;
         }
+        // A body pose with the name of one of the arm's poses moves the arm.
+        step = for_real(step, |name| self.brain.pose_joints(name).is_ok());
         // A walking robot that sits stands up before it goes anywhere.
         let drives = match step {
             Step::Go(_) => true,
@@ -1419,6 +1421,17 @@ fn shown<T>(arrived: anyhow::Result<T>) -> Result<Arc<T>, String> {
     arrived.map(Arc::new).map_err(|e| format!("{e:#}"))
 }
 
+/// What a real robot does for `step`: a `Step::Body` with the name of a pose
+/// of the arm, its own or one it carries, as `has_pose` tells, is a
+/// `Step::Pose` to it. The body itself is never moved: its pose is only
+/// shown in the simulation.
+fn for_real(step: Step, has_pose: impl Fn(&str) -> bool) -> Step {
+    match step {
+        Step::Body(name) if has_pose(name.as_str()) => Step::Pose(name),
+        _ => step,
+    }
+}
+
 /// Whether a walking robot told to sit if `sit`, or else to stand, has done
 /// so `waited` seconds later. `reported`: whether it says it sits, if its
 /// connection tells. Err: why the step failed.
@@ -1498,6 +1511,18 @@ mod tests {
         for step in [Step::Approach(printer, 1.0), Step::Body(printer)] {
             assert_eq!(roles(true, true, true).mover(&step), None);
         }
+    }
+
+    #[test]
+    fn a_body_pose_moves_a_real_arm_with_a_pose_of_its_name() {
+        let up = Words::new("up").unwrap();
+        let wave = Words::new("wave").unwrap();
+        let arm_has = |name: &str| name == "up";
+        assert_eq!(for_real(Step::Body(up), arm_has), Step::Pose(up));
+        // The body alone is never moved: the step stays, for its notice.
+        assert_eq!(for_real(Step::Body(wave), arm_has), Step::Body(wave));
+        assert_eq!(for_real(Step::Body(up), |_| false), Step::Body(up));
+        assert_eq!(for_real(Step::Sit, arm_has), Step::Sit);
     }
 
     #[test]

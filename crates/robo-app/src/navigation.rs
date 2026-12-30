@@ -1,14 +1,16 @@
-//! The Navigation window, which docks. Three tabs at its top: Route, the
+//! The Navigation window, which docks. Four tabs at its top: Route, the
 //! stops that the robot goes to and what it does at each (see
 //! [`crate::route`]); Map, the map that it draws, and the steps to map a real
-//! place (see [`crate::mapping`]); and Settings, how it maps, finds where it
-//! is and plans its way.
+//! place (see [`crate::mapping`]); Runs, what the robots did, recorded to
+//! play back with a ghost (see [`crate::runs`]); and Settings, how it maps,
+//! finds where it is and plans its way.
 
 use crate::editor::Editor;
 use crate::files::write_atomic;
 use crate::importer::Importer;
 use crate::mapping::{Guide, Reach};
 use crate::panel::{Files, make_scene};
+use crate::programs::{Chats, Programs};
 use crate::properties::restart_keeping_notice;
 use crate::real::RealWindow;
 use crate::session::Session;
@@ -71,16 +73,18 @@ enum Page {
     #[default]
     Route,
     Map,
+    Runs,
     Settings,
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Route, Page::Map, Page::Settings];
+    const ALL: [Page; 4] = [Page::Route, Page::Map, Page::Runs, Page::Settings];
 
     fn title(self) -> &'static str {
         match self {
             Page::Route => "Route",
             Page::Map => "Map",
+            Page::Runs => "Runs",
             Page::Settings => "Settings",
         }
     }
@@ -89,6 +93,7 @@ impl Page {
         match self {
             Page::Route => "The spots and places to go to, in order, and what to do at each",
             Page::Map => "The map that the robot draws, and how to map a real place",
+            Page::Runs => "What the robots did, recorded to play back with a ghost",
             Page::Settings => "How the robot maps, finds where it is and plans its way",
         }
     }
@@ -124,11 +129,17 @@ pub fn tab(
     mut importer: ResMut<Importer>,
     mut real: ResMut<RealWindow>,
     mut editor: ResMut<Editor>,
+    mut runs: ResMut<crate::runs::Runs>,
+    (programs, chats): (Res<Programs>, Res<Chats>),
 ) {
     let nav = &mut *nav;
     let session = &mut *session;
     if std::mem::take(&mut show.open_map) {
         nav.page = Page::Map;
+    }
+    // Runs and ghost, from a menu.
+    if std::mem::take(&mut show.runs) {
+        nav.page = Page::Runs;
     }
     // Map a real place, from a menu: the Map tab, at its steps.
     if std::mem::take(&mut show.mapping) {
@@ -145,7 +156,7 @@ pub fn tab(
     });
     ui.separator();
     match nav.page {
-        Page::Route => crate::route::ui(ui, &mut route, session, &files),
+        Page::Route => crate::route::ui(ui, &mut route, session, &files, &mut runs),
         Page::Map => {
             let mut reach = Reach {
                 session: &mut *session,
@@ -157,9 +168,20 @@ pub fn tab(
             };
             map_tab(ui, nav, &mut reach, &mut importer);
         }
+        Page::Runs => {
+            crate::runs::page(ui, &mut runs, session, &options, &files, &programs, &chats);
+        }
         Page::Settings => methods(ui, nav, session, &options),
     }
     tell_workings(nav, session, show.navigation);
+}
+
+impl Navigation {
+    /// Whether the window's Runs tab shows, or its Route tab: the ghost of a
+    /// run shows in the 3D view while the window is open at one of them.
+    pub fn shows(&self) -> (bool, bool) {
+        (self.page == Page::Runs, self.page == Page::Route)
+    }
 }
 
 /// Stops keeping what the methods of navigation try once the window is
@@ -184,7 +206,7 @@ fn map_tab(
         ui.weak(NO_ARM);
         return;
     }
-    let file = reach.options.map_file();
+    let file = reach.options.map_file_for(reach.session);
     let there = is_saved(&mut nav.saved, &file);
     map(
         ui,
@@ -382,7 +404,7 @@ fn map(
             None => {}
         }
     }
-    let file = options.map_file();
+    let file = options.map_file_for(session);
     let drawn = !session.view.map.is_empty();
     ui.horizontal_wrapped(|ui| {
         let save = ui.add_enabled(drawn, egui::Button::new("Save map"));
@@ -428,8 +450,9 @@ fn map(
 
 /// The map seen from above, kept until the map or its room changes.
 struct Picture {
-    /// The map that it shows.
+    /// The map that it shows, and the robot, by its number, that drew it.
     map: Arc<Vec<[f64; 2]>>,
+    robot: usize,
     /// Where it is drawn, in points.
     rect: egui::Rect,
     built: Instant,
@@ -458,6 +481,7 @@ impl Picture {
         let middle = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
         let mut picture = Self {
             map,
+            robot: 0,
             rect,
             built,
             middle,
@@ -524,9 +548,14 @@ fn map_picture(ui: &mut egui::Ui, kept: &mut Option<Picture>, session: &Session)
         return;
     }
     let now = Instant::now();
-    let shown = kept.as_ref().map(|p| (&p.map, p.rect, p.built));
+    // Another robot was chosen: its own map shows at once.
+    let robot = session.chosen();
+    let shown = kept.as_ref().filter(|p| p.robot == robot);
+    let shown = shown.map(|p| (&p.map, p.rect, p.built));
     if stale(shown, map, rect, now) {
-        *kept = Some(Picture::new(map.clone(), rect, now));
+        let mut picture = Picture::new(map.clone(), rect, now);
+        picture.robot = robot;
+        *kept = Some(picture);
     }
     let Some(picture) = kept.as_ref() else {
         return;

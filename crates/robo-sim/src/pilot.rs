@@ -40,6 +40,9 @@ pub struct Pilot {
     pub failed: Option<String>,
     /// What it does by itself now, rather than the brain.
     own: Option<Own>,
+    /// The `Step::Body` it takes sent the arm to its pose of the same name
+    /// too, and waits for it.
+    arm_too: bool,
     /// What `Step::Find` looks with.
     camera: Camera,
     /// Where the robot really was when its sensors measured, for `truth`
@@ -118,6 +121,7 @@ impl Pilot {
             photos: Vec::new(),
             failed: None,
             own: None,
+            arm_too: false,
             camera: cfg.camera().0,
             history: VecDeque::new(),
         }
@@ -155,7 +159,10 @@ impl Pilot {
         match self.goal {
             None => false,
             Some(Step::Wait(_) | Step::Say(_) | Step::Find(_)) => self.own.is_none(),
-            Some(Step::Sit | Step::Stand | Step::Photo(_) | Step::Body(_)) => self.own.is_none(),
+            Some(Step::Sit | Step::Stand | Step::Photo(_)) => self.own.is_none(),
+            Some(Step::Body(_)) => {
+                self.own.is_none() && (!self.arm_too || self.brain.state() == State::Reached)
+            }
             Some(_) => self.brain.state() == State::Reached,
         }
     }
@@ -241,27 +248,34 @@ impl Pilot {
         self.brain.set_goal(Pose::facing(at, heading));
     }
 
-    /// The robot's 3D model takes its body pose `name`, or it says why it
-    /// cannot.
+    /// The robot's 3D model takes its body pose `name`, and its arm, its own
+    /// or one it carries, goes to its pose of the same name: either or both,
+    /// as the robot has them. Says why it cannot, when it has neither.
     fn body(&mut self, sim: &mut Simulation, name: Words) {
         let i = self.robot;
-        if matches!(sim.bodies[i].robot, Robot::Arm(_)) {
-            self.fail(format!(
-                "an arm takes arm poses, not body poses such as '{name}'"
-            ));
+        // An arm's model moves with the arm's own joints.
+        let is_arm = matches!(sim.bodies[i].robot, Robot::Arm(_));
+        let skin = sim.bodies[i].skin.as_ref().filter(|_| !is_arm);
+        let angles = skin.and_then(|s| s.body_pose(name.as_str())).cloned();
+        let arm = self.brain.pose_joints(name.as_str()).is_ok();
+        if angles.is_none() && !arm {
+            let armless = sim.bodies[i].robot.arm().is_none();
+            self.fail(match (is_arm, armless, skin.is_some()) {
+                (true, _, _) => format!("an arm takes arm poses, and it has none named '{name}'"),
+                (_, true, false) => "this robot has no 3D model to pose".into(),
+                (_, true, true) => format!("this robot has no body pose named '{name}'"),
+                _ => format!("this robot has no body pose or arm pose named '{name}'"),
+            });
             return;
         }
-        let Some(skin) = &sim.bodies[i].skin else {
-            self.fail("this robot has no 3D model to pose".into());
-            return;
-        };
-        let Some(angles) = skin.body_pose(name.as_str()) else {
-            self.fail(format!("this robot has no body pose named '{name}'"));
-            return;
-        };
-        let angles = angles.clone();
-        sim.hold_body_of(i, Some(angles));
-        self.own = Some(Own::Body);
+        if let Some(angles) = angles {
+            sim.hold_body_of(i, Some(angles));
+            self.own = Some(Own::Body);
+        }
+        self.arm_too = arm;
+        if arm {
+            self.pose(name);
+        }
     }
 
     /// Ends the step it does, and drops the rest.
@@ -440,6 +454,7 @@ impl Pilot {
         // arm that is blocked stays so until it is told something else.
         let arm_only = match self.goal {
             Some(Step::Grip(_) | Step::UseTool(_) | Step::Pose(_)) => true,
+            Some(Step::Body(_)) => self.arm_too,
             Some(Step::Line(_)) => sim.bodies[i].robot.arm().is_some(),
             _ => false,
         };

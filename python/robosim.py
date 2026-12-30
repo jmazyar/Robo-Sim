@@ -510,7 +510,8 @@ class Robot:
 
     def __init__(self, sim, name=None):
         self._sim = sim
-        # Its name in the scene; None for the first robot, sim.robot.
+        # Its name in the scene; None for sim.robot: the robot chosen in the
+        # app when the program started, or the first one outside the app.
         self._name = name
 
     def _ask(self, what, **values):
@@ -900,8 +901,13 @@ class Robot:
             [type.legged.skin.poses.wave]
             right_shoulder = -1.5   # an angle in radians for each joint
 
-        Only the 3D model moves, in the simulation: a real robot's joints are
-        not moved. Steps until it is done, unless wait=False."""
+        When the arm, its own or one it carries, has a pose of the same name,
+        the arm goes to it too, as with `pose`: one name moves both. A name
+        that only the arm has just moves the arm.
+
+        The 3D model moves only in the simulation: a real robot's body joints
+        are not moved, but its arm goes to its pose of that name, as with
+        `pose`. Steps until it is done, unless wait=False."""
         self._ask("body", name=str(name))
         if wait:
             self._finish(f"the body pose {name!r}")
@@ -1340,9 +1346,10 @@ class _Program:
 
     @property
     def robots(self):
-        """Every robot of the scene by its name: "main" is `robot`, then
-        those that the scene adds, or the real robots that the app has
-        connected; a Connection's robot is only "main". Each takes
+        """Every robot of the scene by its name: "main", then those that the
+        scene adds, or the real robots that the app has connected; a
+        Connection's robot is only "main". `robot` is the one chosen in the
+        app when the program started (outside the app, "main"). Each takes
         the same commands as `robot`, and runs on its own:
 
             helper = sim.robots["helper"]
@@ -1351,8 +1358,12 @@ class _Program:
                 pass
         """
         names = self._state.get("robots") or ["main"]
-        robots = {names[0]: self.robot}
-        for name in names[1:]:
+        if len(names) == 1:
+            return {names[0]: self.robot}
+        # By name: `robot` is the one chosen in the app, which need not be
+        # the first.
+        robots = {}
+        for name in names:
             if name not in self._crew:
                 self._crew[name] = Robot(self, name)
             robots[name] = self._crew[name]

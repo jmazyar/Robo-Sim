@@ -143,7 +143,7 @@ const RUN: &str = "Saves the program and runs it here. To run it on the real rob
                    `python program.py --real` beside robosim.py.";
 const REAL: &str = "Real robots are connected: tick \"Let the AI drive the real robot\" above \
                     first.";
-const LISTENS: &str = "The AI drives the first robot, which only listens: choose Let it drive \
+const LISTENS: &str = "The AI drives the chosen robot, which only listens: choose Let it drive \
                        for it in the Real robot window first.";
 const TAKEN_BACK: &str = "The AI may no longer drive the real robots, so it stopped, and so did \
                           they.";
@@ -282,9 +282,9 @@ struct Now {
     real: bool,
     /// The user lets the AI drive the real robots connected now.
     leave: bool,
-    /// The first robot, which the AI drives, may move: always so in the
+    /// The chosen robot, which the AI drives, may move: always so in the
     /// simulation.
-    first_drives: bool,
+    chosen_drives: bool,
     /// Whether the robot is an arm.
     arm: bool,
     /// How many steps were recorded, while recording.
@@ -459,12 +459,12 @@ impl Programs {
             if write.on_hover_text(&ai).clicked() {
                 todo = Some(Todo::Write);
             }
-            let hover = match (real, now.leave, now.first_drives) {
+            let hover = match (real, now.leave, now.chosen_drives) {
                 (true, false, _) => REAL,
                 (true, true, false) => LISTENS,
                 _ => PILOT,
             };
-            let may = !real || (now.leave && now.first_drives);
+            let may = !real || (now.leave && now.chosen_drives);
             let drive = ui.add_enabled(can && may, egui::Button::new("Let the AI drive"));
             let drive = drive.on_hover_text(hover).on_disabled_hover_text(hover);
             if drive.clicked() {
@@ -922,8 +922,8 @@ impl Programs {
         let task = self.task.trim().to_owned();
         ensure!(!task.is_empty(), "Say what the robot is to do, above.");
         ensure!(!session.is_real() || leave, REAL);
-        // Its speed limits come from the robot file.
-        let robot = options.robot.display().to_string();
+        // Its speed limits come from the chosen robot's file.
+        let robot = chosen_file(session, options);
         let scene = options.scene.display().to_string();
         let mut args = vec!["-m", "robosim_ai", "--pilot", task.as_str()];
         args.extend(["--robot", robot.as_str(), "--scene", scene.as_str()]);
@@ -1330,6 +1330,18 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut a
     say(&programs.output, said.to_owned());
 }
 
+/// The file of the chosen robot, which a program, the AI and a mission
+/// drive unless they name another one: the first robot's if it is not known.
+pub(crate) fn chosen_file(session: &Session, options: &Options) -> String {
+    let (first, robots) = (&options.robot, &options.robots);
+    let file = match options.scene() {
+        Ok(scene) => session.file_of(session.chosen(), first, &scene, robots),
+        Err(_) => None,
+    };
+    let file = file.unwrap_or_else(|| first.clone());
+    file.display().to_string()
+}
+
 /// The inside of the Program window, which docks.
 #[allow(clippy::too_many_arguments)]
 pub fn tab(
@@ -1346,7 +1358,7 @@ pub fn tab(
     let now = Now {
         real,
         leave: assist.leave.given(&session),
-        first_drives: !real || session.real_robot_of(0).is_some_and(|r| r.driving),
+        chosen_drives: !real || session.real_robot().is_some_and(|r| r.driving),
         arm: session.is_arm(),
         recorded: session.recording.as_ref().map(Vec::len),
         robot: session.cfg.name.clone(),
@@ -1385,8 +1397,8 @@ pub fn tab(
     }
 }
 
-/// How a recorded program waits for a robot other than the first to reach
-/// its goal.
+/// How a recorded program waits for a robot that it names to reach its
+/// goal.
 const WAIT_FOR_OTHER: &str = "    while sim.step(0.1) and not robot.reached:\n        pass\n    \
                               if not robot.reached:\n        return False\n";
 
@@ -1402,7 +1414,10 @@ fn recorded(goals: &[(usize, Goal)], session: &Session, options: &Options) -> St
          python recorded.py\n    python recorded.py --real ADDRESS --scene {scene}\n\
          \"\"\"\n\nimport robosim\n\n\ndef task(sim):\n    robot = sim.robot\n"
     );
-    let mut talks_to = 0;
+    // With several robots, each goes by its name: a program's `sim.robot` is
+    // the robot that is chosen when it starts.
+    let several = session.names.len() > 1;
+    let mut talks_to = if several { usize::MAX } else { 0 };
     for &(i, goal) in goals {
         // A robot that is no longer in the scene is left out.
         let Some(name) = session.names.get(i) else {
@@ -1411,7 +1426,7 @@ fn recorded(goals: &[(usize, Goal)], session: &Session, options: &Options) -> St
         if i != talks_to {
             talks_to = i;
             code += &match i {
-                0 => "    robot = sim.robot\n".to_owned(),
+                0 if !several => "    robot = sim.robot\n".to_owned(),
                 _ => format!("    robot = sim.robots[{name:?}]\n"),
             };
         }
@@ -1421,7 +1436,9 @@ fn recorded(goals: &[(usize, Goal)], session: &Session, options: &Options) -> St
             // Done when the line is: sitting and poses wait by themselves.
             Goal::Wait { .. } | Goal::Say { .. } | Goal::Posture(_) | Goal::Pose { .. } => {}
             Goal::Find { .. } => code += "        return False\n",
-            _ if i == 0 => code += "    if not sim.run_until_done():\n        return False\n",
+            _ if i == 0 && !several => {
+                code += "    if not sim.run_until_done():\n        return False\n";
+            }
             _ => code += WAIT_FOR_OTHER,
         }
     }

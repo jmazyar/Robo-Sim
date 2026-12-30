@@ -33,7 +33,8 @@ const NAME: &str = "What the app calls this robot.";
 const KIND: &str = "What sort of robot it is.";
 const MODEL: &str = "The file with the arm's links and joints.";
 const TOOL_LINK: &str = "The part of the arm that goals are for.";
-const ADD_ARM: &str = "Puts an arm on the robot, at the top of its front: one of the arm robots \
+const ADD_ARM: &str = "Puts an arm on the robot: on the middle of its back for a walking robot, \
+                       at the top of its front for others. One of the arm robots \
                        in the library. Its tools and gripper come along. Move it with Mount \
                        below, then press Save.";
 const NO_ARMS: &str = "The library has no arm robots yet. Get one in Robot > Get robots…, or \
@@ -1508,7 +1509,7 @@ fn add_arm(v: &mut Values, source: &Path, robot: &Path) -> anyhow::Result<()> {
     let cfg = RobotConfig::parse(&with_arm(&mine, &block))?;
     let arm = cfg.carried_arm().cloned();
     let mut arm = anyhow::Context::context(arm, "the file has no arm")?;
-    arm.mount = top_front(&v.now);
+    arm.mount = arm_place(&v.now);
     arm.mount_yaw = 0.0;
     if let Some(slot) = carried_mut(&mut v.now) {
         *slot = Some(arm);
@@ -1517,10 +1518,13 @@ fn add_arm(v: &mut Values, source: &Path, robot: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where an arm sits when it is added: on top of the robot, halfway to its
-/// front.
-fn top_front(cfg: &RobotConfig) -> [f64; 3] {
+/// Where a new arm sits: on the middle of the back of a robot that walks,
+/// as a Unitree Go2 carries its D1, where its weight is between the legs;
+/// at the top of the front of others, where it reaches ahead.
+fn arm_place(cfg: &RobotConfig) -> [f64; 3] {
+    let walks = matches!(cfg.kind, RobotKind::Legged(_));
     match crate::fit::body(cfg) {
+        Some([_, top, _]) if walks => [0.0, 0.0, round(top)],
         Some([front, top, _]) => [round(front / 2.0), 0.0, round(top)],
         None => [0.0; 3],
     }

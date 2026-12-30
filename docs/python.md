@@ -86,7 +86,7 @@ robot.arm.grip(True)
 
 A walking robot sits down with `robot.sit()` and stands up again with `robot.stand()`; other robots do nothing. Driving, or any goal, stands it up first. `robot.arm.pose("up")`, or `robot.pose("up")`, moves the arm to a pose by its name: `"home"`, or one saved in the robot file under `poses` (see [Add a robot](add-a-robot.md#an-arm-on-a-robot)), such as with **Save this pose…** in the app's arm window. `robot.photo("front", "hand")` takes a picture with each of these cameras now and saves it as a PNG in the `captures` folder of `Robo-Sim Data`, named after the time and the camera; `robot.photo()` uses every camera. It returns the paths of the files. Each call steps until it is done, unless `wait=False`.
 
-`robot.body_pose("wave")` turns the joints of the robot's 3D model, such as a humanoid's arms and legs, to a body pose saved by that name: in the app, or in the robot file under `skin.poses`, such as `[type.legged.skin.poses.wave]` with one angle in radians per joint. Only the picture of the robot moves, in the simulation: Robo-Sim never moves a real robot's joints, so on a real robot it only says so.
+`robot.body_pose("wave")` turns the joints of the robot's 3D model, such as a humanoid's arms and legs, to a body pose saved by that name: in the app, or in the robot file under `skin.poses`, such as `[type.legged.skin.poses.wave]` with one angle in radians per joint. Only the picture of the robot moves, in the simulation. If the arm has a pose of the same name, the arm goes there too, and a name that only the arm has just moves the arm. On a real robot, Robo-Sim never moves the body's joints: it only says so, but the arm moves to its pose as with `robot.arm.pose(name)`.
 
 ```python
 robot.navigate_to("Shelf")
@@ -109,7 +109,7 @@ while sim.step() and not (sim.robot.reached and helper.reached):
     pass
 ```
 
-Each robot has its own sensors, events and arm. A program in another language adds `"robot": "helper"` to a request; without it, the request is for the first robot. A name that the scene does not have gets an answer such as `There is no robot called 'x' in this scene. Robots: main, helper.`
+Each robot has its own sensors, events and arm. A program in another language adds `"robot": "helper"` to a request; without it, the request is for `sim.robot`: the robot chosen in the app when the program started, or the first one outside the app. A name that the scene does not have gets an answer such as `There is no robot called 'x' in this scene. Robots: main, helper.`
 
 The same works with real robots. Run the program in the app's Program window while several real robots are connected, and `sim.robots` holds each by the name that the app shows, such as `"main"` and `"amr 2"`. A request goes only to a robot that is connected and heard, and makes it move only once it may drive, on its Drive page; `stop` stops that one, and when the program ends every robot stops. `sim.step(seconds)` waits until the time has really passed. `robot.camera()`, `robot.see()`, `robot.thermal()` and `robot.photo()` use the newest pictures that each robot's cameras sent, and `robot.listen()` hears through the robot's microphone, if its robot file names one. `carry`, `set_faults` and `move_joints` answer with an error that says why. `robosim.Connection`, beside `robosim.py`, connects to one real robot, called `"main"`.
 

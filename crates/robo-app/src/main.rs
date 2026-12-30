@@ -186,9 +186,27 @@ pub struct Options {
 }
 
 impl Options {
-    /// Where the map for the chosen scene is saved.
+    /// Where the first robot's map for the chosen scene is saved: named after
+    /// the scene, as before there were several robots.
     fn map_file(&self) -> PathBuf {
         self.maps.join(format!("{}.yaml", library::id(&self.scene)))
+    }
+
+    /// Where the chosen robot's map for the chosen scene is saved: each robot
+    /// beside the first has its own, named after the scene and the robot, so
+    /// that no robot's map takes the place of another one's.
+    fn map_file_for(&self, session: &Session) -> PathBuf {
+        let i = session.chosen();
+        let Some(robot) = session.names.get(i).filter(|_| i > 0) else {
+            return self.map_file();
+        };
+        let safe = |c: char| match c.is_alphanumeric() || c == '-' {
+            true => c,
+            false => '_',
+        };
+        let robot: String = robot.chars().map(safe).collect();
+        let scene = library::id(&self.scene);
+        self.maps.join(format!("{scene}__{robot}.yaml"))
     }
 
     /// Sets the scene with changes that are not saved, and counts the change.
@@ -304,10 +322,10 @@ pub struct Show {
     /// the toolbar.
     click_to_send: bool,
     /// What each sensor covers, drawn in the 3D view, from View > Sensor
-    /// coverage. It also shows while Choose sensors or Robot properties is
-    /// open.
+    /// coverage or the toolbar. Opening Choose sensors turns it on.
     coverage: bool,
-    /// The window that records runs and plays them back, with a ghost.
+    /// Opens the Navigation window's Runs tab once, which records runs and
+    /// plays them back, with a ghost.
     runs: bool,
     /// Where the arm's tool can reach, shaded in the 3D view, from View > Arm
     /// reach or Move the arm.

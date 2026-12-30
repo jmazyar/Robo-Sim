@@ -38,12 +38,14 @@ enum Tab {
     Terminal,
     Python,
     Navigation,
+    /// Was a window of its own: now the Runs tab of the Navigation window.
+    /// Kept so that older layout files still load: [`parse`] takes it out.
     Runs,
 }
 
 impl Tab {
     /// Every window that can close.
-    const TOOLS: [Tab; 14] = [
+    const TOOLS: [Tab; 13] = [
         Tab::Program,
         Tab::Missions,
         Tab::Graphs,
@@ -57,7 +59,6 @@ impl Tab {
         Tab::Terminal,
         Tab::Python,
         Tab::Navigation,
-        Tab::Runs,
     ];
 
     fn title(self) -> &'static str {
@@ -130,7 +131,8 @@ fn is_wanted(world: &World, tab: Tab) -> bool {
         Tab::Terminal => show.terminal,
         Tab::Python => show.python,
         Tab::Navigation => show.navigation,
-        Tab::Runs => show.runs,
+        // A tab of the Navigation window now.
+        Tab::Runs => false,
     }
 }
 
@@ -154,7 +156,6 @@ fn set_wanted(world: &mut World, tab: Tab, open: bool) {
                 Tab::Terminal => &mut show.terminal,
                 Tab::Python => &mut show.python,
                 Tab::Navigation => &mut show.navigation,
-                Tab::Runs => &mut show.runs,
                 _ => return,
             };
             *flag = open;
@@ -241,7 +242,12 @@ impl Default for Layout {
 /// The layout in `text`, if it is whole and has the 3D view once, in the main
 /// window.
 fn parse(text: &str) -> Option<Layout> {
-    let layout: Layout = serde_json::from_str(text).ok()?;
+    let mut layout: Layout = serde_json::from_str(text).ok()?;
+    // Runs was a window of its own once: it is a tab of Navigation now.
+    if let Some(path) = layout.dock.find_tab(&Tab::Runs) {
+        layout.dock.remove_tab(path);
+    }
+    layout.places.retain(|(tab, _)| *tab != Tab::Runs);
     let tabs = open_tabs(&layout.dock);
     let once = (tabs.iter().enumerate()).all(|(i, tab)| !tabs[..i].contains(tab));
     let view = layout.dock.find_main_surface_tab(&Tab::View).is_some();
@@ -772,7 +778,8 @@ fn body(world: &mut World, tab: Tab, ui: &mut egui::Ui) {
         Tab::Terminal => world.run_system_cached_with(crate::terminal::tab, ui),
         Tab::Python => world.run_system_cached_with(crate::pyenv::tab, ui),
         Tab::Navigation => world.run_system_cached_with(crate::navigation::tab, ui),
-        Tab::Runs => world.run_system_cached_with(crate::runs::tab, ui),
+        // A tab of the Navigation window now.
+        Tab::Runs => return,
     };
     if let Err(e) = shown {
         warn!("The {} window could not be shown: {e}", tab.title());
@@ -849,6 +856,17 @@ mod tests {
             places: Vec::new(),
         };
         assert!(parse(&serde_json::to_string(&twice).unwrap()).is_none());
+    }
+
+    #[test]
+    fn an_old_runs_window_is_taken_out_of_the_layout() {
+        let mut layout = Layout::default();
+        put(&mut layout.dock, Tab::Runs, Place::Beside(Side::Right, 0.7));
+        layout.places.push((Tab::Runs, Place::With(Tab::View)));
+        let text = serde_json::to_string(&layout).unwrap();
+        let back = parse(&text).expect("an old layout still loads");
+        assert_eq!(open_tabs(&back.dock), [Tab::View]);
+        assert!(back.places.is_empty());
     }
 
     #[test]

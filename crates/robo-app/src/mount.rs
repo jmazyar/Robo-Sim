@@ -390,14 +390,16 @@ fn turned(yaw: f64) -> f64 {
 }
 
 /// Whether anything of this module shows: coverage, and the handles while
-/// Choose sensors is open.
+/// Choose sensors is open. Only the Sensor coverage button shows the
+/// coverage of every sensor, so that turning it off always hides it.
 fn shown(show: &Show, session: &Session) -> (bool, bool) {
     let handles = show.fit && !session.is_real();
-    (handles || show.coverage || show.properties, handles)
+    (handles || show.coverage, handles)
 }
 
-/// Draws what each sensor covers while Choose sensors or Robot properties
-/// is open, or View > Sensor coverage is on, and the handles to move them.
+/// Draws what each sensor covers while Sensor coverage is on, and while
+/// Choose sensors is open the handles to move them, with the coverage of
+/// the sensor being moved, under the mouse or open in its list.
 /// The sensor under the mouse, and the one whose row in Choose sensors is
 /// open or under the mouse, are drawn brighter.
 pub fn draw(
@@ -424,7 +426,9 @@ pub fn draw(
             return;
         };
         let strong = dragged.is_some() || mount.hover == Some(grip) || lit == Some(grip);
-        draw_cover(&mut gizmos, frame, &mark, strong);
+        if show.coverage || strong {
+            draw_cover(&mut gizmos, frame, &mark, strong);
+        }
         if handles {
             let [x, y, z, ..] = mark.at.map(|v| v as f32);
             let size = if strong { 0.04 } else { 0.025 };

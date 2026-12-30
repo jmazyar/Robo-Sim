@@ -17,6 +17,7 @@ mod told;
 use crate::files::{locked, write_atomic};
 use crate::library::Graphics;
 use crate::lighter::simplify;
+use crate::navigation::Navigation;
 use crate::panel::Files;
 use crate::programs::{Chats, Programs};
 use crate::session::Session;
@@ -34,6 +35,7 @@ use robo_msgs::{Motors, Twist};
 use robo_sim::scene::MAIN;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::FRAC_PI_2;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Instant, SystemTime};
@@ -46,7 +48,7 @@ const LONGEST: f64 = 1800.0;
 /// Seconds that the robot rests before a run that started by itself ends.
 const REST: f64 = 3.0;
 /// How fast a run can play.
-const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
+const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 /// Where the runs are kept, in the data folder.
 const FOLDER: &str = "runs";
 /// Letters that file names cannot have.
@@ -72,6 +74,8 @@ const BOXES: &str = "This run was recorded with another robot shape: the ghost i
                      boxes.";
 const NOT_HERE: &str = "which is not in this scene: the ghost is drawn as boxes.";
 const GO_TO: &str = "Go to this moment";
+/// How a change of the goal starts in a run's events.
+const GOAL: &str = "Goal: ";
 /// How a failed step starts in a run's events.
 const FAILED: &str = "Step failed: ";
 /// How the reason starts, in a run's events, why the robot found no way.
@@ -104,7 +108,9 @@ const MATCHED_REAL: &str = "Saved in the robot's file. The real robot goes on as
                             simulation.";
 const RESTARTED: &str = "Recording ended, as the run started again.";
 const TOO_LONG: &str = "Recording ended, as runs are 30 minutes long at most.";
-const OTHER_ROBOT: &str = "Recording ended, as another robot was chosen.";
+const GONE: &str = "Recording ended, as the robot left the scene.";
+const REPLAY: &str = "Plays the route's last run again: a see-through ghost of the robot shows \
+                      it in the 3D view, and the marks on the timeline are the route's steps";
 
 pub struct RunsPlugin;
 
@@ -161,6 +167,9 @@ pub struct Tape {
     /// simulation, if it did.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tried: String,
+    /// It is the run of a route: its events mark the route's steps.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route: bool,
 }
 
 /// The robot at one moment of a run.
@@ -247,6 +256,7 @@ impl Tape {
             keeps_told: false,
             told: Vec::new(),
             tried: String::new(),
+            route: false,
         }
     }
 
@@ -322,9 +332,8 @@ fn between(a: ShapePose, b: ShapePose, share: f32) -> ShapePose {
 
 /// A run that is being recorded.
 struct Recorder {
-    /// The session that it is of, and the robot, by its number.
+    /// The session that it is of.
     generation: u32,
-    robot: usize,
     /// On the live clock: when it started, and its last frame.
     start: f64,
     last: Option<f64>,
@@ -358,7 +367,6 @@ impl Recorder {
     fn new(generation: u32, start: f64, tape: Tape) -> Self {
         Self {
             generation,
-            robot: 0,
             start,
             last: None,
             auto: false,
@@ -375,15 +383,13 @@ impl Recorder {
         }
     }
 
-    /// Why the run ends at `time` in session `generation`, with robot
-    /// `chosen`, if it does: the simulation started again, another robot
-    /// was chosen, or the run is long enough.
-    fn ends(&self, generation: u32, chosen: usize, time: f64) -> Option<&'static str> {
+    /// Why the run ends at `time` in session `generation`, if it does: the
+    /// simulation started again, or the run is long enough. Choosing
+    /// another robot does not end it: it keeps to its own robot.
+    fn ends(&self, generation: u32, time: f64) -> Option<&'static str> {
         let back = self.last.is_some_and(|last| time < last - 1e-9);
         if generation != self.generation || back {
             Some(RESTARTED)
-        } else if chosen != self.robot {
-            Some(OTHER_ROBOT)
         } else if time - self.start >= LONGEST - 1e-9 {
             Some(TOO_LONG)
         } else {
@@ -470,6 +476,81 @@ struct Chosen {
     tape: Arc<Tape>,
 }
 
+/// The last run of a route, to replay in the Route tab even when the Runs
+/// tab shows another run.
+struct RouteRun {
+    /// None until it is saved, or after its file was deleted.
+    file: Option<PathBuf>,
+    tape: Arc<Tape>,
+}
+
+/// What is kept of each robot, by its name: each one's runs are recorded
+/// by themselves, several at the same time, whichever robot is chosen.
+#[derive(Default)]
+struct Robot {
+    /// Its run that is being recorded.
+    recorder: Option<Recorder>,
+    /// When its live run started, on the live clock, and whether it had
+    /// something to do.
+    live_start: f64,
+    busy: bool,
+    /// Its route started: the run is recorded from the next frame on.
+    route_start: bool,
+    /// Its route's steps that began since the last frame, to mark then.
+    route_steps: Vec<String>,
+    /// Its route ended, for this reason: the run ends on the next frame.
+    route_end: Option<String>,
+    /// Its route's last run, to replay in the Route tab.
+    route_run: Option<RouteRun>,
+}
+
+impl Robot {
+    /// Whether the run being recorded is a route's.
+    fn recording_route(&self) -> bool {
+        self.recorder.as_ref().is_some_and(|r| r.tape.route)
+    }
+
+    /// Its route starts: its run is recorded by itself, also without
+    /// "Record every run", from the next frame on.
+    fn route_started(&mut self) {
+        self.route_start = true;
+        self.route_steps.clear();
+        self.route_end = None;
+    }
+
+    /// Its route ended, for `why`: its recording ends on the next frame.
+    fn route_ended(&mut self, why: &str) {
+        if std::mem::take(&mut self.route_start) {
+            // It ended before its recording started.
+            self.route_steps.clear();
+        }
+        if self.recording_route() {
+            self.route_end = Some(why.to_owned());
+        }
+    }
+
+    /// A step of its route begins now: a mark on the run's timeline.
+    fn route_step(&mut self, text: &str) {
+        if self.route_start || self.recording_route() {
+            self.route_steps.push(text.to_owned());
+        }
+    }
+
+    /// Marks the route's steps that began since the last frame on its run,
+    /// at `now` on the live clock.
+    fn note_route_steps(&mut self, now: f64) {
+        if self.route_steps.is_empty() {
+            return;
+        }
+        let steps = std::mem::take(&mut self.route_steps);
+        if let Some(recorder) = self.recorder.as_mut().filter(|r| r.tape.route) {
+            for text in steps {
+                recorder.note(now, text);
+            }
+        }
+    }
+}
+
 /// What another thread did with a file.
 enum Done {
     /// Saved, after the run ended for this reason.
@@ -493,10 +574,12 @@ enum Act {
     Cancel,
 }
 
-/// The Runs window: recording, the saved runs, and the one on the timeline.
+/// The Runs tab of Navigation: recording, the saved runs, and the one on
+/// the timeline.
 #[derive(Resource)]
 pub struct Runs {
-    recorder: Option<Recorder>,
+    /// Each robot's recording and route's run, by the robot's name.
+    robots: BTreeMap<String, Robot>,
     chosen: Option<Chosen>,
     count: u64,
     /// Where the timeline is, in seconds of the chosen run.
@@ -517,11 +600,8 @@ pub struct Runs {
     /// Runs are saved and read on other threads, which say here when done.
     send: mpsc::Sender<Done>,
     done: Mutex<mpsc::Receiver<Done>>,
-    /// When the live run started, on the live clock.
-    live_start: f64,
-    /// The session seen last, and whether the robot had something to do.
+    /// The session seen last.
     seen: Option<u32>,
-    busy: bool,
     /// A real robot has no simulated time: its clock starts here.
     opened: Instant,
     /// The run of a real robot that is being tried in the simulation.
@@ -530,13 +610,16 @@ pub struct Runs {
     /// robot answers.
     why: Option<(u64, Vec<Reason>)>,
     matched: Option<(u64, Result<Match, &'static str>)>,
+    /// The robot whose route's last run the Route tab replays, by its
+    /// name.
+    route_open: Option<String>,
 }
 
 impl Default for Runs {
     fn default() -> Self {
         let (send, done) = mpsc::channel();
         Self {
-            recorder: None,
+            robots: BTreeMap::new(),
             chosen: None,
             count: 0,
             time: 0.0,
@@ -551,13 +634,12 @@ impl Default for Runs {
             message: String::new(),
             send,
             done: Mutex::new(done),
-            live_start: 0.0,
             seen: None,
-            busy: false,
             opened: Instant::now(),
             trying: None,
             why: None,
             matched: None,
+            route_open: None,
         }
     }
 }
@@ -573,46 +655,60 @@ impl Runs {
         }
     }
 
-    /// Starts recording, at `now` on the live clock. `drive` is how fast the
-    /// robot is driven now, by hand or by a program, if it is.
+    /// Starts recording the session's chosen robot, at `now` on the live
+    /// clock: the session may have another robot swapped in for a while.
+    /// `drive` is how fast the robot is driven now, by hand or by a
+    /// program, if it is.
     fn start(&mut self, session: &Session, now: f64, auto: bool, drive: Option<[f64; 4]>) {
-        let chosen = session.chosen();
-        let shapes = session.sim().robot_shapes_of(chosen).len();
-        let (robot, scene) = (&session.cfg.name, &session.scene_name);
-        let mut tape = Tape::new(robot, scene, shapes, session.is_arm());
-        if let Some(name) = session.names.get(chosen) {
-            tape.which.clone_from(name);
-        }
-        tape.real = session.is_real();
-        tape.keeps_told = true;
-        let mut recorder = Recorder::new(session.generation, now, tape);
-        recorder.robot = chosen;
-        recorder.auto = auto;
-        recorder.failures = session.failures;
-        // What it does already, such as the goal that started the run.
-        let (listener, told) = Listener::new(&seen(session, drive));
-        recorder.listener = listener;
-        recorder.tape.told.extend(told.map(|told| (0.0, told)));
-        self.recorder = Some(recorder);
-        self.live_start = now;
+        let recorder = new_recorder(session, now, auto, drive);
+        let robot = self.robot_mut(name_of(session, session.chosen()));
+        robot.recorder = Some(recorder);
+        robot.live_start = now;
         self.message.clear();
     }
 
-    /// Ends the recording, if there is one, for the reason `why`. The run
-    /// is chosen, to look at at once, and saved on another thread. A try
-    /// ends with it, and the run that it tried stays on the timeline, to
-    /// compare.
-    fn stop(&mut self, data: &Path, why: &str) {
-        let tried = self.trying.take().is_some();
-        let Some(recorder) = self.recorder.take() else {
+    /// The robot called `name`, kept from now on if it was not yet.
+    fn robot_mut(&mut self, name: &str) -> &mut Robot {
+        self.robots.entry(name.to_owned()).or_default()
+    }
+
+    /// Whether the robot called `name` is being recorded.
+    fn records(&self, name: &str) -> bool {
+        self.robots.get(name).is_some_and(|r| r.recorder.is_some())
+    }
+
+    /// Ends `robot`'s recording, if there is one, for the reason `why`. The
+    /// run is chosen, to look at at once, and saved on another thread. A
+    /// try of that robot ends with it, and the run that it tried stays on
+    /// the timeline, to compare.
+    fn stop(&mut self, robot: &mut Robot, data: &Path, why: &str) {
+        let Some(recorder) = robot.recorder.take() else {
             return;
         };
+        let which = recorder.tape.robot_name();
+        let tried = self.trying.as_ref().is_some_and(|t| t.robot == which);
+        if tried {
+            self.trying = None;
+        }
         if recorder.tape.frames.is_empty() {
             self.message = "Nothing was recorded.".into();
             return;
         }
-        let file = new_file(&data.join(FOLDER), &recorder.tape.scene);
+        let tape = &recorder.tape;
+        // Robots that stop together each get a file of their own.
+        let mut name = tape.scene.clone();
+        if which != MAIN {
+            name = format!("{name} {which}");
+        }
+        if tape.route {
+            name.push_str(" route");
+        }
+        let file = new_file(&data.join(FOLDER), &name);
         let tape = Arc::new(recorder.tape);
+        if tape.route {
+            let (file, tape) = (Some(file.clone()), tape.clone());
+            robot.route_run = Some(RouteRun { file, tape });
+        }
         if tried {
             self.in_step = false;
         } else {
@@ -629,12 +725,24 @@ impl Runs {
         });
     }
 
+    /// Ends the recording of the robot called `name`, if there is one.
+    fn stop_of(&mut self, name: &str, data: &Path, why: &str) {
+        if let Some((name, mut robot)) = self.robots.remove_entry(name) {
+            self.stop(&mut robot, data, why);
+            self.robots.insert(name, robot);
+        }
+    }
+
     /// Ends the try, if there is one, for the reason `why`, and saves its
     /// run.
     fn end_try(&mut self, data: &Path, why: &str) {
-        if self.recorder.is_some() {
-            self.stop(data, why);
-        } else if self.trying.take().is_some() {
+        let Some(robot) = self.trying.as_ref().map(|t| t.robot.clone()) else {
+            return;
+        };
+        if self.records(&robot) {
+            self.stop_of(&robot, data, why);
+        } else {
+            self.trying = None;
             self.message = why.to_owned();
         }
     }
@@ -676,6 +784,13 @@ impl Runs {
         match std::fs::rename(from, &to) {
             Ok(()) => {
                 self.listed = false;
+                for own in self.robots.values_mut() {
+                    if let Some(route) = &mut own.route_run
+                        && route.file.as_deref() == Some(from)
+                    {
+                        route.file = Some(to.clone());
+                    }
+                }
                 if let Some(chosen) = &mut self.chosen
                     && chosen.file.as_deref() == Some(from)
                 {
@@ -693,6 +808,13 @@ impl Runs {
         match std::fs::remove_file(file) {
             Ok(()) => {
                 self.listed = false;
+                for own in self.robots.values_mut() {
+                    if let Some(route) = &mut own.route_run
+                        && route.file.as_deref() == Some(file)
+                    {
+                        route.file = None;
+                    }
+                }
                 if let Some(chosen) = &mut self.chosen
                     && chosen.file.as_deref() == Some(file)
                 {
@@ -725,117 +847,281 @@ impl Runs {
             }
         }
     }
+
+    /// The route of the robot called `robot` starts: its run is recorded
+    /// by itself, also without "Record every run", from the next frame on
+    /// (the `record` system starts the recorder). Other robots' routes
+    /// that run are recorded at the same time, each by itself.
+    pub(crate) fn route_started(&mut self, robot: &str) {
+        self.robot_mut(robot).route_started();
+    }
+
+    /// The route of the robot called `robot`, or of every robot with None,
+    /// ended, for `why` (empty when it simply finished): its recording
+    /// ends, is saved as other runs are, and is kept as that robot's
+    /// route's last run, to replay in the Route tab.
+    pub(crate) fn route_ended(&mut self, robot: Option<&str>, why: &str) {
+        for (name, own) in &mut self.robots {
+            if robot.is_none_or(|r| r == name.as_str()) {
+                own.route_ended(why);
+            }
+        }
+    }
+
+    /// A step of the route of the robot called `robot` begins now, such as
+    /// "Go to Kitchen": a mark on its run's timeline.
+    pub(crate) fn route_step(&mut self, robot: &str, text: &str) {
+        if let Some(own) = self.robots.get_mut(robot) {
+            own.route_step(text);
+        }
+    }
+
+    /// Whether the last run of the route of the robot called `robot` is
+    /// there to replay.
+    pub(crate) fn has_route_run(&self, robot: &str) -> bool {
+        self.route_run(robot).is_some()
+    }
+
+    /// The last run of the route of the robot called `robot`.
+    fn route_run(&self, robot: &str) -> Option<&RouteRun> {
+        self.robots.get(robot)?.route_run.as_ref()
+    }
+
+    /// Whether `tape` is on the timeline.
+    fn shows(&self, tape: &Arc<Tape>) -> bool {
+        let Some(chosen) = &self.chosen else {
+            return false;
+        };
+        Arc::ptr_eq(&chosen.tape, tape)
+    }
+
+    /// Puts the last run of the route of the robot called `robot` on the
+    /// timeline, unless it is there, and shows its ghost.
+    fn open_route_run(&mut self, robot: &str) {
+        let Some(route) = self.route_run(robot) else {
+            return;
+        };
+        let (file, tape) = (route.file.clone(), route.tape.clone());
+        if !self.shows(&tape) {
+            self.choose(file, tape);
+        }
+        self.route_open = Some(robot.to_owned());
+        self.ghost = true;
+        self.in_step = false;
+    }
 }
 
-/// Notes when the live run starts, and records a frame of the run being
-/// recorded every tenth of a second. Starts and ends runs that are recorded
-/// by themselves.
+/// The name of the `i`th robot: "main" for the first.
+fn name_of(session: &Session, i: usize) -> &str {
+    session.names.get(i).map_or(MAIN, String::as_str)
+}
+
+/// A new recording of the session's chosen robot, which starts at `now` on
+/// the live clock.
+fn new_recorder(session: &Session, now: f64, auto: bool, drive: Option<[f64; 4]>) -> Recorder {
+    let i = session.chosen();
+    let shapes = session.sim().robot_shapes_of(i).len();
+    let (robot, scene) = (&session.cfg.name, &session.scene_name);
+    let mut tape = Tape::new(robot, scene, shapes, session.is_arm());
+    name_of(session, i).clone_into(&mut tape.which);
+    tape.real = session.is_real();
+    tape.keeps_told = true;
+    let mut recorder = Recorder::new(session.generation, now, tape);
+    recorder.auto = auto;
+    recorder.failures = session.failures_of(i);
+    // What it does already, such as the goal that started the run.
+    let (listener, told) = Listener::new(&seen(session, drive));
+    recorder.listener = listener;
+    recorder.tape.told.extend(told.map(|told| (0.0, told)));
+    recorder
+}
+
+/// What every robot's recording looks at in a frame.
+struct Now<'a> {
+    /// The live clock.
+    time: f64,
+    /// The data folder, where runs are saved.
+    data: &'a Path,
+    programs: &'a Programs,
+    chats: &'a Chats,
+    /// The robot that is chosen, by its number.
+    chosen: usize,
+}
+
+/// Notes when each robot's live run starts, and records a frame of each
+/// run being recorded every tenth of a second: every robot's, whichever is
+/// chosen. Starts and ends runs that are recorded by themselves.
 fn record(
     mut runs: ResMut<Runs>,
-    session: Res<Session>,
+    mut session: ResMut<Session>,
     programs: Res<Programs>,
     chats: Res<Chats>,
     files: Res<Files>,
 ) {
     let runs = &mut *runs;
-    let data = files.0.folder();
-    let session = &*session;
-    let drive = driven(session, &programs, &chats);
-    let now = runs.clock(session);
+    // Each robot is swapped in to be looked at, and back: nothing changes.
+    let session = session.bypass_change_detection();
+    let now = Now {
+        time: runs.clock(session),
+        data: files.0.folder(),
+        programs: &programs,
+        chats: &chats,
+        chosen: session.chosen(),
+    };
     // Another session: started again, another robot or scene, or a real
     // robot.
-    if runs.seen != Some(session.generation) {
-        runs.seen = Some(session.generation);
-        runs.live_start = now;
-        runs.busy = false;
+    let again = runs.seen != Some(session.generation);
+    runs.seen = Some(session.generation);
+    // Out of the way while each is looked at, so that the rest of `runs`
+    // can change too. Nothing is copied.
+    let mut robots = std::mem::take(&mut runs.robots);
+    // A robot new to the scene: kept from now on.
+    let new = |robots: &BTreeMap<String, Robot>| {
+        let known = |name: &&String| robots.contains_key(*name);
+        session.names.iter().find(|name| !known(name)).cloned()
+    };
+    while let Some(name) = new(&robots) {
+        robots.insert(name, Robot::default());
     }
-    let (generation, chosen) = (session.generation, session.chosen());
-    let recorder = runs.recorder.as_ref();
-    if let Some(why) = recorder.and_then(|r| r.ends(generation, chosen, now)) {
-        runs.stop(data, why);
+    for (name, robot) in &mut robots {
+        let Some(i) = session.index_of(name) else {
+            // It left the scene: it is forgotten, once its run is saved.
+            runs.stop(robot, now.data, GONE);
+            continue;
+        };
+        if again {
+            robot.live_start = now.time;
+            robot.busy = false;
+        }
+        session.as_robot(i, |session| runs.record_robot(robot, session, &now));
     }
-    // The simulation went back in time.
-    if now < runs.live_start {
-        runs.live_start = now;
+    robots.retain(|name, _| session.index_of(name).is_some());
+    runs.robots = robots;
+}
+
+impl Runs {
+    /// Records a frame of `robot`'s run, when one is due, and starts and
+    /// ends its runs: `session` has the robot swapped in, as if chosen.
+    fn record_robot(&mut self, robot: &mut Robot, session: &Session, now: &Now) {
+        let (time, data) = (now.time, now.data);
+        let i = session.chosen();
+        let live = i == now.chosen;
+        let drive = driven(session, now.programs, now.chats);
+        let recorder = robot.recorder.as_ref();
+        if let Some(why) = recorder.and_then(|r| r.ends(session.generation, time)) {
+            self.stop(robot, data, why);
+        }
+        // A route's run, by itself: it ends only when the route does, as
+        // the robot rests at the route's stops.
+        if std::mem::take(&mut robot.route_start) {
+            self.stop(robot, data, "");
+            let mut recorder = new_recorder(session, time, false, drive);
+            recorder.tape.route = true;
+            robot.recorder = Some(recorder);
+            robot.live_start = time;
+        }
+        robot.note_route_steps(time);
+        if let Some(why) = robot.route_end.take()
+            && robot.recording_route()
+        {
+            self.stop(robot, data, &why);
+        }
+        // The simulation went back in time.
+        if time < robot.live_start {
+            robot.live_start = time;
+        }
+        let busy = busy(session, now.programs);
+        if busy && !robot.busy && robot.recorder.is_none() {
+            // The live run starts now.
+            robot.live_start = time;
+            if self.every_run {
+                robot.recorder = Some(new_recorder(session, time, true, drive));
+            }
+        }
+        robot.busy = busy;
+        let rested = robot.recorder.as_mut().and_then(|r| r.rest(busy, time));
+        if rested.is_some_and(|seconds| seconds >= REST) {
+            self.stop(robot, data, "");
+            return;
+        }
+        let Some(recorder) = &mut robot.recorder else {
+            return;
+        };
+        // What it is told, in every frame, so as not to miss a short one. A
+        // program, the AI or a chat app may send a real robot a goal that
+        // the session does not see.
+        let told = recorder.listener.hear(&seen(session, drive));
+        let sent = [now.programs.goal_by_program(i), now.chats.goal(i)];
+        recorder.hear(time, told, sent, busy, session.orders);
+        if !recorder.due(time) {
+            return;
+        }
+        let mut frame = frame_now(session, &mut recorder.tape, live);
+        if frame.goal.is_none() {
+            frame.goal = recorder.aim(session.orders);
+            // A goal that a program sent is shown until the robot rests
+            // there.
+            let near = diagnose::NEAR[usize::from(recorder.tape.arm)];
+            let off = |g: [f32; 3]| {
+                let d = [0, 1, 2].map(|k| g[k] - frame.at[k]);
+                d[0].hypot(d[1]).hypot(d[2])
+            };
+            if !busy && frame.goal.is_some_and(|g| off(g) <= near) {
+                recorder.aim = None;
+                frame.goal = None;
+            }
+        }
+        if frame.goal != recorder.goal {
+            recorder.goal = frame.goal;
+            if let Some([x, y, z]) = frame.goal {
+                recorder.note(time, format!("{GOAL}x {x:.2}, y {y:.2}, z {z:.2}"));
+            }
+        }
+        let failures = session.failures_of(i);
+        if failures != recorder.failures {
+            recorder.failures = failures;
+            let why = match session.failure_of(i) {
+                "" => "it could not go on",
+                why => why,
+            };
+            recorder.note(time, format!("{FAILED}{why}"));
+        }
+        // Why it found no way, when its brain says.
+        let blocked = frame.doing == Some(Doing::Blocked);
+        let reason = session.view.reason.as_deref().filter(|_| blocked);
+        if reason != recorder.blocked.as_deref() {
+            recorder.blocked = reason.map(str::to_owned);
+            if let Some(why) = reason {
+                recorder.note(time, format!("{BLOCKED}{why}"));
+            }
+        }
+        if frame.silent != recorder.silent {
+            recorder.silent = frame.silent;
+            let what = match frame.silent {
+                true => SILENT_NOW,
+                false => HEARD_AGAIN,
+            };
+            recorder.note(time, what.to_owned());
+        }
+        recorder.add(time, frame);
     }
-    let busy = programs.runs()
+}
+
+/// Whether the session's chosen robot has something to do: a goal, steps,
+/// moving, or a program that drives it or sent it a goal.
+fn busy(session: &Session, programs: &Programs) -> bool {
+    let i = session.chosen();
+    let program = programs.runs()
+        && (programs.driven_by_program(i).is_some() || programs.goal_by_program(i).is_some());
+    program
         || session.goal.is_some()
         || session.is_moving()
         || session.busy()
-        || session.queued() > 0;
-    if busy && !runs.busy && runs.recorder.is_none() {
-        // The live run starts now.
-        runs.live_start = now;
-        if runs.every_run {
-            runs.start(session, now, true, drive);
-        }
-    }
-    runs.busy = busy;
-    let rested = runs.recorder.as_mut().and_then(|r| r.rest(busy, now));
-    if rested.is_some_and(|seconds| seconds >= REST) {
-        runs.stop(data, "");
-        return;
-    }
-    let Some(recorder) = &mut runs.recorder else {
-        return;
-    };
-    // What it is told, in every frame, so as not to miss a short one. A
-    // program, the AI or a chat app may send a real robot a goal that the
-    // session does not see.
-    let told = recorder.listener.hear(&seen(session, drive));
-    let robot = recorder.robot;
-    let sent = [programs.goal_by_program(robot), chats.goal(robot)];
-    recorder.hear(now, told, sent, busy, session.orders);
-    if !recorder.due(now) {
-        return;
-    }
-    let mut frame = frame_now(session, &mut recorder.tape);
-    if frame.goal.is_none() {
-        frame.goal = recorder.aim(session.orders);
-        // A goal that a program sent is shown until the robot rests there.
-        let near = diagnose::NEAR[usize::from(recorder.tape.arm)];
-        let off = |g: [f32; 3]| {
-            let d = [0, 1, 2].map(|k| g[k] - frame.at[k]);
-            d[0].hypot(d[1]).hypot(d[2])
-        };
-        if !busy && frame.goal.is_some_and(|g| off(g) <= near) {
-            recorder.aim = None;
-            frame.goal = None;
-        }
-    }
-    if frame.goal != recorder.goal {
-        recorder.goal = frame.goal;
-        if let Some([x, y, z]) = frame.goal {
-            recorder.note(now, format!("Goal: x {x:.2}, y {y:.2}, z {z:.2}"));
-        }
-    }
-    if session.failures != recorder.failures {
-        recorder.failures = session.failures;
-        let why = session.error.as_deref().unwrap_or("it could not go on");
-        recorder.note(now, format!("{FAILED}{why}"));
-    }
-    // Why it found no way, when its brain says.
-    let blocked = frame.doing == Some(Doing::Blocked);
-    let reason = session.view.reason.as_deref().filter(|_| blocked);
-    if reason != recorder.blocked.as_deref() {
-        recorder.blocked = reason.map(str::to_owned);
-        if let Some(why) = reason {
-            recorder.note(now, format!("{BLOCKED}{why}"));
-        }
-    }
-    if frame.silent != recorder.silent {
-        recorder.silent = frame.silent;
-        let what = match frame.silent {
-            true => SILENT_NOW,
-            false => HEARD_AGAIN,
-        };
-        recorder.note(now, what.to_owned());
-    }
-    recorder.add(now, frame);
+        || session.queued() > 0
 }
 
-/// What can be seen now of what the chosen robot is told, driven at
-/// `drive`.
+/// What can be seen now of what the session's chosen robot is told, driven
+/// at `drive`.
 fn seen(session: &Session, drive: Option<[f64; 4]>) -> Seen<'_> {
     Seen {
         orders: session.orders,
@@ -845,9 +1131,9 @@ fn seen(session: &Session, drive: Option<[f64; 4]>) -> Seen<'_> {
     }
 }
 
-/// How fast the chosen robot is told to drive now, if it is: by hand, or
-/// else by a program or a chat app. Ahead, sideways and up in m/s, and
-/// turning in rad/s.
+/// How fast the session's chosen robot is told to drive now, if it is: by
+/// hand, or else by a program or a chat app. Ahead, sideways and up in m/s,
+/// and turning in rad/s.
 fn driven(session: &Session, programs: &Programs, chats: &Chats) -> Option<[f64; 4]> {
     let robot = session.chosen();
     let t = session
@@ -862,30 +1148,43 @@ fn speeds_of(t: Twist) -> [f64; 4] {
     [t.linear[0], t.linear[1], t.linear[2], t.angular[2]]
 }
 
-/// The robot now, as a frame of `tape`. The names of values and joints that
-/// the run did not have yet are taken in.
-fn frame_now(session: &Session, tape: &mut Tape) -> Frame {
-    let (sim, chosen) = (session.sim(), session.chosen());
+/// The session's chosen robot now, as a frame of `tape`. The names of
+/// values and joints that the run did not have yet are taken in. Only the
+/// `live` robot, the one really chosen, has its graphs' values: the others'
+/// joints and speeds are as their sensors measured them last.
+fn frame_now(session: &Session, tape: &mut Tape, live: bool) -> Frame {
+    let (sim, i) = (session.sim(), session.chosen());
     let history = &session.history;
     if tape.names.is_empty() {
         tape.names.clone_from(&history.names);
     }
+    let measured = session.seen.joints.as_ref().filter(|_| !live);
     if tape.joints.is_empty() {
-        let names = session.joints.iter().map(|j| j.0.clone());
-        tape.joints = names.collect();
+        tape.joints = match measured {
+            Some(j) => j.name.clone(),
+            None => session.joints.iter().map(|j| j.0.clone()).collect(),
+        };
     }
+    let joints = match measured {
+        Some(j) => j.position.iter().map(|q| *q as f32).collect(),
+        None => session.joints.iter().map(|(_, q)| *q as f32).collect(),
+    };
     // Only while the graphs measure the same as at the start.
     let values = match history.last() {
-        Some((_, values)) if history.names == tape.names => {
+        Some((_, values)) if live && history.names == tape.names => {
             let value = |v: &f64| v.is_finite().then_some(*v as f32);
             values.iter().map(value).collect()
         }
         _ => Vec::new(),
     };
-    let pose = sim.pose_of(chosen);
-    let tool = sim.tool_point_of(chosen).filter(|_| tape.arm);
+    let pose = sim.pose_of(i);
+    let tool = sim.tool_point_of(i).filter(|_| tape.arm);
     let real = session.is_real();
-    let moved = session.odom.as_ref().map(|o| {
+    let odom = match live {
+        true => session.odom.as_ref(),
+        false => session.seen.odom.as_ref(),
+    };
+    let moved = odom.map(|o| {
         let (v, w) = (o.twist.linear, o.twist.angular);
         [v[0] as f32, v[1] as f32, w[2] as f32]
     });
@@ -900,13 +1199,13 @@ fn frame_now(session: &Session, tape: &mut Tape) -> Frame {
         t: 0.0,
         at: tool.unwrap_or(pose.position).map(|v| v as f32),
         heading: pose.yaw() as f32,
-        poses: sim.poses_of(chosen),
-        joints: session.joints.iter().map(|(_, q)| *q as f32).collect(),
+        poses: sim.poses_of(i),
+        joints,
         goal: session.goal.map(|g| g.position.map(|v| v as f32)),
         values,
         moved,
         doing: Doing::of(session.view.state),
-        touching: !real && sim.robot_touches_obstacle_of(chosen),
+        touching: !real && sim.robot_touches_obstacle_of(i),
         silent: heard.is_some_and(|s| s > SILENT),
         off,
     }
@@ -917,20 +1216,36 @@ fn frame_now(session: &Session, tape: &mut Tape) -> Frame {
 fn play(mut runs: ResMut<Runs>, session: Res<Session>, show: Res<Show>, time: Res<Time<Real>>) {
     let runs = &mut *runs;
     runs.take_done();
-    if !show.runs {
+    if !show.navigation {
         // Listed again when the window opens.
         runs.listed = false;
     }
-    let Some(length) = runs.chosen.as_ref().map(|c| c.tape.length()) else {
+    let Some(chosen) = &runs.chosen else {
         return;
     };
+    let length = chosen.tape.length();
     if runs.in_step {
+        let start = runs.live_start(&session, &chosen.tape);
         let live = runs.clock(&session);
-        runs.time = aligned(live, runs.live_start, length);
+        runs.time = aligned(live, start, length);
         runs.playing = false;
     } else if runs.playing {
         let by = time.delta_secs_f64() * runs.speed;
         (runs.time, runs.playing) = forward(runs.time, by, length);
+    }
+}
+
+impl Runs {
+    /// When the live run started of the robot that the timeline keeps in
+    /// step with `tape`: the one that tries a run, else the run's own robot
+    /// when it is in the scene, else the chosen one.
+    fn live_start(&self, session: &Session, tape: &Tape) -> f64 {
+        let chosen = session.chosen();
+        let name = match &self.trying {
+            Some(t) => t.robot.as_str(),
+            None => name_of(session, robot_of(tape, session).unwrap_or(chosen)),
+        };
+        self.robots.get(name).map_or(0.0, |r| r.live_start)
     }
 }
 
@@ -972,7 +1287,7 @@ fn draw_ghost(
     mut commands: Commands,
     session: Res<Session>,
     runs: Res<Runs>,
-    show: Res<Show>,
+    (show, nav): (Res<Show>, Res<Navigation>),
     files: Res<Files>,
     mut ghost: Local<Ghost>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -982,7 +1297,12 @@ fn draw_ghost(
     mut gizmos: Gizmos,
 ) {
     let ghost = &mut *ghost;
-    let shown = (runs.chosen.as_ref()).filter(|_| runs.ghost && show.runs);
+    // Only while the Navigation window is open at its Runs tab, or at its
+    // Route tab while that replays the route's run.
+    let (on_runs, on_route) = nav.shows();
+    let replays = on_route && runs.route_open.is_some();
+    let open = show.navigation && (on_runs || replays);
+    let shown = (runs.chosen.as_ref()).filter(|_| runs.ghost && open);
     let graphics = files.1.graphics;
     let wanted = shown.map(|c| (c.id, session.generation, graphics));
     if ghost.built != wanted {
@@ -1102,7 +1422,7 @@ fn ghost_meshes(
         .collect()
 }
 
-/// What the Runs window asks for, which changes the simulation.
+/// What the Runs tab asks for, which changes the simulation.
 enum Ask {
     Try,
     StopTry,
@@ -1110,19 +1430,19 @@ enum Ask {
     Match(Motors),
 }
 
-/// The inside of the Runs window, which docks.
-pub fn tab(
-    InMut(ui): InMut<egui::Ui>,
-    mut runs: ResMut<Runs>,
-    mut session: ResMut<Session>,
-    options: Res<Options>,
-    files: Res<Files>,
-    (programs, chats): (Res<Programs>, Res<Chats>),
+/// The Runs tab of the Navigation window.
+pub fn page(
+    ui: &mut egui::Ui,
+    runs: &mut Runs,
+    session: &mut Session,
+    options: &Options,
+    files: &Files,
+    programs: &Programs,
+    chats: &Chats,
 ) {
-    let runs = &mut *runs;
     let data = files.0.folder();
-    let drive = driven(&session, &programs, &chats);
-    recording(ui, runs, &session, data, drive);
+    let drive = driven(session, programs, chats);
+    recording(ui, runs, session, data, drive);
     ui.separator();
     if !runs.listed {
         runs.listed = true;
@@ -1130,17 +1450,21 @@ pub fn tab(
     }
     saved(ui, runs);
     ui.separator();
-    match timeline(ui, runs, &session) {
+    match timeline(ui, runs, session) {
         Some(Ask::Try) => {
             if let Some(chosen) = &runs.chosen {
                 let tape = chosen.tape.clone();
                 let file = chosen.file.as_deref();
                 let name = file.map_or_else(|| "the run".into(), stem);
-                replay::begin(runs, &mut session, tape, name);
+                replay::begin(runs, session, tape, name);
             }
         }
         Some(Ask::StopTry) => {
-            session.stop();
+            // The robot that tries it, chosen or not.
+            let trying = runs.trying.as_ref();
+            if let Some(i) = trying.and_then(|t| session.index_of(&t.robot)) {
+                session.as_robot(i, Session::stop);
+            }
             runs.end_try(data, "The try was stopped.");
         }
         Some(Ask::Match(motors)) => {
@@ -1150,14 +1474,14 @@ pub fn tab(
             let real = session.real_file_of(session.chosen());
             let file = match real {
                 Some(file) => Ok(file.to_owned()),
-                None => crate::crew::file_of(&session, &options),
+                None => crate::crew::file_of(session, options),
             };
             match file.and_then(|file| calibrate::write(&file, &motors)) {
                 // A real robot keeps going as it is. Back in the simulation,
                 // which reads the robot files again, it applies.
                 Ok(()) if session.is_real() => runs.message = MATCHED_REAL.into(),
                 Ok(()) => {
-                    crate::properties::restart_keeping_notice(&mut session, &options);
+                    crate::properties::restart_keeping_notice(session, options);
                     runs.message = MATCHED.into();
                 }
                 Err(e) => runs.message = format!("The robot's file was not changed: {e:#}"),
@@ -1167,7 +1491,9 @@ pub fn tab(
     }
 }
 
-/// Record and Stop, and what happened last.
+/// Each robot's recording with its Stop, Record for the chosen robot, and
+/// what happened last. A recording keeps to its robot when another one is
+/// chosen.
 fn recording(
     ui: &mut egui::Ui,
     runs: &mut Runs,
@@ -1175,22 +1501,40 @@ fn recording(
     data: &Path,
     drive: Option<[f64; 4]>,
 ) {
-    let recorded = runs.recorder.as_ref().map(|r| r.tape.length());
-    ui.horizontal(|ui| {
-        if let Some(length) = recorded {
-            let stop = ui.button(RichText::new("⏹ Stop").color(orange()));
-            ui.label(format!("Recording: {}", clock(length)));
-            if stop.clicked() {
-                runs.stop(data, "");
+    let several = session.names.len() > 1;
+    let mut stop = None;
+    for (name, robot) in &runs.robots {
+        let Some(recorder) = &robot.recorder else {
+            continue;
+        };
+        ui.horizontal(|ui| {
+            let button = ui.button(RichText::new("⏹ Stop").color(orange()));
+            let length = clock(recorder.tape.length());
+            let text = match several {
+                true => format!("Recording {name}: {length}"),
+                false => format!("Recording: {length}"),
+            };
+            ui.label(text);
+            if button.clicked() {
+                stop = Some(name.clone());
             }
-        } else {
-            let record = ui.button(RichText::new("⏺ Record this run").strong());
-            if record.on_hover_text(RECORD).clicked() {
-                let now = runs.clock(session);
-                runs.start(session, now, false, drive);
-            }
+        });
+    }
+    if let Some(name) = stop {
+        runs.stop_of(&name, data, "");
+    }
+    let chosen = name_of(session, session.chosen());
+    if !runs.records(chosen) {
+        let text = match several {
+            true => format!("⏺ Record {chosen}"),
+            false => "⏺ Record this run".to_owned(),
+        };
+        let record = ui.button(RichText::new(text).strong());
+        if record.on_hover_text(RECORD).clicked() {
+            let now = runs.clock(session);
+            runs.start(session, now, false, drive);
         }
-    });
+    }
     let every = ui.checkbox(&mut runs.every_run, "Record every run");
     every.on_hover_text(EVERY_RUN);
     if !runs.message.is_empty() {
@@ -1273,31 +1617,12 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) -> Option<Ask
     ui.label(RichText::new(title).strong());
     ui.weak(format!("{}, {} long", tape.started, clock(length)));
     ui.horizontal(|ui| {
-        let text = if runs.playing {
-            "⏸ Pause"
-        } else {
-            "▶ Play"
-        };
-        let play = ui.add_enabled(!runs.in_step, egui::Button::new(text));
-        if play.clicked() {
-            // At the end, it plays from the start again.
-            if !runs.playing && runs.time >= length {
-                runs.time = 0.0;
-            }
-            runs.playing = !runs.playing;
-        }
+        play_button(ui, runs, length);
         let start = egui::Button::new("⏮ From the start");
         if ui.add_enabled(!runs.in_step, start).clicked() {
             runs.time = 0.0;
         }
-        ui.label("Speed");
-        for speed in SPEEDS {
-            let on = (runs.speed - speed).abs() < 1e-6;
-            let text = RichText::new(format!("{speed}×"));
-            if ui.selectable_label(on, text).clicked() {
-                runs.speed = speed;
-            }
-        }
+        speeds(ui, runs);
     });
     strip(ui, runs, &tape, length);
     ui.label(format!("{} of {}", clock(runs.time), clock(length)));
@@ -1317,7 +1642,7 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) -> Option<Ask
         }
     }
     if !tape.events.is_empty() {
-        egui::CollapsingHeader::new("Goals and failed steps")
+        egui::CollapsingHeader::new("Goals, route steps and failed steps")
             .id_salt("run events")
             .show(ui, |ui| {
                 for (t, what) in &tape.events {
@@ -1343,6 +1668,101 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) -> Option<Ask
             .show(ui, |ui| values(ui, &tape, frame, session));
     }
     tried.or(matched)
+}
+
+/// Play, or Pause while it plays: not while the timeline keeps in step with
+/// the live robot.
+fn play_button(ui: &mut egui::Ui, runs: &mut Runs, length: f64) {
+    let text = if runs.playing {
+        "⏸ Pause"
+    } else {
+        "▶ Play"
+    };
+    let play = ui.add_enabled(!runs.in_step, egui::Button::new(text));
+    if play.clicked() {
+        // At the end, it plays from the start again.
+        if !runs.playing && runs.time >= length {
+            runs.time = 0.0;
+        }
+        runs.playing = !runs.playing;
+    }
+}
+
+/// How fast the run plays.
+fn speeds(ui: &mut egui::Ui, runs: &mut Runs) {
+    ui.label("Speed");
+    for speed in SPEEDS {
+        let on = (runs.speed - speed).abs() < 1e-6;
+        let text = match speed < 1.0 {
+            true => RichText::new("½×"),
+            false => RichText::new(format!("{speed}×")),
+        };
+        if ui.selectable_label(on, text).clicked() {
+            runs.speed = speed;
+        }
+    }
+}
+
+/// The replay of the route's last run, for the Route tab, compact: ▶/⏸, a
+/// timeline slider with a tick at each step mark (hover shows its text), the
+/// step at the slider's moment as text, speed, and "Close". While it is open
+/// the ghost shows in the 3D view, as on the Runs tab. It is the run of the
+/// route of the robot called `robot`, the chosen one.
+pub(crate) fn route_replay(ui: &mut egui::Ui, runs: &mut Runs, robot: &str) {
+    let Some(tape) = runs.route_run(robot).map(|r| r.tape.clone()) else {
+        return;
+    };
+    // Another robot was chosen: its own route's run replays.
+    if runs.route_open.as_deref().is_some_and(|open| open != robot) {
+        runs.route_open = None;
+        runs.playing = false;
+    }
+    if runs.route_open.is_none() {
+        let button = ui.button("▶ Replay with ghost").on_hover_text(REPLAY);
+        if button.clicked() {
+            runs.open_route_run(robot);
+        }
+        return;
+    }
+    let mut close = false;
+    ui.horizontal(|ui| {
+        let title = format!("Last route run, {}", tape.started);
+        ui.label(RichText::new(title).strong());
+        close = ui.small_button("Close").clicked();
+    });
+    if close {
+        runs.route_open = None;
+        runs.playing = false;
+        return;
+    }
+    if !runs.shows(&tape) {
+        ui.weak("The Runs tab shows another run now.");
+        if ui.button("Show the route's run again").clicked() {
+            runs.open_route_run(robot);
+        }
+        return;
+    }
+    let length = tape.length();
+    ui.horizontal(|ui| {
+        play_button(ui, runs, length);
+        speeds(ui, runs);
+    });
+    strip(ui, runs, &tape, length);
+    ui.horizontal(|ui| {
+        ui.weak(format!("{} of {}", clock(runs.time), clock(length)));
+        if let Some(step) = step_at(&tape, runs.time) {
+            ui.label(format!("Now: {step}"));
+        }
+    });
+}
+
+/// What the robot did at `t`: the last of the run's events then, but for
+/// changes of its goal.
+fn step_at(tape: &Tape, t: f64) -> Option<&str> {
+    let then = tape.events.partition_point(|(when, _)| *when <= t + 1e-9);
+    let mut events = tape.events[..then].iter().rev();
+    let step = events.find(|(_, what)| !what.starts_with(GOAL));
+    step.map(|(_, what)| what.as_str())
 }
 
 /// Tries a run of a real robot again in the simulation. Runs from before
@@ -1378,16 +1798,19 @@ fn try_it(ui: &mut egui::Ui, runs: &Runs, tape: &Tape, session: &Session) -> Opt
                 return;
             }
             ui.label(TRY);
-            let now = &session.cfg.name;
-            if *now != tape.robot {
-                let text = format!(
-                    "The run is of \"{}\", and the chosen robot is \"{now}\".",
-                    tape.robot
-                );
+            // The run's own robot tries it, chosen or not.
+            let i = replay::robot_for(tape, session);
+            let who = name_of(session, i);
+            if session.names.len() > 1 {
+                ui.label(format!("{who} tries it."));
+            }
+            let (kind, of) = (&session.cfg_of(i).name, &tape.robot);
+            if kind != of {
+                let text = format!("The run is of \"{of}\", and {who} is \"{kind}\".");
                 ui.colored_label(orange(), text);
             }
-            if runs.recorder.is_some() {
-                ui.weak("Stop the recording first.");
+            if runs.records(who) {
+                ui.weak(format!("Stop the recording of {who} first."));
                 return;
             }
             let button = ui.button(RichText::new("▶ Try it in the simulation").strong());
@@ -1815,19 +2238,17 @@ mod tests {
         let mut recorder = Recorder::new(3, 10.0, Tape::new("AMR", "Empty", 1, false));
         recorder.add(12.0, Frame::default());
         assert_eq!(recorder.tape.frames[0].t, 2.0);
-        assert_eq!(recorder.ends(3, 0, 12.5), None);
-        assert_eq!(recorder.ends(4, 0, 12.5), Some(RESTARTED));
+        assert_eq!(recorder.ends(3, 12.5), None);
+        assert_eq!(recorder.ends(4, 12.5), Some(RESTARTED));
         // The simulated time went back.
-        assert_eq!(recorder.ends(3, 0, 1.0), Some(RESTARTED));
-        // A recording keeps to the robot it started with.
-        assert_eq!(recorder.ends(3, 1, 12.5), Some(OTHER_ROBOT));
+        assert_eq!(recorder.ends(3, 1.0), Some(RESTARTED));
     }
 
     #[test]
     fn runs_end_after_half_an_hour() {
         let recorder = Recorder::new(1, 5.0, Tape::new("AMR", "Empty", 1, false));
-        assert_eq!(recorder.ends(1, 0, 5.0 + LONGEST - 1.0), None);
-        assert_eq!(recorder.ends(1, 0, 5.0 + LONGEST), Some(TOO_LONG));
+        assert_eq!(recorder.ends(1, 5.0 + LONGEST - 1.0), None);
+        assert_eq!(recorder.ends(1, 5.0 + LONGEST), Some(TOO_LONG));
     }
 
     #[test]
@@ -1925,6 +2346,103 @@ mod tests {
             steps += 1;
         }
         assert_eq!((time, steps), (1.0, 10));
+    }
+
+    fn route_recorder(start: f64) -> Recorder {
+        let mut recorder = Recorder::new(1, start, Tape::new("AMR", "Empty", 1, false));
+        recorder.tape.route = true;
+        recorder
+    }
+
+    #[test]
+    fn route_steps_are_marked_only_on_a_route_run() {
+        let mut robot = Robot::default();
+        // No route: nothing to mark.
+        robot.route_step("Go to Kitchen");
+        assert!(robot.route_steps.is_empty());
+        // Another run that is recorded is not the route's.
+        robot.recorder = Some(Recorder::new(1, 0.0, Tape::new("AMR", "Empty", 1, false)));
+        robot.route_step("Go to Kitchen");
+        assert!(robot.route_steps.is_empty());
+        // A step right as the route starts is marked once it records.
+        robot.route_started();
+        robot.route_step("Go to Kitchen");
+        robot.route_start = false;
+        robot.recorder = Some(route_recorder(10.0));
+        robot.note_route_steps(10.0);
+        robot.route_step("Find the printer");
+        robot.note_route_steps(12.5);
+        let tape = &robot.recorder.as_ref().unwrap().tape;
+        let marks = [(0.0, "Go to Kitchen"), (2.5, "Find the printer")];
+        let marks = marks.map(|(t, what)| (t, what.to_owned()));
+        assert_eq!(tape.events, marks);
+        assert!(robot.route_steps.is_empty());
+        // Its end is kept until the next frame ends the recording.
+        robot.route_ended("");
+        assert_eq!(robot.route_end.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn every_robot_records_its_own_route() {
+        let mut runs = Runs::default();
+        runs.route_started(MAIN);
+        runs.route_started("helper");
+        runs.route_step("helper", "Go to Kitchen");
+        // One robot's route that ends leaves the other's alone.
+        runs.route_ended(Some(MAIN), "");
+        assert!(!runs.robots[MAIN].route_start);
+        let helper = &runs.robots["helper"];
+        assert!(helper.route_start);
+        assert_eq!(helper.route_steps, ["Go to Kitchen"]);
+        // A project that opens ends them all.
+        runs.route_ended(None, "closed");
+        assert!(!runs.robots["helper"].route_start);
+    }
+
+    #[test]
+    fn a_route_run_is_kept_after_it_ended() {
+        let name = format!("robo-route-runs-{}", std::process::id());
+        let data = std::env::temp_dir().join(name);
+        let mut runs = Runs::default();
+        assert!(!runs.has_route_run(MAIN));
+        let mut recorder = route_recorder(0.0);
+        recorder.add(0.5, Frame::default());
+        let mut robot = Robot {
+            recorder: Some(recorder),
+            ..Robot::default()
+        };
+        runs.stop(&mut robot, &data, "");
+        runs.robots.insert(MAIN.to_owned(), robot);
+        assert!(runs.has_route_run(MAIN));
+        assert!(!runs.has_route_run("helper"));
+        let route = runs.route_run(MAIN).unwrap();
+        let file = route.file.clone().unwrap();
+        assert!(stem(&file).starts_with("Empty route "), "{file:?}");
+        // Another run on the timeline: the route's is still there to replay.
+        let other = Arc::new(Tape::new("AMR", "Empty", 1, false));
+        runs.choose(None, other);
+        runs.open_route_run(MAIN);
+        let route = runs.route_run(MAIN).unwrap().tape.clone();
+        assert!(runs.shows(&route));
+        assert!(runs.route_open.as_deref() == Some(MAIN) && runs.ghost);
+        let saved = locked(&runs.done).recv().unwrap();
+        assert!(matches!(saved, Done::Saved(..)));
+        assert!(read_tape(&file).unwrap().route);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn the_step_now_is_the_last_one_begun() {
+        let mut tape = Tape::new("AMR", "Empty", 1, false);
+        tape.events = vec![
+            (1.0, "Go to Kitchen".into()),
+            (1.0, format!("{GOAL}x 1.00, y 2.00, z 0.00")),
+            (4.0, "Find the printer".into()),
+        ];
+        assert_eq!(step_at(&tape, 0.5), None);
+        assert_eq!(step_at(&tape, 1.0), Some("Go to Kitchen"));
+        assert_eq!(step_at(&tape, 3.9), Some("Go to Kitchen"));
+        assert_eq!(step_at(&tape, 9.0), Some("Find the printer"));
     }
 
     #[test]
