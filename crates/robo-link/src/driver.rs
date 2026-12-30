@@ -238,6 +238,8 @@ enum Order {
     AddPose(String, Vec<f64>),
     /// A light, by name: on or off, and its colour.
     Light(String, Option<bool>, Option<[u8; 3]>),
+    /// A light, by name: its brightness, from 0 to 1.
+    Brightness(String, f64),
     /// A pan-tilt head, by name: its pan and tilt in degrees.
     Head(String, f64, f64),
     /// The tool of one of the arms beside the first, by the arm's name.
@@ -395,6 +397,14 @@ impl Driver {
     /// app drives the robot. `Report::error` tells why not, if it cannot.
     pub fn light(&self, name: &str, on: Option<bool>, colour: Option<[u8; 3]>) {
         self.order(Order::Light(name.to_owned(), on, colour));
+    }
+
+    /// Dims the robot's light called `name` to `share` of its full
+    /// brightness, 0 to 1, if its robot file lets the app command it. Only
+    /// while the app drives the robot. `Report::error` tells why not, if it
+    /// cannot.
+    pub fn brightness(&self, name: &str, share: f64) {
+        self.order(Order::Brightness(name.to_owned(), share));
     }
 
     /// Turns the robot's pan-tilt head called `name` to `pan` and `tilt`, in
@@ -837,6 +847,13 @@ impl Work {
                          the robot file has no command = true."
                     );
                     self.device(now, &why, |robot| robot.light(&name, on, colour));
+                }
+                Ok(Order::Brightness(name, share)) => {
+                    let why = format!(
+                        "The light '{name}' is dimmed only in the simulation: its table in the \
+                         robot file has no command = true."
+                    );
+                    self.device(now, &why, |robot| robot.brightness(&name, share));
                 }
                 Ok(Order::Head(name, pan, tilt)) => {
                     let why = format!(

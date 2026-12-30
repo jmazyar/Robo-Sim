@@ -2,7 +2,9 @@
 //! more arms, each on topics of its own.
 
 use robo_link::{Address, Driver, Practice, Report, RobotLink, Terms, ToRobot};
-use robo_msgs::{Bool, Light, LightKind, RobotConfig, RobotKind, Step, Words, decode};
+use robo_msgs::{
+    ArmTopics, Bool, Command, Light, LightKind, RobotConfig, RobotKind, Step, Words, decode,
+};
 use robo_sim::Scene;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,6 +87,74 @@ fn a_light_without_command_sends_nothing() {
     );
 }
 
+/// A light whose table lets the app command it is dimmed on
+/// `<name>/brightness`, a std_msgs/Float32 from 0 to 1.
+#[test]
+fn a_light_is_dimmed_on_its_brightness_topic() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let mut cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+    let RobotKind::Mobile(m) = &mut cfg.kind else {
+        panic!("a wheeled robot");
+    };
+    m.lights = vec![Light {
+        name: "back".into(),
+        position: [-0.3, 0.0, 0.2],
+        yaw: 180.0,
+        tilt: 0.0,
+        kind: LightKind::Led,
+        colour: [255, 0, 0],
+        lumens: 50.0,
+        cone: 120.0,
+        on_at_start: false,
+        on: None,
+        command: true,
+    }];
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = format!("tcp/127.0.0.1:{port}");
+    let mut config = zenoh::Config::default();
+    config
+        .insert_json5("listen/endpoints", &format!("[{at:?}]"))
+        .unwrap();
+    let robot = zenoh::open(config).wait().unwrap();
+    let heard = Arc::new(Mutex::new(Vec::<(String, f32)>::new()));
+    let write = heard.clone();
+    let _dims = robot
+        .declare_subscriber("*/brightness")
+        .callback(move |sample| {
+            let key = sample.key_expr().as_str().to_owned();
+            // The CDR header, then the number.
+            let bytes = sample.payload().to_bytes();
+            if let Some(b) = bytes.get(4..8) {
+                let share = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                write.lock().unwrap().push((key, share));
+            }
+        })
+        .wait()
+        .unwrap();
+    let mut app = ToRobot::connect(
+        &cfg,
+        &Address {
+            connect: Some(at),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Only from 0 to 1.
+    assert!(app.brightness("back", 1.5).is_err());
+    let start = Instant::now();
+    while heard.lock().unwrap().is_empty() {
+        assert!(app.brightness("back", 0.25).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing came");
+    }
+    let heard = heard.lock().unwrap();
+    assert_eq!(heard[0], ("back/brightness".to_owned(), 0.25));
+}
+
 /// Polls until `done`.
 fn wait(driver: &Driver, seconds: u64, mut done: impl FnMut(&Report) -> bool) -> Report {
     let start = Instant::now();
@@ -150,7 +220,10 @@ fn an_extra_arm_moves_on_its_own_topics_and_stops() {
     });
     // Only the left arm moves.
     let right = first_joint(&moving, "").unwrap();
-    assert!((right - home[0]).abs() < 0.03, "the first arm turned: {right}");
+    assert!(
+        (right - home[0]).abs() < 0.03,
+        "the first arm turned: {right}"
+    );
 
     // STOP: it stays where it was stopped, well short of the pose.
     driver.stop();
@@ -160,4 +233,44 @@ fn an_extra_arm_moves_on_its_own_topics_and_stops() {
     let later = first_joint(&driver.poll(), "left/").unwrap();
     assert!(stopped < home[0] + 1.8, "it went on to {stopped}");
     assert!((later - stopped).abs() < 0.03, "{stopped} then {later}");
+}
+
+/// The left arm's gripper closes from what comes on its own topic, here one
+/// that its `topics` table gives, as the practice robot hears it.
+#[test]
+fn an_extra_arms_gripper_closes_on_its_own_topic() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let mut cfg = RobotConfig::load(format!("{root}/robots/amr_arm.toml")).unwrap();
+    let RobotKind::Mobile(m) = &mut cfg.kind else {
+        panic!("a wheeled robot");
+    };
+    let first = m.arm.as_mut().expect("an arm");
+    first.mount = [0.15, -0.15, 0.29];
+    let mut left = first.clone();
+    left.name = "left".into();
+    left.mount = [0.15, 0.15, 0.29];
+    left.topics = Some(ArmTopics {
+        gripper: Some("left_hand/joint_trajectory".into()),
+        ..Default::default()
+    });
+    m.more_arms.push(left);
+    let scene = Scene::load(format!("{root}/scenes/empty.toml")).unwrap();
+    let (_practice, cfg, address) = Practice::start(&cfg, &scene).unwrap();
+    let driver = Driver::listen(&cfg, &address, None).unwrap();
+    driver.drive(Terms {
+        obstacles: scene.obstacles(&cfg).unwrap(),
+        keep_out: scene.keep_out(),
+        stands_at: None,
+        map: None,
+        find: false,
+        cfg,
+    });
+    let finger = |r: &Report| -> Option<f64> {
+        let joints = r.sensors.joints.as_ref()?;
+        Some(joints.positions_of(["left/finger_left_joint"])?[0])
+    };
+    wait(&driver, 20, |r| r.driving && finger(r).is_some());
+    driver.other_arm_tool("left", Command::Gripper(true));
+    // From open, 0.05, towards closed, 0.036.
+    wait(&driver, 20, |r| finger(r).is_some_and(|q| q < 0.042));
 }

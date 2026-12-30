@@ -240,6 +240,8 @@ enum List {
     Body,
     Arm,
     Both,
+    /// One of the arms beside the first, by its number among the arms.
+    Other(usize),
 }
 
 /// What the window remembers while it is open.
@@ -281,6 +283,8 @@ enum Order {
     OtherTo(usize, Vec<f64>),
     /// It moves to the pose that it starts in.
     OtherHome(usize),
+    /// Its pose is saved in its own table, with these joint angles.
+    OtherSave(usize, String, Vec<f64>),
     /// One pose for both is saved: the model's angles and the arm's.
     BothSave(String, BTreeMap<String, f64>, Vec<f64>),
 }
@@ -490,14 +494,14 @@ pub fn window(
             // One section for each of the other arms.
             for (j, arm) in session.cfg.more_arms().iter().enumerate() {
                 let chain = more_chains.get(j).and_then(|(_, c)| c.as_ref());
-                let Some(angles) = asked.more_angles.get_mut(j) else {
+                if j >= asked.more_angles.len() {
                     continue;
-                };
+                }
                 let title = format!("Arm {}", arm.name);
                 let part = section(ui, &title, fold, |ui| match chain {
                     Some(chain) => {
                         let now = other_now(arm, chain, &session.joints);
-                        other_arm_part(ui, j + 1, arm, chain, &now, moves, angles)
+                        other_arm_part(ui, j + 1, arm, chain, &now, moves, &mut asked)
                     }
                     None => {
                         ui.weak("The arm's model could not be read.");
@@ -565,6 +569,16 @@ pub fn window(
             let chain = more_chains.get(k - 1).and_then(|(_, c)| c.as_ref());
             if let Some(chain) = chain.filter(|c| c.limits.len() == home.len()) {
                 session.arm_home_of(k, crate::arm::pose(chain, &home));
+            }
+        }
+        Some(Order::OtherSave(k, name, q)) => {
+            // Programs know it as "<arm>/<pose>".
+            let arm = session.cfg.more_arms().get(k - 1);
+            let named = arm.map(|a| format!("{}/{name}", a.name));
+            if crate::arm::save_pose_of(&mut session, &options, k, &name, &q)
+                && let Some(named) = named
+            {
+                crate::programs::add_pose(&mut programs, &mut chats, i, &named, &q);
             }
         }
         Some(Order::BothSave(name, pose, q)) => {
@@ -1063,8 +1077,8 @@ fn joint_sliders(
 }
 
 /// One of the arms beside the first, number `which` among the robot's arms:
-/// its joints, Home, and its saved poses to move to. Poses are saved for
-/// the first arm only.
+/// its joints, Home, and its saved poses to move to. Save as… keeps the
+/// joint angles under a name, in the arm's own table of the robot file.
 fn other_arm_part(
     ui: &mut egui::Ui,
     which: usize,
@@ -1072,10 +1086,11 @@ fn other_arm_part(
     chain: &Chain,
     now: &[f64],
     moves: bool,
-    angles: &mut Option<Vec<f64>>,
+    asked: &mut Asked,
 ) -> Option<Order> {
     let mut order = None;
     ui.weak(if moves { ARM_ABOUT } else { WAITS });
+    let angles = asked.more_angles.get_mut(which - 1)?;
     if let Some(q) = joint_sliders(ui, chain, now, angles) {
         order = Some(Order::OtherTo(which, q));
     }
@@ -1093,6 +1108,15 @@ fn other_arm_part(
         if button.clicked() {
             order = Some(Order::OtherTo(which, q.clone()));
         }
+    }
+    let check = |name: &str| {
+        let home = |k: &str| k.eq_ignore_ascii_case(robo_msgs::HOME_POSE);
+        pose_name(name, |k| home(k) || has(arm.poses.keys(), k))
+    };
+    if let Some(key) = save_as(ui, List::Other(which), asked, check) {
+        let set = asked.more_angles.get(which - 1).cloned().flatten();
+        let q = set.unwrap_or_else(|| now.to_vec());
+        order = Some(Order::OtherSave(which, key, q));
     }
     order
 }
@@ -1220,7 +1244,7 @@ fn save_as(
     let naming = asked.naming.as_mut().filter(|(l, _)| *l == list);
     let Some((_, name)) = naming else {
         let (text, tip) = match list {
-            List::Body | List::Arm => ("Save as…", SAVE),
+            List::Body | List::Arm | List::Other(_) => ("Save as…", SAVE),
             List::Both => ("Save body and arm as one pose…", SAVE_BOTH),
         };
         if ui.button(text).on_hover_text(tip).clicked() {
@@ -1230,7 +1254,7 @@ fn save_as(
     };
     let hint = match list {
         List::Body | List::Both => "wave",
-        List::Arm => "reach up",
+        List::Arm | List::Other(_) => "reach up",
     };
     let (mut key, mut done) = (None, false);
     ui.horizontal(|ui| {
@@ -1396,7 +1420,7 @@ fn delete(session: &mut Session, options: &Options, list: List, name: &str) {
         List::Body => [body, None],
         List::Arm => [arm, None],
         List::Both if body.is_some() && arm.is_some() => [body, arm],
-        List::Both => [None, None],
+        List::Both | List::Other(_) => [None, None],
     };
     if tables[0].is_none() {
         return;
@@ -1410,7 +1434,7 @@ fn delete(session: &mut Session, options: &Options, list: List, name: &str) {
     };
     let done = match list {
         List::Both => format!("The pose '{name}' is deleted, for the body and the arm."),
-        List::Body | List::Arm => format!("The pose '{name}' is deleted."),
+        List::Body | List::Arm | List::Other(_) => format!("The pose '{name}' is deleted."),
     };
     write(session, options, edit, done, "The pose was not deleted");
 }

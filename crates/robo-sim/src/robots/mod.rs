@@ -30,6 +30,9 @@ pub(crate) const METAL: u128 = 3;
 /// robot, and what it pushes, in the scene. No sensor sees them, and they
 /// are not drawn.
 pub(crate) const FENCE: u128 = 4;
+/// Marks the uneven ground of a scene's `[terrain]`, which 2D laser scanners
+/// do not take for a wall where it is gentle enough to drive on.
+pub(crate) const GROUND: u128 = 5;
 
 /// The mark of the `i`th robot's colliders: `ROBOT` for the first.
 pub(crate) fn robot_mark(i: usize) -> u128 {

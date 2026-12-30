@@ -141,7 +141,18 @@ pub struct Shapes {
     paints_of: HashMap<[u32; 3], Handle<StandardMaterial>>,
     /// The floor that the shadows were fitted to.
     floor: Option<[f32; 2]>,
+    /// Faint marks where the scene's gases and sounds are, and whether they
+    /// show: with Sensor coverage.
+    sources: Vec<Entity>,
+    sources_shown: bool,
 }
+
+/// A faint mark where a gas of the scene comes out, or a sound is.
+#[derive(Component)]
+pub struct SourceMark;
+
+/// How far a gas or sound's mark reaches around it, in metres.
+const SOURCE_MARK: f32 = 0.12;
 
 /// How often the app draws, for Help > About.
 #[derive(Resource, Default)]
@@ -377,7 +388,16 @@ pub fn rebuild(
     mut sun: Single<&mut CascadeShadowConfig, With<Sun>>,
     (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
     files: Res<Files>,
+    show: Res<Show>,
+    mut marks: Query<&mut Visibility, With<SourceMark>>,
 ) {
+    // The gases' and sounds' marks show with Sensor coverage.
+    if shapes.sources_shown != show.coverage {
+        shapes.sources_shown = show.coverage;
+        for mut mark in &mut marks {
+            *mark = shown_if(show.coverage);
+        }
+    }
     let graphics = files.1.graphics;
     if shapes.generation == Some(session.generation) && shapes.graphics == Some(graphics) {
         return;
@@ -485,6 +505,10 @@ pub fn rebuild(
             shapes.robots.push(maker.shape(v, print, place(k)));
         }
         shapes.robots_drawn = (maker.triangles, maker.detailed);
+        for mark in shapes.sources.drain(..) {
+            maker.commands.entity(mark).despawn();
+        }
+        shapes.sources = source_marks(&mut maker, sim, shapes.sources_shown);
     }
     shapes.scenery.quick = Some(quick);
     shapes.then = (robots, sim.moves(), sim.time());
@@ -516,6 +540,52 @@ pub fn rebuild(
     }
     shapes.generation = Some(session.generation);
     shapes.graphics = Some(graphics);
+}
+
+/// Shown when `on`, else hidden.
+fn shown_if(on: bool) -> Visibility {
+    if on {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    }
+}
+
+/// A faint mark where each of the scene's gases comes out, green, and where
+/// each of its sounds is, orange: made once for each scene, and shown with
+/// Sensor coverage.
+fn source_marks(maker: &mut Maker<'_, '_, '_>, sim: &Simulation, shown: bool) -> Vec<Entity> {
+    let (gases, sounds) = (sim.gas_sources(), sim.sound_sources());
+    if gases.is_empty() && sounds.is_empty() {
+        return Vec::new();
+    }
+    let ball = maker.meshes.add(Sphere::new(SOURCE_MARK));
+    let faint = |[r, g, b]: [f32; 3]| StandardMaterial {
+        base_color: Color::srgba(r, g, b, 0.35),
+        alpha_mode: AlphaMode::Blend,
+        unlit: true,
+        ..default()
+    };
+    let gas = maker.materials.add(faint([0.3, 0.9, 0.4]));
+    let sound = maker.materials.add(faint([1.0, 0.6, 0.2]));
+    let gas_at = gases.iter().map(|g| (g.at, &gas));
+    let sound_at = sounds.iter().map(|s| (s.at, &sound));
+    gas_at
+        .chain(sound_at)
+        .map(|(at, paint)| {
+            let mark = (
+                SourceMark,
+                Mesh3d(ball.clone()),
+                MeshMaterial3d(paint.clone()),
+                Transform::from_translation(Vec3::from(at)),
+                shown_if(shown),
+                NotShadowCaster,
+            );
+            let mark = maker.commands.spawn(mark).id();
+            maker.commands.entity(maker.root).add_child(mark);
+            mark
+        })
+        .collect()
 }
 
 /// How far shadows reach at least, and at most, in metres.

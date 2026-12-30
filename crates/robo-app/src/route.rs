@@ -632,7 +632,7 @@ impl Choices {
     fn refresh(&mut self, session: &Session) {
         let cfg = &session.cfg;
         let arm = cfg.arm();
-        let poses = arm.map_or(0, |a| a.poses.len());
+        let poses: usize = cfg.all_arms().map(|a| a.poses.len()).sum();
         let found = (session.generation, session.chosen(), poses);
         let skin = skin_of(cfg);
         let names = skin.map(|s| s.poses.keys());
@@ -640,7 +640,7 @@ impl Choices {
         if self.found == Some(found) && same {
             return;
         }
-        let poses = match arm {
+        let mut poses = match arm {
             Some(a) => {
                 let names = a.pose_names().into_iter().map(str::to_owned);
                 let mut names: Vec<String> = names.collect();
@@ -652,6 +652,16 @@ impl Choices {
             }
             None => Vec::new(),
         };
+        // Those of the arms beside the first, as "left/up" for the pose "up"
+        // of the arm called "left".
+        for other in cfg.more_arms() {
+            let mut names = other.pose_names();
+            if other.pose(robo_msgs::STOW_POSE).is_none() {
+                names.push(robo_msgs::STOW_POSE);
+            }
+            let named = names.into_iter().map(|p| format!("{}/{p}", other.name));
+            poses.extend(named);
+        }
         let tools = arm.map(|a| a.tools()).unwrap_or_default();
         let body = match skin {
             Some(s) => s.poses.keys().cloned().collect(),
@@ -1327,7 +1337,9 @@ impl Board {
             }
             // A Find's going up to the thing is on the Find's line.
             let approach = same && matches!(step, Step::Approach(..));
-            if (approach || more > 0) && let Some(line) = lines.last_mut() {
+            if (approach || more > 0)
+                && let Some(line) = lines.last_mut()
+            {
                 line.last = k;
                 more = more.saturating_sub(1);
             } else {

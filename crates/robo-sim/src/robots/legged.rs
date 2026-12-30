@@ -244,7 +244,11 @@ pub(super) fn ground_under(
     let along = slope(felt[0], felt[1], l);
     let across = slope(felt[2], felt[3], w);
     let steep = along.hypot(across);
-    let less = if steep > MOST_SLOPE { MOST_SLOPE / steep } else { 1.0 };
+    let less = if steep > MOST_SLOPE {
+        MOST_SLOPE / steep
+    } else {
+        1.0
+    };
     let up = Vector::Z - (ahead * along + left * across) * less;
     Some((up.normalize(), on))
 }

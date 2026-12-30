@@ -9,6 +9,7 @@ use crate::files::write_atomic;
 use crate::library::Angles;
 use crate::panel::{Files, MENU_HEIGHT, PANEL_WIDTH};
 use crate::programs::{Chats, Programs};
+use crate::properties::{depth, split_note};
 use crate::reach::{Picture, Reach};
 use crate::session::{SIMULATED_ONLY, Session};
 use crate::theme::orange;
@@ -96,8 +97,6 @@ pub struct ArmWindow {
     of: (usize, u32, usize),
     /// Which of the robot's arms it shows: 0 for the first.
     which: usize,
-    /// Whether "Save this pose…" is offered: for the first arm only.
-    saves: bool,
     /// Joint angles that are being set, before the arm moves.
     angles: Option<Vec<f64>>,
     /// Where the tool's tip is being dragged to.
@@ -249,7 +248,6 @@ pub fn window(
     let simulated_only = session.simulated_only(which);
     let moves = session.can_move() && !simulated_only;
     let moveit_first = which > 0 && real && session.cfg.motion() == robo_msgs::Motion::MoveIt;
-    state.saves = which == 0;
     let unit = files.1.angles;
     let mut open = true;
     let mut order = None;
@@ -282,15 +280,19 @@ pub fn window(
     show.arm = open;
     state.tools = tools;
     match order {
-        // The arms beside the first go there joint by joint.
-        Some(Order::Tool(at, _)) if which > 0 => {
-            let goal = Pose {
-                position: at,
-                orientation: DOWN,
-            };
-            match chain.solve(&goal, &now, |_| true) {
-                Some(q) => session.move_arm_of(which, &q, pose(&chain, &q)),
-                None => session.notice = Some("The arm cannot reach this point.".into()),
+        // In the simulation, the tool of an arm beside the first goes along
+        // a straight line, as the first one's does; else, and as the next
+        // step, the arm goes there joint by joint.
+        Some(Order::Tool(at, later)) if which > 0 => {
+            if later || !session.move_tool_of(which, at) {
+                let goal = Pose {
+                    position: at,
+                    orientation: DOWN,
+                };
+                match chain.solve(&goal, &now, |_| true) {
+                    Some(q) => session.move_arm_of(which, &q, pose(&chain, &q)),
+                    None => session.notice = Some("The arm cannot reach this point.".into()),
+                }
             }
         }
         Some(Order::Tool(at, later)) => {
@@ -314,10 +316,15 @@ pub fn window(
             session.then(Goal::Hand(hand));
         }
         Some(Order::SavePose(pose, q)) => {
-            if save_pose(&mut session, &options, &pose, &q) {
-                // A program or chat app that runs now keeps a copy of its own.
+            // A program or chat app that runs now keeps a copy of its own:
+            // "left/up" for the pose "up" of the arm called "left".
+            let named = match which {
+                0 => pose.clone(),
+                _ => format!("{}/{pose}", arm.name),
+            };
+            if save_pose_of(&mut session, &options, which, &pose, &q) {
                 let robot = session.chosen();
-                crate::programs::add_pose(&mut programs, &mut chats, robot, &pose, &q);
+                crate::programs::add_pose(&mut programs, &mut chats, robot, &named, &q);
             }
         }
         None => {}
@@ -445,9 +452,7 @@ impl ArmWindow {
                 order = Some(Order::Joints(self.stow.clone()));
             }
         }
-        if self.saves
-            && let Some(o) = self.save_pose(ui, now)
-        {
+        if let Some(o) = self.save_pose(ui, now) {
             order = Some(o);
         }
         order
@@ -847,6 +852,116 @@ fn with_pose(text: &str, table: &str, name: &str, q: &[f64]) -> anyhow::Result<S
     RobotConfig::change(text, &format!("{table}.poses"), name, &value)
 }
 
+/// The text of a robot file with the pose `name`, at joint angles `q`, in
+/// the `poses` of arm `j` of the `[[table.more_arms]]`, `table` being such
+/// as "type.legged": in that arm's `[table.more_arms.poses]`, which is added
+/// at the end of the arm's tables if it has none.
+fn with_more_pose(
+    text: &str,
+    table: &str,
+    j: usize,
+    name: &str,
+    q: &[f64],
+) -> anyhow::Result<String> {
+    let angles: Vec<String> = q.iter().map(|v| angle_text(*v)).collect();
+    let line = format!("{name} = [{}]", angles.join(", "));
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let heads = heads_of(&lines);
+    let own = format!("[[{table}.more_arms]]");
+    let poses = format!("[{table}.more_arms.poses]");
+    let sub = format!("[{table}.more_arms.");
+    let subs = format!("[[{table}.more_arms.");
+    let head = |i: usize| split_note(&lines[i]).0.trim().to_owned();
+    let mut starts = heads.iter().copied().filter(|&h| head(h) == own);
+    let Some(start) = starts.nth(j) else {
+        anyhow::bail!("the robot file has no arm {} in more_arms", j + 1);
+    };
+    // The tables under the arm's own, which follow it.
+    let later = heads.iter().copied().filter(|&h| h > start);
+    let tables: Vec<usize> = later
+        .take_while(|&h| head(h).starts_with(&sub) || head(h).starts_with(&subs))
+        .collect();
+    let end = heads.iter().find(|&&h| h > start && !tables.contains(&h));
+    let end = end.copied().unwrap_or(lines.len());
+    let first = tables.first().copied().unwrap_or(end);
+    let inline = (start + 1..first).any(|i| sets(&lines[i], "poses"));
+    anyhow::ensure!(
+        !inline,
+        "the arm's poses are on one line in the robot file: write them as a table, \
+         [{table}.more_arms.poses], to save one here"
+    );
+    let listed = tables.iter().copied().find(|&h| head(h) == poses);
+    match listed {
+        Some(h) => {
+            let stop = heads.iter().find(|&&k| k > h).copied();
+            let stop = stop.unwrap_or(lines.len());
+            // The pose, if it is there: up to where its brackets close.
+            let (mut i, mut found) = (h + 1, None);
+            while i < stop {
+                let next = span_of(&lines, i);
+                if found.is_none() && sets(&lines[i], name) {
+                    found = Some(i..next);
+                }
+                i = next;
+            }
+            match found {
+                Some(old) => {
+                    lines[old.start] = line;
+                    lines.drain(old.start + 1..old.end);
+                }
+                None => lines.insert(h + 1, line),
+            }
+        }
+        None => {
+            // After the arm's last line that is not empty.
+            let mut at = end;
+            while at > start + 1 && lines[at - 1].trim().is_empty() {
+                at -= 1;
+            }
+            lines.insert(at, line);
+            lines.insert(at, poses);
+            lines.insert(at, String::new());
+        }
+    }
+    let text = lines.join("\n") + "\n";
+    RobotConfig::parse(&text)?;
+    Ok(text)
+}
+
+/// Which of `lines` start a table: not those inside a value that spans
+/// lines.
+fn heads_of(lines: &[String]) -> Vec<usize> {
+    let (mut out, mut open) = (Vec::new(), 0);
+    for (i, line) in lines.iter().enumerate() {
+        if open > 0 {
+            open += depth(line);
+        } else if split_note(line).0.trim().starts_with('[') {
+            out.push(i);
+        } else {
+            open = depth(line);
+        }
+    }
+    out
+}
+
+/// Where the value that starts on line `i` ends: after the line where its
+/// brackets close.
+fn span_of(lines: &[String], i: usize) -> usize {
+    let mut open = depth(&lines[i]);
+    let mut next = i + 1;
+    while open > 0 && next < lines.len() {
+        open += depth(&lines[next]);
+        next += 1;
+    }
+    next
+}
+
+/// Whether a line of a robot file sets `key`.
+fn sets(line: &str, key: &str) -> bool {
+    let code = split_note(line).0;
+    code.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+}
+
 /// An angle as the robot file has it: 4 decimals at most, and never -0.
 fn angle_text(v: f64) -> String {
     let v = (v * 1e4).round() / 1e4;
@@ -859,13 +974,33 @@ fn angle_text(v: f64) -> String {
 /// start. True if it took the pose. Another robot whose file is shared gets
 /// a copy of its own first.
 pub(crate) fn save_pose(session: &mut Session, options: &Options, name: &str, q: &[f64]) -> bool {
-    let Some(table) = arm_table(&session.cfg.kind) else {
+    save_pose_of(session, options, 0, name, q)
+}
+
+/// The same for the robot's arm number `arm`: 0 for its first, or one of
+/// its `more_arms`, whose own table in the file gets the pose.
+pub(crate) fn save_pose_of(
+    session: &mut Session,
+    options: &Options,
+    arm: usize,
+    name: &str,
+    q: &[f64],
+) -> bool {
+    let table = match arm {
+        0 => arm_table(&session.cfg.kind),
+        _ => crate::properties::carrier(&session.cfg),
+    };
+    let Some(table) = table else {
         return false;
     };
     let write = |session: &mut Session| -> anyhow::Result<()> {
         let robot = crate::crew::own_file(session, options)?;
         let text = std::fs::read_to_string(&robot)?;
-        write_atomic(&robot, with_pose(&text, table, name, q)?)?;
+        let new = match arm {
+            0 => with_pose(&text, table, name, q)?,
+            _ => with_more_pose(&text, table, arm - 1, name, q)?,
+        };
+        write_atomic(&robot, new)?;
         Ok(())
     };
     let earlier = session.notice.take();
@@ -878,7 +1013,7 @@ pub(crate) fn save_pose(session: &mut Session, options: &Options, name: &str, q:
         return false;
     }
     let saved = format!("The pose '{name}' is saved in the robot's file");
-    if let Err(why) = session.add_pose(name, q) {
+    if let Err(why) = session.add_pose_of(arm, name, q) {
         let later = "the robot can go to it once the simulation starts again";
         session.error = Some(format!("{saved}, but {later}: {why}"));
         return false;
@@ -945,6 +1080,37 @@ mod tests {
         assert_eq!(cfg.arm().and_then(|a| a.pose("up")), Some(home.as_slice()));
         let amr = include_str!("../../../robots/amr.toml");
         assert_eq!(arm_table(&RobotConfig::parse(amr)?.kind), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pose_is_written_into_another_arms_table() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr_arm.toml");
+        let arm = |name: &str| {
+            format!(
+                "\n[[type.mobile.more_arms]]\nname = \"{name}\"\nurdf = \"arm6.urdf\"\n\
+                 tool_link = \"tool0\"\nhome = [0, 0, 0, 0, 0, 0]\nspeed = 0.5\n"
+            )
+        };
+        let text = format!("{amr}{}{}", arm("left"), arm("back"));
+        let table = "type.mobile";
+        let up = [0.0, -0.5, 1.0, 0.0, 1.0, 0.0];
+        let down = [0.0, 0.5, 1.0, 0.0, 1.0, 0.0];
+        // The second of the other arms first: into its own table.
+        let text = with_more_pose(&text, table, 1, "up", &up)?;
+        let text = with_more_pose(&text, table, 0, "up", &down)?;
+        let text = with_more_pose(&text, table, 0, "down", &down)?;
+        // Saved again, a pose takes the place of the old one.
+        let text = with_more_pose(&text, table, 0, "up", &up)?;
+        let cfg = RobotConfig::parse(&text)?;
+        let (left, back) = (&cfg.more_arms()[0], &cfg.more_arms()[1]);
+        assert_eq!(left.pose("up"), Some(up.as_slice()));
+        assert_eq!(left.pose("down"), Some(down.as_slice()));
+        assert_eq!(back.pose("up"), Some(up.as_slice()));
+        assert_eq!(back.poses.len(), 1);
+        // The first arm gets none of them.
+        assert!(cfg.arm().expect("an arm").poses.is_empty());
+        assert!(with_more_pose(&text, table, 2, "up", &up).is_err());
         Ok(())
     }
 }

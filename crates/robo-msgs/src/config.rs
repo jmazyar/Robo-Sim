@@ -706,6 +706,14 @@ fn default_track_slip() -> f64 {
     0.2
 }
 
+/// The steepest ground that robots drive or walk on unless their file says
+/// `max_slope`, in degrees.
+pub const DEFAULT_MAX_SLOPE: f64 = 20.0;
+
+fn default_max_slope() -> f64 {
+    DEFAULT_MAX_SLOPE
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mobile {
@@ -731,6 +739,11 @@ pub struct Mobile {
     /// sideways, from 0 to below 1.
     #[serde(default = "default_track_slip")]
     pub track_slip: f64,
+    /// The steepest ground that it drives on, in degrees: steeper ground is
+    /// kept out of. Its 2D laser scanners do not take gentler hillsides for
+    /// walls.
+    #[serde(default = "default_max_slope")]
+    pub max_slope: f64,
     /// Laser scanners. Without one, only obstacles from the scene file are
     /// avoided. Each sensor kind takes one table, or a list of them with a
     /// `name` each, such as `[[type.mobile.lidar]]`.
@@ -917,6 +930,10 @@ pub struct Legged {
     /// sits.
     #[serde(default)]
     pub sit_drop: Option<f64>,
+    /// The steepest ground that it walks on, in degrees, as for wheeled
+    /// robots.
+    #[serde(default = "default_max_slope")]
+    pub max_slope: f64,
     /// As for wheeled robots.
     #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
     pub lidars: Vec<Lidar>,
@@ -1102,6 +1119,24 @@ pub struct Arm {
     /// the robot drives off.
     #[serde(default)]
     pub stow_to_drive: bool,
+    /// For one of `more_arms` on a real robot over ROS 2: its own topics,
+    /// `[type.mobile.more_arms.topics]`, when they are not under its name.
+    /// Each one left out is "<name>/joint_states", "<name>/joint_trajectory"
+    /// or "<name>/gripper". The first arm's are in `[topics]`.
+    #[serde(default)]
+    pub topics: Option<ArmTopics>,
+}
+
+/// The topics of one of the arms beside a robot's first: see `Arm::topics`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ArmTopics {
+    /// Where its joints come, sensor_msgs/JointState.
+    pub joint_states: Option<String>,
+    /// Where its moves go, trajectory_msgs/JointTrajectory.
+    pub joint_trajectory: Option<String>,
+    /// Where its gripper's moves go, as a joint trajectory of its fingers.
+    pub gripper: Option<String>,
 }
 
 /// The pose that every arm has besides "home": folded in, small, to drive
@@ -1818,6 +1853,22 @@ impl Arm {
             &self.name
         }
     }
+
+    /// The topic of one of `more_arms` on a real robot for `what`:
+    /// "joint_states", "joint_trajectory" or "gripper". Its `topics` give
+    /// it, or else it is under its name, such as "left/joint_states".
+    pub fn topic_of(&self, what: &str) -> String {
+        let given = self.topics.as_ref().and_then(|t| match what {
+            "joint_states" => t.joint_states.as_deref(),
+            "joint_trajectory" => t.joint_trajectory.as_deref(),
+            "gripper" => t.gripper.as_deref(),
+            _ => None,
+        });
+        match given.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(topic) => topic.to_owned(),
+            None => format!("{}/{what}", self.name.trim()),
+        }
+    }
 }
 
 impl RobotConfig {
@@ -1857,6 +1908,16 @@ impl RobotConfig {
     /// Which of `all_arms` is called `name`: 0 for the first.
     pub fn arm_index(&self, name: &str) -> Option<usize> {
         self.all_arms().position(|a| a.called() == name)
+    }
+
+    /// The steepest ground that a wheeled or walking robot goes on, in
+    /// degrees: its `max_slope`. None for drones and arms.
+    pub fn max_slope(&self) -> Option<f64> {
+        match &self.kind {
+            RobotKind::Mobile(m) => Some(m.max_slope),
+            RobotKind::Legged(l) => Some(l.max_slope),
+            RobotKind::Drone(_) | RobotKind::Arm(_) => None,
+        }
     }
 
     /// The arms that a wheeled or walking robot carries beside its first.
@@ -2450,6 +2511,11 @@ impl RobotConfig {
                     "{section}.track_slip is {}; it must be from 0 to below 1",
                     m.track_slip
                 );
+                ensure!(
+                    m.max_slope > 0.0 && m.max_slope < 90.0,
+                    "{section}.max_slope is {}; it must be more than 0 and less than 90",
+                    m.max_slope
+                );
                 cameras("camera", &m.cameras)?;
                 cameras("thermal", &m.thermals)?;
                 ranges(&m.ranges)?;
@@ -2500,6 +2566,11 @@ impl RobotConfig {
                         l.size[2]
                     );
                 }
+                ensure!(
+                    l.max_slope > 0.0 && l.max_slope < 90.0,
+                    "{section}.max_slope is {}; it must be more than 0 and less than 90",
+                    l.max_slope
+                );
                 cameras("camera", &l.cameras)?;
                 cameras("thermal", &l.thermals)?;
                 ranges(&l.ranges)?;
@@ -3082,12 +3153,35 @@ position = [0.05, 0.0, 0.03]
         }
         let left = with_left_arm("left");
         let twice = format!("{left}{}", &left[CARRIER.len()..]);
-        assert!(error(&twice).contains("two are called"), "{}", error(&twice));
+        assert!(
+            error(&twice).contains("two are called"),
+            "{}",
+            error(&twice)
+        );
         // A sensor on one of its links names it.
         let on = left.replace("on = \"Link6\"", "on = \"right/Link6\"");
         assert!(error(&on).contains("\"right\""), "{}", error(&on));
         let on = left.replace("on = \"Link6\"", "on = \"left/Link6\"");
         assert_eq!(error(&on), "");
+        Ok(())
+    }
+
+    #[test]
+    fn another_arms_topics_are_under_its_name_unless_given() -> anyhow::Result<()> {
+        let left = with_left_arm("left");
+        let cfg = RobotConfig::parse(&left)?;
+        let arm = &cfg.more_arms()[0];
+        assert_eq!(arm.topic_of("joint_states"), "left/joint_states");
+        assert_eq!(arm.topic_of("gripper"), "left/gripper");
+        let given = format!(
+            "{left}\n[type.legged.more_arms.topics]\n\
+             joint_trajectory = \"left_arm_controller/joint_trajectory\"\n"
+        );
+        let cfg = RobotConfig::parse(&given)?;
+        let arm = &cfg.more_arms()[0];
+        let moves = arm.topic_of("joint_trajectory");
+        assert_eq!(moves, "left_arm_controller/joint_trajectory");
+        assert_eq!(arm.topic_of("joint_states"), "left/joint_states");
         Ok(())
     }
 

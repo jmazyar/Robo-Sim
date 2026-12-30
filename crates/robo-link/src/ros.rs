@@ -1116,6 +1116,10 @@ impl RobotLink for ToRobot {
         self.devices.light(&self.link, name, on, colour)
     }
 
+    fn brightness(&mut self, name: &str, share: f64) -> anyhow::Result<bool> {
+        self.devices.brightness(&self.link, name, share)
+    }
+
     fn turn_head(&mut self, name: &str, pan: f64, tilt: f64) -> anyhow::Result<bool> {
         self.devices.turn_head(&self.link, name, pan, tilt)
     }
@@ -1237,9 +1241,36 @@ pub struct ToBrain {
     /// The topics of the connected 2D lidars and range sensors, by name.
     scans: Named<String>,
     ranges: Named<String>,
-    /// For each arm beside the first: "<name>/", before its joints' names
-    /// and its topics, and its moves.
-    more: Vec<(String, Latest<JointTrajectory>)>,
+    /// The arms beside the first.
+    more: Vec<MoreArm>,
+}
+
+/// One of the arms beside the first, at the robot's end of the connection.
+struct MoreArm {
+    /// "<name>/", before its joints' names.
+    prefix: String,
+    /// Where its joints go.
+    joint_states: String,
+    moves: Latest<JointTrajectory>,
+    /// Its gripper, and the moves of its fingers.
+    gripper: Option<(Gripper, Latest<JointTrajectory>)>,
+}
+
+impl MoreArm {
+    /// Listens to its topics: under its name, unless its `topics` give
+    /// others.
+    fn listen(link: &Link, arm: &robo_msgs::Arm) -> anyhow::Result<Self> {
+        let gripper = match &arm.gripper {
+            Some(g) => Some((g.clone(), link.latest(&arm.topic_of("gripper"))?)),
+            None => None,
+        };
+        Ok(Self {
+            prefix: format!("{}/", arm.name.trim()),
+            joint_states: arm.topic_of("joint_states"),
+            moves: link.latest(&arm.topic_of("joint_trajectory"))?,
+            gripper,
+        })
+    }
 }
 
 impl ToBrain {
@@ -1263,11 +1294,7 @@ impl ToBrain {
             scans: cfg.sensor_topics(SensorKind::Lidar),
             ranges: cfg.sensor_topics(SensorKind::Range),
             more: (cfg.more_arms().iter())
-                .map(|a| {
-                    let prefix = format!("{}/", a.name.trim());
-                    let moves = link.latest(&format!("{prefix}joint_trajectory"))?;
-                    anyhow::Ok((prefix, moves))
-                })
+                .map(|a| MoreArm::listen(&link, a))
                 .collect::<anyhow::Result<_>>()?,
             link,
             topics,
@@ -1317,10 +1344,10 @@ impl ToBrain {
             return Some(Command::Trajectory(t));
         }
         // The other arms' joints go by their names.
-        for (prefix, moves) in &self.more {
-            if let Some(mut t) = moves.take() {
+        for arm in &self.more {
+            if let Some(mut t) = arm.moves.take() {
                 for name in &mut t.joint_names {
-                    name.insert_str(0, prefix);
+                    name.insert_str(0, &arm.prefix);
                 }
                 return Some(Command::Trajectory(t));
             }
@@ -1333,6 +1360,18 @@ impl ToBrain {
             Velocity::Stamped(stamped) => stamped.take().map(|m| Command::Velocity(m.twist)),
         }
     }
+
+    /// A command for the gripper of one of the arms beside the first, which
+    /// came on that arm's gripper topic: the arm's number among the robot's
+    /// arms, the first being 0, and whether it is to close. `command` gives
+    /// the first arm's.
+    pub fn other_arm_tool(&self) -> Option<(usize, bool)> {
+        self.more.iter().enumerate().find_map(|(k, arm)| {
+            let (g, grip) = arm.gripper.as_ref()?;
+            let close = grip.take().and_then(|t| closes(g, &t))?;
+            Some((k + 1, close))
+        })
+    }
 }
 
 impl ToBrain {
@@ -1343,14 +1382,14 @@ impl ToBrain {
         if self.more.is_empty() {
             return self.link.publish(&self.topics.joint_states, m, false);
         }
-        let others = |n: &str| self.more.iter().any(|(p, _)| n.starts_with(p.as_str()));
+        let others = |n: &str| self.more.iter().any(|a| n.starts_with(a.prefix.as_str()));
         let first = part_of(m, |n| (!others(n)).then_some(n));
-        self.link.publish(&self.topics.joint_states, &first, false)?;
-        for (prefix, _) in &self.more {
-            let own = part_of(m, |n| n.strip_prefix(prefix.as_str()));
+        self.link
+            .publish(&self.topics.joint_states, &first, false)?;
+        for arm in &self.more {
+            let own = part_of(m, |n| n.strip_prefix(arm.prefix.as_str()));
             if !own.name.is_empty() {
-                let topic = format!("{prefix}joint_states");
-                self.link.publish(&topic, &own, false)?;
+                self.link.publish(&arm.joint_states, &own, false)?;
             }
         }
         Ok(())

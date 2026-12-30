@@ -35,6 +35,10 @@ version.
   - A **Camera** section: invert drag and zoom; turn, move and zoom speed.
   - A battery saver.
   - A **Recording** section: record every run (now on by default), the longest recording, and saving programs every few minutes.
+- **Extra arms catch up with the first.** Their poses are saved into their own `[[...more_arms]]` table and routes list them as `left/up`; their tools move along straight lines in the simulation, also from Python (`robot.arms["left"].move_tool`, `.tool`); on a real robot, `move_joints` and `use_tool` work with the usual permission; their grippers work on the practice robot and their touch sensors are simulated; `[...more_arms.topics]` sets their ROS topics.
+- **Real lights and heads.** A light with `command = true` can be dimmed on `<name>/brightness`, and `robot.head.look_at(x, y, z)` aims a head on the body of a real robot, with the same permission as `pan_tilt`.
+- **Hills from a picture.** `[terrain]` takes `image = "hills.png"` and `height`. Each robot's `max_slope` (**Steepest ground** in **Robot properties**, 20° unless set) decides which ground it keeps out of, and its laser scanners no longer take drivable hillsides for walls. Robots can start on a slope. Scene export writes the ground: a heightfield in MuJoCo, a 3D model elsewhere. The scene editor edits hills under **Floor**, and renaming a door, conveyor, lift or valve keeps the buttons, triggers and gauges that name it linked.
+- **Datasets from programs.** `sim.export_run(name, folder)` exports a recorded run, as **Export as dataset…** does, and the pictures now show people and other robots where the run had them. Gas and sound sources show in the 3D view while **Sensor coverage** is on. Measuring in a fisheye picture, and `Picture.place`, follow the fisheye lens.
 
 ## v0.0.6
 

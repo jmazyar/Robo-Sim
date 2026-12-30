@@ -4,12 +4,13 @@ mod gazebo;
 mod isaac;
 mod mujoco;
 
+use crate::mesh::Triangle;
 use crate::model::{Geometry, Inertial, Joint, JointKind, Link, MeshWriter, Model, Pose, Shape};
 use crate::{Warnings, read};
 use anyhow::{Context, ensure};
 use nalgebra::{Matrix3, Translation3, UnitQuaternion, Vector3};
 use robo_msgs::{Arm, Drive, Drone, Mobile, RobotConfig, RobotKind, Skin};
-use robo_sim::scene::Scene;
+use robo_sim::scene::{Scene, Terrain};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 use std::fs;
@@ -65,6 +66,9 @@ struct Export<'a> {
     prefix: String,
     /// The scene's other robots, each without the scene.
     others: Vec<Export<'a>>,
+    /// The scene's uneven ground, `[terrain]`, with its heights: only the
+    /// first robot's.
+    ground: Option<Terrain>,
 }
 
 /// Another robot of the scene, beside the first one.
@@ -140,7 +144,7 @@ pub fn export_with(
         let left = scene.robots.len() - others.len();
         warnings.push(format!("The scene's other robots are left out: {left}."));
     }
-    let export = Export::new(robot, scene, others, &mut warnings)?;
+    let mut export = Export::new(robot, scene, others, &mut warnings)?;
     for e in std::iter::once(&export).chain(&export.others) {
         let note = e.carried_note(format).map(String::from);
         if let Some(note) = note.filter(|n| !warnings.contains(n)) {
@@ -150,6 +154,12 @@ pub fn export_with(
     fs::create_dir_all(to).with_context(|| format!("cannot write to {}", to.display()))?;
     let result = (|| {
         let mut meshes = MeshWriter::new(to)?;
+        // MuJoCo has heightfields; the others get the ground as a 3D model.
+        if format != Format::Mujoco
+            && let Some(ground) = export.ground_model(to)?
+        {
+            export.things.push(ground);
+        }
         let about = match format {
             Format::Gazebo => {
                 fs::write(to.join("world.sdf"), export.gazebo(&mut meshes)?)?;
@@ -192,6 +202,8 @@ pub fn export_with(
         let _ = fs::remove_dir_all(to);
         return Err(e);
     }
+    // Copied into meshes/ already.
+    let _ = fs::remove_file(to.join(GROUND_FILE));
     Ok(warnings)
 }
 
@@ -205,9 +217,14 @@ impl<'a> Export<'a> {
         let start = scene.start_radians().map(f64::from);
         let mut first = Self::member(cfg, start, scene)?;
         first.things = things(scene, warnings);
+        first.ground = scene.terrain.clone().filter(has_heights);
+        if scene.terrain.is_some() && first.ground.is_none() {
+            let note = "The uneven ground is left out: its heights were not read.";
+            warnings.push(note.into());
+        }
         // Names that no other robot may have, as models and files.
         // "sun" is the light of Isaac Sim's scene, at /World/sun.
-        let names = ["robot", "scene", "floor", "world", "sun"];
+        let names = ["robot", "scene", "floor", "world", "sun", "terrain"];
         let mut taken = BTreeSet::from(names.map(String::from));
         taken.insert(first.name.clone());
         taken.extend(first.things.iter().map(|t| t.name.clone()));
@@ -255,6 +272,7 @@ impl<'a> Export<'a> {
             number: 0,
             prefix: String::new(),
             others: Vec::new(),
+            ground: None,
         })
     }
 
@@ -476,6 +494,65 @@ const GREY: [f64; 4] = [0.62, 0.64, 0.68, 1.0];
 const BODY: [f64; 4] = [0.93, 0.55, 0.15, 1.0];
 const DARK: [f64; 4] = [0.12, 0.13, 0.15, 1.0];
 const LIGHT: [f64; 4] = [0.85, 0.87, 0.90, 1.0];
+/// The colour of uneven ground that the scene gives none: grass, as in the
+/// simulation.
+const GRASS: [f32; 3] = [0.40, 0.52, 0.30];
+
+/// The file that the uneven ground is written to in the export's folder, for
+/// `MeshWriter`, which copies it into meshes/; taken away after that.
+const GROUND_FILE: &str = "terrain.stl";
+
+/// Whether uneven ground has all its heights: those from a picture are read
+/// when the scene file is loaded.
+fn has_heights(t: &Terrain) -> bool {
+    let [nx, ny] = t.cells;
+    nx >= 2 && ny >= 2 && t.heights.len() == nx * ny
+}
+
+/// The surface of uneven ground, two triangles for each cell, counter-
+/// clockwise from above, as in the simulation.
+fn ground_triangles(t: &Terrain) -> Vec<Triangle> {
+    let [nx, ny] = t.cells;
+    let [dx, dy] = [t.size[0] / (nx - 1) as f32, t.size[1] / (ny - 1) as f32];
+    let point = |i: usize, j: usize| {
+        let x = -t.size[0] / 2.0 + i as f32 * dx;
+        let y = -t.size[1] / 2.0 + j as f32 * dy;
+        [x, y, t.heights[j * nx + i]]
+    };
+    let mut out = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+    for j in 0..ny - 1 {
+        for i in 0..nx - 1 {
+            let (a, b) = (point(i, j), point(i + 1, j));
+            let (c, d) = (point(i + 1, j + 1), point(i, j + 1));
+            out.push([a, b, c]);
+            out.push([a, c, d]);
+        }
+    }
+    out
+}
+
+impl Export<'_> {
+    /// The uneven ground as a fixed 3D model, for formats without
+    /// heightfields: written into `to` as `GROUND_FILE`. None without it.
+    fn ground_model(&self, to: &Path) -> anyhow::Result<Option<Object>> {
+        let Some(t) = &self.ground else {
+            return Ok(None);
+        };
+        let file = to.join(GROUND_FILE);
+        crate::mesh::write_stl(&file, &ground_triangles(t))?;
+        Ok(Some(Object {
+            name: "terrain".into(),
+            pose: Pose::identity(),
+            geometry: Geometry::Mesh {
+                file,
+                scale: [1.0; 3],
+                pose: Pose::identity(),
+            },
+            color: Some(color(t.color.or(Some(GRASS)))),
+            mass: None,
+        }))
+    }
+}
 
 fn color(c: Option<[f32; 3]>) -> [f64; 4] {
     c.map_or(GREY, |c| {
@@ -1078,6 +1155,37 @@ mod tests {
         assert_eq!(crew[1]["fixed_base"], true);
         assert!(to.join("helper.urdf").is_file());
         assert!(to.join("amr_differential_drive_2.urdf").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Uneven ground is a heightfield in MuJoCo, and a 3D model elsewhere.
+    #[test]
+    fn uneven_ground_goes_along() {
+        let robot = load("amr");
+        let scene = Scene::load(root().join("scenes/hills.toml")).unwrap();
+        let dir = fresh_folder("terrain");
+        let write = |format: Format| {
+            let to = dir.join(format.name().replace(' ', "_"));
+            export(&robot, &scene, format, &to).unwrap();
+            assert!(!to.join(GROUND_FILE).exists(), "left behind");
+            to
+        };
+        let to = write(Format::Mujoco);
+        let xml = fs::read_to_string(to.join("scene.xml")).unwrap();
+        let field = "<hfield name=\"terrain\" nrow=\"11\" ncol=\"13\"";
+        assert!(xml.contains(field), "{xml}");
+        assert!(xml.contains("type=\"hfield\" hfield=\"terrain\""));
+        let to = write(Format::Gazebo);
+        let sdf = fs::read_to_string(to.join("world.sdf")).unwrap();
+        let model = "<mesh><uri>meshes/terrain.stl</uri></mesh>";
+        assert!(sdf.contains(model), "{sdf}");
+        assert!(to.join("meshes/terrain.stl").is_file());
+        let to = write(Format::Isaac);
+        let usd = fs::read_to_string(to.join("scene.usda")).unwrap();
+        assert!(usd.contains("def Xform \"terrain\""), "{usd}");
+        let to = write(Format::Urdf);
+        let urdf = fs::read_to_string(to.join("scene.urdf")).unwrap();
+        assert!(urdf.contains("meshes/terrain.stl"), "{urdf}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

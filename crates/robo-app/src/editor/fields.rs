@@ -5,7 +5,8 @@ use crate::library::Angles;
 use crate::text_menu;
 use bevy_egui::egui;
 use robo_sim::Scene;
-use robo_sim::scene::{Surface, Water, Wind};
+use robo_sim::scene::{Surface, Terrain, Water, Wind};
+use std::path::{Path, PathBuf};
 
 /// A number to drag or type. Returns whether it is still changing.
 pub fn number(
@@ -335,4 +336,140 @@ pub fn wind(ui: &mut egui::Ui, scene: &mut Scene, angles: Angles) -> bool {
     ui.label("gusts");
     busy |= number(ui, &mut w.gusts, 0.0..=1.0, "");
     busy
+}
+
+const TERRAIN: &str = "Hills over the floor: how far they reach along x and y, and how many \
+                       heights they have along each. A greyscale PNG picture can give the \
+                       heights: black is low, white as high as you say. Robots tilt with the \
+                       ground, and keep off ground steeper than their robot file's \
+                       max_slope, 20° unless it says otherwise.";
+const PICTURE: &str = "A greyscale PNG picture of the heights, seen from above, with its top \
+                       at the far end of y: its name in the scenes folder, or its whole path. \
+                       Use reads it; with no name, the heights stay as they are.";
+/// The most heights along each side that the editor offers.
+const MOST_CELLS: usize = 256;
+
+/// Whether the scene has hills, `[terrain]`: how far they reach, how many
+/// heights they have, and a picture of them, which a name finds in the
+/// scenes folder of `data`. Returns whether a value is still changing.
+pub fn terrain(ui: &mut egui::Ui, scene: &mut Scene, data: &Path) -> bool {
+    let mut on = scene.terrain.is_some();
+    ui.label("Hills").on_hover_text(TERRAIN);
+    if ui.checkbox(&mut on, "").changed() {
+        let floor = scene.floor;
+        scene.terrain = on.then(|| gentle_hill(floor));
+        return false;
+    }
+    let Some(t) = &mut scene.terrain else {
+        return false;
+    };
+    ui.label("size");
+    let [x, y] = &mut t.size;
+    let mut busy = number(ui, x, 1.0..=400.0, " m");
+    busy |= number(ui, y, 1.0..=400.0, " m");
+    ui.label("heights");
+    let mut cells = t.cells;
+    for n in &mut cells {
+        let shown = ui.add(egui::DragValue::new(n).range(2..=MOST_CELLS).speed(0.1));
+        busy |= shown.dragged() || shown.has_focus();
+    }
+    if cells != t.cells {
+        t.resize(cells);
+    }
+    busy | picture(ui, t, data)
+}
+
+/// The picture that gives the hills' heights, and how high its white is.
+/// Returns whether a value is still changing.
+fn picture(ui: &mut egui::Ui, t: &mut Terrain, data: &Path) -> bool {
+    ui.label("picture").on_hover_text(PICTURE);
+    let id = ui.id().with("terrain picture");
+    let (typed, why) = (id.with("typed"), id.with("why"));
+    // What is typed, until Use, or else the picture's file.
+    let kept: Option<String> = ui.data(|d| d.get_temp(typed));
+    let file = || t.image.as_ref().map(|p| p.display().to_string());
+    let mut text = kept.or_else(file).unwrap_or_default();
+    let field = egui::TextEdit::singleline(&mut text)
+        .hint_text("hills.png")
+        .desired_width(140.0);
+    let field = ui.add(field);
+    text_menu::menu(&field, true);
+    let mut busy = field.has_focus();
+    if field.changed() {
+        ui.data_mut(|d| d.insert_temp(typed, text.clone()));
+    }
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if ui.button("Use").clicked() || entered {
+        let failed = use_picture(t, text.trim(), &data.join("scenes")).err();
+        ui.data_mut(|d| {
+            d.remove::<String>(typed);
+            match failed {
+                Some(e) => d.insert_temp(why, format!("{e:#}")),
+                None => d.remove::<String>(why),
+            }
+        });
+    }
+    if t.image.is_some() {
+        ui.label("white").on_hover_text("How high white is in the picture.");
+        let before = t.height;
+        busy |= number(ui, &mut t.height, 0.0..=100.0, " m");
+        if t.height != before && before > 0.0 {
+            let more = t.height / before;
+            t.heights.iter_mut().for_each(|h| *h *= more);
+        } else if t.height != before {
+            // From nothing: the picture is read again.
+            let _ = t.read_picture(&data.join("scenes"));
+        }
+    }
+    if let Some(failed) = ui.data(|d| d.get_temp::<String>(why)) {
+        ui.colored_label(crate::theme::red(), failed);
+    }
+    busy
+}
+
+/// Reads the picture called `name`, in `folder` unless it is a whole path,
+/// into `t`'s heights, with as many heights as it has pixels. With no name,
+/// `t` lets go of its picture and keeps its heights.
+fn use_picture(t: &mut Terrain, name: &str, folder: &Path) -> anyhow::Result<()> {
+    if name.is_empty() {
+        t.image = None;
+        return Ok(());
+    }
+    let mut next = Terrain {
+        size: t.size,
+        cells: [0, 0],
+        heights: Vec::new(),
+        image: Some(PathBuf::from(name)),
+        height: t.height,
+        color: t.color,
+    };
+    next.read_picture(folder)?;
+    *t = next;
+    Ok(())
+}
+
+/// The hills that the editor starts with: one gentle hill, about 9° at its
+/// steepest, over most of a floor of `floor` metres.
+fn gentle_hill(floor: [f32; 2]) -> Terrain {
+    const N: usize = 21;
+    let size = floor.map(|f| f * 0.8);
+    let top = size[0].min(size[1]) * 0.05;
+    let mut heights = Vec::with_capacity(N * N);
+    for j in 0..N {
+        for i in 0..N {
+            // From -1 to 1 across.
+            let u = i as f32 / (N - 1) as f32 * 2.0 - 1.0;
+            let v = j as f32 / (N - 1) as f32 * 2.0 - 1.0;
+            let near = (1.0 - (u * u + v * v)).max(0.0);
+            heights.push(top * near * near);
+        }
+    }
+    Terrain {
+        size,
+        cells: [N, N],
+        heights,
+        image: None,
+        height: 1.0,
+        color: None,
+    }
 }

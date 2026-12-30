@@ -85,7 +85,13 @@ fn turning_a_valve_moves_the_gauge_that_shows_it() {
     run_for(&mut sim, 0.2);
     assert!(value(&sim, ThingKind::Gauge, "pressure").abs() < 0.01);
     // Half way: a quarter turn opens it all the way.
-    assert!(act(&mut sim, ThingKind::Valve, "v1", "turn", Some(FRAC_PI_4)));
+    assert!(act(
+        &mut sim,
+        ThingKind::Valve,
+        "v1",
+        "turn",
+        Some(FRAC_PI_4)
+    ));
     run_for(&mut sim, 3.0);
     assert!(sim.thing_holds("valve v1 at 45°").unwrap());
     let shown = value(&sim, ThingKind::Gauge, "pressure");
@@ -95,7 +101,13 @@ fn turning_a_valve_moves_the_gauge_that_shows_it() {
     assert!(sim.thing_holds("gauge pressure at 10").unwrap());
     assert!(sim.thing_holds("valve v1 open").unwrap());
     // A program cannot set a gauge that shows a valve.
-    assert!(!act(&mut sim, ThingKind::Gauge, "pressure", "set", Some(3.0)));
+    assert!(!act(
+        &mut sim,
+        ThingKind::Gauge,
+        "pressure",
+        "set",
+        Some(3.0)
+    ));
 }
 
 #[test]
@@ -111,7 +123,11 @@ fn a_button_calls_the_lift_to_its_next_stop() {
     run_for(&mut sim, 2.0);
     assert!(sim.thing_holds("lift goods at 1 m").unwrap());
     assert!(sim.thing_holds("lift goods still").unwrap());
-    assert_eq!(value(&sim, ThingKind::Button, "call") as u32, 1, "pressed once");
+    assert_eq!(
+        value(&sim, ThingKind::Button, "call") as u32,
+        1,
+        "pressed once"
+    );
     // Called again, it goes back down.
     assert!(act(&mut sim, ThingKind::Button, "call", "press", None));
     run_for(&mut sim, 3.0);
@@ -130,8 +146,14 @@ fn a_robot_presses_a_button_by_driving_into_it() {
                  lift = \"goods\"\n";
     let mut sim = Simulation::new(&amr(), &scene(goods)).unwrap();
     drive(&mut sim, 0.3, 4.0);
-    assert!(value(&sim, ThingKind::Button, "call") >= 1.0, "it was not pressed");
-    assert!(value(&sim, ThingKind::Lift, "goods") > 0.05, "the lift did not go");
+    assert!(
+        value(&sim, ThingKind::Button, "call") >= 1.0,
+        "it was not pressed"
+    );
+    assert!(
+        value(&sim, ThingKind::Lift, "goods") > 0.05,
+        "the lift did not go"
+    );
 }
 
 #[test]

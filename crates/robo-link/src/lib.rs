@@ -243,6 +243,12 @@ pub trait RobotLink: Send + Sync {
     ) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// Dims the light called `name` to `share` of its full brightness, 0 to
+    /// 1, without waiting. False if the robot file does not let the app
+    /// command it, with `command = true`: then nothing is sent.
+    fn brightness(&mut self, _name: &str, _share: f64) -> anyhow::Result<bool> {
+        Ok(false)
+    }
     /// Turns the pan-tilt head called `name` to `pan` and `tilt`, in
     /// degrees, as far as it goes. False if the robot file does not let the
     /// app turn it, with `command = true`: then nothing is sent.

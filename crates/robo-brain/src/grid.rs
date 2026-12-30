@@ -54,7 +54,8 @@ pub(crate) type Surfaces = HashMap<Cell, Surface>;
 pub enum NoWay {
     /// The goal or the robot is off the map.
     Far,
-    /// The goal is in a zone to keep out of.
+    /// The goal is in a zone to keep out of, or on ground too steep for the
+    /// robot: the brain is given both as areas to keep out of.
     KeptOut,
     /// The goal is in an obstacle or a zone to keep out of, or too close to
     /// one for the robot's size.
@@ -71,7 +72,9 @@ impl NoWay {
                 "The goal is too far away: it is off the robot's map, which reaches only \
                  so far around where the robot began, or around the scene.",
             ),
-            NoWay::KeptOut => Some("The goal is in a zone to keep out of."),
+            NoWay::KeptOut => Some(
+                "The goal is in a zone to keep out of, or on ground too steep for the robot.",
+            ),
             NoWay::TooClose => Some(
                 "The goal is too close to an obstacle or a zone to keep out of, for the \
                  robot's size.",
@@ -980,9 +983,8 @@ mod tests {
             let row = [0.0, 0.0, rise, rise, rise];
             row.repeat(3)
         };
-        let areas = |degrees| {
-            GridMap::steep_areas([0.0; 2], [4.0, 2.0], [5, 3], &ramp(degrees), 20.0)
-        };
+        let areas =
+            |degrees| GridMap::steep_areas([0.0; 2], [4.0, 2.0], [5, 3], &ramp(degrees), 20.0);
         assert!(areas(10.0).is_empty());
         let steep = areas(30.0);
         assert_eq!(steep, vec![[-0.5, 0.0, 1.0, 2.0]]);

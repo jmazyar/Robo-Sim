@@ -597,6 +597,9 @@ pub fn window(
                 busy |= fields::wind(ui, &mut scene, angles);
             });
             ui.horizontal_wrapped(|ui| {
+                busy |= fields::terrain(ui, &mut scene, files.0.folder());
+            });
+            ui.horizontal_wrapped(|ui| {
                 busy |= air::randomize(ui, &mut scene);
             });
             ui.separator();

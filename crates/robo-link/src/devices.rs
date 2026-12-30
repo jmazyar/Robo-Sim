@@ -1,7 +1,10 @@
 //! What else a real robot has besides its sensors and its arms, over ROS 2:
 //! satellite positioning, a compass and a barometer, which the app reads,
 //! and the lights and pan-tilt heads that its robot file lets the app
-//! command, with `command = true`. Nothing else is ever sent to them.
+//! command, with `command = true`. Nothing else is ever sent to them. A
+//! light is switched on `<name>/on` (std_msgs/Bool), coloured on
+//! `<name>/colour` (std_msgs/ColorRGBA) and dimmed on `<name>/brightness`
+//! (std_msgs/Float32, 0 to 1).
 
 use crate::ros::{Latest, Link};
 use robo_msgs::{
@@ -82,6 +85,12 @@ fn listen<T: DeserializeOwned, U: Send + 'static>(
         "" => None,
         topic => Some(link.latest_with(topic, turn)?),
     })
+}
+
+/// `std_msgs/Float32`, such as a light's brightness from 0 to 1.
+#[derive(serde::Serialize)]
+struct Float32 {
+    data: f32,
 }
 
 /// A pan-tilt head that the app may turn.
@@ -252,6 +261,23 @@ impl Devices {
             };
             link.publish(&format!("{name}/colour"), &msg, true)?;
         }
+        Ok(true)
+    }
+
+    /// Dims the light called `name` to `share` of its full brightness, 0 to
+    /// 1, on `<name>/brightness`. False if the robot file does not let the
+    /// app command it: then nothing is sent.
+    pub fn brightness(&self, link: &Link, name: &str, share: f64) -> anyhow::Result<bool> {
+        let name = name.trim();
+        if !self.lights.iter().any(|l| l == name) {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&share),
+            "brightness must be from 0 to 1"
+        );
+        let data = share as f32;
+        link.publish(&format!("{name}/brightness"), &Float32 { data }, true)?;
         Ok(true)
     }
 

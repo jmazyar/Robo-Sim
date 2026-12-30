@@ -107,7 +107,7 @@ fn reason(why: &str) -> String {
 fn brain_for(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Box<dyn Brain>> {
     let mut brain = make_brain(cfg)?;
     brain.set_obstacles(&scene.obstacles(cfg)?);
-    brain.set_keep_out(&scene.keep_out());
+    brain.set_keep_out(&scene.keep_out_for(cfg));
     // The floor is centred on 0, as the simulation's frame is.
     let [l, w] = scene.floor.map(f64::from);
     brain.set_area([0.0, 0.0, l, w]);

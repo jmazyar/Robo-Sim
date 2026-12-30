@@ -5,13 +5,15 @@
 use super::{Done, Frame, Runs, Tape, safe, stem};
 use crate::Options;
 use crate::session::Session;
+use anyhow::Context;
 use bevy_egui::egui;
+use robo_models::serve::ExportAsked;
 use robo_msgs::{Camera, JointState, Lidar, Odometry, RobotConfig, RobotKind, Sensors};
-use robo_sim::Scene;
+use robo_sim::{Scene, Simulation};
 use serde_json::json;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 /// Where datasets go, in the data folder.
 const FOLDER: &str = "datasets";
@@ -19,6 +21,8 @@ const FOLDER: &str = "datasets";
 const EPISODE: &str = "episode_000000";
 /// At most this many frames between two pictures.
 const MOST_EVERY: usize = 100;
+/// Frames between two pictures, unless asked otherwise.
+pub(super) const USUAL_EVERY: usize = 5;
 
 const EXPORT: &str = "Writes the run into a folder of datasets, to learn from: frames.csv with \
                       where the robot was, how fast it went and its joints at every frame, and \
@@ -26,18 +30,51 @@ const EXPORT: &str = "Writes the run into a folder of datasets, to learn from: f
                       again in the simulation.";
 const EVERY: &str = "A picture and a scan at every so many frames: a run has ten frames a \
                      second.";
-const NOTE: &str = "Pictures and scans are made again in the simulation, with the robot where \
-                    the run had it: people and things that move stand where the scene starts \
-                    them, and other robots are left out.";
+const NOTE: &str = "Pictures and scans are made again in the simulation, with the robot, the \
+                    people and the other robots where the run had them: things that were \
+                    pushed stand where the scene starts them.";
+/// The note of runs recorded before runs kept people and other robots.
+const OLDER_NOTE: &str = "Pictures and scans are made again in the simulation, with the robot \
+                          where the run had it: people and things that move stand where the \
+                          scene starts them, and other robots are left out.";
 
 /// What a dataset is made from, on another thread.
 struct Job {
     tape: Arc<Tape>,
-    /// The robot that sees the pictures, and the scene. None: the run is
-    /// of a robot that is not in this scene as it was, so only its table
-    /// is written.
-    seeing: Option<(RobotConfig, Scene)>,
+    robots: Robots,
+    /// The scene, as its file has it. None: only the table is written, as
+    /// it is when the run is of a robot that is not in this scene as it
+    /// was.
+    scene: Option<Scene>,
     every: usize,
+}
+
+/// The robots of the scene that is open, as a dataset needs them: each
+/// one's name there, its robot file, and how many shapes it has.
+pub(crate) struct Robots(Vec<(String, RobotConfig, usize)>);
+
+impl Robots {
+    pub(crate) fn of(session: &Session) -> Self {
+        let sim = session.sim();
+        let robot = |i: usize| {
+            let name = super::name_of(session, i).to_owned();
+            (name, session.cfg_of(i).clone(), sim.robot_shapes_of(i).len())
+        };
+        Self((0..sim.robots()).map(robot).collect())
+    }
+
+    /// The robot file of the robot called `name`.
+    fn named(&self, name: &str) -> Option<&RobotConfig> {
+        let found = self.0.iter().find(|(n, ..)| n == name);
+        found.map(|(_, cfg, _)| cfg)
+    }
+
+    /// The robot file of the robot that `tape` is of, when it is the same
+    /// robot with the same shapes as then: only it sees as it did then.
+    fn fitting(&self, tape: &Tape) -> Option<&RobotConfig> {
+        let (_, cfg, shapes) = self.0.iter().find(|(n, ..)| n == tape.robot_name())?;
+        (tape.robot == cfg.name && tape.shapes == *shapes).then_some(cfg)
+    }
 }
 
 /// The export button and how often a picture is taken, under the chosen
@@ -62,18 +99,14 @@ pub(super) fn begin(runs: &mut Runs, session: &Session, options: &Options, data:
         return;
     };
     let tape = chosen.tape.clone();
-    let name = chosen.file.as_deref().map_or_else(|| "run".to_owned(), stem);
-    // Only the same robot, with the same shapes, sees as it did then.
-    let seeing = match (super::fits(&tape, session), options.scene()) {
-        (Some(i), Ok(mut scene)) => {
-            scene.randomize = None;
-            Some((session.cfg_of(i).clone(), scene))
-        }
-        _ => None,
-    };
+    let name = chosen
+        .file
+        .as_deref()
+        .map_or_else(|| "run".to_owned(), stem);
     let job = Job {
         tape,
-        seeing,
+        robots: Robots::of(session),
+        scene: options.scene().ok(),
         every: runs.export_every.clamp(1, MOST_EVERY),
     };
     let folder = free(&data.join(FOLDER), &safe(&name));
@@ -86,6 +119,57 @@ pub(super) fn begin(runs: &mut Runs, session: &Session, options: &Options, data:
         };
         let _ = send.send(done);
     });
+}
+
+/// Writes the saved run that a program asks for, with `export_run`, as a
+/// dataset: by its name in the runs folder of `data`, or the newest without
+/// one, into `folder` or the datasets of `data`. On another thread: the
+/// answer comes once it is written, the dataset's folder or why not.
+/// `robots` and `scene` are those of the simulation that the program
+/// drives.
+pub(crate) fn export_saved(
+    asked: ExportAsked,
+    robots: Robots,
+    scene: Option<Scene>,
+    data: &Path,
+) -> mpsc::Receiver<Result<PathBuf, String>> {
+    let (send, answer) = mpsc::channel();
+    let runs = data.join(super::FOLDER);
+    let into = asked.folder.unwrap_or_else(|| data.join(FOLDER));
+    let every = asked.every.unwrap_or(USUAL_EVERY).clamp(1, MOST_EVERY);
+    let name = asked.name;
+    std::thread::spawn(move || {
+        let written = saved(&runs, &name).and_then(|file| {
+            let tape = Arc::new(super::read_tape(&file)?);
+            let job = Job {
+                tape,
+                robots,
+                scene,
+                every,
+            };
+            let folder = free(&into, &safe(&stem(&file)));
+            write(&folder, &job)?;
+            Ok(folder)
+        });
+        let _ = send.send(written.map_err(|e| format!("{e:#}")));
+    });
+    answer
+}
+
+/// The saved run called `name` in `folder`, as the Runs tab shows it, or
+/// the newest without a name.
+fn saved(folder: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let name = name.trim();
+    if name.is_empty() {
+        let newest = super::list(folder).into_iter().next();
+        return newest.context("no run is saved yet: record one first");
+    }
+    let file = folder.join(format!("{}.json", safe(name.trim_end_matches(".json"))));
+    anyhow::ensure!(
+        file.is_file(),
+        "no run is saved as \"{name}\": give its name as the Runs tab shows it"
+    );
+    Ok(file)
 }
 
 /// `name` in `folder`, or with a number after it when there is one of that
@@ -109,9 +193,13 @@ fn write(folder: &Path, job: &Job) -> anyhow::Result<()> {
     std::fs::write(episode.join("frames.csv"), table(tape))?;
     let mut cameras = Vec::new();
     let mut lidars = Vec::new();
-    if let Some((cfg, scene)) = &job.seeing {
+    let fitting = job.robots.fitting(tape);
+    if let (Some(cfg), Some(scene)) = (fitting, &job.scene) {
+        let mut scene = scene.clone();
+        // As the scene's file has it, the same in every dataset.
+        scene.randomize = None;
         (cameras, lidars) = sensors(cfg);
-        see(&episode, job, cfg, scene, (&cameras, &lidars))?;
+        see(&episode, job, cfg, &scene, (&cameras, &lidars))?;
     }
     let cameras: Vec<_> = (cameras.iter())
         .map(|c| {
@@ -137,6 +225,9 @@ fn write(folder: &Path, job: &Job) -> anyhow::Result<()> {
             })
         })
         .collect();
+    // Runs recorded before people and other robots were kept have none.
+    let kept = !tape.others.is_empty() || tape.frames.iter().any(|f| !f.walked.is_empty());
+    let note = if kept { NOTE } else { OLDER_NOTE };
     let about = json!({
         "format": "robo-sim dataset 1",
         "robot": tape.robot,
@@ -150,6 +241,7 @@ fn write(folder: &Path, job: &Job) -> anyhow::Result<()> {
         "values": tape.names,
         "cameras": cameras,
         "lidars": lidars,
+        "other_robots": tape.others,
         "episodes": [{
             "index": 0,
             "folder": EPISODE,
@@ -157,7 +249,7 @@ fn write(folder: &Path, job: &Job) -> anyhow::Result<()> {
             "seconds": tape.length(),
             "events": tape.events,
         }],
-        "note": NOTE,
+        "note": note,
     });
     let text = serde_json::to_string_pretty(&about)?;
     std::fs::write(folder.join("dataset.json"), text)?;
@@ -191,7 +283,9 @@ fn see(
     (cameras, lidars): (&[Camera], &[Lidar]),
 ) -> anyhow::Result<()> {
     let tape = &job.tape;
-    let mut sim = robo_sim::Simulation::new(cfg, scene)?;
+    let mut sim = Simulation::new(cfg, scene)?;
+    let others = add_others(tape, &job.robots, &mut sim);
+    let more = others.iter().any(Option::is_some);
     let folders: Vec<PathBuf> = (cameras.iter())
         .map(|c| episode.join("images").join(safe(&c.name)))
         .collect();
@@ -207,6 +301,16 @@ fn see(
     let arm = matches!(cfg.kind, RobotKind::Arm(_));
     for (n, frame) in tape.frames.iter().enumerate().step_by(job.every) {
         sim.mirror_of(0, &measured(tape, frame, arm));
+        for (k, &[x, y, z, heading]) in others.iter().zip(&frame.others) {
+            if let Some(k) = *k {
+                sim.mirror_of(k, &standing([x, y, z], heading));
+            }
+        }
+        // People where they were, and the robots that were put somewhere
+        // seen there.
+        if more || !frame.walked.is_empty() {
+            sim.put_walkers(&frame.walked);
+        }
         for (camera, folder) in cameras.iter().zip(&folders) {
             let look = sim.look_of(0, camera);
             let (w, h) = (look.width, look.height);
@@ -239,17 +343,47 @@ fn see(
     Ok(())
 }
 
-/// Where `frame` had the robot and its joints, as a real robot would tell:
+/// Adds the run's other robots to `sim`, where they first were, as far as
+/// this scene has robots of their names: their numbers in `sim`, in the
+/// order of `Tape::others`.
+fn add_others(tape: &Tape, robots: &Robots, sim: &mut Simulation) -> Vec<Option<usize>> {
+    let all = |f: &&Frame| !f.others.is_empty() && f.others.len() == tape.others.len();
+    let Some(first) = tape.frames.iter().find(all) else {
+        return Vec::new();
+    };
+    (tape.others.iter().zip(&first.others))
+        .map(|(name, &[x, y, _, heading])| {
+            let cfg = robots.named(name)?;
+            sim.add_robot(cfg, [x, y, heading.to_degrees()]).ok()
+        })
+        .collect()
+}
+
+/// A robot `at` x, y and z, facing `heading`, as a real robot would tell:
 /// what the simulation follows without physics.
-fn measured(tape: &Tape, frame: &Frame, arm: bool) -> Sensors {
-    let (sin, cos) = (f64::from(frame.heading) / 2.0).sin_cos();
-    let odom = (!arm).then(|| Odometry {
+fn standing(at: [f32; 3], heading: f32) -> Sensors {
+    Sensors {
+        odom: Some(odometry(at, heading)),
+        ..Default::default()
+    }
+}
+
+/// Where a robot is `at`, facing `heading`.
+fn odometry(at: [f32; 3], heading: f32) -> Odometry {
+    let (sin, cos) = (f64::from(heading) / 2.0).sin_cos();
+    Odometry {
         pose: robo_msgs::Pose {
-            position: frame.at.map(f64::from),
+            position: at.map(f64::from),
             orientation: [0.0, 0.0, sin, cos],
         },
         ..Default::default()
-    });
+    }
+}
+
+/// Where `frame` had the robot and its joints, as a real robot would tell:
+/// what the simulation follows without physics.
+fn measured(tape: &Tape, frame: &Frame, arm: bool) -> Sensors {
+    let odom = (!arm).then(|| odometry(frame.at, frame.heading));
     let same = !tape.joints.is_empty() && frame.joints.len() == tape.joints.len();
     let joints = same.then(|| JointState {
         name: tape.joints.clone(),

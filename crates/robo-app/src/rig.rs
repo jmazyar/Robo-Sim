@@ -83,7 +83,8 @@ const REAL: &str = "Disconnect to change what is mounted. The dot of each thing:
                     simulated only.";
 const NO_TOPICS: &str = "This connection does not tell which topics arrive.";
 const COMMAND: &str = "The app may switch the real robot's light, over ROS 2: on <name>/on \
-                       (std_msgs/Bool) and <name>/colour (std_msgs/ColorRGBA)";
+                       (std_msgs/Bool), <name>/colour (std_msgs/ColorRGBA) and \
+                       <name>/brightness (std_msgs/Float32, 0 to 1)";
 const COMMAND_HEAD: &str = "The app may turn the real robot's head, over ROS 2: the joints \
                             <name>_pan and <name>_tilt on <name>/joint_trajectory, read back on \
                             <name>/joint_states. Each move waits for Move first.";
@@ -96,9 +97,17 @@ const TOOL: &str = "tool";
 
 /// Lights: what each kind does.
 const LIGHTS: [(LightKind, &str, &str); 3] = [
-    (LightKind::Spot, "Spot light", "Shines in a cone, as a headlight or a torch"),
+    (
+        LightKind::Spot,
+        "Spot light",
+        "Shines in a cone, as a headlight or a torch",
+    ),
     (LightKind::Lamp, "Lamp", "Shines all around"),
-    (LightKind::Led, "LED", "Only glows in its colour, as a status light"),
+    (
+        LightKind::Led,
+        "LED",
+        "Only glows in its colour, as a status light",
+    ),
 ];
 
 /// Where new things sit on the body: what share of the way to its front,
@@ -409,7 +418,9 @@ impl Tree {
                 "light" => match cfg.lights().get(item.i) {
                     Some(l) if l.command => {
                         let name = l.called();
-                        Live::Commands(format!("{name}/on and {name}/colour"))
+                        Live::Commands(format!(
+                            "{name}/on, {name}/colour and {name}/brightness"
+                        ))
                     }
                     _ => Live::Simulated,
                 },
@@ -1325,7 +1336,9 @@ fn light_fields(ui: &mut egui::Ui, l: &mut Light) -> bool {
         ui.label("Colour");
         ui.color_edit_button_srgb(&mut l.colour);
         ui.label("Brightness");
-        let lumens = egui::DragValue::new(&mut l.lumens).speed(10.0).suffix(" lm");
+        let lumens = egui::DragValue::new(&mut l.lumens)
+            .speed(10.0)
+            .suffix(" lm");
         ui.add(lumens.range(0.0..=100_000.0)).on_hover_text(LUMENS);
     });
     if l.kind == LightKind::Spot {
@@ -2044,12 +2057,7 @@ fn arm_added(
 
 /// The change that writes `all` in place of `old`, the tables of `key` in
 /// `[table]`.
-fn tables_change(
-    table: &'static str,
-    key: &'static str,
-    old: &[String],
-    all: &[String],
-) -> Change {
+fn tables_change(table: &'static str, key: &'static str, old: &[String], all: &[String]) -> Change {
     let mut change = Change::new(key, joined(all));
     (change.table, change.was) = (Some(table), Some(joined(old)));
     change
@@ -2190,7 +2198,14 @@ mod tests {
     #[test]
     fn tools_are_added_fitted_and_taken_off() -> anyhow::Result<()> {
         let cfg = RobotConfig::parse(ARM6)?;
-        let taken = ["gripper", "suction", "magnet", "pen", "torch", "screwdriver"];
+        let taken = [
+            "gripper",
+            "suction",
+            "magnet",
+            "pen",
+            "torch",
+            "screwdriver",
+        ];
         let add = arm_edited(&cfg, ARM6, 0, ArmEdit::AddTool("suction", &taken))?;
         assert_eq!(add.table, Some("type"));
         let text = after(ARM6, &add)?;

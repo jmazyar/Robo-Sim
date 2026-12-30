@@ -4,7 +4,8 @@
 //! told on `gripper` or by a GripperCommand action. Each arm beside it, from
 //! the robot file's `more_arms`, has the same three under its name, such as
 //! `left/joint_states`, `left/joint_trajectory` and `left/gripper`, with its
-//! own joint names: the brain calls them "left/<joint>".
+//! own joint names: the brain calls them "left/<joint>". Its `topics` table
+//! in the robot file gives other topics for any of the three.
 
 use crate::ros::{Latest, Link, grip_action, grip_trajectory};
 use anyhow::Context;
@@ -65,15 +66,15 @@ impl ArmPart {
         }];
         for arm in cfg.more_arms() {
             let name = arm.name.trim();
-            let joint_states = format!("{name}/joint_states");
+            let joint_states = arm.topic_of("joint_states");
             arms.push(OneArm {
                 prefix: format!("{name}/"),
                 joints: link.latest(&joint_states)?,
                 // Its own topic has its joints only.
                 names: Vec::new(),
                 joint_states,
-                trajectory: format!("{name}/joint_trajectory"),
-                gripper: format!("{name}/gripper"),
+                trajectory: arm.topic_of("joint_trajectory"),
+                gripper: arm.topic_of("gripper"),
                 tools: arm.tools(),
                 fitted: arm.start_index(),
                 last: None,
@@ -146,8 +147,8 @@ impl ArmPart {
     /// Sends a command for the tool of the arm called `arm`, one of those
     /// beside the first: `Command::Gripper` or `Command::UseTool`.
     pub fn send_to(&mut self, link: &Link, arm: &str, cmd: &Command) -> anyhow::Result<()> {
-        let found = (self.arms.iter_mut().skip(1))
-            .find(|a| a.prefix.strip_suffix('/') == Some(arm.trim()));
+        let found =
+            (self.arms.iter_mut().skip(1)).find(|a| a.prefix.strip_suffix('/') == Some(arm.trim()));
         let found = found.with_context(|| format!("the robot has no other arm called '{arm}'"))?;
         found.tool(link, cmd)
     }
@@ -217,13 +218,19 @@ fn route(
 fn together<'a>(all: impl Iterator<Item = &'a JointState> + Clone) -> JointState {
     let whole = |values: fn(&JointState) -> &[f64]| {
         if all.clone().all(|j| values(j).len() == j.name.len()) {
-            all.clone().flat_map(|j| values(j).iter().copied()).collect()
+            all.clone()
+                .flat_map(|j| values(j).iter().copied())
+                .collect()
         } else {
             Vec::new()
         }
     };
     JointState {
-        header: all.clone().next().map(|j| j.header.clone()).unwrap_or_default(),
+        header: all
+            .clone()
+            .next()
+            .map(|j| j.header.clone())
+            .unwrap_or_default(),
         name: all.clone().flat_map(|j| j.name.iter().cloned()).collect(),
         position: whole(|j| j.position.as_slice()),
         velocity: whole(|j| j.velocity.as_slice()),

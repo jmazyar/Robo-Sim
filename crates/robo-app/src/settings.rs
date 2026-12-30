@@ -92,8 +92,14 @@ const TREE_WIDTH: f32 = 140.0;
 
 /// The groups of the tree, with their sections.
 const GROUPS: [(&str, &[Section]); 4] = [
-    ("Appearance", &[Section::Look, Section::Camera, Section::Units]),
-    ("Programs", &[Section::Ai, Section::Python, Section::Recording]),
+    (
+        "Appearance",
+        &[Section::Look, Section::Camera, Section::Units],
+    ),
+    (
+        "Programs",
+        &[Section::Ai, Section::Python, Section::Recording],
+    ),
     ("Robots", &[Section::RealRobots, Section::Start]),
     ("App", &[Section::Updates, Section::Folder, Section::Reset]),
 ];
@@ -445,7 +451,11 @@ fn camera(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
             ui.end_row();
         }
     });
-    let normal = [settings.turn_speed, settings.move_speed, settings.zoom_speed] == [1.0; 3];
+    let normal = [
+        settings.turn_speed,
+        settings.move_speed,
+        settings.zoom_speed,
+    ] == [1.0; 3];
     let button = ui.add_enabled(!normal, egui::Button::new("Normal speeds"));
     if button.on_hover_text(SPEEDS).clicked() {
         settings.turn_speed = 1.0;
@@ -487,7 +497,8 @@ fn recording(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
         changed |= to_save(&minutes.on_hover_text(LONGEST));
     });
     let autosave = settings.autosave_minutes;
-    ui.label("Save programs by themselves").on_hover_text(AUTOSAVE);
+    ui.label("Save programs by themselves")
+        .on_hover_text(AUTOSAVE);
     ui.horizontal_wrapped(|ui| {
         let choices = [
             (0, "Never"),

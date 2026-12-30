@@ -131,6 +131,7 @@ class Picture:
         #: How far each pixel is ahead of the camera, in metres, row by row:
         #: 0 where nothing was measured. None without a depth camera, as from
         #: a colour camera such as a webcam (depth = false in the robot file).
+        #: A fisheye camera measures how far each pixel is, not how far ahead.
         self.depth = None
         if data.get("depth"):
             raw = base64.b64decode(data["depth"])
@@ -142,11 +143,17 @@ class Picture:
         self.name = data.get("name")
         #: Whether it comes from a real camera.
         self.real = real
+        #: Whether it sees through a fisheye lens (fisheye = true in the robot
+        #: file): equidistant, a pixel's distance from the middle grows as
+        #: the angle from straight ahead.
+        self.fisheye = bool(data.get("fisheye"))
         tilt, yaw = math.radians(data["tilt"]), math.radians(data.get("yaw", 0.0))
         self._mount = (tuple(data["position"]), tilt, yaw)
         # Where the robot thought it was when it looked.
         self._pose = pose
-        self._focal = self.width / 2 / math.tan(math.radians(self.fov) / 2)
+        half = math.radians(self.fov) / 2
+        # Pixels per tangent of the angle, or for a fisheye per radian.
+        self._focal = self.width / 2 / (half if self.fisheye else math.tan(half))
         self._named = [(t["name"], t["area"], t["pixels"]) for t in data["things"]]
 
     def pixel(self, u, v):
@@ -155,7 +162,8 @@ class Picture:
         return tuple(self.rgb[i : i + 3])
 
     def distance(self, u, v):
-        """How far a pixel is ahead of the camera, or None if not measured."""
+        """How far a pixel is ahead of the camera, or None if not measured.
+        For a fisheye camera: how far it is."""
         if self.depth is None:
             return None
         return self.depth[v * self.width + u] or None
@@ -164,7 +172,10 @@ class Picture:
         """The direction of a column of pixels from the robot's straight
         ahead, in radians: left is positive. A camera that looks back sees
         around pi."""
-        return math.atan2(self.width / 2 - u - 0.5, self._focal) + self._mount[2]
+        left = self.width / 2 - u - 0.5
+        if self.fisheye:
+            return left / self._focal + self._mount[2]
+        return math.atan2(left, self._focal) + self._mount[2]
 
     def place(self, u, v, distance=None):
         """Where the spot that a pixel shows is: x, y, z where the robot
@@ -173,17 +184,28 @@ class Picture:
         distance = distance or self.distance(u, v)
         if not distance:
             return None
-        left = (self.width / 2 - u - 0.5) * distance / self._focal
-        up = (self.height / 2 - v - 0.5) * distance / self._focal
+        ahead, left, up = self._seen(u, v, distance)
         (cx, cy, cz), tilt, yaw = self._mount
         # In the camera's own direction, then turned the way it looks.
-        out = distance * math.cos(tilt) + up * math.sin(tilt)
-        rise = cz - distance * math.sin(tilt) + up * math.cos(tilt)
+        out = ahead * math.cos(tilt) + up * math.sin(tilt)
+        rise = cz - ahead * math.sin(tilt) + up * math.cos(tilt)
         ahead = cx + math.cos(yaw) * out - math.sin(yaw) * left
         side = cy + math.sin(yaw) * out + math.cos(yaw) * left
         (x, y, z), heading = self._pose
         c, s = math.cos(heading), math.sin(heading)
         return (x + c * ahead - s * side, y + s * ahead + c * side, z + rise)
+
+    def _seen(self, u, v, distance):
+        """Where the spot of a pixel that measured `distance` is from the
+        camera: ahead, left and up, in metres, as its lens bends the light."""
+        left = self.width / 2 - u - 0.5
+        up = self.height / 2 - v - 0.5
+        if not self.fisheye:
+            return distance, left * distance / self._focal, up * distance / self._focal
+        out = math.hypot(left, up)
+        angle = out / self._focal
+        k = math.sin(angle) / out if out > 0 else 0.0
+        return distance * math.cos(angle), left * k * distance, up * k * distance
 
     def png(self):
         """The picture as a PNG file's bytes."""
@@ -1368,8 +1390,8 @@ class _Touching:
 
 class Light:
     """A light or LED of the robot, which `robot.lights["front"]` gives.
-    A real robot's is switched and coloured only with command = true in its
-    table in the robot file; whether it is on is not known then."""
+    A real robot's is switched, coloured and dimmed only with command = true
+    in its table in the robot file; whether it is on is not known then."""
 
     def __init__(self, robot, name):
         self._robot = robot
@@ -1406,7 +1428,8 @@ class Light:
 class Head:
     """A pan-tilt head of the robot, which `robot.head` gives: it turns what
     sits on it, such as a camera. A real robot's turns only with command =
-    true in its table in the robot file, and only with pan_tilt."""
+    true in its table in the robot file, once the robot may drive; look_at
+    then aims it from where the robot thinks it is, if it sits on the body."""
 
     def __init__(self, robot, name):
         self._robot = robot
@@ -1500,9 +1523,10 @@ class Arm:
         """Where its tool is: x, y, z. For an arm robot from the arm's base,
         and for an arm that a robot carries where the robot thinks that it
         is. None before the arm has said where its joints are, and for the
-        arms beside the first."""
+        arms beside the first on a real robot."""
         if self._name is not None:
-            return None
+            t = self._more.get("tool")
+            return t and tuple(t)
         t = self._robot._state["tool"]
         return t and tuple(t)
 
@@ -1553,13 +1577,12 @@ class Arm:
         """Moves its tool there. `down`: pointing down. `straight`: along a
         straight line, like MoveL in ABB's RAPID. An arm robot moves around
         obstacles otherwise; the arm that a robot carries always moves along
-        a straight line. Only the first arm: the others move their joints,
-        or go to a pose."""
+        a straight line. The arms beside the first do so in a simulation; on
+        a real robot they move with move_joints or pose."""
         if self._name is not None:
-            raise RoboSimError(
-                f"the arm {self._name!r} moves with move_joints or pose; only the "
-                "first arm moves its tool to a point"
-            )
+            to = [float(x), float(y), float(z)]
+            self._other(to=to, down=bool(down))
+            return
         self._robot.move_tool(x, y, z, down=down, straight=straight)
 
     def go_to(self, thing, above=0.1):
@@ -1582,9 +1605,15 @@ class Arm:
 
     def use_tool(self, name):
         """Fits it with another of its tools, such as "suction" or "pen": see
-        `tools`, and `Robot.use_tool`."""
+        `tools`, and `Robot.use_tool`. On a real robot, as for the first arm:
+        with changer = "manual" in the arm's table, this asks you to change
+        the tool by hand, and to press Enter once it is on."""
         if self._name is not None:
-            self._other(use_tool=str(name))
+            values = {"use_tool": str(name)}
+            if self._robot.real and self._more.get("changer") == "manual":
+                input(f"Fit the {name} on the arm {self._name!r} by hand, then press Enter: ")
+                values["fitted"] = True
+            self._other(**values)
             return
         self._robot.use_tool(name)
 
@@ -1604,8 +1633,10 @@ class Arm:
 
     def move_joints(self, positions, seconds=2.0):
         """Moves joints to these angles, by name, as `joints` names them.
-        Does not avoid obstacles, so only in a simulation: real arms move
-        with `move_tool`."""
+        Does not avoid obstacles, so for the first arm only in a simulation:
+        it moves with `move_tool`. On a real robot, an arm beside the first
+        goes there joint by joint, around obstacles, as to a pose, once the
+        robot may drive; its other joints stay where they are."""
         if self._name is not None:
             self._other(positions=dict(positions), seconds=seconds)
             return
@@ -1993,6 +2024,19 @@ class _Program:
             if not in_time:
                 return False
         return False
+
+    def export_run(self, name=None, folder=None, every=5):
+        """Writes a recorded run as a dataset to learn from, as Navigate >
+        Runs > Export as dataset does: the run called `name`, as the Runs tab
+        shows it, or the newest without a name, into `folder`, or else the
+        datasets folder of the data folder, with a picture and a scan every
+        `every` frames. Waits until it is written, while the simulation goes
+        on, and returns the dataset's folder. Only in the app."""
+        values = {"name": name or "", "every": int(every)}
+        if folder is not None:
+            values["folder"] = os.path.abspath(os.fspath(folder))
+        answer = self._ask("export_run", **values)
+        return answer["state"]["dataset"]
 
     def close(self):
         if self._input is None:

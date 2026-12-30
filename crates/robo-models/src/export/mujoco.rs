@@ -1,6 +1,6 @@
 //! MJCF files for MuJoCo.
 
-use super::{Export, FLOOR, list, rotors};
+use super::{Export, FLOOR, GRASS, color, list, rotors};
 use crate::model::{GREY, Geometry, Joint, JointKind, MeshWriter, Pose, Shape, escape};
 use robo_msgs::{Drive, RobotKind};
 use std::collections::BTreeSet;
@@ -68,6 +68,7 @@ impl Export<'_> {
             })
             .collect();
         let [fx, fy] = self.floor.map(|f| f / 2.0);
+        let (field, ground) = self.heightfield();
         Ok(format!(
             r#"<mujoco model="{}">
   <compiler angle="radian" meshdir="meshes" autolimits="true" balanceinertia="true" boundmass="1e-6" boundinertia="1e-9"/>
@@ -82,11 +83,11 @@ impl Export<'_> {
   </default>
   <asset>
     <texture name="sky" type="skybox" builtin="gradient" rgb1="0.4 0.5 0.6" rgb2="0 0 0" width="64" height="384"/>
-{files}  </asset>
+{files}{field}  </asset>
   <worldbody>
     <light directional="true" pos="0 0 10" dir="-0.4 0.3 -0.9"/>
     <geom name="floor" class="scene" type="plane" size="{fx} {fy} 0.1" rgba="{}"/>
-{}  </worldbody>
+{ground}{}  </worldbody>
   <actuator>
 {}  </actuator>
   <keyframe>
@@ -102,6 +103,36 @@ impl Export<'_> {
             list(&p.positions),
             list(&p.controls),
         ))
+    }
+
+    /// The scene's uneven ground as a heightfield: its line among the assets
+    /// and its line in the world, or nothing for none, or flat ground.
+    fn heightfield(&self) -> (String, String) {
+        let Some(t) = &self.ground else {
+            return Default::default();
+        };
+        let low = t.heights.iter().copied().fold(f32::INFINITY, f32::min);
+        let high = t.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if high - low < 1e-4 {
+            return Default::default();
+        }
+        // MuJoCo makes the heights go from 0 to 1, and then to the size's
+        // third number. Its rows go from the lowest y, as the scene's do.
+        let elevation: Vec<f64> = t.heights.iter().map(|h| f64::from(h - low)).collect();
+        let [nx, ny] = t.cells;
+        let [rx, ry] = t.size.map(|s| f64::from(s) / 2.0);
+        let size = list(&[rx, ry, f64::from(high - low), 0.1]);
+        let asset = format!(
+            "    <hfield name=\"terrain\" nrow=\"{ny}\" ncol=\"{nx}\" size=\"{size}\" \
+             elevation=\"{}\"/>\n",
+            list(&elevation)
+        );
+        let rgba = list(&color(t.color.or(Some(GRASS))));
+        let geom = format!(
+            "    <geom name=\"terrain\" class=\"scene\" type=\"hfield\" hfield=\"terrain\" \
+             pos=\"0 0 {low}\" rgba=\"{rgba}\"/>\n"
+        );
+        (asset, geom)
     }
 
     /// The `contype` and `conaffinity` of the solid shapes of another robot,

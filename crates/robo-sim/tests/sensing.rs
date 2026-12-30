@@ -121,3 +121,39 @@ fn randomize_gives_the_same_scene_for_the_same_seed() {
     // A simulation of it starts.
     Simulation::new(&rover(), &s).unwrap();
 }
+
+/// The 3D view draws the scene as the simulation changed it, not as its
+/// file has it, and finds where its gases and sounds are, to show them.
+#[test]
+fn the_view_draws_the_randomized_scene() {
+    let more = "[[box]]\npos = [2.0, 0.0, 0.25]\nsize = [0.5, 0.5, 0.5]\nmass = 5.0\n\
+                color = [0.5, 0.5, 0.5]\n\
+                [[gas]]\nat = [1.0, 1.0, 0.5]\n[[sound]]\nat = [-1.0, 1.0, 1.0]\n\
+                [randomize]\ncolours = true\nseed = 3\n";
+    let s = scene(more);
+    let varied = s.randomized(3).boxes[0].color.unwrap();
+    assert_ne!(varied, [0.5, 0.5, 0.5]);
+    let sim = Simulation::new(&rover(), &s).unwrap();
+    assert!(sim.visuals().iter().any(|v| v.color == varied));
+    assert_eq!(sim.gas_sources()[0].at, [1.0, 1.0, 0.5]);
+    assert_eq!(sim.sound_sources()[0].at, [-1.0, 1.0, 1.0]);
+}
+
+/// A recorded run's people are put where they were then, for its pictures.
+#[test]
+fn people_are_put_where_a_run_had_them() {
+    let person = "[[cylinder]]\npos = [3.0, 3.0, 0.9]\nradius = 0.25\nheight = 1.8\n\
+                  person = true\nwalk_to = [3.0, 8.0]\nspeed = 1.0\n";
+    let (cfg, s) = (rover(), scene(person));
+    let mut walking = Simulation::new(&cfg, &s).unwrap();
+    run_for(&mut walking, 1.0);
+    let walked = walking.walked();
+    assert!(walked.len() == 1 && walked[0][0] > 0.5, "{walked:?}");
+    let mut again = Simulation::new(&cfg, &s).unwrap();
+    again.put_walkers(&walked);
+    // The person's parts come first of what moves.
+    let k = walking.moving_visuals()[0];
+    let (now, then) = (again.pose_of_visual(k).0, walking.pose_of_visual(k).0);
+    let off = (now[0] - then[0]).hypot(now[1] - then[1]);
+    assert!(off < 0.05, "{now:?} {then:?}");
+}

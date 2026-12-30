@@ -488,7 +488,9 @@ pub fn move_all(
     backup: &Path,
     keep: &[&OsStr],
 ) -> anyhow::Result<(PathBuf, Vec<String>)> {
-    let name = backup.file_name().context("the backup folder has no name")?;
+    let name = backup
+        .file_name()
+        .context("the backup folder has no name")?;
     let backup = match fs::create_dir(backup) {
         Ok(()) => backup.to_owned(),
         Err(_) => {
@@ -640,7 +642,11 @@ amr = "tcp/192.168.1.20:7447"
         // Settings added later take the values of a new app.
         assert_eq!(settings.ui_scale, 1.0);
         assert!(!settings.invert_drag && !settings.invert_zoom);
-        let speeds = [settings.turn_speed, settings.move_speed, settings.zoom_speed];
+        let speeds = [
+            settings.turn_speed,
+            settings.move_speed,
+            settings.zoom_speed,
+        ];
         assert_eq!(speeds, [1.0; 3]);
         assert_eq!(settings.frame_limit, 0);
         assert!(!settings.slow_in_background);

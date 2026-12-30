@@ -54,6 +54,14 @@ pub trait Brain: Send + Sync {
     fn set_line(&mut self, goal: Pose) {
         self.set_goal(goal);
     }
+    /// Like `set_line`, for the robot's arm number `arm`: 0 for its first,
+    /// or one of the others that a robot carries. A brain with one arm
+    /// moves only that one.
+    fn set_line_of(&mut self, arm: usize, goal: Pose) {
+        if arm == 0 {
+            self.set_line(goal);
+        }
+    }
     /// Fixed objects around the robot. Arms keep clear of them, and so do
     /// robots without a laser scanner. For arms, relative to the arm's base.
     fn set_obstacles(&mut self, obstacles: &[Obstacle]);

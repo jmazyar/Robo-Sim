@@ -30,7 +30,7 @@ use robo_msgs::{
     Command, Header, Imu, LaserScan, Lidar, Motors, Odometry, RangeSensor, RobotConfig, RobotKind,
     Sensor, Sensors, Twist,
 };
-use robots::{ArmSim, DroneSim, FENCE, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
+use robots::{ArmSim, DroneSim, FENCE, GROUND, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
 use scene::{CEILING, FLOOR_GRIP, Names, Surface};
 use skin::Skin;
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -106,6 +106,8 @@ pub struct Simulation {
     weather: water::Weather,
     /// The scene's gases and sounds, for gas sensors and microphones.
     air: scene::Air,
+    /// The scene's uneven ground, which robots added later start on too.
+    terrain: Option<scene::Terrain>,
 }
 
 /// One robot in a simulation, and what is its own.
@@ -159,18 +161,23 @@ struct Body {
     /// Its lights, pan-tilt heads, positioning, compass, barometer, touch
     /// sensors and force-torque sensor.
     devices: devices::Devices,
+    /// For a robot that drives or walks: the cosine of its `max_slope`.
+    /// Ground less steep than that is not a wall to its 2D laser scanners.
+    gentle: Option<f32>,
 }
 
 impl Body {
     /// Builds a robot made from `cfg` into `world`, at `start`: x, y and its
-    /// heading in radians. Its physical shapes go at the end of `colors`.
-    /// `edge`: the simulation's.
+    /// heading in radians, on `ground` if the scene has uneven ground there.
+    /// Its physical shapes go at the end of `colors`. `edge`: the
+    /// simulation's.
     fn new(
         cfg: &RobotConfig,
         world: &mut PhysicsWorld,
         start: [f32; 3],
         colors: &mut robots::Colors,
         edge: [f32; 2],
+        ground: Option<&scene::Terrain>,
     ) -> anyhow::Result<Self> {
         let first = colors.len();
         let robot = match &cfg.kind {
@@ -179,6 +186,7 @@ impl Body {
             RobotKind::Arm(a) => Robot::Arm(ArmSim::new(a, world, start)?),
             RobotKind::Legged(l) => Robot::Legged(LeggedSim::new(l, world, start, colors)?),
         };
+        stand_on(&robot, world, start, ground);
         let skin = Skin::of(cfg)?;
         let devices = devices::Devices::new(cfg);
         // Besides the arms' links: the heads, and the links of the robot's
@@ -238,6 +246,7 @@ impl Body {
             parts,
             found: None,
             devices,
+            gentle: cfg.max_slope().map(|s| s.to_radians().cos() as f32),
         })
     }
 
@@ -292,7 +301,8 @@ impl Simulation {
         let scenery = colors.len();
         let edge = scene.floor.map(|f| f / 2.0 + OFF_SCENE);
         let start = scene.start_radians();
-        let body = Body::new(cfg, &mut world, start, &mut colors, edge)?;
+        let ground = scene.terrain.as_ref();
+        let body = Body::new(cfg, &mut world, start, &mut colors, edge, ground)?;
         scene::fence(&mut world, scene.floor);
         world
             .bodies
@@ -324,6 +334,7 @@ impl Simulation {
             geo: scene.geo.unwrap_or_default(),
             weather: water::Weather::new(scene.water, scene.wind),
             air: scene::Air::of(scene),
+            terrain: scene.terrain.clone(),
         };
         sim.find_moving();
         Ok(sim)
@@ -342,7 +353,15 @@ impl Simulation {
         let before: HashSet<RigidBodyHandle> = self.world.bodies.iter().map(|(h, _)| h).collect();
         let first = self.colors.len();
         let at = [start[0], start[1], start[2].to_radians()];
-        let built = Body::new(cfg, &mut self.world, at, &mut self.colors, self.edge);
+        let ground = self.terrain.as_ref();
+        let built = Body::new(
+            cfg,
+            &mut self.world,
+            at,
+            &mut self.colors,
+            self.edge,
+            ground,
+        );
         let added: Vec<RigidBodyHandle> = (self.world.bodies.iter())
             .map(|(h, _)| h)
             .filter(|h| !before.contains(h))
@@ -1042,10 +1061,21 @@ impl Simulation {
             .world
             .query_pipeline_with_filter(QueryFilter::new().predicate(&stops));
         let (start, step) = fan(lidar);
+        // Ground that the robot drives or walks on is no wall.
+        let gentle = self.bodies[i].gentle.filter(|_| self.terrain.is_some());
+        let range = lidar.range as f32;
         out.extend(which.map(|k| {
             let a = start + k as f32 * step;
-            let dir = turn * Vector::new(a.cos(), a.sin(), 0.0);
-            let hit = query.cast_ray(&Ray::new(origin, dir), lidar.range as f32, true);
+            let ray = Ray::new(origin, turn * Vector::new(a.cos(), a.sin(), 0.0));
+            let hit = match gentle {
+                None => query.cast_ray(&ray, range, true),
+                Some(least) => match query.cast_ray_and_get_normal(&ray, range, true) {
+                    Some((h, hit)) if !self.drivable(h, hit.normal, least) => {
+                        Some((h, hit.time_of_impact))
+                    }
+                    _ => None,
+                },
+            };
             match hit {
                 Some((h, d)) if self.reflects(h) => d,
                 _ => f32::INFINITY,
@@ -1075,8 +1105,10 @@ impl Simulation {
         const TALL: f32 = 1.0;
         let floor = self.colors[0].0;
         let own = self.bodies[i].mark;
+        // Uneven ground is gone on, like the floor.
         let counts = |h: ColliderHandle, c: &Collider| {
-            h != floor && c.user_data != own && (!meshes || c.shape().as_trimesh().is_some())
+            let other = h != floor && c.user_data != own && c.user_data != GROUND;
+            other && (!meshes || c.shape().as_trimesh().is_some())
         };
         let query = self
             .world
@@ -1136,6 +1168,7 @@ impl Simulation {
                 && !robots::is_robot(c.user_data)
                 && c.user_data != HELD
                 && c.user_data != FENCE
+                && c.user_data != GROUND
                 && c.parent().is_none_or(|b| !bodies[b].is_kinematic())
                 && pushed == loose
         };
@@ -1185,6 +1218,13 @@ impl Simulation {
     fn stops_light(&self, i: usize, handle: ColliderHandle, c: &Collider) -> bool {
         let seen = c.user_data != self.bodies[i].mark && c.user_data != FENCE;
         seen && self.surfaces.get(handle) != Some(Surface::Glass)
+    }
+
+    /// Whether a 2D laser scanner's ray hit uneven ground where it is gentle
+    /// enough to drive or walk on: where its `normal` is nearer upright than
+    /// `least`, the cosine of the robot's `max_slope`.
+    fn drivable(&self, handle: ColliderHandle, normal: Vector, least: f32) -> bool {
+        self.world.colliders[handle].user_data == GROUND && normal.z.abs() >= least
     }
 
     /// Whether a laser or depth camera gets its light back from it.
@@ -1884,6 +1924,42 @@ fn triangulate(
     let first = vertices.len() as u32;
     vertices.extend(v.into_iter().map(|p| (at * p).to_array()));
     triangles.extend(t.into_iter().map(|t| t.map(|i| i + first)));
+}
+
+/// How far above uneven ground a robot that starts on it is put, in metres,
+/// so that it settles onto it.
+const SET_DOWN: f32 = 0.01;
+
+/// Puts `robot`, just built at `start` on the floor, on `ground` there
+/// instead, if the scene has uneven ground there: as high as the ground,
+/// and a robot that drives or walks tilted as the ground slopes, from its
+/// first step. Arms stay where they are.
+fn stand_on(
+    robot: &Robot,
+    world: &mut PhysicsWorld,
+    start: [f32; 3],
+    ground: Option<&scene::Terrain>,
+) {
+    let at = [start[0], start[1]];
+    let Some(high) = ground.and_then(|g| g.height_at(at)) else {
+        return;
+    };
+    let tilt = match (robot, ground.and_then(|g| g.slope_at(at))) {
+        (Robot::Arm(_), _) => return,
+        (Robot::Mobile(_) | Robot::Legged(_), Some([sx, sy])) => {
+            Rotation::from_rotation_arc(Vector::Z, Vector::new(-sx, -sy, 1.0).normalize())
+        }
+        _ => Rotation::IDENTITY,
+    };
+    let floor = Vector::new(at[0], at[1], 0.0);
+    let on = Vector::new(at[0], at[1], high + SET_DOWN);
+    let moved = Pose::from_parts(on, tilt) * Pose::from_translation(-floor);
+    for handle in robot.bodies(world) {
+        let part = &mut world.bodies[handle];
+        let mut pose = moved * *part.position();
+        pose.rotation = pose.rotation.normalize();
+        part.set_position(pose, true);
+    }
 }
 
 /// Whether `at` is out of the scene whose `edge` is the `Simulation`'s:

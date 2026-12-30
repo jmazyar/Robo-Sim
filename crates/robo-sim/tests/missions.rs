@@ -996,6 +996,9 @@ fn sample_scenes_have_room() {
         ("amr", "hospital"),
         ("amr", "factory"),
         ("quadcopter", "drone_course"),
+        ("amr", "inspection"),
+        ("boat", "harbour"),
+        ("amr", "hills"),
     ];
     for (robot, name) in samples {
         let (cfg, scene) = load(robot, name);

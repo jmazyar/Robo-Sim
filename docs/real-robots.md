@@ -251,7 +251,7 @@ While a robot is connected, **Robots → Mount…** shows what the robot file sa
 | Compass | `[topics] compass` (default `imu/mag`) | sensor_msgs/MagneticField, or std_msgs/Float64 in degrees if the name ends in `heading` |
 | Barometer | `[topics] barometer` (default `pressure`) | sensor_msgs/FluidPressure, the height from the standard atmosphere |
 | Extra arm `left` | `left/joint_states`, `left/joint_trajectory`, `left/gripper` | as for the first arm |
-| Light `front` | `front/on`, `front/colour` | std_msgs/Bool, std_msgs/ColorRGBA |
+| Light `front` | `front/on`, `front/colour`, `front/brightness` | std_msgs/Bool, std_msgs/ColorRGBA, std_msgs/Float32 from 0 to 1 |
 | Head `head` | `head/joint_trajectory` (joints `head_pan` and `head_tilt`), `head/joint_states` | trajectory_msgs/JointTrajectory, sensor_msgs/JointState |
 
 Lights and heads are switched or turned on the real robot only when their table says so:
@@ -268,7 +268,7 @@ position = [0.2, 0.0, 0.15]
 command = true
 ```
 
-Without `command = true` they stay "Simulated only". A head's move is a real move: it waits for **Move**, and **STOP** stops it where it is. Extra arms follow the same rules as the first: **Move** to confirm, **Home** asks first, **STOP** wins and the speed limits apply. With `motion = "moveit"`, MoveIt moves only the first arm, and the app moves the others itself. Radar, gas sensors, microphones, labelled pictures and touch sensors are simulated only.
+Without `command = true` they stay "Simulated only". A head's move is a real move: it waits for **Move**, and **STOP** stops it where it is. Extra arms follow the same rules as the first: **Move** to confirm, **Home** asks first, **STOP** wins and the speed limits apply. With `motion = "moveit"`, MoveIt moves only the first arm, and the app moves the others itself. An extra arm whose topics are not under its name gets them from a `topics` table under it, with `joint_states`, `joint_trajectory` or `gripper`. `robot.head.look_at(x, y, z)` aims a head that sits on the body from where the robot thinks it is, with the same permission as `pan_tilt`. Radar, gas sensors, microphones, labelled pictures and touch sensors are simulated only.
 
 ## Several robots at once
 

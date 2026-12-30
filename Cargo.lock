@@ -5548,6 +5548,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "image",
  "mesh-loader",
  "nalgebra",
  "rapier3d",

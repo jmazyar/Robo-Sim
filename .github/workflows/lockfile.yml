@@ -1,0 +1,44 @@
+name: Update the lockfile
+
+# Brings Cargo.lock up to date with the Cargo.toml files, after a dependency or
+# a feature of one was added there. Started by hand: Actions, Update the
+# lockfile, Run workflow, on the branch whose Cargo.toml changed. It adds only
+# what the Cargo.toml files need, keeps every other version as it is, and
+# pushes Cargo.lock to that branch as a commit of its own. Pull it before you
+# go on.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lockfile-${{ github.ref }}
+
+jobs:
+  update:
+    name: Update Cargo.lock
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Bring Cargo.lock up to date
+        # Updates the workspace's own crates only: new dependencies are added
+        # at their newest fitting version, and the others stay as they were.
+        run: cargo update --workspace
+      - name: Push it
+        run: |
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock was already up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo '```'
+            git diff --stat -- Cargo.lock
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update Cargo.lock" -- Cargo.lock
+          git push

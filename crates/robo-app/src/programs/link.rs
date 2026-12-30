@@ -6,18 +6,19 @@ use super::python::install;
 use crate::Options;
 use crate::ai::RealLeave;
 use crate::files::locked;
+use crate::runs;
 use crate::session::Session;
 use anyhow::bail;
 use bevy::prelude::*;
-use robo_models::serve::{Answer, Guest};
+use robo_models::serve::{Answer, ExportAsked, Guest, export_asked};
 use robo_msgs::Twist;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Where AI chat apps reach the app, through `python/robosim_mcp.py`.
@@ -55,6 +56,11 @@ const MOST_WAITING: usize = 1_000;
 const MOST_WAITING_BYTES: usize = 16_000_000;
 /// How long a program has to show its token once it connected.
 const TOKEN_WAIT: Duration = Duration::from_secs(10);
+/// Asks for the state of the robot that a request without a name is for.
+const STATE: &str = "{\"do\": \"state\"}";
+
+/// Where a dataset that a program asked for was written, or why not.
+type Exported = Result<PathBuf, String>;
 
 /// The running program's connection to the app.
 pub(super) struct Link {
@@ -97,6 +103,9 @@ pub(super) struct Link {
     /// The robot that a request without a robot's name is for: the one that
     /// was chosen when the link was made.
     lead: usize,
+    /// The dataset that the program asked for with `export_run`, while it
+    /// is being written on another thread: its answer waits until then.
+    exporting: Option<mpsc::Receiver<Exported>>,
 }
 
 impl Link {
@@ -129,6 +138,7 @@ impl Link {
             moved: Vec::new(),
             driving: Vec::new(),
             lead: session.chosen(),
+            exporting: None,
         };
         link.skip_failures(session);
         Ok(link)
@@ -317,6 +327,14 @@ impl Link {
             self.serve_real(session);
             return;
         }
+        let lead = self.lead;
+        let state = |guest: &mut Guest| match session.for_program_of(lead) {
+            Some((runner, seen)) => guest.answer(runner, seen, STATE),
+            None => Answer::Now(NOT_HERE.to_owned()),
+        };
+        if !self.answer_export(state) {
+            return;
+        }
         let Some(stream) = &mut self.stream else {
             return;
         };
@@ -336,6 +354,13 @@ impl Link {
             let Some(line) = locked(&self.lines).pop_front() else {
                 return;
             };
+            // Only the app keeps the runs: their datasets are written here.
+            if line.contains("export_run")
+                && let Some(asked) = export_asked(&line)
+            {
+                self.exporting = Some(begin_export(asked, &self.guest, session));
+                return;
+            }
             // For the robot that it names, which has sensors of its own.
             let robot = match self.guest.robot_for(&line) {
                 Ok(robot) => robot,
@@ -375,6 +400,11 @@ impl Link {
     /// as long as that one is heard, and a step waits as long in real time.
     fn serve_real(&mut self, session: &Session) {
         self.drive_by_hand(session);
+        let lead = self.lead;
+        let state = |guest: &mut Guest| guest.answer_real(session.body_of(lead).as_ref(), STATE);
+        if !self.answer_export(state) {
+            return;
+        }
         let Some(stream) = &mut self.stream else {
             return;
         };
@@ -390,6 +420,12 @@ impl Link {
             let Some(line) = locked(&self.lines).pop_front() else {
                 return;
             };
+            if line.contains("export_run")
+                && let Some(asked) = export_asked(&line)
+            {
+                self.exporting = Some(begin_export(asked, &self.guest, session));
+                return;
+            }
             let robot = match self.guest.robot_for(&line) {
                 Ok(robot) => robot,
                 Err(reply) => {
@@ -416,6 +452,30 @@ impl Link {
                 }
             }
         }
+    }
+
+    /// Answers the program's `export_run` once its dataset is written: the
+    /// state of the robot that a request without a name is for, which
+    /// `state` asks its guest for, and where the dataset is. False while it
+    /// is being written: the program's next lines wait for it.
+    fn answer_export(&mut self, state: impl FnOnce(&mut Guest) -> Answer) -> bool {
+        let Some(exporting) = &self.exporting else {
+            return true;
+        };
+        let done = match exporting.try_recv() {
+            Ok(done) => done,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the dataset was not written".into()),
+        };
+        self.exporting = None;
+        let answer = match state(&mut self.guest) {
+            Answer::Now(state) => export_answer(&state, done),
+            Answer::After(_) => export_answer("", done),
+        };
+        if let Some(stream) = &mut self.stream {
+            let _ = writeln!(stream, "{answer}");
+        }
+        true
     }
 
     /// Drives each real robot by hand as the program asks, as long as it
@@ -446,6 +506,38 @@ impl Link {
             }
         }
     }
+}
+
+/// Starts writing the dataset that a program asks for with `export_run`, of
+/// a saved run of the simulation that `guest` answers for, on another
+/// thread: its answer comes on the receiver.
+fn begin_export(asked: ExportAsked, guest: &Guest, session: &Session) -> mpsc::Receiver<Exported> {
+    let Some(data) = guest.data_folder() else {
+        let (send, answer) = mpsc::channel();
+        let _ = send.send(Err("the app has no data folder".into()));
+        return answer;
+    };
+    let scene = Some(guest.scene().clone());
+    runs::export_saved(asked, runs::Robots::of(session), scene, data)
+}
+
+/// The answer to `export_run`: `state`, the answer to a request for the
+/// state, with the dataset's folder in it as `dataset`; or why it was not
+/// written.
+fn export_answer(state: &str, done: Exported) -> String {
+    let folder = match done {
+        Ok(folder) => folder,
+        Err(e) => return json!({"ok": false, "error": e}).to_string(),
+    };
+    let Ok(mut answer) = serde_json::from_str::<Value>(state) else {
+        let e = format!("the dataset is in {}", folder.display());
+        return json!({"ok": false, "error": e}).to_string();
+    };
+    let fields = answer.get_mut("state").and_then(Value::as_object_mut);
+    if let Some(fields) = fields {
+        fields.insert("dataset".into(), json!(folder.to_string_lossy()));
+    }
+    answer.to_string()
 }
 
 /// What a connection needs to show the token, and then to be heard.
@@ -743,6 +835,7 @@ pub fn serve_chats(
     if link.stream.is_some() && link.closed.load(Ordering::Relaxed) {
         link.stream = None;
         link.until = None;
+        link.exporting = None;
         locked(&link.lines).clear();
         chats.moved.clear();
         session.stop_all();

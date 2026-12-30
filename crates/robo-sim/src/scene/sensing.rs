@@ -8,7 +8,7 @@ use crate::Noise;
 use anyhow::ensure;
 use rapier3d::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where a gas comes out, `[[gas]]` in a scene file, such as CO2 from a leak.
@@ -180,6 +180,63 @@ impl Walker {
     pub(crate) fn velocity(&self) -> Vector {
         self.forward().map_or(Vector::ZERO, |way| way * self.speed)
     }
+
+    /// Puts it `walked` metres along its way, a person facing `yaw`, at
+    /// once: as `step` would have, without its turning slowly.
+    fn put_at(&mut self, world: &mut PhysicsWorld, walked: f32, yaw: f32) {
+        self.walked = walked;
+        let body = &mut world.bodies[self.body];
+        // Other things that walk do not turn.
+        let turn = match self.limbs.is_empty() {
+            true => *body.rotation(),
+            false => {
+                self.yaw = yaw;
+                Rotation::from_rotation_z(yaw)
+            }
+        };
+        let pose = Pose::from_parts(self.at(), turn);
+        body.set_position(pose, true);
+        body.set_next_kinematic_position(pose);
+        let phase = (walked / self.stride * TAU).sin();
+        for &(id, limb) in &self.limbs {
+            world.colliders[id].set_position_wrt_parent(limb.pose(phase));
+        }
+    }
+}
+
+impl crate::Simulation {
+    /// Where the scene's gases come out, `[[gas]]`: to show them.
+    pub fn gas_sources(&self) -> &[GasSource] {
+        &self.air.gases
+    }
+
+    /// What makes the scene's sounds, `[[sound]]`, and where: to show them.
+    pub fn sound_sources(&self) -> &[SoundSource] {
+        &self.air.sounds
+    }
+
+    /// How far each of the scene's people, and other things that walk, has
+    /// walked, and which way each faces, in rad: to put them there again
+    /// with `put_walkers`, as a recorded run does.
+    pub fn walked(&self) -> Vec<[f32; 2]> {
+        self.walkers.iter().map(|w| [w.walked, w.yaw]).collect()
+    }
+
+    /// Puts the scene's people, and other things that walk, where `walked`
+    /// had them, at once: to see a moment of a recorded run again. The
+    /// world takes one short step without the robots' motors, so that
+    /// cameras and scanners see them, and robots that `mirror_of` put
+    /// somewhere, there. Do not mix with `step`.
+    pub fn put_walkers(&mut self, walked: &[[f32; 2]]) {
+        for (w, &[along, yaw]) in self.walkers.iter_mut().zip(walked) {
+            w.put_at(&mut self.world, along, yaw);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.world.step();
+        self.moves += 1;
+    }
 }
 
 /// Whether a box or cylinder is loose: it has a mass, and does not walk.
@@ -194,7 +251,10 @@ static STARTS: AtomicU64 = AtomicU64::new(0);
 fn fresh_seed() -> u64 {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let nanos = now.map_or(0, |d| d.as_nanos() as u64);
-    nanos ^ STARTS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    nanos
+        ^ STARTS
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 impl Scene {

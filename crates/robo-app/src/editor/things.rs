@@ -88,12 +88,14 @@ pub fn fields(
     angles: Angles,
 ) -> bool {
     let mut busy = false;
+    // Its name before, while it is being renamed.
+    let mut renamed = None;
     match kind {
         ThingKind::Door => {
             let Some(d) = scene.doors.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut d.name);
+            busy |= text(ui, &mut d.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut d.yaw, 360.0, angles);
             let [x, y] = &mut d.at;
             busy |= row(ui, "Hinge", &mut [x, y], PLACE, " m");
@@ -109,7 +111,7 @@ pub fn fields(
             let Some(d) = scene.drawers.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut d.name);
+            busy |= text(ui, &mut d.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut d.yaw, 360.0, angles);
             let [x, y, z] = &mut d.at;
             busy |= row(ui, "Front", &mut [x, y, z], PLACE, " m");
@@ -122,7 +124,7 @@ pub fn fields(
             let Some(v) = scene.valves.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut v.name);
+            busy |= text(ui, &mut v.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut v.yaw, 360.0, angles);
             let [x, y, z] = &mut v.at;
             busy |= row(ui, "Centre", &mut [x, y, z], PLACE, " m");
@@ -134,7 +136,7 @@ pub fn fields(
             let Some(g) = scene.gauges.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut g.name);
+            busy |= text(ui, &mut g.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut g.yaw, 360.0, angles);
             let [x, y, z] = &mut g.at;
             busy |= row(ui, "Centre", &mut [x, y, z], PLACE, " m");
@@ -151,7 +153,7 @@ pub fn fields(
             let Some(b) = scene.buttons.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut b.name);
+            busy |= text(ui, &mut b.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut b.yaw, 360.0, angles);
             let [x, y, z] = &mut b.at;
             busy |= row(ui, "Centre", &mut [x, y, z], PLACE, " m");
@@ -162,7 +164,7 @@ pub fn fields(
             let Some(c) = scene.conveyors.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut c.name);
+            busy |= text(ui, &mut c.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut c.yaw, 360.0, angles);
             let [x, y] = &mut c.at;
             busy |= row(ui, "Centre", &mut [x, y], PLACE, " m");
@@ -175,7 +177,7 @@ pub fn fields(
             let Some(l) = scene.lifts.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut l.name);
+            busy |= text(ui, &mut l.name, &mut renamed);
             busy |= turn(ui, "Turn", &mut l.yaw, 360.0, angles);
             let [x, y] = &mut l.at;
             busy |= row(ui, "Centre", &mut [x, y], PLACE, " m");
@@ -229,7 +231,7 @@ pub fn fields(
             let Some(t) = scene.triggers.get_mut(i) else {
                 return false;
             };
-            busy |= text(ui, &mut t.name);
+            busy |= text(ui, &mut t.name, &mut renamed);
             let [x, y] = &mut t.at;
             busy |= row(ui, "Centre", &mut [x, y], PLACE, " m");
             let [l, w] = &mut t.size;
@@ -247,7 +249,49 @@ pub fn fields(
             }
         }
     }
+    if let Some(old) = renamed {
+        rename(scene, kind, i, &old);
+    }
     busy
+}
+
+/// After the `i`th thing of a kind was renamed from `old`, the buttons and
+/// trigger zones that open, start or call it, and the gauges that show it,
+/// name it anew. Not while another thing of the kind is still called `old`.
+fn rename(scene: &mut Scene, kind: ThingKind, i: usize, old: &str) {
+    let new = match kind {
+        ThingKind::Door => scene.doors.get(i).map(|d| d.name.clone()),
+        ThingKind::Conveyor => scene.conveyors.get(i).map(|c| c.name.clone()),
+        ThingKind::Lift => scene.lifts.get(i).map(|l| l.name.clone()),
+        ThingKind::Valve => scene.valves.get(i).map(|v| v.name.clone()),
+        _ => None,
+    };
+    let Some(new) = new else {
+        return;
+    };
+    if scene.thing_names(kind).iter().any(|n| n == old) {
+        return;
+    }
+    let swap = |named: &mut Option<String>| {
+        if named.as_deref() == Some(old) {
+            *named = Some(new.clone());
+        }
+    };
+    match kind {
+        ThingKind::Door => {
+            scene.buttons.iter_mut().for_each(|b| swap(&mut b.opens));
+            scene.triggers.iter_mut().for_each(|t| swap(&mut t.opens));
+        }
+        ThingKind::Conveyor => {
+            scene.buttons.iter_mut().for_each(|b| swap(&mut b.starts));
+            scene.triggers.iter_mut().for_each(|t| swap(&mut t.starts));
+        }
+        ThingKind::Lift => {
+            scene.buttons.iter_mut().for_each(|b| swap(&mut b.lift));
+            scene.triggers.iter_mut().for_each(|t| swap(&mut t.lift));
+        }
+        _ => scene.gauges.iter_mut().for_each(|g| swap(&mut g.follows)),
+    }
 }
 
 /// A row of numbers. Returns whether one is still changing.
@@ -275,12 +319,17 @@ fn turn(ui: &mut egui::Ui, name: &str, degrees: &mut f32, limit: f32, angles: An
     busy
 }
 
-/// The name that programs call it by. Returns whether it is being typed.
-fn text(ui: &mut egui::Ui, name: &mut String) -> bool {
+/// The name that programs call it by. Returns whether it is being typed;
+/// when it changed, `renamed` gets the name before.
+fn text(ui: &mut egui::Ui, name: &mut String, renamed: &mut Option<String>) -> bool {
     ui.label("Name").on_hover_text(NAME);
+    let before = name.clone();
     let field = ui.add(egui::TextEdit::singleline(name).desired_width(120.0));
     text_menu::menu(&field, true);
     ui.end_row();
+    if *name != before {
+        *renamed = Some(before);
+    }
     field.has_focus()
 }
 
@@ -329,4 +378,30 @@ fn link(
             }
         });
     ui.end_row();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A button opens the door by its name, also after the door is renamed;
+    /// not while another door still has the old name.
+    #[test]
+    fn a_renamed_door_is_still_opened_by_its_button() {
+        let text = "name = \"Hall\"\nfloor = [10.0, 10.0]\n";
+        let mut scene = Scene::parse(text).unwrap();
+        let door = scene.add_thing(ThingKind::Door, [1.0, 0.0]);
+        let button = scene.add_thing(ThingKind::Button, [2.0, 0.0]);
+        let old = scene.doors[door].name.clone();
+        scene.buttons[button].opens = Some(old.clone());
+        scene.doors[door].name = "Main door".into();
+        rename(&mut scene, ThingKind::Door, door, &old);
+        assert_eq!(scene.buttons[button].opens.as_deref(), Some("Main door"));
+
+        let other = scene.add_thing(ThingKind::Door, [3.0, 0.0]);
+        scene.doors[other].name = "Main door".into();
+        scene.doors[door].name = "Back door".into();
+        rename(&mut scene, ThingKind::Door, door, "Main door");
+        assert_eq!(scene.buttons[button].opens.as_deref(), Some("Main door"));
+    }
 }

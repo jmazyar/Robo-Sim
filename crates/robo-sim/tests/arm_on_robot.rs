@@ -5,7 +5,7 @@
 use robo_brain::State;
 use robo_msgs::{
     Camera, Command, HAND_POSE, HOME_POSE, JointTrajectory, JointTrajectoryPoint, Localization,
-    Pose, RobotConfig, RobotKind, Step, Time, Twist, Words,
+    Pose, RobotConfig, RobotKind, Step, Time, Touch, Twist, Words,
 };
 use robo_sim::{Runner, STEPS_PER_SECOND, Scene, Simulation};
 
@@ -305,7 +305,7 @@ fn a_walking_robot_carries_a_camera_on_its_arm() {
     let mut cfg = dog_with_arm();
     let sim = Simulation::new(&cfg, &scene).unwrap();
     let mounts = sim.mounts_of(0);
-    let has = |link: &str| mounts.iter().any(|m| *m == link);
+    let has = |link: &str| mounts.contains(&link);
     assert!(has("tool") && has("flange"), "{mounts:?}");
     // Beside the flange, looking along the tool, down to the floor.
     let mut wrist = Camera::at([0.05, 0.0, 0.03], -90.0);
@@ -356,7 +356,7 @@ fn a_walking_robot_moves_two_arms_on_their_own() {
     // Both arms are drawn with the robot.
     assert_eq!(sim.visuals().len(), sim.poses().len());
     let mounts = sim.mounts_of(0);
-    let has = |link: &str| mounts.iter().any(|m| *m == link);
+    let has = |link: &str| mounts.contains(&link);
     assert!(
         has("tool") && has("left/tool") && has("left/flange"),
         "{mounts:?}"
@@ -437,4 +437,63 @@ fn both_arms_go_to_their_poses_and_home() {
             assert!((a - b).abs() < 0.03, "arm {arm}: {q:?}, not {home:?}");
         }
     }
+}
+
+/// The tool of the arm called "left" goes along a straight line to a point
+/// in the world, as the first arm's does, while the first arm and the robot
+/// stay where they are.
+#[test]
+fn the_other_arms_tool_moves_along_a_line() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_two_arms();
+    cfg.navigation.localization = Localization::Perfect;
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    for _ in 0..STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    let robot = run.sim.truth().pose.position;
+    let first = tip(&run.sim);
+    let from = run.sim.arm_tool_point_of(0, 1).expect("the left arm");
+    let goal = [from[0] + 0.05, from[1] + 0.05, from[2] + 0.1];
+    run.lead.brain.set_line_of(1, Pose::at(goal));
+    let end = run.sim.time() + 15.0;
+    while run.sim.time() < end && run.lead.brain.state() != State::Reached {
+        run.step().unwrap();
+    }
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    let left = run.sim.arm_tool_point_of(0, 1).expect("the left arm");
+    let off = distance(left, goal);
+    assert!(off < 0.02, "the left tool stopped {off} m from the goal");
+    let still = distance(tip(&run.sim), first);
+    assert!(still < 0.02, "the first tool moved {still} m");
+    let moved = distance(run.sim.truth().pose.position, robot);
+    assert!(moved < 0.02, "the robot moved {moved} m");
+}
+
+/// A touch sensor in the table of the arm called "left" sits on that arm's
+/// tool, and feels what is around it there.
+#[test]
+fn a_touch_sensor_on_the_other_arm_feels() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_two_arms();
+    let touch = |name: &str, radius: f64| Touch {
+        name: name.into(),
+        position: [0.0; 3],
+        radius,
+        on: None,
+    };
+    let RobotKind::Legged(legged) = &mut cfg.kind else {
+        panic!("a walking robot");
+    };
+    let left = &mut legged.more_arms[0];
+    // One that reaches down to the floor, and one that feels only the air.
+    left.touches = vec![touch("left_far", 1.0), touch("left_tip", 0.01)];
+    let all = cfg.all_touches();
+    let on: Vec<Option<&str>> = all.iter().map(|t| t.on.as_deref()).collect();
+    assert_eq!(on, [Some("left/tool"), Some("left/tool")]);
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    run_for(&mut sim, 1.0);
+    assert_eq!(sim.touching_of(0, "left_far"), Some(true));
+    assert_eq!(sim.touching_of(0, "left_tip"), Some(false));
 }

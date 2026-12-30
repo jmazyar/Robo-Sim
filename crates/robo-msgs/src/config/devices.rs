@@ -43,8 +43,9 @@ pub struct Light {
     #[serde(default)]
     pub on: Option<String>,
     /// Whether the app may switch the real robot's light, over ROS 2:
-    /// std_msgs/Bool on `<name>/on` and std_msgs/ColorRGBA on
-    /// `<name>/colour`. Without it, it is switched only in a simulation.
+    /// std_msgs/Bool on `<name>/on`, std_msgs/ColorRGBA on `<name>/colour`
+    /// and std_msgs/Float32 from 0 to 1 on `<name>/brightness`. Without it,
+    /// it is switched only in a simulation.
     #[serde(default)]
     pub command: bool,
 }
@@ -311,7 +312,8 @@ impl RobotConfig {
 
     /// Every touch sensor of the robot: its own, then those on its first
     /// arm, which sit on the arm's tool point unless their `on` says
-    /// otherwise.
+    /// otherwise, then those on the arms of `more_arms`. Theirs sit on
+    /// "<arm>/tool", or on "<arm>/<link>" for an `on` of "<link>".
     pub fn all_touches(&self) -> Vec<Touch> {
         let own: &[Touch] = match &self.kind {
             RobotKind::Arm(_) => &[],
@@ -327,6 +329,19 @@ impl RobotConfig {
         };
         let mut all = own.to_vec();
         all.extend(on_arm.iter().map(tool));
+        for arm in self.more_arms() {
+            let prefix = format!("{}/", arm.name.trim());
+            let link = |t: &Touch| match t.on.as_deref().map(str::trim) {
+                Some(on) if on.starts_with(&prefix) => on.to_owned(),
+                Some(on) => format!("{prefix}{on}"),
+                None => format!("{prefix}tool"),
+            };
+            let placed = |t: &Touch| Touch {
+                on: Some(link(t)),
+                ..t.clone()
+            };
+            all.extend(arm.touches.iter().map(placed));
+        }
         all
     }
 

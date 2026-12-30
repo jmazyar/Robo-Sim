@@ -1,5 +1,7 @@
 //! Uneven ground, and arms that work with the robot that carries them: a
-//! walking robot tilts with a ramp, steep ground is kept out of, an arm that
+//! walking robot tilts with a ramp, steep ground is kept out of, each robot
+//! by its own `max_slope`, robots start on hillsides, 2D laser scanners do
+//! not take gentle hillsides for walls, heights come from a picture, an arm that
 //! cannot reach a point from where the robot stands has the robot drive up to
 //! it first, every arm folds into its pose "stow", and an arm refuses what is
 //! too heavy for it.
@@ -104,6 +106,111 @@ fn steep_ground_is_blocked_on_the_map() {
         run.step().unwrap();
     }
     assert_eq!(run.lead.brain.state(), State::Blocked);
+}
+
+/// Each robot keeps out of the ground too steep for it: its own
+/// `max_slope`.
+#[test]
+fn each_robot_keeps_out_of_ground_too_steep_for_it() {
+    let (mut cfg, scene) = load("amr", "hills");
+    let kept = |cfg: &RobotConfig, p: [f64; 2]| {
+        let within = |a: &[f64; 4]| (0..2).all(|k| (p[k] - a[k]).abs() <= a[k + 2] / 2.0);
+        scene.keep_out_for(cfg).iter().any(within)
+    };
+    assert!(kept(&cfg, [-4.0, 5.0]), "20° by default");
+    assert!(!kept(&cfg, [4.0, -2.0]));
+    set_max_slope(&mut cfg, 60.0);
+    assert!(!kept(&cfg, [-4.0, 5.0]), "a climber goes up the mound");
+    set_max_slope(&mut cfg, 5.0);
+    assert!(kept(&cfg, [4.0, -4.0]), "too steep at 5°");
+}
+
+fn set_max_slope(cfg: &mut RobotConfig, degrees: f64) {
+    match &mut cfg.kind {
+        RobotKind::Mobile(m) => m.max_slope = degrees,
+        RobotKind::Legged(l) => l.max_slope = degrees,
+        _ => panic!("not a robot that drives or walks"),
+    }
+}
+
+/// A robot dog that starts on the side of the gentle hill stands on it,
+/// tilted as it slopes, from the start, and stays there.
+#[test]
+fn a_robot_starts_on_a_hillside() {
+    let dog = "name = \"Dog\"\n[type.legged]\nsize = [0.7, 0.31, 0.4]\nmass = 15.0\n\
+               max_speed = 1.0\nmax_accel = 1.0\nmax_turn = 1.5\n";
+    let cfg = RobotConfig::parse(dog).unwrap();
+    let (_, mut scene) = load("amr", "hills");
+    // Facing up the hill, where it rises about 11°.
+    scene.start = [4.0, -5.0, 90.0];
+    let hill = scene.terrain.as_ref().unwrap();
+    let ground = hill.height_at([4.0, -5.0]).unwrap();
+    assert!(ground > 0.5, "the hill is {ground} m high there");
+    let mut sim = Simulation::new(&cfg, &scene).unwrap();
+    for seconds in [0, 1] {
+        for _ in 0..seconds * STEPS_PER_SECOND {
+            sim.step();
+        }
+        let at = sim.truth().pose.position;
+        let low = f64::from(ground) - 0.1;
+        assert!(at[2] > low, "{seconds} s: it is at {at:?}");
+        let tilt = pitch(&sim);
+        assert!((tilt - 11.0).abs() < 3.0, "{seconds} s: pitched {tilt}°");
+    }
+}
+
+/// What the first 2D laser scanner of a robot made from `cfg` measures
+/// straight ahead, at the foot of the gentle hill and facing up it.
+fn ahead_of_the_hill(cfg: &RobotConfig) -> f32 {
+    let (_, mut scene) = load("amr", "hills");
+    scene.start = [4.0, -9.5, 90.0];
+    let sim = Simulation::new(cfg, &scene).unwrap();
+    let lidar = cfg.lidars()[0].clone();
+    assert_eq!(lidar.rays, 360, "ray 180 points ahead");
+    let ranges = sim.ranges_now_of(0, &lidar);
+    let ahead = &ranges[175..=185];
+    ahead.iter().copied().fold(f32::INFINITY, f32::min)
+}
+
+/// A hillside that the robot drives up is no wall to its 2D laser scanner;
+/// to a robot that cannot drive up it, it is.
+#[test]
+fn a_gentle_hillside_is_no_wall_to_a_laser_scanner() {
+    let (mut cfg, _) = load("amr", "hills");
+    let gentle = ahead_of_the_hill(&cfg);
+    set_max_slope(&mut cfg, 5.0);
+    let steep = ahead_of_the_hill(&cfg);
+    assert!(steep < 8.0, "the hill was not seen: {steep}");
+    assert!(gentle > steep + 1.0, "the hill is a wall at {gentle} m");
+}
+
+/// A scene's heights come from a picture next to it, which saving the scene
+/// keeps, instead of the heights.
+#[test]
+fn heights_come_from_a_picture_next_to_the_scene() {
+    let name = format!("robo-sim-heights-{}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A slope from black at the lowest x to white at the highest.
+    let grey: Vec<u8> = (0..4 * 4).map(|k| (k % 4 * 85) as u8).collect();
+    let picture = image::GrayImage::from_raw(4, 4, grey).unwrap();
+    picture.save(dir.join("slope.png")).unwrap();
+    let text = "name = \"Slope\"\nfloor = [10.0, 10.0]\n\
+                [terrain]\nsize = [6.0, 6.0]\nimage = \"slope.png\"\nheight = 0.6\n";
+    std::fs::write(dir.join("slope.toml"), text).unwrap();
+    let scene = Scene::load(dir.join("slope.toml")).unwrap();
+    let ground = scene.terrain.as_ref().unwrap();
+    assert_eq!(ground.cells, [4, 4]);
+    assert_eq!(ground.height_at([-3.0, 0.0]), Some(0.0));
+    assert!((ground.height_at([3.0, 0.0]).unwrap() - 0.6).abs() < 1e-5);
+    scene.save(&dir.join("again.toml")).unwrap();
+    let saved = std::fs::read_to_string(dir.join("again.toml")).unwrap();
+    assert!(saved.contains("image = \"slope.png\""), "{saved}");
+    assert!(!saved.contains("heights"), "{saved}");
+    let again = Scene::load(dir.join("again.toml")).unwrap();
+    assert_eq!(again.terrain.unwrap().heights, ground.heights);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A point 3 m ahead is too far for the arm: the robot drives up to it,

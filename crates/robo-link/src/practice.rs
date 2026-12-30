@@ -23,6 +23,12 @@ pub fn act_as_robot(
         {
             eprintln!("Ignored a command: {e}");
         }
+        // The grippers of the arms beside the first, on their own topics.
+        if let Some((arm, close)) = brain.other_arm_tool()
+            && let Err(e) = sim.arm_tool_on_of(0, arm, close)
+        {
+            eprintln!("Ignored a command: {e}");
+        }
         if let Some(mut sensors) = sim.step() {
             if let (Some(frame), Some(odom)) = (origin, &mut sensors.odom) {
                 odom.pose = frame.place(&odom.pose);

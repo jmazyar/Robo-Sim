@@ -209,7 +209,13 @@ pub fn measure(session: Res<Session>, seen: Res<Seen>, mut displays: ResMut<Disp
                         metres: look.depth,
                     };
                     let pose = session.true_pose();
-                    Some(depth_cloud(&picture, Some(&look.rgba), &camera, &pose, link))
+                    Some(depth_cloud(
+                        &picture,
+                        Some(&look.rgba),
+                        &camera,
+                        &pose,
+                        link,
+                    ))
                 }
             },
         };

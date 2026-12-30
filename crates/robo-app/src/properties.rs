@@ -144,6 +144,16 @@ const MAX_STEER: Field = Field {
     about: "How far the front wheels steer to each side. The less, the wider it turns.",
 };
 
+const MAX_SLOPE: Field = Field {
+    key: "max_slope",
+    name: "Steepest ground",
+    unit: DEG,
+    min: 0.0,
+    max: 89.0,
+    about: "The steepest slope that it goes on, in degrees. Steeper ground of a scene's hills \
+            is kept out of, and its laser scanners take gentler ground for no wall.",
+};
+
 const TRACK_SLIP: Field = Field {
     key: "track_slip",
     name: "Track slip",
@@ -987,6 +997,7 @@ fn fields(
                 form.number(ui, &MAX_SPEED, &mut m.max_speed);
                 form.number(ui, &MAX_ACCEL, &mut m.max_accel);
                 form.number(ui, &MAX_TURN, &mut m.max_turn);
+                form.number(ui, &MAX_SLOPE, &mut m.max_slope);
             });
             sensors(
                 ui,
@@ -1035,6 +1046,7 @@ fn fields(
                 form.number(ui, &MAX_TURN, &mut l.max_turn);
                 form.number(ui, &MAX_SIDEWAYS, &mut l.max_sideways);
                 form.flag(ui, &PLAN_SIDEWAYS, &mut l.plan_sideways);
+                form.number(ui, &MAX_SLOPE, &mut l.max_slope);
             });
             sensors(
                 ui,
@@ -1238,6 +1250,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_speed", num(m.max_speed));
             all.put(t, "max_accel", num(m.max_accel));
             all.put(t, "max_turn", num(m.max_turn));
+            all.put(t, "max_slope", num(m.max_slope));
             all.sensors(t, &m.lidars, &m.cameras, &m.lidars_3d, &m.thermals);
             if let Some(a) = &m.arm {
                 all.carried("type.mobile.arm", a);
@@ -1265,6 +1278,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_turn", num(l.max_turn));
             all.put(t, "max_sideways", num(l.max_sideways));
             all.put(t, "plan_sideways", l.plan_sideways.to_string());
+            all.put(t, "max_slope", num(l.max_slope));
             all.sensors(t, &l.lidars, &l.cameras, &l.lidars_3d, &l.thermals);
             if let Some(a) = &l.arm {
                 all.carried("type.legged.arm", a);

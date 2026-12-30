@@ -644,7 +644,7 @@ impl Session {
         };
         link.driver.drive(Terms {
             obstacles: scene.obstacles(&cfg)?,
-            keep_out: scene.keep_out(),
+            keep_out: scene.keep_out_for(&cfg),
             stands_at: stands,
             map,
             find,
@@ -1247,6 +1247,33 @@ impl Session {
         added
     }
 
+    /// Gives the robot's arm number `arm` the pose `name`, at joint angles
+    /// `q`, as `add_pose` gives the first one its poses: the brain knows
+    /// those of the others as "<arm>/<name>", such as "left/up".
+    pub fn add_pose_of(&mut self, arm: usize, name: &str, q: &[f64]) -> Result<(), String> {
+        if arm == 0 {
+            return self.add_pose(name, q);
+        }
+        let Some(called) = self.cfg.more_arms().get(arm - 1).map(|a| a.name.clone()) else {
+            return Err("The robot has no such arm.".into());
+        };
+        let full = format!("{called}/{name}");
+        let added = match &mut self.mode {
+            Mode::Simulated { run, .. } => run.pilot_mut(self.chosen).add_pose(&full, q),
+            Mode::Real { links, .. } => {
+                links[self.chosen].driver.add_pose(&full, q);
+                Ok(())
+            }
+        };
+        if added.is_ok()
+            && let Some(more) = self.cfg.more_arms_mut()
+            && let Some(other) = more.get_mut(arm - 1)
+        {
+            other.poses.insert(name.to_owned(), q.to_vec());
+        }
+        added
+    }
+
     /// Where a link of the robot's arm is in the world now, z up: its
     /// position and rotation (x, y, z, w). "tool" is the tool point. None
     /// when the arm has no such link.
@@ -1287,6 +1314,37 @@ impl Session {
             self.go_to(Goal::Line { line });
             self.arm_order = Some((self.chosen, self.orders));
         }
+    }
+
+    /// Moves the tool of the robot's arm number `arm`, one of those beside
+    /// its first, to `at`, pointing down, along a straight line, as
+    /// `move_tool` moves the first one's tool, while the robot stands
+    /// still: `at` is from that arm's base. Only in the simulation: false
+    /// when it was not taken, such as on a real robot, whose other arms go
+    /// joint by joint.
+    pub fn move_tool_of(&mut self, arm: usize, at: [f64; 3]) -> bool {
+        if arm == 0 || self.is_real() || !self.can_move() {
+            return false;
+        }
+        let Some(cfg) = self.cfg.more_arms().get(arm - 1) else {
+            return false;
+        };
+        let Some(robot) = self.pose() else {
+            self.notice = Some(UNPLACED.into());
+            return true;
+        };
+        let goal = self.tool_pose(on_robot(robot, cfg, Pose::at(at)).position);
+        self.start_over(Vec::new());
+        self.orders = self.orders.wrapping_add(1);
+        if let Mode::Simulated { run, .. } = &mut self.mode {
+            let pilot = run.pilot_mut(self.chosen);
+            pilot.manual = None;
+            pilot.forget_steps();
+            pilot.brain.set_line_of(arm, goal);
+        }
+        self.goal = Some(goal);
+        self.arm_order = Some((self.chosen, self.orders));
+        true
     }
 
     /// Moves the arm, the robot's own or the one that it carries, to joint

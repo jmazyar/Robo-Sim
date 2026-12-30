@@ -720,7 +720,10 @@ fn position(sim: &robo_sim::Simulation, i: usize) -> Vec<(String, String)> {
         out.push(("Compass".to_owned(), format!("{heading:.0}° from north")));
     }
     if let Some(height) = sim.barometer_of(i) {
-        out.push(("Barometer".to_owned(), format!("{height:.1} m above the sea")));
+        out.push((
+            "Barometer".to_owned(),
+            format!("{height:.1} m above the sea"),
+        ));
     }
     out
 }
@@ -741,7 +744,10 @@ fn real_position(readings: &robo_link::Readings) -> Vec<(String, String)> {
         out.push(("Compass".to_owned(), format!("{heading:.0}° from north")));
     }
     if let Some(height) = readings.height {
-        out.push(("Barometer".to_owned(), format!("{height:.1} m above the sea")));
+        out.push((
+            "Barometer".to_owned(),
+            format!("{height:.1} m above the sea"),
+        ));
     }
     out
 }
@@ -1454,15 +1460,27 @@ fn measures_depth(cfg: &RobotConfig, name: &str) -> bool {
     camera.is_none_or(|c| c.depth)
 }
 
-/// How wide the camera called `name` sees, in degrees, and whether it
-/// measures depth: the first connected one, or the made-up one, without a
-/// name.
-fn camera_lens(cfg: &RobotConfig, name: &str) -> (f64, bool) {
+/// How a camera sees: how wide, in degrees, and whether through a fisheye
+/// lens (equidistant), whose pictures measure how far a pixel is, not how
+/// far ahead.
+#[derive(Clone, Copy)]
+struct Sight {
+    fov: f64,
+    fisheye: bool,
+}
+
+/// How the camera called `name` sees, and whether it measures depth: the
+/// first connected one, or the made-up one, without a name.
+fn camera_lens(cfg: &RobotConfig, name: &str) -> (Sight, bool) {
+    let sight = |c: &robo_msgs::Camera| Sight {
+        fov: c.fov,
+        fisheye: c.fisheye,
+    };
     match pick(cfg.cameras(), name, "camera") {
-        Ok(Some(camera)) => (camera.fov, camera.depth),
+        Ok(Some(camera)) => (sight(camera), camera.depth),
         _ => {
             let (camera, _) = cfg.camera();
-            (camera.fov, camera.depth)
+            (sight(&camera), camera.depth)
         }
     }
 }
@@ -1567,18 +1585,18 @@ fn view(
         View::Labels => {
             readout(ui, i, shown);
             if let Some(picture) = shown.picture.clone() {
-                let (fov, _) = camera_lens(cfg, &tile.sensor);
-                show_picture(ui, shown, &picture, fov, None, None);
+                let (sight, _) = camera_lens(cfg, &tile.sensor);
+                show_picture(ui, shown, &picture, sight, None, None);
             }
         }
         View::Cloud => cloud(ui, shown, true),
         View::Position | View::Touch | View::Air => readout(ui, i, shown),
         View::Camera | View::Depth | View::Thermal => {
             if let Some(picture) = shown.picture.clone() {
-                let (fov, depth) = camera_lens(cfg, &tile.sensor);
+                let (sight, depth) = camera_lens(cfg, &tile.sensor);
                 let colour_only = tile.view == View::Camera && !depth;
                 let why = colour_only.then_some(COLOUR_ONLY);
-                show_picture(ui, shown, &picture, fov, why, around.looking);
+                show_picture(ui, shown, &picture, sight, why, around.looking);
             }
         }
     }
@@ -1838,7 +1856,7 @@ fn show_picture(
     ui: &mut egui::Ui,
     shown: &mut Shown,
     picture: &Arc<Picture>,
-    fov: f64,
+    sight: Sight,
     why_not: Option<&str>,
     looking: Option<&str>,
 ) {
@@ -1850,7 +1868,7 @@ fn show_picture(
         if let Some(why) = why_not.filter(|_| !measured) {
             ui.weak(why);
         }
-        picture_in_room(ui, shown, picture, fov, measured, looking);
+        picture_in_room(ui, shown, picture, sight, measured, looking);
     });
 }
 
@@ -1886,7 +1904,7 @@ fn picture_in_room(
     ui: &mut egui::Ui,
     shown: &mut Shown,
     picture: &Arc<Picture>,
-    fov: f64,
+    sight: Sight,
     measured: bool,
     looking: Option<&str>,
 ) {
@@ -1915,7 +1933,7 @@ fn picture_in_room(
         let u = ((along.x * w as f32).max(0.0) as usize).min(w - 1);
         let v = ((along.y * h as f32).max(0.0) as usize).min(h - 1);
         let metres = picture.metres[v * w + u];
-        let point = (metres > 0.0).then(|| place_pixel([u, v], [w, h], fov, metres));
+        let point = (metres > 0.0).then(|| place_pixel([u, v], [w, h], sight, metres));
         ([along.x, along.y], point)
     };
     if response.double_clicked() {
@@ -1961,7 +1979,10 @@ fn picture_in_room(
         && !response.dragged()
         && let Some(pos) = response.hover_pos()
     {
+        // A fisheye measures how far a pixel is; other cameras how far
+        // ahead.
         let text = match at(pos).1 {
+            Some([x, y, z]) if sight.fisheye => format!("{:.2} m away", x.hypot(y).hypot(z)),
             Some([ahead, ..]) => format!("{ahead:.2} m away"),
             None => "Nothing measured here".to_owned(),
         };
@@ -2046,13 +2067,24 @@ fn zoom_factor(ui: &egui::Ui) -> f32 {
     (rolled * 0.002).exp() * pinch
 }
 
-/// Where a pixel `metres` ahead is, in front of a camera that sees `fov`
-/// degrees wide: ahead, left and up, in metres.
-fn place_pixel([u, v]: [usize; 2], [w, h]: [usize; 2], fov: f64, metres: f32) -> [f32; 3] {
-    let focal = w as f32 / 2.0 / (fov.to_radians() as f32 / 2.0).tan();
-    let left = (w as f32 / 2.0 - u as f32 - 0.5) / focal;
-    let up = (h as f32 / 2.0 - v as f32 - 0.5) / focal;
-    [metres, left * metres, up * metres]
+/// Where a pixel that measured `metres` is, in front of a camera that sees
+/// as `sight` says: ahead, left and up, in metres. A usual camera measures
+/// how far ahead a pixel is; a fisheye (equidistant, as the simulation's)
+/// how far it is, and its pixel's distance from the middle grows as the
+/// angle from straight ahead.
+fn place_pixel([u, v]: [usize; 2], [w, h]: [usize; 2], sight: Sight, metres: f32) -> [f32; 3] {
+    let half = sight.fov.to_radians() as f32 / 2.0;
+    let left = w as f32 / 2.0 - u as f32 - 0.5;
+    let up = h as f32 / 2.0 - v as f32 - 0.5;
+    if sight.fisheye {
+        let focal = w as f32 / 2.0 / half;
+        let out = left.hypot(up);
+        let (sin, cos) = (out / focal).sin_cos();
+        let k = if out > 0.0 { sin / out } else { 0.0 };
+        return [cos * metres, left * k * metres, up * k * metres];
+    }
+    let focal = w as f32 / 2.0 / half.tan();
+    [metres, left / focal * metres, up / focal * metres]
 }
 
 const TURN: &str = "Drag to turn, Shift+drag or drag with the right button to move, use the \
@@ -2933,9 +2965,30 @@ mod tests {
         assert_eq!(depth_views(both, false)?, [d435]);
         // A real robot's depth comes only from its first camera.
         assert!(depth_views(both, true)?.is_empty());
-        let (fov, depth) = camera_lens(&RobotConfig::parse(amr)?, "");
-        assert!(depth && fov > 0.0, "the made-up camera measures depth");
+        let (sight, depth) = camera_lens(&RobotConfig::parse(amr)?, "");
+        assert!(depth && sight.fov > 0.0, "the made-up camera measures depth");
         Ok(())
+    }
+
+    #[test]
+    fn a_fisheye_pixel_is_placed_as_its_lens_bends() {
+        let fisheye = Sight {
+            fov: 180.0,
+            fisheye: true,
+        };
+        // The middle looks straight ahead, and the edge of a 180° fisheye's
+        // circle to the side.
+        let [x, y, z] = place_pixel([50, 50], [100, 100], fisheye, 2.0);
+        assert!((x - 2.0).abs() < 0.01 && y.abs() < 0.05 && z.abs() < 0.05);
+        let [x, y, _] = place_pixel([0, 50], [100, 100], fisheye, 2.0);
+        assert!(x.abs() < 0.1 && (y - 2.0).abs() < 0.01, "{x} {y}");
+        // A usual camera measures how far ahead.
+        let usual = Sight {
+            fov: 90.0,
+            fisheye: false,
+        };
+        let [x, y, _] = place_pixel([0, 50], [100, 100], usual, 2.0);
+        assert!((x - 2.0).abs() < 1e-6 && (y - 1.98).abs() < 0.01, "{x} {y}");
     }
 
     #[test]

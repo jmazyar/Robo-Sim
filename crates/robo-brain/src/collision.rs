@@ -376,7 +376,8 @@ impl ArmBody {
         self.others = match q {
             Some(q) => {
                 let links = self.links(q);
-                all.filter(|w| self.near(&links, w, 1.0).is_none()).collect()
+                all.filter(|w| self.near(&links, w, 1.0).is_none())
+                    .collect()
             }
             None => all.collect(),
         };

@@ -602,7 +602,8 @@ fn attach(
 /// The number of the thing called `name` in `all`.
 fn find<T>(all: &[T], name: Option<&str>, of: impl Fn(&T) -> &str) -> Option<usize> {
     let name = name?.trim();
-    all.iter().position(|t| of(t).trim().eq_ignore_ascii_case(name))
+    all.iter()
+        .position(|t| of(t).trim().eq_ignore_ascii_case(name))
 }
 
 impl Scene {

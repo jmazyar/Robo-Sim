@@ -13,8 +13,8 @@ pub use sensing::{GasSource, Randomize, SoundSource};
 pub use terrain::{STEEP, Terrain};
 pub(crate) use things::Things;
 pub use things::{
-    Button, Conveyor, Door, Drawer, Gauge, Lift, Ramp, SceneLight, Stairs, ThingKind,
-    ThingReading, Trigger, Valve, daylight, sun_direction,
+    Button, Conveyor, Door, Drawer, Gauge, Lift, Ramp, SceneLight, Stairs, ThingKind, ThingReading,
+    Trigger, Valve, daylight, sun_direction,
 };
 
 pub use crate::water::{Water, Wind};
@@ -497,11 +497,23 @@ impl Scene {
     /// The zones to keep out of, as `Brain::set_keep_out` takes them, and
     /// the ground that is too steep to go on: see `STEEP`.
     pub fn keep_out(&self) -> Vec<[f64; 4]> {
+        self.keep_out_steeper(STEEP)
+    }
+
+    /// The same for the robot made from `robot`: the ground steeper than its
+    /// own `max_slope`.
+    pub fn keep_out_for(&self, robot: &RobotConfig) -> Vec<[f64; 4]> {
+        self.keep_out_steeper(robot.max_slope().unwrap_or(STEEP))
+    }
+
+    /// The zones to keep out of, and the ground steeper than `limit`, in
+    /// degrees.
+    fn keep_out_steeper(&self, limit: f64) -> Vec<[f64; 4]> {
         let area = |z: &Zone| [z.at[0], z.at[1], z.size[0], z.size[1]].map(f64::from);
         let areas = self.zones.iter().filter(|z| z.keep_out);
         let mut out: Vec<[f64; 4]> = areas.map(area).collect();
         if let Some(t) = &self.terrain {
-            out.extend(t.steep_areas(STEEP));
+            out.extend(t.steep_areas(limit));
         }
         out
     }
@@ -517,8 +529,13 @@ impl Scene {
             .with_context(|| format!("cannot read scene file {}", path.display()))?;
         let mut scene =
             Self::parse(&text).with_context(|| format!("in scene file {}", path.display()))?;
+        let folder = path.parent().unwrap_or(Path::new("."));
         for m in &mut scene.meshes {
-            m.file = path.parent().unwrap_or(Path::new(".")).join(&m.file);
+            m.file = folder.join(&m.file);
+        }
+        if let Some(t) = &mut scene.terrain {
+            t.read_picture(folder)
+                .with_context(|| format!("in scene file {}", path.display()))?;
         }
         Ok(scene)
     }
@@ -532,6 +549,16 @@ impl Scene {
                 Ok(inside) => inside.to_owned(),
                 Err(_) => std::path::absolute(&m.file)?,
             };
+        }
+        // A picture's heights are read from it again.
+        if let Some(t) = &mut scene.terrain
+            && let Some(file) = &mut t.image
+        {
+            *file = match file.strip_prefix(folder) {
+                Ok(inside) => inside.to_owned(),
+                Err(_) => std::path::absolute(&*file)?,
+            };
+            t.heights.clear();
         }
         // Written next to it first, then put in its place: a crash or a full
         // disk never leaves half a file behind.

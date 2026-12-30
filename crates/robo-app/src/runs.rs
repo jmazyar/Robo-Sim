@@ -15,6 +15,8 @@ mod diagnose;
 mod replay;
 mod told;
 
+pub(crate) use dataset::{Robots, export_saved};
+
 use crate::files::{locked, write_atomic};
 use crate::library::Graphics;
 use crate::lighter::simplify;
@@ -183,6 +185,10 @@ pub struct Tape {
     /// It is the run of a route: its events mark the route's steps.
     #[serde(default, skip_serializing_if = "is_false")]
     pub route: bool,
+    /// The scene's other robots, by their names there, as they were when
+    /// the run started: each frame's `others` has where they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<String>,
 }
 
 /// The robot at one moment of a run.
@@ -231,6 +237,15 @@ pub struct Frame {
     /// simulation knows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off: Option<f32>,
+    /// How far each of the scene's people, and other things that walk, had
+    /// walked, and which way each faced, to put them there again for a
+    /// dataset: only the simulation knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walked: Vec<[f32; 2]>,
+    /// Where the robots of `Tape::others` were: x, y, z and heading. None
+    /// once one of them left.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<[f32; 4]>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -284,6 +299,7 @@ impl Tape {
             told: Vec::new(),
             tried: String::new(),
             route: false,
+            others: Vec::new(),
         }
     }
 
@@ -798,7 +814,7 @@ impl Default for Runs {
             why: None,
             matched: None,
             route_open: None,
-            export_every: 5,
+            export_every: dataset::USUAL_EVERY,
         }
     }
 }
@@ -1381,6 +1397,13 @@ fn frame_now(session: &Session, tape: &mut Tape, live: bool) -> Frame {
         [v[0] as f32, v[1] as f32, w[2] as f32]
     });
     let heard = session.real_robot().and_then(|r| r.silence);
+    // The other robots, from the first frame on.
+    if tape.frames.is_empty() {
+        tape.others = (0..sim.robots())
+            .filter(|&j| j != i)
+            .map(|j| name_of(session, j).to_owned())
+            .collect();
+    }
     // Where its brain believes it is, against where it really is.
     let believed = session.pose().filter(|_| !real && !tape.arm);
     let off = believed.map(|b| {
@@ -1404,7 +1427,26 @@ fn frame_now(session: &Session, tape: &mut Tape, live: bool) -> Frame {
         touching: !real && sim.robot_touches_obstacle_of(i),
         silent: heard.is_some_and(|s| s > SILENT),
         off,
+        walked: if real { Vec::new() } else { sim.walked() },
+        others: others_now(session, &tape.others),
     }
+}
+
+/// Where the robots called `names` are now: x, y, z and heading. None of
+/// them once one of them left.
+fn others_now(session: &Session, names: &[String]) -> Vec<[f32; 4]> {
+    let sim = session.sim();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let found = session.names.iter().position(|n| n == name);
+        let Some(j) = found.filter(|&j| j < sim.robots()) else {
+            return Vec::new();
+        };
+        let pose = sim.pose_of(j);
+        let [x, y, z] = pose.position.map(|v| v as f32);
+        out.push([x, y, z, pose.yaw() as f32]);
+    }
+    out
 }
 
 /// Moves the timeline on while it plays, or keeps it in step with the live
@@ -2562,6 +2604,8 @@ mod tests {
             touching: true,
             silent: false,
             off: Some(0.2),
+            walked: vec![[1.5, 0.25]],
+            others: vec![[2.0, 1.0, 0.0, 0.5]],
         });
         tape.real = true;
         tape.keeps_told = true;
@@ -2590,6 +2634,8 @@ mod tests {
             (frame.touching, frame.silent, frame.off),
             (true, false, Some(0.2))
         );
+        assert_eq!(frame.walked, [[1.5, 0.25]]);
+        assert_eq!(frame.others, [[2.0, 1.0, 0.0, 0.5]]);
         assert!(back.real && back.keeps_told);
         assert_eq!(back.told, tape.told);
         assert_eq!(list(&folder), [file]);

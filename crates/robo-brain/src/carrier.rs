@@ -309,7 +309,9 @@ impl Carrier {
 pub(crate) fn add_stow(brain: &mut ArmBrain, arm: &Arm, chain: &Chain) -> anyhow::Result<()> {
     if arm.pose(STOW_POSE).is_none() {
         let stow = crate::reach::stow(arm, chain);
-        brain.add_pose(STOW_POSE, &stow).map_err(anyhow::Error::msg)?;
+        brain
+            .add_pose(STOW_POSE, &stow)
+            .map_err(anyhow::Error::msg)?;
     }
     Ok(())
 }
@@ -384,6 +386,14 @@ impl Brain for Carrier {
     /// arm cannot reach it from where the robot stands.
     fn set_line(&mut self, goal: Pose) {
         self.reach(0, goal);
+    }
+
+    /// The same for the tool of arm number `arm`, the first being 0. An arm
+    /// that the robot does not have does nothing.
+    fn set_line_of(&mut self, arm: usize, goal: Pose) {
+        if arm < self.arms.len() {
+            self.reach(arm, goal);
+        }
     }
 
     fn set_obstacles(&mut self, obstacles: &[Obstacle]) {

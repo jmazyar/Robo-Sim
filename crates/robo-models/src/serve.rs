@@ -144,8 +144,10 @@ enum Request {
     /// One of the arms that the robot carries beside its first, by its
     /// `name` in the robot file: its joints go to `positions`, by name, in
     /// `seconds`; it goes to its pose called `pose`, as a step; its tool is
-    /// turned on or off with `tool_on`; or `use_tool` fits another. Only in
-    /// a simulation: on a real robot only the first arm moves.
+    /// turned on or off with `tool_on`; `use_tool` fits another; or its
+    /// tool goes to `to` along a straight line, pointing down with `down`.
+    /// A real robot's moves when its connection moves it: to `positions`
+    /// joint by joint, as to a pose, and not to `to`.
     OtherArm {
         arm: String,
         #[serde(default)]
@@ -158,6 +160,13 @@ enum Request {
         tool_on: Option<bool>,
         #[serde(default)]
         use_tool: Option<String>,
+        /// With `use_tool` on a real robot: somebody fitted the tool by hand.
+        #[serde(default)]
+        fitted: bool,
+        #[serde(default)]
+        to: Option<[f64; 3]>,
+        #[serde(default)]
+        down: bool,
     },
     /// Goes `distance` metres in front of the thing called `thing` that the
     /// camera sees, such as the one that a `find` found, and faces it, as a
@@ -200,7 +209,8 @@ enum Request {
         tilt: f64,
     },
     /// Turns a pan-tilt head so that it, or the camera on it called `name`,
-    /// looks at `at`: x, y and z in the world. Only in a simulation.
+    /// looks at `at`: x, y and z in the world. A real robot's, on its body,
+    /// turns as with `PanTilt`, from where the robot is thought to be.
     LookAt {
         #[serde(default)]
         name: String,
@@ -238,6 +248,39 @@ enum Request {
     /// What the robot's microphone hears of the scene's sounds, in the
     /// answer's `sound`. Only in a simulation.
     Sound,
+    /// Writes a recorded run, by its name in the Runs tab, or the newest
+    /// without one, as a dataset to learn from: into `folder`, or the data
+    /// folder's datasets, with a picture every `every` frames. Only in the
+    /// app, which answers it itself, once the dataset is written: the
+    /// answer's `dataset` is its folder. See [`export_asked`].
+    ExportRun(ExportAsked),
+}
+
+/// Said when a program asks to export a run outside the app.
+const APP_ONLY: &str = "export_run works only in the Robo-Sim app, which keeps the recorded runs";
+
+/// What a program asks with `export_run`, which the app answers itself.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportAsked {
+    /// The run's name, as the Runs tab shows it: empty for the newest.
+    #[serde(default)]
+    pub name: String,
+    /// Where to write the dataset; None for the data folder's datasets.
+    pub folder: Option<PathBuf>,
+    /// A picture every so many frames; None for the usual.
+    pub every: Option<usize>,
+}
+
+/// The `export_run` that a program's `line` asks for, if it is one: the
+/// app answers it itself, as only the app keeps the recorded runs. None for
+/// any other line, and for one that is no valid request, which
+/// [`Guest::answer`] answers.
+pub fn export_asked(line: &str) -> Option<ExportAsked> {
+    match addressed(line).ok()?.0 {
+        Request::ExportRun(asked) => Some(asked),
+        _ => None,
+    }
 }
 
 fn one() -> u64 {
@@ -264,12 +307,6 @@ const NO_BODY: &str = "A body pose is shown only in the simulation: Robo-Sim doe
 /// its robot file does not let the app give.
 const SIMULATED_ONLY: &str = "Simulated only: the app commands a real robot's light or pan-tilt \
                               head only when its table in the robot file has command = true.";
-/// Said when a program dims a real robot's light.
-const NO_DIMMING: &str = "A real robot's light is only switched and coloured: dimming it is \
-                          simulated only.";
-/// Said when a program asks a real robot's head to look at a point.
-const LOOK_SIMULATED: &str = "Simulated only: turn a real robot's head with pan_tilt, by its \
-                              angles.";
 
 /// Switches, colours or dims the `i`th robot's light called `name`, or its
 /// first with "".
@@ -488,9 +525,7 @@ fn radar_value(
             })?
         }
     };
-    let echo = |e: &robo_sim::Echo| {
-        json!({"range": round(e.range), "bearing": round(e.bearing), "closing": round(e.closing)})
-    };
+    let echo = |e: &robo_sim::Echo| json!({"range": round(e.range), "bearing": round(e.bearing), "closing": round(e.closing)});
     let echoes: Vec<Value> = sim.radar_of(i, radar).iter().map(echo).collect();
     Ok(json!({"name": radar.called(), "echoes": echoes}))
 }
@@ -673,6 +708,9 @@ struct OtherOrder {
     pose: Option<String>,
     tool_on: Option<bool>,
     use_tool: Option<String>,
+    fitted: bool,
+    to: Option<[f64; 3]>,
+    down: bool,
 }
 
 /// The step that moves the arm to the pose called `name`, or why it cannot.
@@ -840,6 +878,7 @@ fn picture(size: [usize; 2], rgba: &[u8], depth: Option<&[f32]>, camera: &Camera
         "rgb": base64(&rgb(rgba)),
         "depth": depth.map(|d| base64(&millimetres(d))),
         "fov": camera.fov,
+        "fisheye": camera.fisheye,
         "position": camera.position,
         "tilt": camera.tilt,
         "yaw": camera.yaw,
@@ -1473,8 +1512,18 @@ impl Guest {
     /// app just saved, so that the program can move the arm to it by its
     /// name.
     pub fn add_pose(&mut self, robot: usize, name: &str, angles: &[f64]) {
-        let seat = self.seats.get_mut(robot);
-        if let Some(arm) = seat.and_then(|s| s.robot.arm_mut()) {
+        let Some(seat) = self.seats.get_mut(robot) else {
+            return;
+        };
+        // "left/up" is the pose "up" of the arm called "left".
+        if let Some((arm, pose)) = name.split_once('/')
+            && let Some(more) = seat.robot.more_arms_mut()
+            && let Some(other) = more.iter_mut().find(|a| a.name == arm)
+        {
+            other.poses.insert(pose.to_owned(), angles.to_vec());
+            return;
+        }
+        if let Some(arm) = seat.robot.arm_mut() {
             arm.poses.insert(name.to_owned(), angles.to_vec());
         }
     }
@@ -1486,6 +1535,17 @@ impl Guest {
         if let Some(skin) = seat.and_then(|s| s.robot.skin_mut()) {
             skin.poses.insert(name.to_owned(), angles);
         }
+    }
+
+    /// The scene that it answers for, as its file has it.
+    pub fn scene(&self) -> &Scene {
+        &self.seats[0].scene
+    }
+
+    /// The data folder that its photos go in, if it was told one: see
+    /// [`Guest::save_photos_in`].
+    pub fn data_folder(&self) -> Option<&Path> {
+        self.seats[0].captures.as_deref().and_then(Path::parent)
     }
 
     /// Tells the program to save its photos in the `captures` folder of
@@ -1865,6 +1925,9 @@ impl Seat {
                 pose,
                 tool_on,
                 use_tool,
+                fitted,
+                to,
+                down,
             } => {
                 let order = OtherOrder {
                     positions,
@@ -1872,6 +1935,9 @@ impl Seat {
                     pose,
                     tool_on,
                     use_tool,
+                    fitted,
+                    to,
+                    down,
                 };
                 self.other_arm(runner, seen, &arm, order)?;
             }
@@ -1908,6 +1974,7 @@ impl Seat {
             Request::LookAt { name, at } => {
                 runner.sim.look_at_of(self.index, &name, at)?;
             }
+            Request::ExportRun(_) => bail!(APP_ONLY),
         }
         Ok(None)
     }
@@ -2125,6 +2192,13 @@ impl Seat {
             let step = Step::Pose(robo_msgs::Words::new(&format!("{arm}/{pose}"))?);
             self.queue(runner, step);
         }
+        if let Some(to) = order.to {
+            let goal = goal(to, None, order.down)?;
+            let pilot = runner.pilot_mut(i);
+            pilot.manual = None;
+            pilot.brain.set_line_of(k, goal);
+            self.sent(&goal);
+        }
         Ok(())
     }
 
@@ -2164,6 +2238,7 @@ impl Seat {
         add_sensors(&self.robot, seen, &mut state);
         add_tools(&self.robot, brain.tool(), &mut state);
         add_more_arms(&self.robot, Some((&runner.sim, self.index)), &mut state);
+        add_more_tools(&self.robot, &runner.sim, self.index, believed, &mut state);
         if let Some(devices) = devices_value(&runner.sim, self.index) {
             state["devices"] = devices;
         }
@@ -2347,6 +2422,9 @@ impl Seat {
                 pose,
                 tool_on,
                 use_tool,
+                fitted,
+                to,
+                down,
             } => {
                 let order = OtherOrder {
                     positions,
@@ -2354,6 +2432,9 @@ impl Seat {
                     pose,
                     tool_on,
                     use_tool,
+                    fitted,
+                    to,
+                    down,
                 };
                 self.real_other_arm(body, name, &arm, order)?;
             }
@@ -2384,6 +2465,7 @@ impl Seat {
                 bail!(SIMULATED_SENSING)
             }
             Request::Sound => bail!(SIMULATED_SENSING),
+            Request::ExportRun(_) => bail!(APP_ONLY),
             // Only those that the robot file lets the app command.
             Request::Light {
                 name: light,
@@ -2397,11 +2479,16 @@ impl Seat {
                     light => lights.iter().find(|l| l.called() == light),
                 };
                 let found = found.with_context(|| format!("the robot has no light '{light}'"))?;
+                ensure!(
+                    brightness.is_none_or(|b| (0.0..=1.0).contains(&b)),
+                    "brightness must be from 0 to 1"
+                );
                 if found.command {
                     allowed(body, name)?;
                     body.driver.light(found.called(), on, colour);
-                    if brightness.is_some() {
-                        self.note = Some(NO_DIMMING.to_owned());
+                    // On `<name>/brightness`, as a std_msgs/Float32.
+                    if let Some(share) = brightness {
+                        body.driver.brightness(found.called(), share);
                     }
                 } else {
                     self.note = Some(SIMULATED_ONLY.to_owned());
@@ -2425,7 +2512,19 @@ impl Seat {
                     self.note = Some(SIMULATED_ONLY.to_owned());
                 }
             }
-            Request::LookAt { .. } => self.note = Some(LOOK_SIMULATED.to_owned()),
+            // From where the robot is thought to be, as pan_tilt turns it.
+            Request::LookAt { name: look, at } => {
+                let robot = body.view.pose.or(body.seen.odom.as_ref().map(|o| o.pose));
+                let robot = robot.context("where the robot is, is not known yet")?;
+                let (head, [pan, tilt]) = aim_head(&self.robot, &look, at, &robot)?;
+                let heads = self.robot.pan_tilts();
+                if heads.iter().any(|h| h.name == head && h.command) {
+                    allowed(body, name)?;
+                    body.driver.turn_head(&head, pan, tilt);
+                } else {
+                    self.note = Some(SIMULATED_ONLY.to_owned());
+                }
+            }
         }
         Ok(None)
     }
@@ -2442,7 +2541,10 @@ impl Seat {
         arm: &str,
         order: OtherOrder,
     ) -> anyhow::Result<()> {
-        ensure!(robo_link::moves_other_arms(&self.robot), OTHER_ARMS_SIMULATED);
+        ensure!(
+            robo_link::moves_other_arms(&self.robot),
+            OTHER_ARMS_SIMULATED
+        );
         let more = self.robot.more_arms();
         let Some(cfg) = more.iter().find(|a| a.name == arm) else {
             let names: Vec<&str> = more.iter().map(|a| a.name.as_str()).collect();
@@ -2452,13 +2554,31 @@ impl Seat {
             );
         };
         ensure!(
-            order.positions.is_none(),
-            "a real arm moves to one of its poses, so that it avoids obstacles"
+            order.to.is_none(),
+            "a real arm beside the first moves with move_joints or pose, so that it avoids \
+             obstacles"
         );
-        ensure!(
-            order.use_tool.is_none(),
-            "fit another tool on a real arm by hand, then choose it in the arm window"
-        );
+        // As for the first arm: somebody fits a real arm's tools by hand.
+        let tool = match order.use_tool.as_deref() {
+            Some(tool) => {
+                ensure!(
+                    cfg.tool(tool).is_some(),
+                    "the arm '{arm}' has no tool '{tool}'"
+                );
+                ensure!(cfg.changer.is_some(), robo_msgs::NO_CHANGER);
+                ensure!(
+                    order.fitted,
+                    "fit the {tool} by hand first, then say so: arm.use_tool asks for it"
+                );
+                Some(robo_msgs::ToolName::new(tool)?)
+            }
+            None => None,
+        };
+        // Joint by joint, as to a pose, so that it avoids obstacles.
+        let joints = match &order.positions {
+            Some(to) => Some(other_joints(cfg, arm, to, body.seen)?),
+            None => None,
+        };
         let step = match order.pose.as_deref().map(str::trim) {
             Some(pose) if cfg.pose(pose).is_none() && pose != robo_msgs::STOW_POSE => {
                 let names = cfg.pose_names().join(", ");
@@ -2468,8 +2588,17 @@ impl Seat {
             None => None,
         };
         allowed(body, name)?;
+        if let Some(q) = joints {
+            let pose = format!("{arm}/{}", robo_msgs::HAND_POSE);
+            body.driver.add_pose(&pose, &q);
+            let step = Step::Pose(robo_msgs::Words::new(&pose)?);
+            self.real_later(body, name, step)?;
+        }
         if let Some(step) = step {
             self.real_later(body, name, step)?;
+        }
+        if let Some(tool) = tool {
+            body.driver.other_arm_tool(arm, Command::UseTool(tool));
         }
         if let Some(on) = order.tool_on {
             body.driver.other_arm_tool(arm, Command::Gripper(on));
@@ -2668,12 +2797,12 @@ impl Real {
             Some(scene) => scene,
             None => Scene::parse(NO_SCENE)?,
         };
-        let keep_out = scene.keep_out();
         ensure!(
             speed > 0.0 && speed <= 1.0,
             "speed must be above 0 and at most 1"
         );
         let robot = RobotConfig::load(find_robot(data, robot)?)?;
+        let keep_out = scene.keep_out_for(&robot);
         let mut slow = robot.clone();
         slow.slow_down(speed);
         let seat = Seat::new(0, robot, scene)?;
@@ -2864,7 +2993,52 @@ fn moves(request: &Request) -> bool {
             | Request::OtherArm { .. }
             | Request::Light { .. }
             | Request::PanTilt { .. }
+            | Request::LookAt { .. }
     )
+}
+
+/// The head of `robot` called `name`, or the one that its camera called
+/// `name` sits on, and the pan and tilt in degrees that turn it to look at
+/// `at` in the world, for the robot at `robot_at`: a camera then looks
+/// there, from about the head's middle. Only a head on the robot's body.
+fn aim_head(
+    robot: &RobotConfig,
+    name: &str,
+    at: [f64; 3],
+    robot_at: &Pose,
+) -> anyhow::Result<(String, [f64; 2])> {
+    ensure!(
+        at.iter().all(|v| v.is_finite()),
+        "the point is not a number"
+    );
+    let heads = robot.pan_tilts();
+    let is_head = |on: Option<&str>| heads.iter().any(|h| Some(h.name.as_str()) == on);
+    let camera = robot.cameras().iter().find(|c| c.name == name);
+    let camera = camera.filter(|c| is_head(c.on.as_deref()));
+    let wanted = camera.and_then(|c| c.on.as_deref()).unwrap_or(name.trim());
+    let head = match wanted {
+        "" => heads.first(),
+        wanted => heads.iter().find(|h| h.name == wanted),
+    };
+    let head = head.with_context(|| format!("the robot has no head '{name}'"))?;
+    ensure!(
+        head.on.is_none(),
+        "the head '{}' sits on another part of the robot: turn it with pan_tilt",
+        head.name
+    );
+    let [px, py, pz] = head.position;
+    let [x, y, _] = robot_at.position;
+    let (s, c) = robot_at.yaw().sin_cos();
+    let from = [x + c * px - s * py, y + s * px + c * py, pz];
+    let [dx, dy, dz] = [0, 1, 2].map(|k| at[k] - from[k]);
+    let (ahead, left) = (c * dx + s * dy, c * dy - s * dx);
+    let mut pan = left.atan2(ahead).to_degrees();
+    let mut tilt = (-dz).atan2(ahead.hypot(left)).to_degrees();
+    if let Some(camera) = camera {
+        pan -= camera.yaw;
+        tilt -= camera.tilt;
+    }
+    Ok((head.name.clone(), [pan, tilt]))
 }
 
 /// An arm's tool, by name.
@@ -2897,10 +3071,77 @@ fn add_more_arms(
             "tool_name": view.as_ref().map(|v| v.tool.name.clone()),
             "tool_on": view.is_some_and(|v| v.on),
             "simulated": sim.is_some(),
+            "changer": arm.changer.map(|_| "manual"),
         });
         (arm.name.clone(), value)
     });
     state["more_arms"] = Value::Object(arms.collect());
+}
+
+/// Where the tools of the arms beside the first are, `tool` in each one's
+/// entry of `more_arms` in the state: where the robot, `believed` to be
+/// there, thinks they are, as `tool` is for the first arm that a robot
+/// carries. None while it does not know where it is.
+fn add_more_tools(
+    robot: &RobotConfig,
+    sim: &robo_sim::Simulation,
+    i: usize,
+    believed: Option<Pose>,
+    state: &mut Value,
+) {
+    let truth = sim.truth_of(i).pose;
+    for (j, arm) in robot.more_arms().iter().enumerate() {
+        let tool = sim.arm_tool_point_of(i, j + 1).zip(believed);
+        let tool = tool.map(|(p, b)| as_believed(p, &truth, &b).map(round));
+        state["more_arms"][arm.name.as_str()]["tool"] = json!(tool);
+    }
+}
+
+/// `p`, a point in the world, as the robot thinks it is: as far from the
+/// robot, and the same way, but from the robot at `believed` rather than at
+/// `truth`, where it is.
+fn as_believed(p: [f64; 3], truth: &Pose, believed: &Pose) -> [f64; 3] {
+    let (t, b) = (truth.position, believed.position);
+    let (s, c) = (-truth.yaw()).sin_cos();
+    let (dx, dy) = (p[0] - t[0], p[1] - t[1]);
+    let (x, y) = (c * dx - s * dy, s * dx + c * dy);
+    let (s, c) = believed.yaw().sin_cos();
+    [b[0] + c * x - s * y, b[1] + s * x + c * y, p[2]]
+}
+
+/// The joint angles that bring the joints of `cfg`, the arm called `arm`
+/// beside the first, named in `to` by the names of its URDF, there, and
+/// keep the others where `seen` measured them, else at home: in the order
+/// of its chain, as a pose has them. Or why not.
+fn other_joints(
+    cfg: &robo_msgs::Arm,
+    arm: &str,
+    to: &BTreeMap<String, f64>,
+    seen: &Sensors,
+) -> anyhow::Result<Vec<f64>> {
+    let chain = Chain::of(cfg)?;
+    ensure!(!to.is_empty(), "no joints given");
+    for (name, q) in to {
+        let Some(limit) = chain.limits.iter().find(|l| l.name == *name) else {
+            let names: Vec<_> = chain.limits.iter().map(|l| l.name.as_str()).collect();
+            bail!("there is no joint '{name}', only {}", names.join(", "));
+        };
+        ensure!(
+            (limit.min..=limit.max).contains(q),
+            "{name} must be between {:.3} and {:.3} rad",
+            limit.min,
+            limit.max
+        );
+    }
+    let now = seen.joints.as_ref();
+    let mut q = Vec::with_capacity(chain.limits.len());
+    for (k, limit) in chain.limits.iter().enumerate() {
+        let full = format!("{arm}/{}", limit.name);
+        let measured = now.and_then(|j| j.positions_of([full.as_str()]));
+        let here = measured.map(|m| m[0]).or_else(|| cfg.home.get(k).copied());
+        q.push(to.get(&limit.name).copied().or(here).unwrap_or(0.0));
+    }
+    Ok(q)
 }
 
 /// An arm's tools in the state: all of them, the one fitted, whether it is
@@ -2960,6 +3201,21 @@ mod tests {
         (String::from_utf8(out).unwrap().lines())
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn only_the_app_exports_runs() {
+        let line = r#"{"do":"export_run","name":"Yard","every":3}"#;
+        let asked = export_asked(line).unwrap();
+        assert_eq!((asked.name.as_str(), asked.every), ("Yard", Some(3)));
+        assert!(asked.folder.is_none());
+        assert!(export_asked(r#"{"do":"state"}"#).is_none());
+        assert!(export_asked(r#"{"do":"export_run","nmae":"Yard"}"#).is_none());
+        let replies = talk(
+            r#"{"do":"start","robot":"amr","scene":"empty"}
+            {"do":"export_run"}"#,
+        );
+        assert_eq!(replies[1]["ok"], false, "{replies:?}");
     }
 
     #[test]
@@ -3856,5 +4112,31 @@ name = "crate"
         real.asked_at = long_ago.unwrap();
         real.answer(Request::State).unwrap();
         assert!(real.seat.manual.is_none());
+    }
+
+    /// A real robot's head on its body is aimed from where the robot is
+    /// thought to be: here at (1, 2), facing +y.
+    #[test]
+    fn a_head_is_aimed_from_where_the_robot_is() {
+        let amr = include_str!("../../../robots/amr.toml");
+        let text = format!(
+            "{amr}\n[[type.mobile.pan_tilt]]\nname = \"head\"\nposition = [0.2, 0.0, 0.5]\n"
+        );
+        let robot = RobotConfig::parse(&text).unwrap();
+        let at = Pose::facing([1.0, 2.0, 0.0], std::f64::consts::FRAC_PI_2);
+        // The head is at (1, 2.2, 0.5): 1 m to the robot's left, level.
+        let (head, [pan, tilt]) = aim_head(&robot, "", [0.0, 2.2, 0.5], &at).unwrap();
+        assert_eq!(head, "head");
+        assert!(
+            (pan - 90.0).abs() < 1e-6 && tilt.abs() < 1e-6,
+            "{pan} {tilt}"
+        );
+        // 1 m ahead of it and 1 m lower: 45° down.
+        let (_, [pan, tilt]) = aim_head(&robot, "head", [1.0, 3.2, -0.5], &at).unwrap();
+        assert!(
+            pan.abs() < 1e-6 && (tilt - 45.0).abs() < 1e-6,
+            "{pan} {tilt}"
+        );
+        assert!(aim_head(&robot, "tail", [0.0; 3], &at).is_err());
     }
 }

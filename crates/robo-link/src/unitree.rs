@@ -280,6 +280,10 @@ impl RobotLink for Unitree {
         self.devices.light(&self.link, name, on, colour)
     }
 
+    fn brightness(&mut self, name: &str, share: f64) -> anyhow::Result<bool> {
+        self.devices.brightness(&self.link, name, share)
+    }
+
     fn turn_head(&mut self, name: &str, pan: f64, tilt: f64) -> anyhow::Result<bool> {
         self.devices.turn_head(&self.link, name, pan, tilt)
     }
