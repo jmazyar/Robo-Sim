@@ -542,6 +542,48 @@ pub struct Float64 {
     pub data: f64,
 }
 
+/// `std_msgs/Float32`, such as a light's brightness from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Float32 {
+    pub data: f32,
+}
+
+/// `std_msgs/Int32`, such as a gas sensor's reading as a whole number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Int32 {
+    pub data: i32,
+}
+
+/// `std_msgs/UInt8`, such as a light's brightness from 0 to 255.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UInt8 {
+    pub data: u8,
+}
+
+/// `std_msgs/MultiArrayDimension`: one dimension of a `MultiArrayLayout`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MultiArrayDimension {
+    pub label: String,
+    pub size: u32,
+    pub stride: u32,
+}
+
+/// `std_msgs/MultiArrayLayout`: how the numbers of a multi-array are laid
+/// out. Empty for a plain list.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MultiArrayLayout {
+    pub dim: Vec<MultiArrayDimension>,
+    pub data_offset: u32,
+}
+
+/// `std_msgs/Float64MultiArray`, such as a head's pan and tilt in radians
+/// for a forward command controller.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Float64MultiArray {
+    pub layout: MultiArrayLayout,
+    pub data: Vec<f64>,
+}
+
 /// `std_msgs/Bool`, such as to switch a light on or off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Bool {
@@ -889,6 +931,26 @@ mod tests {
         assert_eq!(&bytes[16..19], b"hi\0");
         let back = decode::<SoundRequest>(&bytes).unwrap();
         assert_eq!(back, SoundRequest::say("hi"));
+    }
+
+    #[test]
+    fn plain_numbers_have_ros_layout() {
+        let bytes = encode(&Float32 { data: 0.5 }).unwrap();
+        assert_eq!(bytes[4..], 0.5f32.to_le_bytes());
+        let bytes = encode(&Int32 { data: -7 }).unwrap();
+        assert_eq!(bytes[4..], (-7i32).to_le_bytes());
+        assert_eq!(encode(&UInt8 { data: 200 }).unwrap()[4..], [200]);
+        let array = Float64MultiArray {
+            data: vec![0.25, -1.0],
+            ..Default::default()
+        };
+        let bytes = encode(&array).unwrap();
+        // No dimensions, the offset, then the numbers' count and, at the
+        // next multiple of 8, the numbers.
+        assert_eq!(bytes[4..12], [0; 8]);
+        assert_eq!(bytes[12..16], 2u32.to_le_bytes());
+        assert_eq!(bytes[4 + 16..4 + 24], 0.25f64.to_le_bytes());
+        assert_eq!(decode::<Float64MultiArray>(&bytes).unwrap(), array);
     }
 
     #[test]

@@ -1,15 +1,17 @@
 //! What else a real robot has besides its sensors and its arms, over ROS 2:
-//! satellite positioning, a compass and a barometer, which the app reads,
-//! and the lights and pan-tilt heads that its robot file lets the app
-//! command, with `command = true`. Nothing else is ever sent to them. A
-//! light is switched on `<name>/on` (std_msgs/Bool), coloured on
-//! `<name>/colour` (std_msgs/ColorRGBA) and dimmed on `<name>/brightness`
-//! (std_msgs/Float32, 0 to 1).
+//! satellite positioning, a compass, a barometer, radars, gas sensors and
+//! microphones, which the app reads, and the lights and pan-tilt heads that
+//! its robot file lets the app command, with `command = true`. Nothing else
+//! is ever sent to them. A light is switched on `<name>/on` (std_msgs/Bool),
+//! coloured on `<name>/colour` (std_msgs/ColorRGBA) and dimmed on
+//! `<name>/brightness` (std_msgs/Float32, 0 to 1). Each device's `real`
+//! table may choose another topic and message: see `robo_msgs::Wire`.
 
 use crate::ros::{Latest, Link};
 use robo_msgs::{
-    Bool, ColorRgba, Float64, FluidPressure, JointState, JointTrajectory, JointTrajectoryPoint,
-    MagneticField, NavSatFix, NavSatStatus, PanTilt, RobotConfig, Time,
+    Bool, ColorRgba, Float32, Float64, Float64MultiArray, FluidPressure, Imu, Int32, JointState,
+    JointTrajectory, JointTrajectoryPoint, MagneticField, NavSatFix, NavSatStatus, PanTilt,
+    PointCloud2, RobotConfig, Time, UInt8, Wire, encode,
 };
 use serde::de::DeserializeOwned;
 
@@ -20,8 +22,20 @@ const QUICKEST: f64 = 0.2;
 /// How long a head takes to stop where it is, in seconds.
 const HOLD: f64 = 0.1;
 
-/// What a real robot's satellite positioning, compass and barometer said
-/// last, and where its pan-tilt heads that the app turns are.
+/// The message types that `robo_msgs::wire_messages` offers, as handled here.
+const FLOAT32: &str = "std_msgs/Float32";
+const FLOAT64: &str = "std_msgs/Float64";
+const INT32: &str = "std_msgs/Int32";
+const BOOL: &str = "std_msgs/Bool";
+const UINT8: &str = "std_msgs/UInt8";
+const IMU: &str = "sensor_msgs/Imu";
+const PRESSURE: &str = "sensor_msgs/FluidPressure";
+const MULTI_ARRAY: &str = "std_msgs/Float64MultiArray";
+const JOINT_STATE: &str = "sensor_msgs/JointState";
+
+/// What a real robot's satellite positioning, compass, barometer, radars,
+/// gas sensors and microphones said last, and where its pan-tilt heads that
+/// the app turns are.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Readings {
     /// Latitude and longitude in degrees, and the height in metres, which is
@@ -29,10 +43,19 @@ pub struct Readings {
     pub gps: Option<[f64; 3]>,
     /// Which way the robot faces: degrees from north, clockwise, 0 to 360.
     pub heading: Option<f64>,
-    /// How high it is above the sea, in metres, from the air's pressure.
+    /// How high it is above the sea, in metres, from the air's pressure or
+    /// as the barometer tells it.
     pub height: Option<f64>,
     /// Pan and tilt of each head in degrees, by its name, once known.
     pub heads: Vec<(String, [f64; 2])>,
+    /// Each gas sensor's reading, in the robot file's order, once known.
+    pub gas: Vec<Option<f64>>,
+    /// Each radar's points, x, y and z in metres in the radar's frame, in
+    /// order.
+    pub radar: Vec<Vec<[f32; 3]>>,
+    /// Each microphone's loudness in dB, in order, once known: only from one
+    /// that sends it as a number. Sound (AudioData) goes to the app's audio.
+    pub loudness: Vec<Option<f64>>,
 }
 
 impl Readings {
@@ -62,8 +85,27 @@ pub fn heading_of(msg: &MagneticField) -> Option<f64> {
 }
 
 /// A heading that a robot sends as a number, in degrees from north.
-fn heading_in_degrees(msg: &Float64) -> Option<f64> {
-    msg.data.is_finite().then(|| msg.data.rem_euclid(360.0))
+fn heading_in_degrees(degrees: f64) -> Option<f64> {
+    degrees.is_finite().then(|| degrees.rem_euclid(360.0))
+}
+
+/// Which way the robot faces by an IMU's orientation, in degrees from
+/// north, clockwise, for one whose yaw is 0 facing east and grows to the
+/// left, as ROS has it. None when it does not measure its orientation.
+pub fn heading_of_imu(msg: &Imu) -> Option<f64> {
+    let [x, y, z, w] = msg.orientation;
+    let measured = msg.orientation_covariance[0] != -1.0;
+    let known = measured && x * x + y * y + z * z + w * w > 0.5;
+    let (sin, cos) = (2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
+    let heading = (90.0 - sin.atan2(cos).to_degrees()).rem_euclid(360.0);
+    (known && heading.is_finite()).then_some(heading)
+}
+
+/// What a plain number `raw` from the robot means, as `wire` turns it. None
+/// if it is not a plain number.
+fn number_of(wire: &Wire, raw: f64) -> Option<f64> {
+    let value = wire.reading(raw);
+    value.is_finite().then_some(value)
 }
 
 /// How high the air's pressure puts the robot above the sea, in metres, in
@@ -87,10 +129,50 @@ fn listen<T: DeserializeOwned, U: Send + 'static>(
     })
 }
 
-/// `std_msgs/Float32`, such as a light's brightness from 0 to 1.
-#[derive(serde::Serialize)]
-struct Float32 {
-    data: f32,
+/// Listens to plain numbers in `message` on `topic`, unless it is empty or
+/// `message` is not one of them, and keeps what `wire` makes of each.
+fn numbers(
+    link: &Link,
+    topic: &str,
+    message: &str,
+    wire: &Wire,
+) -> anyhow::Result<Option<Latest<Option<f64>>>> {
+    let wire = wire.clone();
+    let turn = move |raw: f64| number_of(&wire, raw);
+    match message {
+        FLOAT32 => listen(link, topic, move |m: Float32| turn(f64::from(m.data))),
+        FLOAT64 => listen(link, topic, move |m: Float64| turn(m.data)),
+        INT32 => listen(link, topic, move |m: Int32| turn(f64::from(m.data))),
+        _ => Ok(None),
+    }
+}
+
+/// A light that the app may switch and dim.
+struct Lamp {
+    name: String,
+    /// Where its brightness goes, in which message, and how it is turned.
+    topic: String,
+    message: String,
+    wire: Wire,
+}
+
+impl Lamp {
+    /// `share` of its full brightness, 0 to 1, in its message.
+    fn dimmed(&self, share: f64) -> anyhow::Result<Vec<u8>> {
+        let value = self.wire.command(share);
+        match self.message.as_str() {
+            FLOAT64 => encode(&Float64 { data: value }),
+            BOOL => encode(&Bool { data: value > 0.0 }),
+            UINT8 => {
+                let data = value.round().clamp(0.0, 255.0) as u8;
+                encode(&UInt8 { data })
+            }
+            _ => {
+                let data = value as f32;
+                encode(&Float32 { data })
+            }
+        }
+    }
 }
 
 /// A pan-tilt head that the app may turn.
@@ -106,10 +188,20 @@ struct Head {
     states: Latest<JointState>,
     /// It was sent a move since it was last held, so STOP holds it.
     moved: bool,
+    /// Where its moves go, in which message, and how a number is turned.
+    topic: String,
+    message: String,
+    wire: Wire,
 }
 
 impl Head {
-    fn listen(link: &Link, head: &PanTilt) -> anyhow::Result<Self> {
+    /// The `index`th head of `cfg`, which is `head`.
+    fn listen(
+        link: &Link,
+        cfg: &RobotConfig,
+        index: usize,
+        head: &PanTilt,
+    ) -> anyhow::Result<Self> {
         let name = head.name.trim().to_owned();
         Ok(Self {
             joints: [format!("{name}_pan"), format!("{name}_tilt")],
@@ -118,8 +210,47 @@ impl Head {
             speed: head.speed.max(1.0),
             states: link.latest(&format!("{name}/joint_states"))?,
             moved: false,
+            topic: cfg.wire_topic("pan_tilt", index),
+            message: cfg.wire_message("pan_tilt", index).to_owned(),
+            wire: head.real.clone(),
             name,
         })
+    }
+
+    /// `msg` in the head's message: as it is, as the positions alone in
+    /// radians (Float64MultiArray, turned by its `real`), or as joint
+    /// states. None for a trajectory without a point, which stops a
+    /// controller: only a trajectory can say that.
+    fn encoded(&self, msg: &JointTrajectory) -> anyhow::Result<Option<Vec<u8>>> {
+        let q = msg.points.first().map(|p| p.positions.as_slice());
+        let bytes = match (self.message.as_str(), q) {
+            (MULTI_ARRAY | JOINT_STATE, None) => return Ok(None),
+            (MULTI_ARRAY, Some(q)) => {
+                let array = Float64MultiArray {
+                    data: q.iter().map(|&v| self.wire.command(v)).collect(),
+                    ..Default::default()
+                };
+                encode(&array)?
+            }
+            (JOINT_STATE, Some(q)) => {
+                let state = JointState {
+                    name: self.joints.to_vec(),
+                    position: q.to_vec(),
+                    ..Default::default()
+                };
+                encode(&state)?
+            }
+            _ => encode(msg)?,
+        };
+        Ok(Some(bytes))
+    }
+
+    /// Sends `msg` on the head's topic, in its message.
+    fn send(&self, link: &Link, msg: &JointTrajectory) -> anyhow::Result<()> {
+        match self.encoded(msg)? {
+            Some(bytes) => link.publish_bytes(&self.topic, bytes, true),
+            None => Ok(()),
+        }
     }
 
     /// The trajectory to `pan` and `tilt` in degrees, from `from` if that is
@@ -152,14 +283,18 @@ impl Head {
     }
 }
 
-/// The robot's positioning, compass, barometer, and the lights and heads
-/// that the app may command.
+/// The robot's positioning, compass, barometer, radars, gas sensors and
+/// microphones, and the lights and heads that the app may command.
 pub(crate) struct Devices {
     gps: Option<Latest<Option<[f64; 3]>>>,
     compass: Option<Latest<Option<f64>>>,
     barometer: Option<Latest<Option<f64>>>,
-    /// The names of the lights that the app may switch.
-    lights: Vec<String>,
+    /// In the robot file's order, each kind.
+    gas: Vec<Option<Latest<Option<f64>>>>,
+    radar: Vec<Option<Latest<Option<Vec<[f32; 3]>>>>>,
+    loudness: Vec<Option<Latest<Option<f64>>>>,
+    /// The lights that the app may switch.
+    lights: Vec<Lamp>,
     heads: Vec<Head>,
     /// What they said last.
     now: Readings,
@@ -167,40 +302,89 @@ pub(crate) struct Devices {
 
 impl Devices {
     /// Listens to the robot's positioning, compass and barometer, as far as
-    /// its file has them and they are connected, and to its heads that the
-    /// app may turn.
+    /// its file has them and they are connected, to its radars, gas sensors
+    /// and microphones that send numbers, and to its heads that the app may
+    /// turn. Each on the topic and in the message that its `real` chooses.
     pub fn listen(link: &Link, cfg: &RobotConfig) -> anyhow::Result<Self> {
-        let topics = &cfg.topics;
         let gps = match cfg.gps().filter(|g| g.connected) {
-            Some(_) => listen(link, &topics.gps, |m: NavSatFix| fix_of(&m))?,
+            Some(_) => {
+                let topic = cfg.wire_topic("gps", 0);
+                listen(link, &topic, |m: NavSatFix| fix_of(&m))?
+            }
             None => None,
         };
         let compass = match cfg.compass().filter(|c| c.connected) {
-            Some(_) if topics.compass.trim().ends_with("heading") => {
-                listen(link, &topics.compass, |m: Float64| heading_in_degrees(&m))?
+            Some(c) => {
+                let topic = cfg.wire_topic("compass", 0);
+                let wire = c.real.clone();
+                let degrees = move |m: Float64| heading_in_degrees(wire.reading(m.data));
+                match cfg.wire_message("compass", 0) {
+                    FLOAT64 => listen(link, &topic, degrees)?,
+                    IMU => listen(link, &topic, |m: Imu| heading_of_imu(&m))?,
+                    _ => listen(link, &topic, |m: MagneticField| heading_of(&m))?,
+                }
             }
-            Some(_) => listen(link, &topics.compass, |m: MagneticField| heading_of(&m))?,
             None => None,
         };
         let barometer = match cfg.barometer().filter(|b| b.connected) {
-            Some(_) => listen(link, &topics.barometer, |m: FluidPressure| height_of(&m))?,
+            Some(b) => {
+                let topic = cfg.wire_topic("barometer", 0);
+                match cfg.wire_message("barometer", 0) {
+                    PRESSURE => listen(link, &topic, |m: FluidPressure| height_of(&m))?,
+                    message => numbers(link, &topic, message, &b.real)?,
+                }
+            }
             None => None,
         };
-        let lights = (cfg.lights().iter())
-            .filter(|l| l.command)
-            .map(|l| l.called().to_owned())
+        let gas = (cfg.gas_sensors().iter().enumerate())
+            .map(|(k, g)| {
+                let topic = cfg.wire_topic("gas_sensor", k);
+                let message = cfg.wire_message("gas_sensor", k);
+                numbers(link, &topic, message, &g.real)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let radar = (0..cfg.radars().len())
+            .map(|k| {
+                let topic = cfg.wire_topic("radar", k);
+                listen(link, &topic, |m: PointCloud2| m.points().ok())
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let loudness = (cfg.microphones().iter().enumerate())
+            .map(|(k, m)| {
+                let topic = cfg.wire_topic("microphone", k);
+                let message = cfg.wire_message("microphone", k);
+                numbers(link, &topic, message, &m.real)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let lights = (cfg.lights().iter().enumerate())
+            .filter(|(_, l)| l.command)
+            .map(|(k, l)| Lamp {
+                name: l.called().to_owned(),
+                topic: cfg.wire_topic("light", k),
+                message: cfg.wire_message("light", k).to_owned(),
+                wire: l.real.clone(),
+            })
             .collect();
-        let heads = (cfg.pan_tilts().iter())
-            .filter(|h| h.command)
-            .map(|h| Head::listen(link, h))
+        let heads = (cfg.pan_tilts().iter().enumerate())
+            .filter(|(_, h)| h.command)
+            .map(|(k, h)| Head::listen(link, cfg, k, h))
             .collect::<anyhow::Result<_>>()?;
+        let now = Readings {
+            gas: vec![None; gas.len()],
+            radar: vec![Vec::new(); radar.len()],
+            loudness: vec![None; loudness.len()],
+            ..Readings::default()
+        };
         Ok(Self {
             gps,
             compass,
             barometer,
+            gas,
+            radar,
+            loudness,
             lights,
             heads,
-            now: Readings::default(),
+            now,
         })
     }
 
@@ -215,6 +399,21 @@ impl Devices {
         }
         if let Some(height) = self.barometer.as_ref().and_then(Latest::take) {
             (self.now.height, new) = (height, true);
+        }
+        for (was, gas) in self.now.gas.iter_mut().zip(&self.gas) {
+            if let Some(value) = gas.as_ref().and_then(Latest::take) {
+                (*was, new) = (value, true);
+            }
+        }
+        for (was, radar) in self.now.radar.iter_mut().zip(&self.radar) {
+            if let Some(Some(points)) = radar.as_ref().and_then(Latest::take) {
+                (*was, new) = (points, true);
+            }
+        }
+        for (was, loud) in self.now.loudness.iter_mut().zip(&self.loudness) {
+            if let Some(value) = loud.as_ref().and_then(Latest::take) {
+                (*was, new) = (value, true);
+            }
         }
         for head in &self.heads {
             let Some(msg) = head.states.take() else {
@@ -245,7 +444,7 @@ impl Devices {
         colour: Option<[u8; 3]>,
     ) -> anyhow::Result<bool> {
         let name = name.trim();
-        if !self.lights.iter().any(|l| l == name) {
+        if !self.lights.iter().any(|l| l.name == name) {
             return Ok(false);
         }
         if let Some(on) = on {
@@ -265,19 +464,19 @@ impl Devices {
     }
 
     /// Dims the light called `name` to `share` of its full brightness, 0 to
-    /// 1, on `<name>/brightness`. False if the robot file does not let the
-    /// app command it: then nothing is sent.
+    /// 1, on `<name>/brightness`, or on the topic and in the message that its
+    /// `real` chooses. False if the robot file does not let the app command
+    /// it: then nothing is sent.
     pub fn brightness(&self, link: &Link, name: &str, share: f64) -> anyhow::Result<bool> {
         let name = name.trim();
-        if !self.lights.iter().any(|l| l == name) {
+        let Some(lamp) = self.lights.iter().find(|l| l.name == name) else {
             return Ok(false);
-        }
+        };
         anyhow::ensure!(
             (0.0..=1.0).contains(&share),
             "brightness must be from 0 to 1"
         );
-        let data = share as f32;
-        link.publish(&format!("{name}/brightness"), &Float32 { data }, true)?;
+        link.publish_bytes(&lamp.topic, lamp.dimmed(share)?, true)?;
         Ok(true)
     }
 
@@ -302,7 +501,7 @@ impl Devices {
         let from = self.now.head(name);
         let head = &mut self.heads[k];
         let msg = head.to([pan, tilt], from);
-        link.publish(&format!("{name}/joint_trajectory"), &msg, true)?;
+        head.send(link, &msg)?;
         head.moved = true;
         Ok(true)
     }
@@ -322,9 +521,8 @@ impl Devices {
                     ..Default::default()
                 },
             };
-            let topic = format!("{}/joint_trajectory", head.name);
             // The connection may end right after: it must arrive.
-            let _ = link.publish(&topic, &msg, true);
+            let _ = head.send(link, &msg);
         }
     }
 }
@@ -332,7 +530,7 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robo_msgs::{Header, decode, encode};
+    use robo_msgs::{Header, decode};
 
     #[test]
     fn a_fix_comes_back_the_same_and_gives_where_the_robot_is() {
@@ -403,7 +601,81 @@ mod tests {
         assert_eq!(heading_of(&field(0.0, 0.0)), None);
         // Or as a number, in degrees.
         let told = decode::<Float64>(&encode(&Float64 { data: -90.0 }).unwrap()).unwrap();
-        assert!(near(heading_in_degrees(&told), 270.0));
+        assert!(near(heading_in_degrees(told.data), 270.0));
+    }
+
+    #[test]
+    fn an_imu_gives_the_heading() {
+        let turned = |yaw: f64| Imu {
+            orientation: [0.0, 0.0, (yaw / 2.0).sin(), (yaw / 2.0).cos()],
+            ..Default::default()
+        };
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        let east: Imu = decode(&encode(&turned(0.0)).unwrap()).unwrap();
+        // Yaw 0 faces east; a quarter turn to the left faces north.
+        assert!(near(heading_of_imu(&east), 90.0));
+        assert!(near(heading_of_imu(&turned(90f64.to_radians())), 0.0));
+        assert!(near(heading_of_imu(&turned(180f64.to_radians())), 270.0));
+        // Without an orientation it says nothing.
+        let mut blind = turned(0.0);
+        blind.orientation_covariance[0] = -1.0;
+        assert_eq!(heading_of_imu(&blind), None);
+        assert_eq!(heading_of_imu(&Imu::default()), None);
+    }
+
+    #[test]
+    fn plain_numbers_are_turned_by_the_wire() {
+        let wire = Wire {
+            scale: 2.0,
+            offset: -1.0,
+            ..Wire::default()
+        };
+        let float: Float32 = decode(&encode(&Float32 { data: 1.5 }).unwrap()).unwrap();
+        assert_eq!(number_of(&wire, f64::from(float.data)), Some(2.0));
+        let whole: Int32 = decode(&encode(&Int32 { data: 4 }).unwrap()).unwrap();
+        assert_eq!(number_of(&wire, f64::from(whole.data)), Some(7.0));
+        // Usual: as it comes.
+        assert_eq!(number_of(&Wire::default(), 12.25), Some(12.25));
+        assert_eq!(number_of(&wire, f64::NAN), None);
+    }
+
+    #[test]
+    fn a_radar_sends_its_points() {
+        let points = [[4.0, 0.5, 0.0], [10.0, -2.0, 0.25]];
+        let cloud = PointCloud2::from_points(Header::new(1.0, "radar"), &points);
+        let back: PointCloud2 = decode(&encode(&cloud).unwrap()).unwrap();
+        assert_eq!(back.points().unwrap(), points);
+    }
+
+    #[test]
+    fn a_light_is_dimmed_in_its_message() {
+        let lamp = |message: &str, wire: Wire| Lamp {
+            name: "front".into(),
+            topic: "front/brightness".into(),
+            message: message.into(),
+            wire,
+        };
+        let usual = lamp("std_msgs/Float32", Wire::default());
+        let bytes = usual.dimmed(0.25).unwrap();
+        assert_eq!(decode::<Float32>(&bytes).unwrap().data, 0.25);
+        // 0 to 255: a reading of 255 is full brightness.
+        let byte = Wire {
+            scale: 1.0 / 255.0,
+            ..Wire::default()
+        };
+        let bytes = lamp("std_msgs/UInt8", byte.clone()).dimmed(0.2).unwrap();
+        assert_eq!(decode::<UInt8>(&bytes).unwrap().data, 51);
+        let bytes = lamp("std_msgs/UInt8", byte).dimmed(1.0).unwrap();
+        assert_eq!(decode::<UInt8>(&bytes).unwrap().data, 255);
+        let switch = lamp("std_msgs/Bool", Wire::default());
+        assert!(decode::<Bool>(&switch.dimmed(0.1).unwrap()).unwrap().data);
+        assert!(!decode::<Bool>(&switch.dimmed(0.0).unwrap()).unwrap().data);
+        let percent = Wire {
+            scale: 0.01,
+            ..Wire::default()
+        };
+        let bytes = lamp("std_msgs/Float64", percent).dimmed(0.5).unwrap();
+        assert!((decode::<Float64>(&bytes).unwrap().data - 50.0).abs() < 1e-9);
     }
 
     #[test]
@@ -433,6 +705,9 @@ mod tests {
             speed: 45.0,
             states: Latest::empty(),
             moved: false,
+            topic: format!("{name}/joint_trajectory"),
+            message: "trajectory_msgs/JointTrajectory".into(),
+            wire: Wire::default(),
         };
         let h = head("head");
         let t = h.to([120.0, 10.0], Some([0.0, 10.0]));
@@ -442,5 +717,40 @@ mod tests {
         assert!((point.positions[0] - 90f64.to_radians()).abs() < 1e-9);
         assert!((point.positions[1] - 10f64.to_radians()).abs() < 1e-9);
         assert!((point.time_from_start.secs() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_head_is_turned_in_its_message() {
+        let head = |message: &str| Head {
+            name: "head".into(),
+            joints: ["head_pan".into(), "head_tilt".into()],
+            pan: [-90.0, 90.0],
+            tilt: [-30.0, 60.0],
+            speed: 45.0,
+            states: Latest::empty(),
+            moved: false,
+            topic: "head/command".into(),
+            message: message.into(),
+            wire: Wire::default(),
+        };
+        let usual = head("trajectory_msgs/JointTrajectory");
+        let goal = usual.to([30.0, -10.0], None);
+        let bytes = usual.encoded(&goal).unwrap().unwrap();
+        assert_eq!(decode::<JointTrajectory>(&bytes).unwrap(), goal);
+        // Pan and tilt alone, in radians, as forward command controllers
+        // take them.
+        let array = head("std_msgs/Float64MultiArray");
+        let bytes = array.encoded(&goal).unwrap().unwrap();
+        let sent = decode::<Float64MultiArray>(&bytes).unwrap();
+        assert_eq!(sent.data, goal.points[0].positions);
+        let state = head("sensor_msgs/JointState");
+        let bytes = state.encoded(&goal).unwrap().unwrap();
+        let sent = decode::<JointState>(&bytes).unwrap();
+        assert_eq!(sent.name, ["head_pan", "head_tilt"]);
+        assert_eq!(sent.position, goal.points[0].positions);
+        // A stop without a point goes only as a trajectory.
+        let stop = JointTrajectory::default();
+        assert!(array.encoded(&stop).unwrap().is_none());
+        assert!(usual.encoded(&stop).unwrap().is_some());
     }
 }

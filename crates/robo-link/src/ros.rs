@@ -139,13 +139,23 @@ impl Link {
         msg: &T,
         must_arrive: bool,
     ) -> anyhow::Result<()> {
+        self.publish_bytes(topic, encode(msg)?, must_arrive)
+    }
+
+    /// Like `publish`, for a message that is encoded already.
+    pub fn publish_bytes(
+        &self,
+        topic: &str,
+        bytes: Vec<u8>,
+        must_arrive: bool,
+    ) -> anyhow::Result<()> {
         let control = if must_arrive {
             CongestionControl::Block
         } else {
             CongestionControl::Drop
         };
         self.session
-            .put(self.key(topic), encode(msg)?)
+            .put(self.key(topic), bytes)
             .congestion_control(control)
             .priority(Priority::RealTime)
             .wait()
@@ -534,6 +544,16 @@ fn now() -> f64 {
     since.unwrap_or_default().as_secs_f64()
 }
 
+/// Where the robot's sound comes from (audio_common_msgs/AudioData): its
+/// first microphone's `real` topic if that sends sound, or else `[topics]`
+/// audio. Empty: no sound.
+fn sound_topic(cfg: &RobotConfig) -> String {
+    match cfg.wire_message("microphone", 0) {
+        "audio_common_msgs/AudioData" => cfg.wire_topic("microphone", 0),
+        _ => cfg.topics.audio.trim().to_owned(),
+    }
+}
+
 /// Sound that is not taken after this many bytes is thrown away: about two
 /// minutes at 16000 samples per second.
 const MOST_HEARD: usize = 4_000_000;
@@ -731,7 +751,7 @@ impl ToRobot {
                 points(&link, t, scanner)
             })?,
             cloud_scan: cloud_scan.map(|(_, scans)| scans),
-            microphone: match topics.audio.trim() {
+            microphone: match sound_topic(cfg).as_str() {
                 "" => None,
                 topic => Some(Microphone::listen(&link, topic)?),
             },

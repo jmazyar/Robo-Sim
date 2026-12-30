@@ -268,7 +268,22 @@ position = [0.2, 0.0, 0.15]
 command = true
 ```
 
-Without `command = true` they stay "Simulated only". A head's move is a real move: it waits for **Move**, and **STOP** stops it where it is. Extra arms follow the same rules as the first: **Move** to confirm, **Home** asks first, **STOP** wins and the speed limits apply. With `motion = "moveit"`, MoveIt moves only the first arm, and the app moves the others itself. An extra arm whose topics are not under its name gets them from a `topics` table under it, with `joint_states`, `joint_trajectory` or `gripper`. `robot.head.look_at(x, y, z)` aims a head that sits on the body from where the robot thinks it is, with the same permission as `pan_tilt`. Radar, gas sensors, microphones, labelled pictures and touch sensors are simulated only.
+Without `command = true` they stay "Simulated only". A head's move is a real move: it waits for **Move**, and **STOP** stops it where it is. Extra arms follow the same rules as the first: **Move** to confirm, **Home** asks first, **STOP** wins and the speed limits apply. With `motion = "moveit"`, MoveIt moves only the first arm, and the app moves the others itself. An extra arm whose topics are not under its name gets them from a `topics` table under it, with `joint_states`, `joint_trajectory` or `gripper`. `robot.head.look_at(x, y, z)` aims a head that sits on the body from where the robot thinks it is, with the same permission as `pan_tilt`. Radars, gas sensors and microphones are read from the real robot as the table below says; labelled pictures and touch sensors are simulated only.
+
+Each of these devices may take another topic or message with a `real` table in its own table, such as `real = { topic = "air/co2", message = "std_msgs/Int32", scale = 1.8 }`; **Robots → Mount…** sets it under **On the real robot**. Numbers (std_msgs) are multiplied by `scale`, then `offset` is added; commands are turned back the same way. What each can use, the usual first:
+
+| Device | Usual topic | Messages |
+|---|---|---|
+| GPS | `[topics] gps` | sensor_msgs/NavSatFix |
+| Compass | `[topics] compass` | sensor_msgs/MagneticField, std_msgs/Float64 (degrees from north, clockwise), sensor_msgs/Imu (its yaw) |
+| Barometer | `[topics] barometer` | sensor_msgs/FluidPressure, std_msgs/Float64 or Float32 (height in metres) |
+| Radar `front` | `front/points` | sensor_msgs/PointCloud2, in the radar's frame |
+| Gas sensor for `co2` | `gas/co2` | std_msgs/Float32, Float64 or Int32, in mg/m³ |
+| Microphone | `[topics] audio` for sound, `loudness` for a number (the second one's `loudness_2`) | audio_common_msgs/AudioData, std_msgs/Float32 or Float64 (loudness in dB) |
+| Light `front` | `front/brightness` | std_msgs/Float32 or Float64 (0 to 1), Bool (on above 0), UInt8 (0 to 255: `scale = 0.0039216`) |
+| Head `head` | `head/joint_trajectory` | trajectory_msgs/JointTrajectory, std_msgs/Float64MultiArray (pan and tilt in radians), sensor_msgs/JointState |
+
+A light's `on` and `colour`, and a head's `joint_states`, keep their usual topics.
 
 ## Several robots at once
 

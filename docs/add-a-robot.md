@@ -203,6 +203,20 @@ The first sensor of a kind is the robot's own: the brain maps, finds itself, and
 
 On a real robot, the first sensor of a kind uses its topic from `[topics]`, such as `camera` or `scan`. Each other one uses the same topic in a namespace of its name, as ROS names the topics of a driver started in that namespace: with `camera = "camera/image_raw"`, the rear camera's is `rear/camera/image_raw`. A sensor whose driver uses another name gives it as `topic` in its table. Only the first camera's depth comes from `depth`. Range sensors keep their topics in `ranges` of `[topics]`, in their order.
 
+GPS, compass, barometer, radars, gas sensors, microphones, lights and pan-tilt heads may say how the real robot sends their readings, or takes their commands, with a `real` table: the `topic`, the `message` type on it, and for plain numbers (std_msgs) a `scale` and `offset`. A number from the robot is multiplied by `scale`, then `offset` is added; a command is turned back the same way. Leave out what is as usual: without `real`, each uses its usual topic and message, as in [Run on a real robot](real-robots.md#sensors-extra-arms-lights-and-heads). **Robots → Mount…** sets it for you, under **On the real robot**.
+
+```toml
+[[type.mobile.gas_sensor]]
+kind = "co2"
+real = { topic = "air/co2", message = "std_msgs/Float32", scale = 1.8 }   # ppm to mg/m³
+
+[[type.mobile.light]]
+name = "front"
+position = [0.3, 0.0, 0.2]
+command = true
+real = { topic = "front/percent", message = "std_msgs/Float64", scale = 0.01 }   # 0 to 100 %
+```
+
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
 `[motors]` says how the real robot's motors answer, so that the simulation answers the same. **Runs and ghost → Match the simulation to this robot** measures it from a run in which you drove the real robot by hand, and writes it here; you can also write it yourself:

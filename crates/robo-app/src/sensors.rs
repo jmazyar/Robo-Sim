@@ -892,6 +892,73 @@ fn air(sim: &robo_sim::Simulation, i: usize, cfg: &RobotConfig) -> Vec<(String, 
     out
 }
 
+/// What a real robot's gas sensors and microphones said last, for an Air
+/// view, or the points that one of its radars sent last, for a Radar view.
+fn real_devices(cfg: &RobotConfig, heard: &robo_link::Readings, tile: &Tile, shown: &mut Shown) {
+    shown.problem = None;
+    if tile.view != View::Radar {
+        let mut out = Vec::new();
+        for (g, value) in cfg.gas_sensors().iter().zip(&heard.gas) {
+            if let Some(value) = value {
+                out.push((format!("Gas: {}", g.kind), format!("{value:.1} mg/m³")));
+            }
+        }
+        let microphones = cfg.microphones().len();
+        for (k, loud) in heard.loudness.iter().take(microphones).enumerate() {
+            let Some(loud) = loud else {
+                continue;
+            };
+            let what = match k {
+                0 => "Loudness".to_owned(),
+                _ => format!("Loudness, microphone{}", k + 1),
+            };
+            out.push((what, format!("{loud:.0} dB")));
+        }
+        if out.is_empty() {
+            shown.problem = Some(REAL_AIR_WAITS.to_owned());
+        }
+        shown.readout = out;
+        return;
+    }
+    let all = cfg.radars();
+    let k = match tile.sensor.as_str() {
+        "" => 0,
+        name => {
+            let at = all.iter().position(|r| r.called() == name);
+            at.unwrap_or(all.len())
+        }
+    };
+    let Some(r) = all.get(k) else {
+        shown.problem = Some(format!("It has no radar called '{}'.", tile.sensor));
+        return;
+    };
+    let Some(points) = heard.radar.get(k) else {
+        let name = r.called();
+        shown.readout.clear();
+        set_dots(shown, Vec::new());
+        shown.problem = Some(format!("Waiting for points from the radar '{name}'."));
+        return;
+    };
+    // In the radar's frame; drawn where it sits and the way it looks.
+    let [x, y, z] = r.position.map(|v| v as f32);
+    let (sin, cos) = (r.yaw.to_radians() as f32).sin_cos();
+    let dots = (sample(points, MOST_DRAWN))
+        .map(|&[px, py, pz]| {
+            let at = [x + cos * px - sin * py, y + sin * px + cos * py, z + pz];
+            (at, STANDING)
+        })
+        .collect();
+    set_dots(shown, dots);
+    let nearest = (points.iter())
+        .map(|&[px, py, _]| px.hypot(py))
+        .fold(f32::INFINITY, f32::min);
+    let mut out = vec![("Points".to_owned(), points.len().to_string())];
+    if nearest.is_finite() {
+        out.push(("Nearest".to_owned(), format!("{nearest:.1} m")));
+    }
+    shown.readout = out;
+}
+
 /// Nothing to show, and why.
 fn none<T>(shown: &mut Shown, problem: String) -> Option<T> {
     shown.problem = Some(problem);
@@ -1063,7 +1130,14 @@ fn from_robot(
         }
         return;
     }
-    if matches!(tile.view, View::Labels | View::Radar | View::Air) {
+    // Its gas sensors, microphones and radars: worked out only when due.
+    if matches!(tile.view, View::Radar | View::Air) {
+        if due {
+            real_devices(cfg, &robot.readings, tile, shown);
+        }
+        return;
+    }
+    if tile.view == View::Labels {
         shown.problem = Some(SIMULATED_VIEW.to_owned());
         return;
     }
@@ -1391,8 +1465,9 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
             View::Position => !has_position(cfg),
             View::Touch => real || !has_touch(cfg),
             View::Labels => real || !gives_labels(cfg),
-            View::Radar => real || arm,
-            View::Air => real || !has_air(cfg),
+            // A real robot's radars and gas sensors send what they measure.
+            View::Radar => arm || (real && cfg.radars().is_empty()),
+            View::Air => !has_air(cfg),
             _ => false,
         };
         if skip {
@@ -1632,6 +1707,9 @@ const MADE_UP_RADAR: &str = "The robot's file has no radar, so this is what one 
 const AIR: &str = "What its gas sensors smell, in milligrams in each cubic metre of air, and how \
     loud it is around it.";
 const NO_AIR: &str = "The robot's file has no gas sensors or microphone.";
+const REAL_RADAR: &str = "From above: up is ahead. The points that the real radar sent last.";
+const REAL_AIR_WAITS: &str = "Nothing came from the robot's gas sensors or microphones yet. \
+                              Mount > Edit > On the real robot chooses their topics.";
 const SIMULATED_VIEW: &str = "Simulated only: Robo-Sim makes this up in the simulation, and does \
     not read it from a real robot.";
 /// Things at most in a list beside a labelled picture or radar view.
@@ -1686,6 +1764,7 @@ fn about(cfg: &RobotConfig, view: View, real: bool) -> Option<&'static str> {
         View::Position => Some(POSITION),
         View::Touch => Some(TOUCH),
         View::Labels => Some(LABELS),
+        View::Radar if real => Some(REAL_RADAR),
         View::Radar if cfg.radars().is_empty() => Some(MADE_UP_RADAR),
         View::Radar => Some(RADAR),
         View::Air => Some(AIR),

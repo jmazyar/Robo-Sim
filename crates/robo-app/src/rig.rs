@@ -10,15 +10,16 @@ use crate::fit::{self, Change, Edit, Kept};
 use crate::panel::Files;
 use crate::properties::{self, Arms, ChosenFile, path_text, relative};
 use crate::session::{RealRobot, Session};
+use crate::theme::orange;
 use crate::{Options, Show};
 use anyhow::Context as _;
 use bevy::prelude::{InMut, Local, Res, ResMut};
 use bevy_egui::egui;
 use egui::RichText;
-use robo_link::Traffic;
+use robo_link::{Offer, Readings, Traffic};
 use robo_msgs::{
     Barometer, Compass, GasSensor, Gps, Light, LightKind, Microphone, PanTilt, Radar, RobotConfig,
-    RobotKind, Sensor, SensorInfo, SensorKind, ToolKind, Touch,
+    RobotKind, Sensor, SensorInfo, SensorKind, ToolKind, Topics, Touch, Wire, wire_messages,
 };
 use std::path::{Path, PathBuf};
 
@@ -84,10 +85,27 @@ const REAL: &str = "Disconnect to change what is mounted. The dot of each thing:
 const NO_TOPICS: &str = "This connection does not tell which topics arrive.";
 const COMMAND: &str = "The app may switch the real robot's light, over ROS 2: on <name>/on \
                        (std_msgs/Bool), <name>/colour (std_msgs/ColorRGBA) and \
-                       <name>/brightness (std_msgs/Float32, 0 to 1)";
+                       <name>/brightness (std_msgs/Float32, 0 to 1), or the brightness as On \
+                       the real robot below says";
 const COMMAND_HEAD: &str = "The app may turn the real robot's head, over ROS 2: the joints \
                             <name>_pan and <name>_tilt on <name>/joint_trajectory, read back on \
                             <name>/joint_states. Each move waits for Move first.";
+const WIRE_READS: &str = "Where its readings come from while a real robot is connected. Usual: \
+                          as [topics] in the robot's file or its name says.";
+const WIRE_SENDS: &str = "Where the app sends to it on a real robot, when the tick above lets it.";
+const TOPIC: &str = "The ROS 2 topic. The list has the fitting topics of the real robot that was \
+                     connected last.";
+const NO_OFFERS: &str = "No fitting topic known. Connect to the real robot once, then its topics \
+                         show here, or type one below.";
+const TYPED: &str = "Any topic. Empty: the usual one.";
+const NOT_OFFERED: &str = "The real robot that was connected last has no such topic.";
+const MESSAGE: &str = "The kind of message on the topic. Plain numbers (std_msgs) are turned \
+                       into its unit with Scale and Offset.";
+const BAD_MESSAGE: &str = "This kind of message does not fit it. Choose one from the list.";
+const SCALE: &str = "What the robot's number is multiplied by. 1: it is in the right unit.";
+const OFFSET: &str = "What is added after Scale. 0: nothing.";
+const BAD_SCALE: &str = "Scale cannot be 0.";
+const READING: &str = "What the real robot sent last";
 /// A thing's topic counts as arriving while something came on it within
 /// this many seconds.
 const FRESH: f64 = 2.0;
@@ -387,6 +405,46 @@ struct Editing {
     device: Device,
 }
 
+impl Device {
+    /// Its key among `wire_messages`, how it talks to a real robot, and the
+    /// topic that it uses there when that names none, as `[topics]` `t` or
+    /// its name tells, as `RobotConfig::usual_topic` does: `i` is its place
+    /// among its kind. None for a touch sensor: only simulated.
+    fn wire(&mut self, t: &Topics, i: usize) -> Option<(&'static str, &mut Wire, String)> {
+        Some(match self {
+            Self::Light(l) => {
+                let usual = format!("{}/brightness", l.called());
+                ("light", &mut l.real, usual)
+            }
+            Self::PanTilt(h) => {
+                let usual = format!("{}/joint_trajectory", h.name);
+                ("pan_tilt", &mut h.real, usual)
+            }
+            Self::Gps(g) => ("gps", &mut g.real, t.gps.trim().to_owned()),
+            Self::Compass(c) => ("compass", &mut c.real, t.compass.trim().to_owned()),
+            Self::Barometer(b) => ("barometer", &mut b.real, t.barometer.trim().to_owned()),
+            Self::Radar(r) => {
+                let usual = format!("{}/points", r.called());
+                ("radar", &mut r.real, usual)
+            }
+            Self::Gas(g) => {
+                let usual = format!("gas/{}", g.kind.trim());
+                ("gas_sensor", &mut g.real, usual)
+            }
+            Self::Microphone(m) => {
+                let audio = m.real.message_for("microphone").ends_with("AudioData");
+                let usual = match i {
+                    _ if audio => t.audio.trim().to_owned(),
+                    0 => "loudness".to_owned(),
+                    _ => format!("loudness_{}", i + 1),
+                };
+                ("microphone", &mut m.real, usual)
+            }
+            Self::Touch(_) => return None,
+        })
+    }
+}
+
 /// What kind of part things are added to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spot {
@@ -423,6 +481,9 @@ pub struct Rig {
     skin_on: String,
     editing: Option<Editing>,
     problem: Option<String>,
+    /// The topics of the real robot that was connected last, to choose
+    /// from in a device's On the real robot.
+    offers: Vec<Offer>,
 }
 
 impl Rig {
@@ -532,13 +593,14 @@ impl Tree {
         for item in &mut self.items {
             item.live = match item.key {
                 "imu" => Live::hears(&t.imu),
-                "gps" => Live::hears(&t.gps),
-                "compass" => Live::hears(&t.compass),
-                "barometer" => Live::hears(&t.barometer),
+                "gps" | "compass" | "barometer" | "radar" | "gas_sensor" | "microphone" => {
+                    Live::hears(&cfg.wire_topic(item.key, item.i))
+                }
                 "light" => match cfg.lights().get(item.i) {
                     Some(l) if l.command => {
                         let name = l.called();
-                        Live::Commands(format!("{name}/on, {name}/colour and {name}/brightness"))
+                        let brightness = cfg.wire_topic(item.key, item.i);
+                        Live::Commands(format!("{name}/on, {name}/colour and {brightness}"))
                     }
                     _ => Live::Simulated,
                 },
@@ -843,6 +905,8 @@ struct View<'a> {
     /// The real robot while one is connected: then nothing can be changed,
     /// and each thing shows whether its topic arrives, as `traffic` tells.
     real: Option<&'a RealRobot>,
+    /// The topics of the real robot that was connected last.
+    offers: &'a [Offer],
 }
 
 fn contents(
@@ -863,6 +927,13 @@ fn contents(
         }
     };
     rig.read(session, &robot);
+    // Kept to choose from once disconnected: only copied when they change.
+    if let Some(r) = real
+        && !r.offers.is_empty()
+        && r.offers != rig.offers
+    {
+        rig.offers.clone_from(&r.offers);
+    }
     let mut undo = false;
     match real {
         Some(r) => {
@@ -888,6 +959,7 @@ fn contents(
         arms,
         arm_on,
         skin_on,
+        offers,
         ..
     } = rig;
     let mut v = View {
@@ -898,6 +970,7 @@ fn contents(
         robots,
         ask: None,
         real,
+        offers: offers.as_slice(),
     };
     if real.is_some() {
         *v.editing = None;
@@ -1019,6 +1092,9 @@ fn row(ui: &mut egui::Ui, v: &mut View<'_>, n: usize) {
             if item.connected == Some(false) {
                 ui.weak("not connected");
             }
+            if let Some(now) = reading(&real.readings, item) {
+                ui.label(now).on_hover_text(READING);
+            }
         });
         return;
     }
@@ -1052,9 +1128,10 @@ fn row(ui: &mut egui::Ui, v: &mut View<'_>, n: usize) {
             ask = Some(Ask::Remove(item.key, item.i));
         }
     });
+    let (cfg, offers) = (v.cfg, v.offers);
     let editing = v.editing.as_mut();
     if let Some(e) = editing.filter(|e| e.key == item.key && e.i == item.i) {
-        match editor(ui, e) {
+        match editor(ui, e, cfg, offers) {
             Some(true) => ask = Some(Ask::Save),
             Some(false) => *v.editing = None,
             None => {}
@@ -1465,9 +1542,11 @@ fn sensor_menu(ui: &mut egui::Ui, cfg: &RobotConfig, spot: Spot, what: &mut Opti
     }
 }
 
-/// The fields of a light, a head or such while it is changed. Returns
-/// Some(true) to save it, Some(false) to leave it as it was.
-fn editor(ui: &mut egui::Ui, e: &mut Editing) -> Option<bool> {
+/// The fields of a light, a head or such while it is changed, and how it
+/// talks to a real robot, with `seen`: the topics of the real robot that was
+/// connected last. Returns Some(true) to save it, Some(false) to leave it as
+/// it was.
+fn editor(ui: &mut egui::Ui, e: &mut Editing, cfg: &RobotConfig, seen: &[Offer]) -> Option<bool> {
     let mut done = None;
     let frame = egui::Frame::group(ui.style());
     frame.show(ui, |ui| {
@@ -1540,6 +1619,11 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing) -> Option<bool> {
                 good
             }
         };
+        let wired = match e.device.wire(&cfg.topics, e.i) {
+            Some((key, w, usual)) => wire_fields(ui, key, w, &usual, seen),
+            None => true,
+        };
+        let good = good && wired;
         ui.horizontal(|ui| {
             let save = ui.add_enabled(good, egui::Button::new("Save"));
             if save.on_hover_text(SAVE).clicked() {
@@ -1614,6 +1698,180 @@ fn radar_fields(ui: &mut egui::Ui, r: &mut Radar) -> bool {
     number(ui, "Sees up to", &mut r.range, (" m", 0.5), RANGE);
     number(ui, "Beams apart", &mut r.resolution, ("°", 0.1), BEAMS);
     good
+}
+
+/// How a device talks to a real robot: the topic, the message on it and,
+/// for plain numbers, how they turn into its unit. `usual`: the topic that it
+/// uses when none is chosen; `seen`: the topics of the real robot that was
+/// connected last. Returns whether they can be so.
+fn wire_fields(
+    ui: &mut egui::Ui,
+    key: &'static str,
+    w: &mut Wire,
+    usual: &str,
+    seen: &[Offer],
+) -> bool {
+    let mut good = true;
+    let header = egui::CollapsingHeader::new("On the real robot")
+        .id_salt("rig_wire")
+        .default_open(!w.is_usual());
+    header.show(ui, |ui| {
+        // A light or a head listens to the app; the others send readings.
+        let commands = matches!(key, "light" | "pan_tilt");
+        ui.weak(if commands { WIRE_SENDS } else { WIRE_READS });
+        let messages = wire_messages(key);
+        ui.horizontal(|ui| {
+            ui.label("Topic").on_hover_text(TOPIC);
+            let shown = match w.topic.trim() {
+                "" => format!("usual: {usual}"),
+                topic => topic.to_owned(),
+            };
+            egui::ComboBox::from_id_salt("rig_wire_topic")
+                .width(220.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    let item = ui.selectable_label(w.topic.trim().is_empty(), "usual");
+                    if item.on_hover_text(usual).clicked() {
+                        w.topic.clear();
+                    }
+                    let mut none = true;
+                    for o in seen.iter().filter(|o| fits(o, messages, commands)) {
+                        none = false;
+                        let item = ui.selectable_label(w.topic == o.topic, &o.topic);
+                        if item.on_hover_text(&o.kind).clicked() {
+                            w.topic.clone_from(&o.topic);
+                            // Its message too, as the robot has it.
+                            let m = messages.iter().position(|m| same_kind(&o.kind, m));
+                            w.message = match m {
+                                Some(m) if m > 0 => messages[m].to_owned(),
+                                _ => String::new(),
+                            };
+                        }
+                    }
+                    if none {
+                        ui.weak(NO_OFFERS);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("or type it").on_hover_text(TYPED);
+            let field = egui::TextEdit::singleline(&mut w.topic)
+                .hint_text(usual)
+                .desired_width(220.0);
+            ui.add(field).on_hover_text(TYPED);
+        });
+        let topic = w.topic.trim().trim_matches('/');
+        let offered = |o: &Offer| o.topic.trim_matches('/') == topic;
+        if !topic.is_empty() && !seen.is_empty() && !seen.iter().any(offered) {
+            ui.colored_label(orange(), NOT_OFFERED);
+        }
+        let at = match w.message.as_str() {
+            "" => Some(0),
+            m => messages.iter().position(|x| *x == m),
+        };
+        let message = at.and_then(|k| messages.get(k).copied());
+        let plain = message.is_some_and(plain_number);
+        ui.horizontal(|ui| {
+            ui.label("Message").on_hover_text(MESSAGE);
+            let shown = match at {
+                Some(k) => messages.get(k).copied().unwrap_or_default(),
+                None => w.message.as_str(),
+            };
+            egui::ComboBox::from_id_salt("rig_wire_message")
+                .width(220.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (k, m) in messages.iter().enumerate() {
+                        if ui.selectable_label(at == Some(k), *m).clicked() {
+                            w.message = match k {
+                                0 => String::new(),
+                                _ => (*m).to_owned(),
+                            };
+                        }
+                    }
+                });
+        });
+        if at.is_none() {
+            ui.colored_label(ui.visuals().error_fg_color, BAD_MESSAGE);
+            good = false;
+        }
+        if !plain {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Scale").on_hover_text(SCALE);
+            let scale = egui::DragValue::new(&mut w.scale).speed(0.01);
+            ui.add(scale).on_hover_text(SCALE);
+            ui.label("Offset").on_hover_text(OFFSET);
+            let offset = egui::DragValue::new(&mut w.offset).speed(0.1);
+            ui.add(offset).on_hover_text(OFFSET);
+        });
+        ui.weak(numbers(key));
+        if w.scale == 0.0 || !w.scale.is_finite() || !w.offset.is_finite() {
+            ui.colored_label(ui.visuals().error_fg_color, BAD_SCALE);
+            good = false;
+        }
+    });
+    good
+}
+
+/// Whether the robot has `o` as a device of `messages` needs: a topic that
+/// it sends on, or with `commands` one that it listens to.
+fn fits(o: &Offer, messages: &[&str], commands: bool) -> bool {
+    o.listens == commands && messages.iter().any(|m| same_kind(&o.kind, m))
+}
+
+/// Whether a topic's type, such as "std_msgs/msg/Float32", is `message`,
+/// such as "std_msgs/Float32".
+fn same_kind(kind: &str, message: &str) -> bool {
+    match kind.split_once("/msg/") {
+        Some((package, name)) => message.split_once('/') == Some((package, name)),
+        None => kind == message,
+    }
+}
+
+/// Whether `message` is a plain number, which Scale and Offset turn.
+fn plain_number(message: &str) -> bool {
+    let multi = matches!(message, "std_msgs/Bool" | "std_msgs/Float64MultiArray");
+    message.starts_with("std_msgs/") && !multi
+}
+
+/// What a device's plain numbers mean, after Scale and Offset.
+fn numbers(key: &str) -> &'static str {
+    match key {
+        "compass" => "The robot's number × Scale + Offset: which way it faces, in degrees from \
+                      north, clockwise.",
+        "barometer" => "The robot's number × Scale + Offset: how high it is, in metres.",
+        "gas_sensor" => "The robot's number × Scale + Offset: how much gas, in mg/m³, as the \
+                         simulation measures it.",
+        "microphone" => "The robot's number × Scale + Offset: how loud, in dB.",
+        "light" => "The brightness, from 0 to 1, − Offset, ÷ Scale: the number sent. A UInt8 \
+                    goes from 0 to 255.",
+        _ => "The robot's number × Scale + Offset.",
+    }
+}
+
+/// What a device of a real robot said last, in words: none before it said
+/// anything, and for things that only listen.
+fn reading(r: &Readings, item: &Item) -> Option<String> {
+    let i = item.i;
+    let text = match item.key {
+        "gps" => {
+            let [lat, lon, _] = r.gps?;
+            format!("{lat:.6}°, {lon:.6}°")
+        }
+        "compass" => format!("{:.0}° from north", r.heading?),
+        "barometer" => format!("{:.1} m high", r.height?),
+        "gas_sensor" => format!("{:.1} mg/m³", (*r.gas.get(i)?)?),
+        "radar" => format!("{} points", r.radar.get(i)?.len()),
+        "microphone" => format!("{:.0} dB", (*r.loudness.get(i)?)?),
+        "pan_tilt" => {
+            let [pan, tilt] = r.head(&item.name)?;
+            format!("pan {pan:.0}°, tilt {tilt:.0}°")
+        }
+        _ => return None,
+    };
+    Some(text)
 }
 
 /// A name's field. Returns whether the name can be so.
@@ -1777,9 +2035,9 @@ fn editing(cfg: &RobotConfig, key: &'static str, i: usize) -> Option<Editing> {
         "light" => Device::Light(cfg.lights().get(i)?.clone()),
         "pan_tilt" => Device::PanTilt(cfg.pan_tilts().get(i)?.clone()),
         "touch" => Device::Touch(cfg.touches().get(i)?.clone()),
-        "gps" => Device::Gps(*cfg.gps()?),
-        "compass" => Device::Compass(*cfg.compass()?),
-        "barometer" => Device::Barometer(*cfg.barometer()?),
+        "gps" => Device::Gps(cfg.gps()?.clone()),
+        "compass" => Device::Compass(cfg.compass()?.clone()),
+        "barometer" => Device::Barometer(cfg.barometer()?.clone()),
         "radar" => Device::Radar(cfg.radars().get(i)?.clone()),
         "gas_sensor" => Device::Gas(cfg.gas_sensors().get(i)?.clone()),
         "microphone" => Device::Microphone(cfg.microphones().get(i)?.clone()),
@@ -1841,6 +2099,7 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
                 on_at_start: true,
                 on,
                 command: false,
+                real: Wire::default(),
             };
             let mut all = cfg.lights().to_vec();
             all.push(light);
@@ -1857,6 +2116,7 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
                 speed,
                 on,
                 command: false,
+                real: Wire::default(),
             };
             let mut all = cfg.pan_tilts().to_vec();
             all.push(head);
@@ -1914,6 +2174,7 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
                 range,
                 resolution,
                 on,
+                real: Wire::default(),
             };
             let mut all = cfg.radars().to_vec();
             // With two or more, each needs a name.
@@ -1954,17 +2215,17 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
 fn connected(cfg: &RobotConfig, key: &'static str, i: usize, on: bool) -> anyhow::Result<Change> {
     let value = match key {
         "gps" => {
-            let mut gps = *cfg.gps().context(GONE)?;
+            let mut gps = cfg.gps().context(GONE)?.clone();
             gps.connected = on;
             gps_text(&gps)
         }
         "compass" => {
-            let mut compass = *cfg.compass().context(GONE)?;
+            let mut compass = cfg.compass().context(GONE)?.clone();
             compass.connected = on;
             compass_text(&compass)
         }
         "barometer" => {
-            let mut barometer = *cfg.barometer().context(GONE)?;
+            let mut barometer = cfg.barometer().context(GONE)?.clone();
             barometer.connected = on;
             barometer_text(&barometer)
         }
@@ -2150,6 +2411,7 @@ fn light_text(l: &Light) -> String {
     if l.command {
         parts.push("command = true".to_owned());
     }
+    parts.extend(wire_text("light", &l.real));
     format!("{{ {} }}", parts.join(", "))
 }
 
@@ -2164,6 +2426,7 @@ fn head_text(h: &PanTilt) -> String {
     if h.command {
         parts.push("command = true".to_owned());
     }
+    parts.extend(wire_text("pan_tilt", &h.real));
     format!("{{ {} }}", parts.join(", "))
 }
 
@@ -2171,17 +2434,18 @@ fn gps_text(g: &Gps) -> String {
     let at = trio(g.position);
     let head = format!("noise = {:?}, rate = {:?}", g.noise, g.rate);
     let tail = format!("position = {at}, connected = {}", g.connected);
-    format!("{{ {head}, {tail} }}")
+    let real = and_wire("gps", &g.real);
+    format!("{{ {head}, {tail}{real} }}")
 }
 
 fn compass_text(c: &Compass) -> String {
-    let (noise, on) = (c.noise, c.connected);
-    format!("{{ noise = {noise:?}, connected = {on} }}")
+    let (noise, on, real) = (c.noise, c.connected, and_wire("compass", &c.real));
+    format!("{{ noise = {noise:?}, connected = {on}{real} }}")
 }
 
 fn barometer_text(b: &Barometer) -> String {
-    let (noise, on) = (b.noise, b.connected);
-    format!("{{ noise = {noise:?}, connected = {on} }}")
+    let (noise, on, real) = (b.noise, b.connected, and_wire("barometer", &b.real));
+    format!("{{ noise = {noise:?}, connected = {on}{real} }}")
 }
 
 fn touch_text(t: &Touch) -> String {
@@ -2204,6 +2468,7 @@ fn radar_text(r: &Radar) -> String {
         "fov = {fov:?}, range = {range:?}, resolution = {beams:?}"
     ));
     parts.extend(fit::on_text(r.on.as_deref()));
+    parts.extend(wire_text("radar", &r.real));
     format!("{{ {} }}", parts.join(", "))
 }
 
@@ -2212,6 +2477,7 @@ fn gas_text(g: &GasSensor) -> String {
     let mut parts = vec![format!("kind = {kind:?}, position = {at}")];
     parts.push(format!("noise = {noise:?}"));
     parts.extend(fit::on_text(g.on.as_deref()));
+    parts.extend(wire_text("gas_sensor", &g.real));
     format!("{{ {} }}", parts.join(", "))
 }
 
@@ -2219,7 +2485,41 @@ fn microphone_text(m: &Microphone) -> String {
     let (at, noise) = (trio(m.position), m.noise);
     let mut parts = vec![format!("position = {at}, noise = {noise:?}")];
     parts.extend(fit::on_text(m.on.as_deref()));
+    parts.extend(wire_text("microphone", &m.real));
     format!("{{ {} }}", parts.join(", "))
+}
+
+/// How device `key` talks to a real robot, as its table in the robot's file
+/// has it: `real = { ... }` with only what is not usual, or none when all is.
+fn wire_text(key: &str, w: &Wire) -> Option<String> {
+    let mut parts = Vec::new();
+    let topic = w.topic.trim();
+    if !topic.is_empty() {
+        parts.push(format!("topic = {topic:?}"));
+    }
+    // The first message is the usual one.
+    let first = wire_messages(key).first().copied().unwrap_or_default();
+    if !w.message.is_empty() && w.message != first {
+        parts.push(format!("message = {:?}", w.message));
+    }
+    if w.scale != 1.0 {
+        parts.push(format!("scale = {:?}", w.scale));
+    }
+    if w.offset != 0.0 {
+        parts.push(format!("offset = {:?}", w.offset));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("real = {{ {} }}", parts.join(", ")))
+}
+
+/// `wire_text` after a comma, to end a table with: empty when all is usual.
+fn and_wire(key: &str, w: &Wire) -> String {
+    match wire_text(key, w) {
+        Some(real) => format!(", {real}"),
+        None => String::new(),
+    }
 }
 
 /// Whether `key` is an arm's tables, which the robot file has as tables of
@@ -2718,6 +3018,74 @@ mod tests {
         assert!(cfg.radars().is_empty() && cfg.gas_sensors().is_empty());
         assert!(cfg.microphones().is_empty());
         Ok(())
+    }
+
+    /// A device whose topic, message and scale on a real robot are chosen
+    /// keeps them through its text; a usual one writes nothing of them.
+    #[test]
+    fn a_chosen_topic_and_message_are_written_and_read_back() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(DOG)?;
+        let text = after(DOG, &added(&cfg, What::Gas(0), None)?)?;
+        let cfg = RobotConfig::parse(&text)?;
+        let text = after(&text, &added(&cfg, What::Compass(0), None)?)?;
+        assert!(!text.contains("real"), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.wire_topic("gas_sensor", 0), "gas/co2");
+        let mut e = editing(&cfg, "gas_sensor", 0).expect("the gas sensor");
+        let (key, w, _) = e.device.wire(&cfg.topics, 0).expect("its wire");
+        assert_eq!(key, "gas_sensor");
+        w.topic = "air/co2_ppm".to_owned();
+        w.message = "std_msgs/Float64".to_owned();
+        w.scale = 1.8;
+        let text = after(&text, &saved(&cfg, e)?)?;
+        let written = "real = { topic = \"air/co2_ppm\", message = \"std_msgs/Float64\", \
+                       scale = 1.8 }";
+        assert!(text.contains(written), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        let real = &cfg.gas_sensors()[0].real;
+        assert_eq!(real.message, "std_msgs/Float64");
+        assert_eq!((real.scale, real.offset), (1.8, 0.0));
+        assert_eq!(cfg.wire_topic("gas_sensor", 0), "air/co2_ppm");
+        // The first message is the usual one, so choosing it writes nothing.
+        let mut e = editing(&cfg, "compass", 0).expect("the compass");
+        let (_, w, _) = e.device.wire(&cfg.topics, 0).expect("its wire");
+        w.message = wire_messages("compass")[0].to_owned();
+        let Device::Compass(c) = &e.device else {
+            anyhow::bail!("not a compass");
+        };
+        let compass = compass_text(c);
+        assert!(!compass.contains("real"), "{compass}");
+        // Back to usual, the gas sensor's text has no real again.
+        let mut e = editing(&cfg, "gas_sensor", 0).expect("the gas sensor");
+        if let Some((_, w, _)) = e.device.wire(&cfg.topics, 0) {
+            *w = Wire::default();
+        }
+        let text = after(&text, &saved(&cfg, e)?)?;
+        assert!(!text.contains("real"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn topics_fit_by_their_message_and_way() {
+        assert!(same_kind("std_msgs/msg/Float32", "std_msgs/Float32"));
+        assert!(same_kind("std_msgs/Float32", "std_msgs/Float32"));
+        assert!(!same_kind("std_msgs/msg/Float64", "std_msgs/Float32"));
+        let offer = |topic: &str, kind: &str, listens| Offer {
+            topic: topic.to_owned(),
+            kind: kind.to_owned(),
+            listens,
+        };
+        // A light's topic is one that the robot listens to.
+        let messages = wire_messages("light");
+        let listens = offer("lamp", "std_msgs/msg/Bool", true);
+        let sends = offer("lamp", "std_msgs/msg/Bool", false);
+        assert!(fits(&listens, messages, true));
+        assert!(!fits(&sends, messages, true));
+        let odom = offer("odom", "nav_msgs/msg/Odometry", false);
+        assert!(!fits(&odom, wire_messages("gas_sensor"), false));
+        assert!(plain_number("std_msgs/Float32"));
+        assert!(!plain_number("std_msgs/Bool"));
+        assert!(!plain_number("sensor_msgs/NavSatFix"));
     }
 
     #[test]

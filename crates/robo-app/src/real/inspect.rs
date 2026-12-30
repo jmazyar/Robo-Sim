@@ -12,7 +12,7 @@ use bevy::prelude::Mut;
 use bevy_egui::egui;
 use egui::RichText;
 use robo_link::{Offer, Traffic};
-use robo_msgs::{Connection, RobotConfig, RobotKind, SensorKind, Topics, first_connected};
+use robo_msgs::{Connection, RobotConfig, RobotKind, SensorKind, Topics, Wire, first_connected};
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -304,8 +304,13 @@ fn extras(cfg: &RobotConfig) -> Vec<Extra<'_>> {
     }
     for key in DEVICES {
         if has_device(cfg, key) {
-            let topic = Cow::Borrowed(topic_of(&cfg.topics, key));
-            all.push((Some(key), Cow::Borrowed(role(key).0), topic));
+            // As Mount's "On the real robot" sets it, else as [topics] has it.
+            let topic = Cow::Owned(cfg.wire_topic(key, 0));
+            // Only a topic under [topics] can be chosen on this page.
+            let chosen = |w: &Wire| !w.topic.trim().is_empty();
+            let usual = !cfg.wire(key, 0).is_some_and(chosen);
+            let setting = usual.then_some(key);
+            all.push((setting, Cow::Borrowed(role(key).0), topic));
         }
     }
     for arm in cfg.more_arms() {

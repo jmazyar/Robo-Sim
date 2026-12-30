@@ -129,9 +129,9 @@ impl Devices {
             lights,
             heads,
             aimers,
-            gps: cfg.gps().copied().filter(|g| g.connected),
-            compass: cfg.compass().copied().filter(|c| c.connected),
-            barometer: cfg.barometer().copied().filter(|b| b.connected),
+            gps: cfg.gps().cloned().filter(|g| g.connected),
+            compass: cfg.compass().cloned().filter(|c| c.connected),
+            barometer: cfg.barometer().cloned().filter(|b| b.connected),
             touches: cfg.all_touches(),
             force_torque: cfg.arm().is_some_and(|a| a.force_torque),
             changes: 0,
@@ -386,7 +386,7 @@ impl Simulation {
     /// its noise. It gives a new fix `rate` times a second. None without
     /// one, or while it is not connected. Indoors too it finds the sky.
     pub fn gps_of(&self, i: usize) -> Option<[f64; 3]> {
-        let gps = self.bodies.get(i)?.devices.gps?;
+        let gps = self.bodies.get(i)?.devices.gps.as_ref()?;
         let (at, _) = self.mount(i, None, gps.position);
         let fix = (self.time() * gps.rate).floor() as u64;
         let mut noise = Noise::new(self.seed ^ ((i as u64) << 40) ^ fix.wrapping_mul(0x9E37));
@@ -405,7 +405,7 @@ impl Simulation {
     /// from north, clockwise, 0 to 360, with its noise. North is along the
     /// scene's y unless its `[geo]` says otherwise. None without one.
     pub fn compass_of(&self, i: usize) -> Option<f64> {
-        let compass = self.bodies.get(i)?.devices.compass?;
+        let compass = self.bodies.get(i)?.devices.compass.as_ref()?;
         let (_, turn) = self.mount(i, None, [0.0; 3]);
         let ahead = turn * Vector::X;
         let heading = f64::from(ahead.y.atan2(ahead.x)).to_degrees();
@@ -418,7 +418,7 @@ impl Simulation {
     /// How high the `i`th robot is above the sea, as its barometer tells it,
     /// in metres, with its noise. None without one.
     pub fn barometer_of(&self, i: usize) -> Option<f64> {
-        let barometer = self.bodies.get(i)?.devices.barometer?;
+        let barometer = self.bodies.get(i)?.devices.barometer.as_ref()?;
         let (at, _) = self.mount(i, None, [0.0; 3]);
         let tick = self.steps / COMPASS_EVERY;
         let mut noise = Noise::new(self.seed ^ ((i as u64) << 40) ^ tick.wrapping_mul(0xBA20));

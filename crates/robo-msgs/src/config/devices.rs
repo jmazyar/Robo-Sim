@@ -48,6 +48,12 @@ pub struct Light {
     /// it is switched only in a simulation.
     #[serde(default)]
     pub command: bool,
+    /// Where its brightness goes on a real robot, and in which message:
+    /// such as `real = { topic = "lamp/percent", message =
+    /// "std_msgs/Float64", scale = 0.01 }` for one that takes 0 to 100.
+    /// Empty: as above.
+    #[serde(default)]
+    pub real: Wire,
 }
 
 /// What a light does.
@@ -101,6 +107,10 @@ pub struct PanTilt {
     /// `<name>/joint_states`. Without it, it turns only in a simulation.
     #[serde(default)]
     pub command: bool,
+    /// Where its moves go on a real robot, and in which message. Empty: as
+    /// above.
+    #[serde(default)]
+    pub real: Wire,
 }
 
 impl PanTilt {
@@ -119,7 +129,7 @@ impl PanTilt {
 
 /// Satellite positioning (GPS, GNSS): where the robot is on the Earth, as the
 /// scene's `geo` origin puts the scene. It sees nothing indoors.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Gps {
     /// Standard deviation of the position, in metres.
@@ -130,6 +140,8 @@ pub struct Gps {
     pub position: [f64; 3],
     /// Whether it sends anything.
     pub connected: bool,
+    /// Where its fixes come from on a real robot. Empty: `[topics]` gps.
+    pub real: Wire,
 }
 
 impl Default for Gps {
@@ -140,18 +152,22 @@ impl Default for Gps {
             rate: 5.0,
             position: [0.0, 0.0, 0.3],
             connected: true,
+            real: Wire::default(),
         }
     }
 }
 
 /// A compass (magnetometer): which way the robot faces, from north.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Compass {
     /// Standard deviation of the heading, in degrees.
     pub noise: f64,
     /// Whether it sends anything.
     pub connected: bool,
+    /// Where its heading comes from on a real robot, and in which message.
+    /// Empty: `[topics]` compass.
+    pub real: Wire,
 }
 
 impl Default for Compass {
@@ -159,18 +175,22 @@ impl Default for Compass {
         Self {
             noise: 2.0,
             connected: true,
+            real: Wire::default(),
         }
     }
 }
 
 /// A barometer: how high the robot is, from the air's pressure.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Barometer {
     /// Standard deviation of the height, in metres.
     pub noise: f64,
     /// Whether it sends anything.
     pub connected: bool,
+    /// Where its pressure, or its height as a number, comes from on a real
+    /// robot. Empty: `[topics]` barometer.
+    pub real: Wire,
 }
 
 impl Default for Barometer {
@@ -178,6 +198,7 @@ impl Default for Barometer {
         Self {
             noise: 0.3,
             connected: true,
+            real: Wire::default(),
         }
     }
 }
@@ -359,6 +380,7 @@ impl RobotConfig {
             names.push(l.name.as_str());
             let at = thing_at(&table, lights.len(), l.called());
             check_place(&at, l.position, l.on.as_deref(), mount)?;
+            check_wire(&at, "light", &l.real)?;
             ensure!(
                 l.lumens.is_finite() && l.lumens >= 0.0,
                 "{at}.lumens is {}; it must not be below 0",
@@ -385,6 +407,7 @@ impl RobotConfig {
                 "{at}: \"tool\" is the arm's tool point; give the head another name"
             );
             check_place(&at, h.position, h.on.as_deref(), mount)?;
+            check_wire(&at, "pan_tilt", &h.real)?;
             let named = |o: &PanTilt| h.on.as_deref() == Some(o.name.as_str());
             let on_head = heads.iter().any(named);
             ensure!(
@@ -422,6 +445,7 @@ impl RobotConfig {
                 g.rate
             );
             check_place(&at, g.position, None, mount)?;
+            check_wire(&at, "gps", &g.real)?;
         }
         if let Some(c) = self.compass() {
             ensure!(
@@ -429,6 +453,7 @@ impl RobotConfig {
                 "{section}.compass.noise is {}; it must not be below 0",
                 c.noise
             );
+            check_wire(&format!("{section}.compass"), "compass", &c.real)?;
         }
         if let Some(b) = self.barometer() {
             ensure!(
@@ -436,6 +461,7 @@ impl RobotConfig {
                 "{section}.barometer.noise is {}; it must not be below 0",
                 b.noise
             );
+            check_wire(&format!("{section}.barometer"), "barometer", &b.real)?;
         }
         let touches = self.all_touches();
         let mut names = Vec::new();
@@ -536,6 +562,9 @@ pub struct Radar {
     /// What it sits on, as a sensor's `on`. None: the body.
     #[serde(default)]
     pub on: Option<String>,
+    /// Where its points come from on a real robot. Empty: `<name>/points`.
+    #[serde(default)]
+    pub real: Wire,
 }
 
 impl Radar {
@@ -570,6 +599,7 @@ impl Radar {
             range: Self::default_range(),
             resolution: Self::default_resolution(),
             on: None,
+            real: Wire::default(),
         }
     }
 }
@@ -592,6 +622,10 @@ pub struct GasSensor {
     /// What it sits on, as a sensor's `on`. None: the body.
     #[serde(default)]
     pub on: Option<String>,
+    /// Where its reading comes from on a real robot, and how it turns into
+    /// mg/m³. Empty: `gas/<kind>`, a std_msgs/Float32.
+    #[serde(default)]
+    pub real: Wire,
 }
 
 impl GasSensor {
@@ -607,6 +641,7 @@ impl GasSensor {
             position: Self::default_position(),
             noise: Self::default_noise(),
             on: None,
+            real: Wire::default(),
         }
     }
 
@@ -629,6 +664,10 @@ pub struct Microphone {
     /// What it sits on, as a sensor's `on`. None: the body.
     #[serde(default)]
     pub on: Option<String>,
+    /// Where its sound, or its loudness in dB as a number, comes from on a
+    /// real robot. Empty: `[topics]` audio.
+    #[serde(default)]
+    pub real: Wire,
 }
 
 impl Microphone {
@@ -643,6 +682,7 @@ impl Microphone {
             position: Self::default_position(),
             noise: Self::default_noise(),
             on: None,
+            real: Wire::default(),
         }
     }
 
@@ -712,6 +752,7 @@ impl RobotConfig {
                 r.resolution
             );
             ensure!(r.yaw.is_finite(), "{at}.yaw must be a plain number");
+            check_wire(&at, "radar", &r.real)?;
         }
         for g in self.gas_sensors() {
             let at = format!("{section}.gas_sensor");
@@ -730,6 +771,7 @@ impl RobotConfig {
                 "{at}.noise is {}; it must not be below 0",
                 g.noise
             );
+            check_wire(&at, "gas_sensor", &g.real)?;
         }
         for m in self.microphones() {
             let at = format!("{section}.microphone");
@@ -739,9 +781,226 @@ impl RobotConfig {
                 "{at}.noise is {}; it must not be below 0",
                 m.noise
             );
+            check_wire(&at, "microphone", &m.real)?;
         }
         Ok(())
     }
+}
+
+/// How a device's readings come from a real robot, or its commands go to
+/// one: the topic, the message type on it, and for plain numbers how they
+/// turn into the device's unit. Empty: the device's usual topic and message.
+/// In a robot file: `real = { topic = "gas/ppm", message = "std_msgs/Float32",
+/// scale = 1.8 }`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Wire {
+    /// The ROS 2 topic. Empty: the device's usual topic.
+    pub topic: String,
+    /// The message type, such as "std_msgs/Float32": one of `wire_messages`
+    /// for the device. Empty: the first of them.
+    pub message: String,
+    /// A plain number from the robot is multiplied by this, then `offset` is
+    /// added; a command is turned back the same way.
+    pub scale: f64,
+    pub offset: f64,
+}
+
+impl Default for Wire {
+    fn default() -> Self {
+        Self {
+            topic: String::new(),
+            message: String::new(),
+            scale: 1.0,
+            offset: 0.0,
+        }
+    }
+}
+
+impl Wire {
+    /// Whether nothing is chosen: the device's usual topic and message.
+    pub fn is_usual(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// What a plain number `raw` from the robot means in the device's unit.
+    pub fn reading(&self, raw: f64) -> f64 {
+        raw * self.scale + self.offset
+    }
+
+    /// The plain number to send the robot for `value` in the device's unit:
+    /// `reading` turned back.
+    pub fn command(&self, value: f64) -> f64 {
+        if self.scale == 0.0 {
+            value
+        } else {
+            (value - self.offset) / self.scale
+        }
+    }
+
+    /// The message type to use for device `key`: `message`, or the first of
+    /// `wire_messages(key)`.
+    pub fn message_for(&self, key: &str) -> &str {
+        match self.message.trim() {
+            "" => wire_messages(key).first().copied().unwrap_or(""),
+            message => message,
+        }
+    }
+}
+
+/// The message types that device `key` can use on a real robot, the usual
+/// one first. Keys are the robot file's: "gps", "compass", "barometer",
+/// "radar", "gas_sensor", "microphone", "light", "pan_tilt".
+pub fn wire_messages(key: &str) -> &'static [&'static str] {
+    match key {
+        "gps" => &["sensor_msgs/NavSatFix"],
+        "compass" => &[
+            "sensor_msgs/MagneticField",
+            "std_msgs/Float64",
+            "sensor_msgs/Imu",
+        ],
+        "barometer" => &[
+            "sensor_msgs/FluidPressure",
+            "std_msgs/Float64",
+            "std_msgs/Float32",
+        ],
+        "radar" => &["sensor_msgs/PointCloud2"],
+        "gas_sensor" => &["std_msgs/Float32", "std_msgs/Float64", "std_msgs/Int32"],
+        "microphone" => &[
+            "audio_common_msgs/AudioData",
+            "std_msgs/Float32",
+            "std_msgs/Float64",
+        ],
+        "light" => &[
+            "std_msgs/Float32",
+            "std_msgs/Float64",
+            "std_msgs/Bool",
+            "std_msgs/UInt8",
+        ],
+        "pan_tilt" => &[
+            "trajectory_msgs/JointTrajectory",
+            "std_msgs/Float64MultiArray",
+            "sensor_msgs/JointState",
+        ],
+        _ => &[],
+    }
+}
+
+/// Whether `message` carries plain numbers, which `Wire::scale` and
+/// `Wire::offset` turn: one of std_msgs.
+pub fn wire_is_number(message: &str) -> bool {
+    message.trim().starts_with("std_msgs/")
+}
+
+impl RobotConfig {
+    /// How the device of kind `key` (as `wire_messages` takes it) talks to
+    /// a real robot: the `index`th of its kind in the robot file. GPS,
+    /// compass and barometer are one each: their `index` does not count.
+    pub fn wire(&self, key: &str, index: usize) -> Option<&Wire> {
+        match key {
+            "gps" => self.gps().map(|g| &g.real),
+            "compass" => self.compass().map(|c| &c.real),
+            "barometer" => self.barometer().map(|b| &b.real),
+            "radar" => self.radars().get(index).map(|r| &r.real),
+            "gas_sensor" => self.gas_sensors().get(index).map(|g| &g.real),
+            "microphone" => self.microphones().get(index).map(|m| &m.real),
+            "light" => self.lights().get(index).map(|l| &l.real),
+            "pan_tilt" => self.pan_tilts().get(index).map(|h| &h.real),
+            _ => None,
+        }
+    }
+
+    /// The topic that the `index`th device of kind `key` uses on a real
+    /// robot when its `real.topic` is empty, for `message`: `[topics]` gps,
+    /// compass and barometer; `<name>/points` for a radar, `gas/<kind>` for
+    /// a gas sensor, `<name>/brightness` for a light, and
+    /// `<name>/joint_trajectory` for a head. A microphone's sound comes on
+    /// `[topics]` audio, its loudness as a number on "loudness" (the second
+    /// one's on "loudness_2", and so on). Empty without such a device.
+    pub fn usual_topic(&self, key: &str, index: usize, message: &str) -> String {
+        let topics = &self.topics;
+        let sound = message.trim() == "audio_common_msgs/AudioData";
+        match key {
+            "gps" => topics.gps.trim().to_owned(),
+            "compass" => topics.compass.trim().to_owned(),
+            "barometer" => topics.barometer.trim().to_owned(),
+            "radar" => (self.radars().get(index))
+                .map(|r| format!("{}/points", r.called()))
+                .unwrap_or_default(),
+            "gas_sensor" => (self.gas_sensors().get(index))
+                .map(|g| format!("gas/{}", g.kind.trim()))
+                .unwrap_or_default(),
+            "microphone" if self.microphones().len() <= index => String::new(),
+            "microphone" if sound => topics.audio.trim().to_owned(),
+            "microphone" => match index {
+                0 => "loudness".to_owned(),
+                _ => format!("loudness_{}", index + 1),
+            },
+            "light" => (self.lights().get(index))
+                .map(|l| format!("{}/brightness", l.called()))
+                .unwrap_or_default(),
+            "pan_tilt" => (self.pan_tilts().get(index))
+                .map(|h| format!("{}/joint_trajectory", h.name.trim()))
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// The message type that the `index`th device of kind `key` uses on a
+    /// real robot: its `real.message`, or else the usual one. A compass
+    /// whose topic ends in "heading" sends std_msgs/Float64, as before.
+    /// Empty without such a device.
+    pub fn wire_message(&self, key: &str, index: usize) -> &str {
+        let Some(wire) = self.wire(key, index) else {
+            return "";
+        };
+        let topic = match wire.topic.trim() {
+            "" => self.topics.compass.trim(),
+            topic => topic,
+        };
+        let usual = key == "compass" && wire.message.trim().is_empty();
+        if usual && topic.ends_with("heading") {
+            "std_msgs/Float64"
+        } else {
+            wire.message_for(key)
+        }
+    }
+
+    /// The topic that the `index`th device of kind `key` uses on a real
+    /// robot: its `real.topic`, or else the usual one. Empty without such
+    /// a device.
+    pub fn wire_topic(&self, key: &str, index: usize) -> String {
+        let Some(wire) = self.wire(key, index) else {
+            return String::new();
+        };
+        match wire.topic.trim() {
+            "" => self.usual_topic(key, index, self.wire_message(key, index)),
+            topic => topic.to_owned(),
+        }
+    }
+}
+
+/// Checks how a device of kind `key` talks to a real robot: a message that
+/// it can use, and plain numbers to turn its readings.
+fn check_wire(at: &str, key: &str, wire: &Wire) -> anyhow::Result<()> {
+    let messages = wire_messages(key);
+    let message = wire.message.trim();
+    anyhow::ensure!(
+        message.is_empty() || messages.contains(&message),
+        "{at}.real.message is \"{message}\"; it must be one of {}",
+        messages.join(", ")
+    );
+    anyhow::ensure!(
+        wire.scale.is_finite() && wire.scale != 0.0,
+        "{at}.real.scale is {}; it must be a plain number other than 0",
+        wire.scale
+    );
+    anyhow::ensure!(
+        wire.offset.is_finite(),
+        "{at}.real.offset is {}; it must be a plain number",
+        wire.offset
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -763,6 +1022,30 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(error.contains("nothing to put it on"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_may_say_how_it_talks_to_a_real_robot() -> anyhow::Result<()> {
+        let amr = include_str!("../../../../robots/amr.toml");
+        let gas = "\n[[type.mobile.gas_sensor]]\nkind = \"co2\"\n";
+        let cfg = RobotConfig::parse(&format!("{amr}{gas}"))?;
+        assert!(cfg.gas_sensors()[0].real.is_usual());
+        assert_eq!(cfg.wire_topic("gas_sensor", 0), "gas/co2");
+        assert_eq!(cfg.wire_message("gas_sensor", 0), "std_msgs/Float32");
+        let chosen = "real = { topic = \"air/co2\", message = \"std_msgs/Int32\", scale = 2.0 }\n";
+        let cfg = RobotConfig::parse(&format!("{amr}{gas}{chosen}"))?;
+        assert_eq!(cfg.wire_topic("gas_sensor", 0), "air/co2");
+        assert_eq!(cfg.wire_message("gas_sensor", 0), "std_msgs/Int32");
+        let wire = &cfg.gas_sensors()[0].real;
+        assert!(!wire.is_usual());
+        assert_eq!(wire.reading(10.0), 20.0);
+        assert_eq!(wire.command(20.0), 10.0);
+        // A message that the device cannot use, or a scale of 0, is wrong.
+        for wrong in ["message = \"sensor_msgs/Imu\"", "scale = 0.0"] {
+            let text = format!("{amr}{gas}real = {{ {wrong} }}\n");
+            assert!(RobotConfig::parse(&text).is_err(), "{wrong}");
+        }
         Ok(())
     }
 }

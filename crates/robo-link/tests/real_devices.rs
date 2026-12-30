@@ -3,7 +3,7 @@
 
 use robo_link::{Address, Driver, Practice, Report, RobotLink, Terms, ToRobot};
 use robo_msgs::{
-    ArmTopics, Bool, Command, Light, LightKind, RobotConfig, RobotKind, Step, Words, decode,
+    ArmTopics, Bool, Command, Light, LightKind, RobotConfig, RobotKind, Step, Wire, Words, decode,
 };
 use robo_sim::Scene;
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,7 @@ fn a_light_without_command_sends_nothing() {
         on_at_start: false,
         on: None,
         command,
+        real: Wire::default(),
     };
     let RobotKind::Mobile(m) = &mut cfg.kind else {
         panic!("a wheeled robot");
@@ -108,6 +109,7 @@ fn a_light_is_dimmed_on_its_brightness_topic() {
         on_at_start: false,
         on: None,
         command: true,
+        real: Wire::default(),
     }];
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
