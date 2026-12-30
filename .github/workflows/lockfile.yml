@@ -28,6 +28,9 @@ jobs:
         # at their newest fitting version, and the others stay as they were.
         run: cargo update --workspace
       - name: Push it
+        env:
+          ACTOR: ${{ github.actor }}
+          ACTOR_ID: ${{ github.actor_id }}
         run: |
           if git diff --quiet -- Cargo.lock; then
             echo "Cargo.lock was already up to date." >> "$GITHUB_STEP_SUMMARY"
@@ -38,7 +41,9 @@ jobs:
             git diff --stat -- Cargo.lock
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # The commit is by whoever ran this, with their GitHub no-reply
+          # address, so no real email is written into it.
+          git config user.name "$ACTOR"
+          git config user.email "$ACTOR_ID+$ACTOR@users.noreply.github.com"
           git commit -m "Update Cargo.lock" -- Cargo.lock
           git push

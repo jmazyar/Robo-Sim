@@ -36,7 +36,7 @@ fn puppet() -> RobotConfig {
          max_speed = 1.5\nmax_accel = 1.0\nmax_turn = 1.5\n\
          [type.legged.lidar]\nposition = [0.2, 0.0, 0.3]\nrays = 360\n\
          min_range = 0.1\nrange = 12.0\n\
-         [type.legged.skin]\nmodel = \"{root}/robots/arm6.urdf\"\n\
+         [type.legged.skin]\nmodel = '{root}/robots/arm6.urdf'\n\
          [type.legged.skin.poses.wave]\njoint_2 = 1.0\njoint_3 = -0.5\n"
     );
     RobotConfig::parse(&text).unwrap()

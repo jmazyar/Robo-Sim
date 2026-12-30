@@ -430,6 +430,8 @@ const ARRIVED: f32 = 0.01;
 const DOOR_GAP: f32 = 0.01;
 /// How thick a door is, in metres.
 const DOOR_THICK: f32 = 0.04;
+/// How far below the floor a ramp's slope goes on, in metres.
+const DIP: f32 = 0.03;
 /// How fast doors, drawers and valves go at most when a program, a button
 /// or a trigger zone moves them: rad/s or m/s.
 const DRIVE: f32 = 0.8;
@@ -980,9 +982,13 @@ fn ramp(r: &Ramp, world: &mut PhysicsWorld, colors: &mut Colors) {
     let [x, y] = r.at;
     let body = world.insert_body(RigidBodyBuilder::fixed().pose(placed(x, y, 0.0, r.yaw)));
     let half = r.width / 2.0;
+    // Its slope goes on a little below the floor, so that a robot reaching
+    // its foot meets the slope and goes up it, not a sharp edge that stops it.
+    let below = (DIP * r.length / r.height.max(f32::EPSILON)).min(r.length);
+    let dip = below * r.height / r.length.max(f32::EPSILON);
     let corners = [
-        Vector::new(0.0, half, 0.0),
-        Vector::new(0.0, -half, 0.0),
+        Vector::new(-below, half, -dip),
+        Vector::new(-below, -half, -dip),
         Vector::new(r.length, half, 0.0),
         Vector::new(r.length, -half, 0.0),
         Vector::new(r.length, half, r.height),
