@@ -127,6 +127,15 @@ pub fn window(
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
+    // A section chosen in Find an action, such as "Look".
+    let key = egui::Id::new(crate::palette::SECTION);
+    if let Some(name) = ctx.data_mut(|d| d.remove_temp::<&'static str>(key)) {
+        for (_, sections) in GROUPS {
+            if let Some(&section) = sections.iter().find(|s| s.name() == name) {
+                page.section = section;
+            }
+        }
+    }
     let mut open = true;
     let mut changed = false;
     let mut welcome_now = false;

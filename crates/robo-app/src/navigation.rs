@@ -158,7 +158,9 @@ pub fn tab(
     // With several robots: which one the window acts on.
     if session.names.len() >= 2 {
         let name = session.chosen_name();
-        ui.weak(format!("Acting on: {name} — choose another at the top of the panel"));
+        ui.weak(format!(
+            "Acting on: {name} — choose another at the top of the panel"
+        ));
     }
     match nav.page {
         Page::Route => crate::route::ui(ui, &mut route, session, &files, &mut runs),

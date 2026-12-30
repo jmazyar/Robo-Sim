@@ -217,11 +217,12 @@ impl GridMap {
         if !area.iter().all(|v| v.is_finite()) {
             return Self::around(center);
         }
-        let low = [(x - l / 2.0).min(center[0]), (y - w / 2.0).min(center[1])];
-        let high = [(x + l / 2.0).max(center[0]), (y + w / 2.0).max(center[1])];
+        let (low, high) = ([x - l / 2.0, y - w / 2.0], [x + l / 2.0, y + w / 2.0]);
+        let low = [0, 1].map(|i| low[i].min(center[i]));
+        let high = [0, 1].map(|i| high[i].max(center[i]));
         let half = N as f64 * CELL / 2.0 - MARGIN;
-        let fits = (0..2).all(|i| low[i] >= center[i] - half && high[i] <= center[i] + half);
-        if fits {
+        let inside = |i: usize| low[i] >= center[i] - half && high[i] <= center[i] + half;
+        if inside(0) && inside(1) {
             return Self::around(center);
         }
         let span = (high[0] - low[0]).max(high[1] - low[1]) + 2.0 * MARGIN;
@@ -1050,7 +1051,10 @@ mod tests {
         // A small scene fits in the usual map.
         let small = GridMap::covering([1.0, 2.0], [0.0, 0.0, 20.0, 14.0]);
         assert_eq!(small.side, N);
-        assert_eq!(small.cell([1.0, 2.0]), GridMap::around([1.0, 2.0]).cell([1.0, 2.0]));
+        assert_eq!(
+            small.cell([1.0, 2.0]),
+            GridMap::around([1.0, 2.0]).cell([1.0, 2.0])
+        );
         // A long one gets a larger map, which holds all of it.
         let long = GridMap::covering([-50.0, 0.0], [0.0, 0.0, 150.0, 20.0]);
         assert!(long.side > N && long.side <= MOST_CELLS);

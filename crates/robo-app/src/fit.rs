@@ -106,7 +106,7 @@ const KIND: &str = "What sort of sensor to add";
 const ADD: &str = "Puts it on the robot, at a free place, and starts the robot again. Name it \
                    and move it in the list below.";
 const NONE: &str = "The robot has no sensors yet. Add one above.";
-const REAL: &str = "On a real robot, choose where each comes from in Robot > Run on the real \
+const REAL: &str = "On a real robot, choose where each comes from in Real robot > Run on the real \
                     robot…, on the Check page.";
 const RENAME: &str = "Click to rename it. Programs ask for it by this name, such as \
                       robot.camera(\"rear\"): renaming it changes the name they must use. On a \

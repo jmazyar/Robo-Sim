@@ -1,7 +1,7 @@
 //! Live measurements in the place of a simulated sensor's: this computer's
 //! camera, a phone or network camera, or a ROS 2 topic. The simulated robot
 //! still drives in the 3D scene; only what the sensor measures comes from
-//! outside. Robot > Choose sensors offers it for each camera, laser scanner
+//! outside. Robots > Choose sensors offers it for each camera, laser scanner
 //! and IMU of each robot, and the settings keep the choice, by robot and
 //! sensor. One camera can feed several sensors: it is opened once, and each
 //! of them gets the same pictures.
@@ -45,7 +45,7 @@ const NETWORK_HINT: &str = "The address of its MJPEG stream or snapshot picture.
                             show it: IP Webcam (Android): http://PHONE:8080/video, DroidCam: \
                             http://PHONE:4747/video.";
 const TOPIC_HINT: &str = "Lists the topics sent through the Zenoh bridge for ROS 2: at the \
-                          robot's address in Robot > Run on the real robot when this robot \
+                          robot's address in Real robot > Run on the real robot when this robot \
                           speaks ROS 2, or else on this network.";
 const CAMERA_DEPTH: &str = "Its depth stays simulated; the colours are real. The scene's named \
                             things are not found in a real picture.";

@@ -349,7 +349,7 @@ fn find_walls(ctx: &egui::Context, plan: &Plan, key: Key) -> Walls {
     let [wide, high] = [plan.width, plan.height].map(|n| n as f64 * mpp);
     if wide.max(high) > TOO_LARGE {
         let text = format!(
-            "the plan would be {wide:.0} m x {high:.0} m, but maps here reach only 80 m x 80 m"
+            "the plan would be {wide:.0} m x {high:.0} m, but maps here reach only 200 m x 200 m"
         );
         return Walls {
             key,

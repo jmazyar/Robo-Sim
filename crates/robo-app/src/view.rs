@@ -546,7 +546,11 @@ impl Maker<'_, '_, '_> {
             let (_, (all, joined)) = by_paint.entry(key).or_insert_with(empty);
             let first = all.len() as u32;
             let (turn, at) = (Quat::from_array(q), Vec3::from(p));
-            all.extend(vertices.into_iter().map(|c| (turn * Vec3::from(c) + at).to_array()));
+            all.extend(
+                vertices
+                    .into_iter()
+                    .map(|c| (turn * Vec3::from(c) + at).to_array()),
+            );
             joined.extend(triangles.into_iter().map(|t| t.map(|i| i + first)));
         }
         let mut made = Vec::with_capacity(by_paint.len());
@@ -554,7 +558,9 @@ impl Maker<'_, '_, '_> {
             self.triangles += triangles.len();
             let paint = self.paint(color);
             let form = Mesh3d(self.meshes.add(mesh(vertices, triangles)));
-            let shape = self.commands.spawn((form, MeshMaterial3d(paint), Transform::default()));
+            let shape = self
+                .commands
+                .spawn((form, MeshMaterial3d(paint), Transform::default()));
             let shape = shape.id();
             self.commands.entity(self.root).add_child(shape);
             made.push(shape);
@@ -611,7 +617,6 @@ fn scenery_print(
     }
     hasher.finish()
 }
-
 
 /// The view of the whole scene, or of an arm's reach: where the camera
 /// starts, and where a double-click on the view takes it back.
@@ -742,7 +747,9 @@ pub fn move_shapes(
     }
     for i in 0..robots {
         let range = sim.robot_shapes_of(i);
-        let own = shapes.robots.get(range.start - scenery..range.end - scenery);
+        let own = shapes
+            .robots
+            .get(range.start - scenery..range.end - scenery);
         // A sitting robot's box is lower.
         let squash = sim.squash_of(i);
         let poses = range.zip(sim.poses_of(i));

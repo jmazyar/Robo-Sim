@@ -45,7 +45,16 @@ const OFF_SCENE: f32 = 0.5;
 /// What the user is told when the robot left the scene.
 pub const LEFT_SCENE: &str = "The robot left the scene, so it went back to its start.";
 /// The most robots that a simulation takes.
-pub const MOST_ROBOTS: usize = 8;
+pub const MOST_ROBOTS: usize = 24;
+/// A robot that rests scans again after this many steps at the most: once a
+/// second. See `Simulation::rests`.
+const REST_SCAN_EVERY: u64 = STEPS_PER_SECOND as u64;
+/// How far a robot that rests may move, in metres, and turn, in radians,
+/// before it scans again: less than it trembles on its contacts.
+const REST_MOVE: f32 = 0.01;
+const REST_TURN: f32 = 0.01;
+/// How many height bands `Simulation::true_map` keeps the fixed things of.
+const TRUTHS: usize = 4;
 
 pub struct Simulation {
     world: PhysicsWorld,
@@ -76,6 +85,16 @@ pub struct Simulation {
     live: Option<Live>,
     /// Goes up whenever something may have moved: see `moves`.
     moves: u64,
+    /// Which of `visuals` belong to bodies that are not fixed: see
+    /// `moving_visuals`.
+    moving: Vec<usize>,
+    /// The cells of the scene's true map that fixed things fill, row by row,
+    /// for each height band asked for, by the bits of its lowest and highest
+    /// height: see `true_map`. Fixed things stay where they are.
+    truths: Vec<([u32; 2], Vec<bool>)>,
+    /// The robots' rays, taken out of them in each step to cast them on
+    /// several threads: kept to use again.
+    casting: Vec<Rays>,
 }
 
 /// One robot in a simulation, and what is its own.
@@ -92,8 +111,20 @@ struct Body {
     sensors: FaultySensors,
     /// The connected 2D laser scanners, in the file's order.
     lidars: Vec<Lidar>,
-    /// What each turning laser scanner has measured of its turn so far.
-    turned: Vec<Vec<f32>>,
+    /// What they measured, without noise, before their scans are made.
+    rays: Rays,
+    /// Its pilot says that it has had nothing to do for a while: then it may
+    /// rest. See `Simulation::rests`.
+    quiet: bool,
+    /// It rests: its scanners do not scan in this turn, and their last
+    /// scans are sent again.
+    skip: bool,
+    /// The scans sent with the last measurements were those of before.
+    resent: bool,
+    /// When its scanners last scanned, in steps, and where its body was then.
+    cast: Option<(u64, Pose)>,
+    /// The scans made then, while it is `quiet`, to send again.
+    kept: Vec<LaserScan>,
     /// Commands on their way to the motors, and when they arrive.
     sent: VecDeque<(f64, Command)>,
     /// How its motors answer, from its robot file.
@@ -164,7 +195,12 @@ impl Body {
                 .filter(|l| l.connected)
                 .cloned()
                 .collect(),
-            turned: Vec::new(),
+            rays: Rays::default(),
+            quiet: false,
+            skip: false,
+            resent: false,
+            cast: None,
+            kept: Vec::new(),
             sent: VecDeque::new(),
             motors: cfg.motors,
             velocity: Vector::ZERO,
@@ -194,6 +230,18 @@ impl Body {
     }
 }
 
+/// What a robot's laser scanners measure, without noise.
+#[derive(Default)]
+struct Rays {
+    /// What each turning scanner has measured of its turn so far.
+    turned: Vec<Vec<f32>>,
+    /// What each scanner that does not turn measured at the end of the last
+    /// step, with the other robots' on several threads, while `moves` was
+    /// `at`: see `Simulation::scan`. Empty for those that turn.
+    still: Vec<Vec<f32>>,
+    at: Option<u64>,
+}
+
 /// Something to draw: a triangle mesh attached to a moving frame.
 pub struct Visual {
     pub vertices: Vec<[f32; 3]>,
@@ -219,7 +267,7 @@ impl Simulation {
         // can look before the first step. A whole step, because collision
         // detection alone hides new joints and motors from the physics.
         world.step();
-        Ok(Self {
+        let mut sim = Self {
             world,
             bodies: vec![body],
             walkers,
@@ -235,7 +283,12 @@ impl Simulation {
             edge,
             live: None,
             moves: 0,
-        })
+            moving: Vec::new(),
+            truths: Vec::new(),
+            casting: Vec::new(),
+        };
+        sim.find_moving();
+        Ok(sim)
     }
 
     /// Adds a robot made from `cfg` to the scene, at `start`: x and y in
@@ -282,6 +335,7 @@ impl Simulation {
         body.reseed(robot_seed(self.seed, i));
         self.palette.extend(self.colors[first..].iter().copied());
         self.bodies.push(body);
+        self.find_moving();
         self.world
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
@@ -571,9 +625,7 @@ impl Simulation {
         }
         self.steps += 1;
         self.animate(1.0 / STEPS_PER_SECOND as f32);
-        for i in 0..self.bodies.len() {
-            self.turn_scanner(i);
-        }
+        self.cast_scanners();
     }
 
     /// The measurements of the `i`th robot that are due after a step.
@@ -611,27 +663,94 @@ impl Simulation {
             out.bumper = Some(self.robot_touches_obstacle_of(i));
         }
         if self.steps.is_multiple_of(SCAN_EVERY) {
-            // The first is the brain's; the others come by name.
-            let lidars = std::mem::take(&mut self.bodies[i].lidars);
-            for (k, lidar) in lidars.iter().enumerate() {
-                let mut scan = self.scan(i, lidar, k);
-                self.bodies[i].sensors.disturb_scan(&mut scan);
-                // A real scanner's scan, stamped as the simulated one.
-                if let Some(live) = &self.live
-                    && let Some(real) = live.scan_of(i, &lidar.name, scan.header.clone())
-                {
-                    scan = real;
-                }
-                if k == 0 {
-                    out.scan = Some(scan);
-                } else {
-                    out.scans.insert(lidar.name.clone(), scan);
-                }
+            self.bodies[i].resent = self.bodies[i].skip;
+            if self.bodies[i].skip {
+                self.scan_again(i, &mut out);
+            } else {
+                self.scan_all(i, &mut out);
             }
-            self.bodies[i].lidars = lidars;
             out.ranges = self.ranges(i);
         }
         Some(self.bodies[i].sensors.deliver(out, now))
+    }
+
+    /// What the `i`th robot's laser scanners measured in their last turn,
+    /// into `out`: the first is the brain's; the others come by name. Kept to
+    /// send again while the robot is `quiet`.
+    fn scan_all(&mut self, i: usize, out: &mut Sensors) {
+        let lidars = std::mem::take(&mut self.bodies[i].lidars);
+        let mut kept = std::mem::take(&mut self.bodies[i].kept);
+        kept.clear();
+        let keep = self.bodies[i].quiet;
+        for (k, lidar) in lidars.iter().enumerate() {
+            let mut scan = self.scan(i, lidar, k);
+            self.bodies[i].sensors.disturb_scan(&mut scan);
+            // A real scanner's scan, stamped as the simulated one.
+            if let Some(live) = &self.live
+                && let Some(real) = live.scan_of(i, &lidar.name, scan.header.clone())
+            {
+                scan = real;
+            }
+            if keep {
+                kept.push(scan.clone());
+            }
+            if k == 0 {
+                out.scan = Some(scan);
+            } else {
+                out.scans.insert(lidar.name.clone(), scan);
+            }
+        }
+        let body = &mut self.bodies[i];
+        body.lidars = lidars;
+        body.kept = kept;
+        let base = *self.world.bodies[body.robot.base().0].position();
+        body.cast = Some((self.steps, base));
+    }
+
+    /// The `i`th robot's last scans again, into `out`, stamped as new ones:
+    /// it rests.
+    fn scan_again(&self, i: usize, out: &mut Sensors) {
+        let body = &self.bodies[i];
+        for (k, (lidar, kept)) in body.lidars.iter().zip(&body.kept).enumerate() {
+            let stamp = match lidar.spinning {
+                true => (self.steps + 1 - SCAN_EVERY) as f64 / STEPS_PER_SECOND as f64,
+                false => self.time(),
+            };
+            let mut scan = kept.clone();
+            scan.header = Header::new(stamp, "");
+            scan.header.frame_id.clone_from(&kept.header.frame_id);
+            if k == 0 {
+                out.scan = Some(scan);
+            } else {
+                out.scans.insert(lidar.name.clone(), scan);
+            }
+        }
+    }
+
+    /// Whether the robot of `body` rests, so that its laser scanners need not
+    /// scan in the turn that starts now, but send their last scans again:
+    /// its pilot says that it has had nothing to do for a while, nothing
+    /// comes from outside and nothing goes wrong, no scanner sits on its
+    /// arm, it has not moved since they last scanned, and that was less than
+    /// `REST_SCAN_EVERY` steps ago. Things around it that move are then seen
+    /// once a second.
+    fn rests(&self, body: &Body) -> bool {
+        let Some((when, at)) = body.cast else {
+            return false;
+        };
+        let base = self.world.bodies[body.robot.base().0].position();
+        let still = (base.translation - at.translation).length() < REST_MOVE
+            && base.rotation.angle_between(at.rotation) < REST_TURN;
+        // The step at whose end this turn's scans are due.
+        let due = self.steps - 1 + SCAN_EVERY;
+        body.quiet
+            && still
+            && due - when < REST_SCAN_EVERY
+            && self.live.is_none()
+            && body.sensors.faults == Faults::default()
+            && !body.lidars.is_empty()
+            && body.kept.len() == body.lidars.len()
+            && body.lidars.iter().all(|l| l.on.is_none())
     }
 
     /// What the `i`th robot's IMU measures now, if it has one. `tick`:
@@ -780,25 +899,75 @@ impl Simulation {
         self.moves
     }
 
-    /// A turning laser scanner measures its rays one after the other: in each
-    /// step the share of its turn, from where the `i`th robot is then.
-    fn turn_scanner(&mut self, i: usize) {
+    /// Casts the rays of every robot's laser scanners that are due in this
+    /// step, the robots' on several threads when there are many: each
+    /// turning scanner's share of its turn, and at the end of the turn, all
+    /// rays of those that do not turn. A robot that rests casts none.
+    fn cast_scanners(&mut self) {
         // Steps into the turn, from 1 to SCAN_EVERY, when it is complete.
         let into = (self.steps - 1) % SCAN_EVERY + 1;
-        let mut all = std::mem::take(&mut self.bodies[i].turned);
-        all.resize(self.bodies[i].lidars.len(), Vec::new());
-        for (lidar, turned) in self.bodies[i].lidars.iter().zip(&mut all) {
-            if !lidar.spinning {
-                continue;
+        if into == 1 {
+            let mut bodies = std::mem::take(&mut self.bodies);
+            for body in &mut bodies {
+                body.skip = self.rests(body);
             }
-            if into == 1 {
-                turned.clear();
-            }
-            let until = lidar.rays * into as usize / SCAN_EVERY as usize;
-            let from = turned.len().min(until);
-            self.cast(i, lidar, from..until, turned);
+            self.bodies = bodies;
         }
-        self.bodies[i].turned = all;
+        let due = into == SCAN_EVERY;
+        let mut rays = 0;
+        let mut all = std::mem::take(&mut self.casting);
+        all.clear();
+        for body in &mut self.bodies {
+            if !body.skip {
+                let each = |l: &Lidar| match l.spinning {
+                    true => l.rays.div_ceil(SCAN_EVERY as usize),
+                    false if due => l.rays,
+                    false => 0,
+                };
+                rays += body.lidars.iter().map(each).sum::<usize>();
+            }
+            all.push(std::mem::take(&mut body.rays));
+        }
+        let sim = &*self;
+        look::each_in_parallel(&mut all, rays, |i, r| sim.turn_scanner(i, into, r));
+        for (body, rays) in self.bodies.iter_mut().zip(all.drain(..)) {
+            body.rays = rays;
+        }
+        self.casting = all;
+    }
+
+    /// Adds to `rays` what the `i`th robot's scanners measure `into` their
+    /// turn: a turning one measures its rays one after the other, in each
+    /// step the share of its turn, from where the robot is then. One that
+    /// does not turn measures all at the end of the turn.
+    fn turn_scanner(&self, i: usize, into: u64, rays: &mut Rays) {
+        let body = &self.bodies[i];
+        rays.turned.resize(body.lidars.len(), Vec::new());
+        rays.still.resize(body.lidars.len(), Vec::new());
+        rays.at = None;
+        if body.skip {
+            return;
+        }
+        let due = into == SCAN_EVERY;
+        for (k, lidar) in body.lidars.iter().enumerate() {
+            if lidar.spinning {
+                let turned = &mut rays.turned[k];
+                if into == 1 {
+                    turned.clear();
+                }
+                let until = lidar.rays * into as usize / SCAN_EVERY as usize;
+                let from = turned.len().min(until);
+                self.cast(i, lidar, from..until, turned);
+            } else if due {
+                let still = &mut rays.still[k];
+                still.clear();
+                still.reserve(lidar.rays);
+                self.cast(i, lidar, 0..lidar.rays, still);
+            }
+        }
+        if due {
+            rays.at = Some(self.moves);
+        }
     }
 
     /// What `lidar`'s rays `which`, on the `i`th robot, measure now, without
@@ -846,32 +1015,93 @@ impl Simulation {
 
     /// The scene as a map, as if it were known exactly: a cell is a wall where
     /// something that does not walk is between `low` and `high` metres above
-    /// the floor. For `MapMethod::Known`. Robots are not in it.
-    pub fn true_map(&self, low: f32, high: f32) -> anyhow::Result<robo_brain::GridMap> {
+    /// the floor. For `MapMethod::Known`. Robots are not in it. What fixed
+    /// things fill is worked out once for each height band; things that can
+    /// be pushed are where they are now.
+    pub fn true_map(&mut self, low: f32, high: f32) -> anyhow::Result<robo_brain::GridMap> {
+        let cell = robo_brain::CELL as f32;
+        let size = self.floor().map(|f| (f / cell).ceil() as usize);
+        let corner = size.map(|n| -(n as f32) * cell / 2.0);
+        let band = [low.to_bits(), high.to_bits()];
+        let known = self.truths.iter().position(|(b, _)| *b == band);
+        let k = match known {
+            Some(k) => k,
+            None => {
+                let mut fixed = vec![false; size[0] * size[1]];
+                self.fill_walls([low, high], (corner, size), false, &mut fixed);
+                if self.truths.len() >= TRUTHS {
+                    self.truths.remove(0);
+                }
+                self.truths.push((band, fixed));
+                self.truths.len() - 1
+            }
+        };
+        let mut walls = self.truths[k].1.clone();
+        self.fill_walls([low, high], (corner, size), true, &mut walls);
+        let wall = |col: usize, row: usize| Some(walls[row * size[0] + col]);
+        robo_brain::GridMap::drawn(corner.map(f64::from), size, f64::from(cell), wall)
+    }
+
+    /// Marks in `walls` the cells of the true map, row by row, that things
+    /// fill between `band`'s heights above the floor: the fixed things, or
+    /// with `loose`, those that can be pushed, only around where they are.
+    /// `grid`: the map's corner, x and y, and its size in cells.
+    fn fill_walls(
+        &self,
+        band: [f32; 2],
+        grid: ([f32; 2], [usize; 2]),
+        loose: bool,
+        walls: &mut [bool],
+    ) {
+        let ([low, high], (corner, size)) = (band, grid);
         let floor = self.colors[0].0;
         let bodies = &self.world.bodies;
         let counts = |h: ColliderHandle, c: &Collider| {
+            let pushed = c.parent().is_some_and(|b| bodies[b].is_dynamic());
             h != floor
                 && !robots::is_robot(c.user_data)
                 && c.user_data != HELD
                 && c.user_data != FENCE
                 && c.parent().is_none_or(|b| !bodies[b].is_kinematic())
+                && pushed == loose
         };
         let query = self
             .world
             .query_pipeline_with_filter(QueryFilter::new().predicate(&counts));
         let cell = robo_brain::CELL as f32;
-        let size = self.floor().map(|f| (f / cell).ceil() as usize);
-        let corner = size.map(|n| -(n as f32) * cell / 2.0);
         let shape = SharedShape::cuboid(cell / 2.0, cell / 2.0, (high - low) / 2.0);
         let middle = (low + high) / 2.0;
-        let wall = |col: usize, row: usize| {
-            let x = corner[0] + (col as f32 + 0.5) * cell;
-            let y = corner[1] + (row as f32 + 0.5) * cell;
-            let pose = Pose::from_translation(Vector::new(x, y, middle));
-            Some(query.intersect_shape(pose, &*shape).next().is_some())
+        let mut fill = |cols: Range<usize>, rows: Range<usize>| {
+            for row in rows {
+                for col in cols.clone() {
+                    let x = corner[0] + (col as f32 + 0.5) * cell;
+                    let y = corner[1] + (row as f32 + 0.5) * cell;
+                    let pose = Pose::from_translation(Vector::new(x, y, middle));
+                    if query.intersect_shape(pose, &*shape).next().is_some() {
+                        walls[row * size[0] + col] = true;
+                    }
+                }
+            }
         };
-        robo_brain::GridMap::drawn(corner.map(f64::from), size, f64::from(cell), wall)
+        if !loose {
+            fill(0..size[0], 0..size[1]);
+            return;
+        }
+        // The cells that each one's box touches, and one more around.
+        let span = |from: f32, to: f32, i: usize| {
+            let first = ((from - corner[i]) / cell).floor() - 1.0;
+            let last = ((to - corner[i]) / cell).ceil() + 1.0;
+            let n = size[i] as f32;
+            first.clamp(0.0, n) as usize..last.clamp(0.0, n) as usize
+        };
+        for (h, c) in self.world.colliders.iter() {
+            if counts(h, c) {
+                let aabb = c.compute_aabb();
+                let cols = span(aabb.mins.x, aabb.maxs.x, 0);
+                let rows = span(aabb.mins.y, aabb.maxs.y, 1);
+                fill(cols, rows);
+            }
+        }
     }
 
     /// Whether the light of a laser or camera on the `i`th robot stops at
@@ -898,11 +1128,20 @@ impl Simulation {
         let (mut ranges, stamp, time_increment) = if lidar.spinning {
             let first = self.steps + 1 - SCAN_EVERY;
             let stamp = first as f64 / STEPS_PER_SECOND as f64;
-            let ranges = std::mem::take(&mut self.bodies[i].turned[which]);
+            let ranges = std::mem::take(&mut self.bodies[i].rays.turned[which]);
             (ranges, stamp, scan_time / lidar.rays as f32)
         } else {
-            let mut ranges = Vec::with_capacity(lidar.rays);
-            self.cast(i, lidar, 0..lidar.rays, &mut ranges);
+            // Cast at the end of the step with the other robots' scanners,
+            // unless something moved since.
+            let rays = &mut self.bodies[i].rays;
+            let ready = rays.at == Some(self.moves) && rays.still[which].len() == lidar.rays;
+            let mut ranges = match ready {
+                true => std::mem::take(&mut rays.still[which]),
+                false => Vec::with_capacity(lidar.rays),
+            };
+            if !ready {
+                self.cast(i, lidar, 0..lidar.rays, &mut ranges);
+            }
             (ranges, self.time(), 0.0)
         };
         // A turn that began before the start lacks its first rays.
@@ -1132,23 +1371,79 @@ impl Simulation {
 
     /// The shapes of everything in the world. They never change; see `poses`.
     pub fn visuals(&self) -> Vec<Visual> {
-        let shaped = |&(id, color): &(ColliderHandle, [f32; 3])| {
-            let mut v = Visual {
-                vertices: Vec::new(),
-                triangles: Vec::new(),
-                color,
-            };
-            let shape = self.world.colliders[id].shape();
-            triangulate(shape, Pose::IDENTITY, &mut v.vertices, &mut v.triangles);
-            v
-        };
-        let mut out: Vec<Visual> = self.colors[..self.scenery].iter().map(shaped).collect();
+        let scene = self.colors[..self.scenery].iter();
+        let mut out: Vec<Visual> = scene.map(|s| self.shaped(s)).collect();
         for body in &self.bodies {
-            out.extend(self.plain(body).iter().map(shaped));
-            out.extend(body.skin.iter().flat_map(Skin::visuals));
-            out.extend(body.arm_skin.iter().flat_map(Skin::visuals));
+            self.visuals_into(body, &mut out);
         }
         out
+    }
+
+    /// The shapes of the `i`th robot alone: those of `visuals` in
+    /// `robot_shapes_of(i)`, in the same order, as `poses_of` gives their
+    /// poses. To show one robot again, such as a ghost of it.
+    pub fn visuals_of(&self, i: usize) -> Vec<Visual> {
+        let mut out = Vec::with_capacity(self.bodies[i].shown());
+        self.visuals_into(&self.bodies[i], &mut out);
+        out
+    }
+
+    /// A physical shape in `colors`, to draw.
+    fn shaped(&self, &(id, color): &(ColliderHandle, [f32; 3])) -> Visual {
+        let mut v = Visual {
+            vertices: Vec::new(),
+            triangles: Vec::new(),
+            color,
+        };
+        let shape = self.world.colliders[id].shape();
+        triangulate(shape, Pose::IDENTITY, &mut v.vertices, &mut v.triangles);
+        v
+    }
+
+    /// Adds the shapes of `body` to `out`, as `visuals` gives them.
+    fn visuals_into(&self, body: &Body, out: &mut Vec<Visual>) {
+        out.extend(self.plain(body).iter().map(|s| self.shaped(s)));
+        out.extend(body.skin.iter().flat_map(Skin::visuals));
+        out.extend(body.arm_skin.iter().flat_map(Skin::visuals));
+    }
+
+    /// Which of `visuals` and `poses` belong to bodies that are not fixed,
+    /// in their order: the scene's people and things that can be pushed,
+    /// then all of the robots'. The others never move, so they need not be
+    /// placed again. Costs nothing.
+    pub fn moving_visuals(&self) -> &[usize] {
+        &self.moving
+    }
+
+    /// Where the `k`th of `visuals` is now: the same as `poses()[k]`, but
+    /// without working out the others. Cheap for the scene's visuals; for a
+    /// robot's, `poses_of` gives all of them for the cost of one.
+    pub fn pose_of_visual(&self, k: usize) -> ([f32; 3], [f32; 4]) {
+        if k < self.scenery {
+            return self.placed(self.colors[k].0);
+        }
+        let mut first = self.scenery;
+        for (i, body) in self.bodies.iter().enumerate() {
+            let shown = body.shown();
+            if k < first + shown {
+                return self.poses_of(i)[k - first];
+            }
+            first += shown;
+        }
+        panic!("there is no visual {k}, only {first}");
+    }
+
+    /// Finds which of `visuals` belong to bodies that are not fixed: see
+    /// `moving_visuals`.
+    fn find_moving(&mut self) {
+        let (bodies, colliders) = (&self.world.bodies, &self.world.colliders);
+        let moves = |k: &usize| {
+            let parent = colliders[self.colors[*k].0].parent();
+            parent.is_some_and(|b| !bodies[b].is_fixed())
+        };
+        let shown: usize = self.bodies.iter().map(Body::shown).sum();
+        let robots = self.scenery..self.scenery + shown;
+        self.moving = (0..self.scenery).filter(moves).chain(robots).collect();
     }
 
     /// The tool on an arm: which one, whether it is on, and where it is. Of
@@ -1408,7 +1703,11 @@ fn diagonal(sd: f64) -> [f64; 9] {
 /// Gives a brain what only the simulation knows, if its `[navigation]` asks
 /// for it: the scene's true map. Returns whether it is to be told the true
 /// position as well.
-fn give_truth(brain: &mut dyn Brain, cfg: &RobotConfig, sim: &Simulation) -> anyhow::Result<bool> {
+fn give_truth(
+    brain: &mut dyn Brain,
+    cfg: &RobotConfig,
+    sim: &mut Simulation,
+) -> anyhow::Result<bool> {
     let nav = cfg.navigation;
     if nav.mapping == robo_msgs::MapMethod::Known
         && let Some([low, high]) = in_the_way(cfg)
@@ -1554,6 +1853,56 @@ mod tests {
         for i in 0..sim.robots() {
             assert_eq!(sim.poses_of(i), all[sim.robot_shapes_of(i)]);
         }
+    }
+
+    /// The visuals that move are the robots' and the scene's that are not
+    /// fixed, each placed as `poses` places it, and one robot's shapes are
+    /// its part of all.
+    #[test]
+    fn moving_visuals_are_placed_as_all_are() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/warehouse.toml")).unwrap();
+        let mut sim = Simulation::new(&cfg, &scene).unwrap();
+        sim.add_robot(&cfg, [0.0, 0.0, 0.0]).unwrap();
+        for _ in 0..10 {
+            sim.step();
+        }
+        let all = sim.poses();
+        let moving = sim.moving_visuals();
+        // The floor never moves; every robot's shape does.
+        assert!(!moving.contains(&0));
+        for i in 0..sim.robots() {
+            assert!(sim.robot_shapes_of(i).all(|k| moving.contains(&k)));
+        }
+        for &k in moving {
+            assert_eq!(sim.pose_of_visual(k), all[k]);
+        }
+        let visuals = sim.visuals();
+        let second = sim.visuals_of(1);
+        let range = sim.robot_shapes_of(1);
+        assert_eq!(second.len(), range.len());
+        for (a, b) in second.iter().zip(&visuals[range]) {
+            assert_eq!((&a.vertices, a.color), (&b.vertices, b.color));
+        }
+    }
+
+    /// The true map comes out the same when the fixed things are kept.
+    #[test]
+    fn the_true_map_is_the_same_when_kept() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = Scene::load(format!("{root}/scenes/warehouse.toml")).unwrap();
+        let mut sim = Simulation::new(&cfg, &scene).unwrap();
+        let walls = |sim: &mut Simulation| {
+            let map = sim.true_map(0.05, 0.5).unwrap();
+            map.occupied().collect::<Vec<_>>()
+        };
+        let first = walls(&mut sim);
+        assert!(!first.is_empty());
+        assert_eq!(sim.truths.len(), 1);
+        assert_eq!(walls(&mut sim), first);
+        assert_eq!(sim.truths.len(), 1);
     }
 
     /// The count of moves goes up with every step and with a robot carried

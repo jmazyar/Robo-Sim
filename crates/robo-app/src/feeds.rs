@@ -90,7 +90,7 @@ const REPLAY_INTRO: &str = "Plays a ROS 2 recording, a bag, as if its robot were
 const BAG_HELP: &str = "A bag is a folder with metadata.yaml and .mcap or .db3 files. Choose the \
                         folder's metadata.yaml or one of its files.";
 const ROBOT_HELP: &str = "Its robot file tells where the lidar sits on the robot: choose the \
-                          robot that was recorded in Robot > Choose a robot first.";
+                          robot that was recorded in Robots > Choose a robot first.";
 const IN_SCENE: &str = "Otherwise it plays on the empty floor, where nothing is in the way of \
                         what the robot saw.";
 

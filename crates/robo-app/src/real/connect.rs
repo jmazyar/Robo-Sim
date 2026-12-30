@@ -43,7 +43,7 @@ pub(super) fn choose_robot(
         crate::panel::use_robot(file, session, options, &files.0);
         options.look = session.arm.is_none();
     }
-    let more = "Not in the list? Robot > Get robots… has many more, and Robot > Read from a real robot… makes one from what a ROS 2 robot tells about itself.";
+    let more = "Not in the list? Robots > Get robots… has many more, and Real robot > Read from a real robot… makes one from what a ROS 2 robot tells about itself.";
     ui.weak(more);
 }
 

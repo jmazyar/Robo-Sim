@@ -9,6 +9,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use robo_sim::Stroke;
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 
 pub struct ToolsPlugin;
 
@@ -265,39 +266,45 @@ impl Joined {
         let way = (to - from).try_normalize().unwrap_or(Vec3::Y);
         let half = way * ((to - from).length() + s.width) / 2.0;
         let middle = (from + to) / 2.0;
-        let (ends, radius) = ([middle - half, middle + half], s.width / 2.0);
+        let radius = s.width / 2.0;
         let (u, v) = way.any_orthonormal_pair();
         let around = |j: usize| {
-            let (sin, cos) = (std::f32::consts::TAU * j as f32 / SIDES as f32).sin_cos();
+            let (sin, cos) = (TAU * j as f32 / SIDES as f32).sin_cos();
             u * cos + v * sin
         };
+        // Triangles face out, so that their front shows.
+        let flip = u.cross(v).dot(way) < 0.0;
+        let face = |[a, b, c]: [u32; 3]| if flip { [a, c, b] } else { [a, b, c] };
         // The side: a pair of corners for each step around.
         let first = self.positions.len() as u32;
         for j in 0..SIDES {
             let out = around(j);
-            for end in ends {
+            for end in [middle - half, middle + half] {
                 self.positions.push((end + out * radius).to_array());
                 self.normals.push(out.to_array());
             }
         }
         for j in 0..SIDES as u32 {
-            let next = (j + 1) % SIDES as u32;
-            let [a, b, c, d] = [2 * j, 2 * j + 1, 2 * next, 2 * next + 1].map(|i| first + i);
-            self.indices.extend([a, c, b, b, c, d]);
+            let (a, c) = (first + 2 * j, first + 2 * ((j + 1) % SIDES as u32));
+            self.indices.extend(face([a, c, a + 1]));
+            self.indices.extend(face([a + 1, c, c + 1]));
         }
         // The ends: a middle, and the corners around it.
-        for (end, facing) in ends.into_iter().zip([-way, way]) {
-            let middle = self.positions.len() as u32;
+        for (end, out) in [(middle - half, -1.0), (middle + half, 1.0)] {
+            let centre = self.positions.len() as u32;
             self.positions.push(end.to_array());
-            self.normals.push(facing.to_array());
+            self.normals.push((way * out).to_array());
             for j in 0..SIDES {
                 self.positions.push((end + around(j) * radius).to_array());
-                self.normals.push(facing.to_array());
+                self.normals.push((way * out).to_array());
             }
             for j in 0..SIDES as u32 {
-                let (a, b) = (middle + 1 + j, middle + 1 + (j + 1) % SIDES as u32);
-                let turn = if facing == way { [middle, a, b] } else { [middle, b, a] };
-                self.indices.extend(turn);
+                let (a, b) = (centre + 1 + j, centre + 1 + (j + 1) % SIDES as u32);
+                let turn = match out > 0.0 {
+                    true => [centre, a, b],
+                    false => [centre, b, a],
+                };
+                self.indices.extend(face(turn));
             }
         }
     }
@@ -318,7 +325,9 @@ fn join_lines(lines: &[Stroke]) -> Vec<([f32; 3], Joined)> {
     let mut by_colour: HashMap<[u32; 3], ([f32; 3], Joined)> = HashMap::new();
     for s in lines {
         let key = s.color.map(f32::to_bits);
-        let (_, joined) = by_colour.entry(key).or_insert_with(|| (s.color, Joined::default()));
+        let (_, joined) = by_colour
+            .entry(key)
+            .or_insert_with(|| (s.color, Joined::default()));
         joined.add(s);
     }
     by_colour.into_values().collect()

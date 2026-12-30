@@ -46,8 +46,8 @@ const SLAM_PLACE: &str = "If its services are elsewhere, such as in a namespace,
 const WAY_GOAL: &str = "Choose a goal further from walls: the robot keeps room for its own size.";
 const WAY_GAP: &str = "Gaps narrower than the robot are closed for it. A wall on the map that is not really there closes them too: start the map again, or drive by hand.";
 const KEEP_OUT: &str = "Choose a goal outside the zone, or change the zone in the scene editor.";
-const FAR: &str = "Choose a closer goal, or start the robot nearer to it: its map reaches 40 m \
-                   from where it began.";
+const FAR: &str = "Choose a closer goal, or start the robot nearer to it: its map covers the \
+                   scene, or at least 40 m around where it began, and at most 200 m a side.";
 const LOST: &str = "Turn it a little where it stands, or put it at the start of the scene, and choose it on the Drive page.";
 
 /// No tips.

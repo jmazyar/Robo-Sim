@@ -532,7 +532,7 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
         }
         None => {
             mark(ui, false, "It sent no robot_description.");
-            let text = "Start robot_state_publisher on the robot and listen again. Or choose a similar robot in Robot > Get robots…, and connect with Robot > Connect to a real robot….";
+            let text = "Start robot_state_publisher on the robot and listen again. Or choose a similar robot in Robots > Get robots…, and connect with Real robot > Connect to a real robot….";
             ui.weak(text);
         }
     }

@@ -3,10 +3,12 @@
 use crate::editor::Editor;
 use crate::graphs::Graphs;
 use crate::importer::Importer;
-use crate::library::{Angles, Graphics, Library, Moved, Settings, Theme, id, label};
+use crate::library::{Angles, Library, Moved, Settings, Theme, id, label};
+use crate::palette::{self, Action, Palette};
 use crate::programs::Programs;
-use crate::projects::{Ask, Projects};
+use crate::projects::Projects;
 use crate::real::{Purpose, RealWindow};
+use crate::route::Route;
 use crate::session::Session;
 use crate::shop::Shop;
 use crate::theme::{blue, green, orange, red, rgb, set_theme, themed};
@@ -19,7 +21,6 @@ use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 use egui::{Color32, RichText};
 use robo_brain::{GridMap, State};
-use robo_models::export::Format;
 use robo_msgs::RobotKind;
 use robo_sim::Scene;
 use robo_sim::suite::{Goal, Hand};
@@ -39,8 +40,6 @@ const PANEL_MIN: f32 = 240.0;
 const PANEL_MAX: f32 = 640.0;
 /// Of the buttons that fold the side panel and bring it back.
 const FOLD_BUTTON: f32 = 20.0;
-const SIDE: &str = "The panel on the left. Hidden, a strip with » brings it back.";
-const TOOLBAR: &str = "Buttons over the 3D view to stop, pause, move the view and send the robot";
 /// Where the side panel ends, for the windows right of it.
 const PANEL_EDGE: &str = "side panel edge";
 const HIDE_PANEL: &str = "Hide the side panel, for more room. Drag its edge to make it wider \
@@ -119,8 +118,8 @@ pub fn panel(
     mut real: ResMut<RealWindow>,
     mut importer: ResMut<Importer>,
     mut voice: ResMut<Voice>,
-    mut exit: MessageWriter<AppExit>,
-    (pace, shapes): (Res<Pace>, Res<Shapes>),
+    (mut exit, mut palette): (MessageWriter<AppExit>, ResMut<Palette>),
+    (pace, shapes, route): (Res<Pace>, Res<Shapes>, ResMut<Route>),
     (projects, programs, mut messages): (Res<Projects>, Res<Programs>, Local<Messages>),
 ) -> Result {
     // The graphs name their angles in the chosen unit.
@@ -131,6 +130,8 @@ pub fn panel(
     // remembers the robot and the scene looks only then. A `&mut Options`
     // is taken from it only to write.
     let mut options = Mut::from(options);
+    // The same for the route, which the Navigate menu marks spots for.
+    let mut route = Mut::from(route);
     let messages = &mut *messages;
     messages.note(session.notice.as_deref());
     let unsaved = programs.unsaved() || editor.unsaved();
@@ -169,12 +170,23 @@ pub fn panel(
                     real: &mut real,
                     importer: &mut importer,
                     voice: &mut voice,
+                    route: &mut route,
+                    find: false,
                 };
-                quit = menus.ui(ui);
+                menus.ui(ui);
+                // Find an action: Ctrl+K, or Help > Find an action….
+                if palette.is_open()
+                    && let Some(action) = palette::window(ui.ctx(), &mut palette, &menus)
+                {
+                    palette::run(action, &mut menus, ui.ctx());
+                }
+                if menus.find {
+                    palette.open_now();
+                }
                 ui.separator();
                 let title = RichText::new(messages.title.as_str()).weak();
                 ui.label(title).on_hover_text(PROJECT);
-                quit |= crate::chrome::bar(ui, &mut show);
+                quit = crate::chrome::bar(ui, &mut show);
             });
         });
     // The app asks about work that is not saved before it quits.
@@ -495,8 +507,9 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
     start
 }
 
-const TIPS: &str = "Drag to turn the view, with Shift to move it, and scroll to zoom. Help > \
-                    User guide explains everything, and Help > Welcome shows this again.";
+const TIPS: &str = "Drag to turn the view, with Shift to move it, and scroll to zoom. Ctrl+K \
+                    finds any action by a word, such as map or pose. Help > User guide \
+                    explains everything, and Help > Welcome shows this again.";
 
 /// Simulates this robot in this scene, and remembers them as recent. When
 /// the scene has changes, or the simulation does not start, it says why and
@@ -532,7 +545,7 @@ pub(crate) fn use_pair(
 const EDITED: &str = "The scene has changes. Save or discard them in the scene editor first.";
 
 /// Keeps the robot and scene at the top of the recent ones.
-fn remember(files: &mut Files, options: &Options) {
+pub(crate) fn remember(files: &mut Files, options: &Options) {
     let pair = (options.robot.clone(), options.scene.clone());
     let recent = &mut files.1.recent;
     recent.retain(|p| *p != pair);
@@ -671,19 +684,36 @@ fn badge(ui: &mut egui::Ui, name: &str, colour: Color32, url: &str) {
     }
 }
 
-/// Everything the menus change. The options count as changed only when an
-/// entry writes them.
-struct Menus<'a, 'w> {
-    session: &'a mut Session,
-    options: &'a mut Mut<'w, Options>,
-    show: &'a mut Show,
-    files: &'a mut Files,
-    shop: &'a mut Shop,
-    editor: &'a mut Editor,
-    graphs: &'a mut Graphs,
-    real: &'a mut RealWindow,
-    importer: &'a mut Importer,
-    voice: &'a mut Voice,
+/// Everything the menus change, and the search for an action does. The
+/// options and the route count as changed only when an entry writes them.
+pub struct Menus<'a, 'w> {
+    pub session: &'a mut Session,
+    pub options: &'a mut Mut<'w, Options>,
+    pub show: &'a mut Show,
+    pub files: &'a mut Files,
+    pub shop: &'a mut Shop,
+    pub editor: &'a mut Editor,
+    pub graphs: &'a mut Graphs,
+    pub real: &'a mut RealWindow,
+    pub importer: &'a mut Importer,
+    pub voice: &'a mut Voice,
+    pub route: &'a mut Mut<'w, Route>,
+    /// Help > Find an action… was chosen.
+    pub find: bool,
+}
+
+/// What a menu entry tells when the pointer rests on it, and while
+/// `why_not` says why it cannot be chosen, why.
+fn hint(response: egui::Response, why_not: Option<&str>, hover: &str) -> egui::Response {
+    let response = if hover.is_empty() {
+        response
+    } else {
+        response.on_hover_text(hover)
+    };
+    match why_not {
+        Some(why) => response.on_disabled_hover_text(why),
+        None => response,
+    }
 }
 
 /// A menu entry with its key, and what it does when the pointer rests on
@@ -691,18 +721,51 @@ struct Menus<'a, 'w> {
 /// the pointer on it shows why.
 fn item(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str, hover: &str) -> bool {
     let button = egui::Button::new(text).shortcut_text(key);
-    let mut item = ui.add_enabled(why_not.is_none(), button);
-    if !hover.is_empty() {
-        item = item.on_hover_text(hover);
-    }
-    if let Some(why) = why_not {
-        item = item.on_disabled_hover_text(why);
-    }
-    let clicked = item.clicked();
+    let item = ui.add_enabled(why_not.is_none(), button);
+    let clicked = hint(item, why_not, hover).clicked();
     if clicked {
         ui.close();
     }
     clicked
+}
+
+/// A menu entry that is on or off, as a check box. The menu stays open.
+fn check(ui: &mut egui::Ui, why_not: Option<&str>, mut on: bool, text: &str, hover: &str) -> bool {
+    let boxed = ui.add_enabled(why_not.is_none(), egui::Checkbox::new(&mut on, text));
+    hint(boxed, why_not, hover).clicked()
+}
+
+/// A menu entry marked while it is on, or while it is the one chosen of
+/// its list, with its key.
+fn choice(
+    ui: &mut egui::Ui,
+    why_not: Option<&str>,
+    on: bool,
+    text: &str,
+    key: &str,
+    hover: &str,
+) -> bool {
+    let button = egui::Button::selectable(on, text).shortcut_text(key);
+    let item = ui.add_enabled(why_not.is_none(), button);
+    let clicked = hint(item, why_not, hover).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// The files of a menu, by their names, with the one in use marked.
+/// Returns the place of the one chosen.
+fn pick(ui: &mut egui::Ui, files: &[PathBuf], in_use: Option<&Path>) -> Option<usize> {
+    let mut chosen = None;
+    for (i, file) in files.iter().enumerate() {
+        let on = in_use == Some(file.as_path());
+        if ui.selectable_label(on, label(file)).clicked() {
+            chosen = Some(i);
+            ui.close();
+        }
+    }
+    chosen
 }
 
 /// Brings the window of this title to the front, and its tab, when a menu
@@ -711,132 +774,156 @@ fn front(ui: &egui::Ui, title: &'static str) {
     crate::dock::bring_to_front(ui.ctx(), title);
 }
 
-/// A menu entry with its key.
-fn entry(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str) -> bool {
-    item(ui, why_not, text, key, "")
-}
-
-/// A menu entry that says what it does when the pointer rests on it.
-fn tip(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, hover: &str) -> bool {
-    item(ui, why_not, text, "", hover)
-}
-
-/// Why menu entries cannot be chosen now.
-const NOT_REAL: &str = "Disconnect the real robot first: Robot > Disconnect";
-const NOT_EDITING: &str = "Close the scene editor first";
-const SCENE_CHANGED: &str = "Save or discard the scene's changes in the scene editor first";
-const NOT_PAUSED: &str = "Pause first";
-const ARM_STAYS: &str = "An arm stays where the scene puts it";
-const NO_LASER: &str = "It needs a laser scanner, a 3D lidar, or a depth camera used as a \
-                        scanner to map. Add one in Robot > Choose sensors…";
-const SHOP_BUSY: &str = "Wait until Get robots has finished";
+/// Why menu entries cannot be chosen now, here and in the search.
+pub const NOT_REAL: &str = "Disconnect the real robot first: Real robot > Disconnect";
+pub const NOT_EDITING: &str = "Close the scene editor first";
+pub const SCENE_CHANGED: &str = "Save or discard the scene's changes in the scene editor first";
+pub const NOT_PAUSED: &str = "Pause first";
 /// The open project in the menu bar.
-const PROJECT: &str = "The project open now: File > Open project… and Save project. A • means \
+const PROJECT: &str = "The project open now: File > Open project… and File > Save. A • means \
                        changes that are not saved yet, in the program or the scene.";
-const CONTINUE: &str = "Let the time run again";
-const PAUSE: &str = "Stop the time, to look closely";
 const START_AGAIN: &str = "Back to the start: the robot where the scene puts it, and the time \
                            at 0";
 const STOP: &str = "Stops the robot at once: driving, the mission and the arm";
-
-const OPEN_PROJECT: &str = "Take up a project again: its robot, scene, program and task, and \
-                            where its real robot is";
-const SAVE_PROJECT: &str = "Keep the robot, the scene, the program and its task, and where the \
-                            real robot is, in one .robosim file";
-const SAVE_PROJECT_AS: &str = "Save the project in a new file";
-const VOICE: &str = "Speak to the robot, and what to install for it";
-const AI_SETTINGS: &str = "Which AI writes programs, answers about runs and drives: a service on \
-                           the internet, or a model on this computer";
-const GET_ROBOTS: &str = "Robots from many makers, ready to use";
-const IMPORT: &str = "Step by step: a robot or scene file, a ROS map, or a robot on the network. \
-                      A 3D model for the scene: Scene > Add a 3D model…";
-const ADD_MODEL: &str = "Put a part or a machine into the scene: an STL, OBJ or DAE file, or a \
-                         part from a CAD program saved as STL. You can also drop the file on \
-                         the window.";
-const EXPORTS: &str = "It goes into a new folder in exports, in the data folder, with a \
-                       README.txt that says how to open it.";
-const RELOAD: &str = "Read the data folder again, after you change files in it";
-const DATA: &str = "Where your robots, scenes, maps, programs and exports are kept";
-const WATCH: &str = "Only watch what a real robot senses. It does not drive.";
-const DRIVE: &str = "Test the mission in the simulation, then let the real robot drive";
-const READ: &str = "Make a robot file from what a ROS 2 robot tells about itself";
-const PAD: &str = "Drive it by hand, with buttons or keys";
-const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
-const NO_ARM: &str = "For robot arms, and robots that carry one, which Robot properties… can \
-                      add. Others have the Drive pad.";
 /// For a robot that carries an arm, in the panel.
 const CARRIED_ARM: &str = "The arm on the robot: drag its tip or turn its joints, and use its \
                            tool. The robot stands still while the arm moves.";
-const FAULTS_TIP: &str = "Make the simulated robot as imperfect as a real one";
-const EDIT_SCENE: &str = "Add walls, things and places, and save the scene";
-const MAPS: &str = "Drive around so the robot maps the place, then keep the map as a scene";
-const FLOOR_PLAN: &str = "A picture of a building's plan becomes a scene: dark lines become walls";
-const PROGRAM: &str = "Tell it what to do: in plain words, or write or record a Python program";
-const MAP_PLACE: &str = "Step by step: map a real place with the robot, and make a scene of it";
-const BY_HAND: &str = "Map a room with a 2D lidar, such as an RPLIDAR, carried by hand and \
-                       plugged into this computer: no robot needed";
-const REPLAY: &str = "Play a ROS 2 recording of a robot, a bag, as if the robot were connected now";
-const SETTINGS: &str = "Style, graphics, updates, data folder and robot addresses, in one place";
-const RESET_LAYOUT: &str = "Programs, navigation, graphs and the terminal go below the 3D view \
-                            again, and the other windows float";
 const NAVIGATION: &str = "A route of spots and places to go to, and the map that it draws";
-
-/// What each export is for.
-fn export_tip(format: Format) -> &'static str {
-    match format {
-        Format::Gazebo => "The robot and the scene as a world for the Gazebo simulator",
-        Format::Mujoco => "The robot and the scene as a file for the MuJoCo simulator",
-        Format::Isaac => "The robot and the scene for NVIDIA Isaac Sim, driven over ROS 2",
-        Format::Urdf => "URDF files for PyBullet, RViz, Webots, Isaac Sim and others",
-    }
-}
+const MORE_LOOK: &str = "Graphics, and what each style suits, in Settings > Look";
 
 impl Menus<'_, '_> {
-    /// The entry that opens the wizard that adds a 3D model to the scene.
-    fn add_model(&mut self, ui: &mut egui::Ui) {
-        let why_not = self.session.is_real().then_some(NOT_REAL);
-        if tip(ui, why_not, "Add a 3D model…", ADD_MODEL) {
-            self.editor.add_model(self.session, self.options);
-            front(ui, "Add a 3D model");
+    /// An entry of the actions' table, as the search shows it too: a check
+    /// box for what is on or off, and greyed out with the reason while it
+    /// cannot be used.
+    fn act(&mut self, ui: &mut egui::Ui, action: Action) {
+        let Some(&(_, path, hover)) = palette::entry(action) else {
+            return;
+        };
+        let why_not = palette::why_not(action, self);
+        let text = palette::text(action, path, self);
+        let key = palette::key(action);
+        let clicked = match palette::state(action, self) {
+            Some(on) if palette::is_choice(action) || !key.is_empty() => {
+                choice(ui, why_not, on, text, key, hover)
+            }
+            Some(on) => check(ui, why_not, on, text, hover),
+            None => item(ui, why_not, text, key, hover),
+        };
+        if clicked {
+            palette::run(action, self, ui.ctx());
         }
     }
 
-    /// Scene > Add a robot here…: a robot of the data folder, to place with
+    /// A submenu of the table's entries, such as File > Export, greyed out
+    /// with the reason while they cannot be used.
+    fn submenu(&mut self, ui: &mut egui::Ui, name: &str, of: fn(Action) -> bool) {
+        let Some(&(first, ..)) = palette::ACTIONS.iter().find(|(a, ..)| of(*a)) else {
+            return;
+        };
+        let why_not = palette::why_not(first, self);
+        ui.add_enabled_ui(why_not.is_none(), |ui| {
+            ui.menu_button(name, |ui| {
+                for &(action, ..) in palette::ACTIONS {
+                    if of(action) {
+                        self.act(ui, action);
+                    }
+                }
+            });
+        })
+        .response
+        .on_disabled_hover_text(why_not.unwrap_or_default());
+    }
+
+    /// A submenu of the robots or the scenes of the data folder, with the
+    /// one in use marked, greyed out with the reason while it cannot be
+    /// used.
+    fn files_menu(&mut self, ui: &mut egui::Ui, name: &str, action: fn(usize) -> Action) {
+        let why_not = palette::why_not(action(0), self);
+        let mut chosen = None;
+        ui.add_enabled_ui(why_not.is_none(), |ui| {
+            ui.menu_button(name, |ui| {
+                let library = &self.files.0;
+                let (files, in_use) = match action(0) {
+                    Action::UseScene(_) => (&library.scenes, Some(self.options.scene.as_path())),
+                    Action::UseRobot(_) => (&library.robots, Some(self.options.robot.as_path())),
+                    _ => {
+                        ui.weak(crate::crew::SLOWER);
+                        (&library.robots, None)
+                    }
+                };
+                chosen = pick(ui, files, in_use);
+            })
+            .response
+            .on_hover_text(palette::hover(action(0)));
+        })
+        .response
+        .on_disabled_hover_text(why_not.unwrap_or_default());
+        if let Some(i) = chosen {
+            palette::run(action(i), self, ui.ctx());
+        }
+    }
+
+    /// Robots > Choose robot to act on, with two robots or more: the robot
+    /// that the windows and the drive pad act on.
+    fn act_on(&mut self, ui: &mut egui::Ui) {
+        let names = &self.session.names;
+        if names.len() < 2 {
+            return;
+        }
+        let now = self.session.chosen();
+        let mut chosen = None;
+        ui.menu_button("Choose robot to act on", |ui| {
+            for (i, name) in names.iter().enumerate() {
+                if ui.selectable_label(i == now, name.as_str()).clicked() {
+                    chosen = Some(i);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_ui(|ui| {
+            ui.label(palette::ACT_ON);
+            ui.label(format!("Now: {}", names[now]));
+        });
+        if let Some(i) = chosen {
+            palette::run(Action::ActOn(i), self, ui.ctx());
+        }
+    }
+
+    /// Robots > Add a robot here: a robot of the data folder, to place with
     /// a click in the view. While it waits for the click, the entry stops it.
     fn add_robot(&mut self, ui: &mut egui::Ui) {
         if self.options.add_robot.is_some() {
             let text = "Click where the robot goes (Esc stops)";
-            if tip(ui, None, text, crate::crew::ADD_ROBOT) {
+            if item(ui, None, text, "", crate::crew::ADD_ROBOT) {
                 self.options.add_robot = None;
             }
             return;
         }
-        let why_not = crate::crew::cannot_add(self.session, self.options, self.editor.open);
-        let mut chosen = None;
-        ui.add_enabled_ui(why_not.is_none(), |ui| {
-            ui.menu_button("Add a robot here…", |ui| {
-                ui.weak(crate::crew::SLOWER);
-                for file in &self.files.0.robots {
-                    if ui.button(label(file)).clicked() {
-                        chosen = Some(file.clone());
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text(crate::crew::ADD_ROBOT);
-        })
-        .response
-        .on_disabled_hover_text(why_not.unwrap_or_default());
-        if chosen.is_some() {
-            self.options.add_robot = chosen;
-            // The next click is for the robot only.
-            self.options.place_robot = false;
+        self.files_menu(ui, "Add a robot here", Action::AddRobot);
+    }
+
+    /// View > Style: the styles, to switch at once. Settings > Look has
+    /// them too, with the graphics.
+    fn style(&mut self, ui: &mut egui::Ui) {
+        for theme in Theme::ALL {
+            let on = self.files.1.theme == theme;
+            let picked = ui
+                .selectable_label(on, theme.name())
+                .on_hover_text(theme.hint())
+                .clicked();
+            if picked {
+                palette::run(Action::Style(theme), self, ui.ctx());
+            }
+        }
+        ui.separator();
+        if item(ui, None, "More in Settings…", "", MORE_LOOK) {
+            palette::run(Action::Section("Look"), self, ui.ctx());
         }
     }
 
-    /// Each window that docks, to show or hide it, and the first layout.
-    /// The open ones come first, to bring to the front.
+    /// Each window, to show or hide it, and the first layout. The open ones
+    /// that dock come first, to bring to the front.
     fn windows(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let open = crate::dock::open_windows(&ctx);
@@ -851,46 +938,18 @@ impl Menus<'_, '_> {
             ui.separator();
             ui.weak("Show or hide");
         }
-        let real = self.session.is_real();
-        let show = &mut *self.show;
-        // As the windows are titled.
-        let windows = [
-            (&mut show.program, "Program"),
-            (&mut show.navigation, "Navigation"),
-            (&mut show.missions, "AI missions"),
-            (&mut self.graphs.open, "Graphs"),
-            (&mut show.terminal, "Terminal"),
-            (&mut show.python, "Python setup"),
-            (&mut self.shop.open, "Get robots"),
-            (&mut show.displays, "Displays"),
-            (&mut show.sensors, "Sensors"),
-            (&mut show.fit, "Choose sensors"),
-            (&mut show.properties, "Robot properties"),
-            (&mut self.voice.open, "Voice"),
-        ];
-        for (open, name) in windows {
-            if ui.checkbox(open, name).changed() && *open {
-                crate::dock::bring_to_front(&ctx, name);
+        for &(action, ..) in palette::ACTIONS {
+            if matches!(action, Action::Window(_)) {
+                self.act(ui, action);
             }
         }
-        let faults = egui::Checkbox::new(&mut show.faults, "Faults");
-        ui.add_enabled(!real, faults)
-            .on_disabled_hover_text(NOT_REAL);
         ui.separator();
-        if tip(ui, None, "Reset layout", RESET_LAYOUT) {
-            crate::dock::reset_layout();
-        }
+        self.act(ui, Action::ResetLayout);
     }
 
-    /// Returns whether to quit.
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut quit = false;
-        let real = self.session.is_real();
-        let editing = self.editor.open;
-        let not_real = real.then_some(NOT_REAL);
-        let not_editing = editing.then_some(NOT_EDITING);
-        // For what changes the robot, the scene, the project or the time.
-        let free = not_real.or(not_editing);
+    /// The menus of the menu bar. Each entry is one of the actions' table,
+    /// which the search lists too.
+    fn ui(&mut self, ui: &mut egui::Ui) {
         if !crate::chrome::OWN_BUTTONS {
             ui.add_space(crate::chrome::MAC_BUTTONS);
         }
@@ -901,365 +960,113 @@ impl Menus<'_, '_> {
             )));
         }
         ui.menu_button("File", |ui| {
-            if item(ui, free, "Open project…", "Ctrl+O", OPEN_PROJECT) {
-                self.show.project = Some(Ask::Open);
-            }
-            if item(ui, free, "Save project", "Ctrl+S", SAVE_PROJECT) {
-                self.show.project = Some(Ask::Save);
-            }
-            if tip(ui, free, "Save project as…", SAVE_PROJECT_AS) {
-                self.show.project = Some(Ask::SaveAs);
-            }
+            self.act(ui, Action::OpenProject);
+            self.act(ui, Action::Save);
+            self.act(ui, Action::SaveAs);
             ui.separator();
-            if tip(ui, None, "Import…", IMPORT) {
-                self.importer.open = true;
-                front(ui, "Import");
-            }
-            ui.add_enabled_ui(!self.shop.busy(), |ui| {
-                ui.menu_button("Export", |ui| {
-                    for format in Format::ALL {
-                        let hover = format!("{}. {EXPORTS}", export_tip(format));
-                        if ui.button(format.name()).on_hover_text(hover).clicked() {
-                            self.shop.export(self.options, self.files, format);
-                            ui.close();
-                        }
-                    }
-                });
-            })
-            .response
-            .on_disabled_hover_text(SHOP_BUSY);
+            self.act(ui, Action::Import);
+            self.submenu(ui, "Export", |a| matches!(a, Action::Export(_)));
             ui.separator();
-            if tip(ui, None, "Open data folder", DATA) {
-                update::open_page(&self.files.0.folder().to_string_lossy());
-            }
-            if tip(ui, None, "Reload files", RELOAD) {
-                self.files.0.refresh();
-            }
+            self.act(ui, Action::DataFolder);
+            self.act(ui, Action::Reload);
             ui.separator();
-            quit = entry(ui, None, "Quit", "");
+            self.act(ui, Action::Settings);
+            ui.separator();
+            self.act(ui, Action::Quit);
         });
-        ui.menu_button("Robot", |ui| {
-            ui.add_enabled_ui(free.is_none(), |ui| {
-                ui.menu_button("Choose a robot", |ui| {
-                    let robots = self.files.0.robots.clone();
-                    for file in robots {
-                        if ui
-                            .selectable_label(file == self.options.robot, label(&file))
-                            .clicked()
-                        {
-                            use_robot(file, self.session, self.options, &self.files.0);
-                            remember(self.files, self.options);
-                            ui.close();
-                        }
-                    }
-                });
-            })
-            .response
-            .on_disabled_hover_text(free.unwrap_or_default());
-            if tip(ui, None, "Get robots…", GET_ROBOTS) {
-                self.shop.open = true;
-                front(ui, "Get robots");
-            }
+        ui.menu_button("Robots", |ui| {
+            self.act_on(ui);
+            self.add_robot(ui);
+            self.files_menu(ui, "Choose a robot", Action::UseRobot);
+            self.act(ui, Action::GetRobots);
             ui.separator();
-            if tip(ui, not_editing, "Connect to a real robot…", WATCH) {
-                self.real.show(Purpose::Watch);
-                front(ui, "real robot");
-            }
-            if tip(ui, not_editing, "Run on the real robot…", DRIVE) {
-                self.real.show(Purpose::Drive);
-                front(ui, "real robot");
-            }
-            if tip(ui, not_real, "Read from a real robot…", READ) {
-                self.importer.read_robot();
-                front(ui, "Import");
-            }
-            if tip(ui, not_editing, "Map a real place…", MAP_PLACE) {
-                // The Map tab of the Navigation window, at its steps.
-                self.show.mapping = true;
-                self.show.navigation = true;
-                front(ui, "Navigation");
-            }
-            if tip(ui, not_editing, "Map with a lidar in your hand…", BY_HAND) {
-                crate::feeds::open(ui.ctx(), crate::feeds::Which::Lidar);
-            }
-            if tip(ui, not_editing, "Replay a recording…", REPLAY) {
-                crate::feeds::open(ui.ctx(), crate::feeds::Which::Replay);
-            }
-            if real && tip(ui, None, "Disconnect", "Back to the simulation") {
-                restart(self.session, self.options);
-            }
+            self.act(ui, Action::Put);
+            self.act(ui, Action::Pad);
+            self.act(ui, Action::Arm);
+            self.act(ui, Action::Poses);
             ui.separator();
-            let put = free.or(self.session.is_arm().then_some(ARM_STAYS));
-            let text = if self.options.place_robot {
-                "Click where, drag the way it faces"
-            } else {
-                "Put it somewhere…"
-            };
-            if tip(ui, put, text, PUT) {
-                self.options.place_robot = !self.options.place_robot;
-            }
-            if tip(ui, None, "Navigation…", NAVIGATION) {
-                self.show.navigation = true;
-                front(ui, "Navigation");
-            }
-            if tip(ui, None, "Sensors…", "See what its sensors sense now") {
-                self.show.sensors = true;
-                front(ui, "Sensors");
-            }
-            if tip(ui, not_real, "Choose sensors…", "Add or remove sensors") {
-                self.show.fit = true;
-                // Its sensors' coverage shows; the toolbar button hides it.
-                self.show.coverage = true;
-                front(ui, "Choose sensors");
-            }
-            let hover = "Size, speeds and where its sensors are, without editing its file";
-            if tip(ui, not_real, "Robot properties…", hover) {
-                self.show.properties = true;
-                front(ui, "Robot properties");
-            }
-            // Any robot with joints: of its 3D model, or of its arm.
-            let why_not = crate::body::why_not(&self.session.cfg);
-            if tip(ui, why_not, "Poses…", crate::body::MENU_TIP) {
-                self.show.body = true;
-                front(ui, crate::body::TITLE);
-            }
-            if tip(ui, not_real, "Faults…", FAULTS_TIP) {
-                self.show.faults = true;
-                front(ui, "Faults");
-            }
-            if tip(ui, None, "Graphs…", "Live graphs of what the robot does") {
-                self.graphs.open = true;
-                front(ui, "Graphs");
-            }
-            let hover = "Record what the robot does, play it back, and compare it with a ghost";
-            if tip(ui, None, "Runs and ghost…", hover) {
-                // The Runs tab of the Navigation window.
-                self.show.runs = true;
-                self.show.navigation = true;
-                front(ui, "Navigation");
-            }
+            self.act(ui, Action::ChooseSensors);
+            self.act(ui, Action::Properties);
+            self.act(ui, Action::Faults);
         });
         ui.menu_button("Scene", |ui| {
-            let changed = self.options.edited.is_some().then_some(SCENE_CHANGED);
-            let choose = free.or(changed);
-            ui.add_enabled_ui(choose.is_none(), |ui| {
-                ui.menu_button("Choose a scene", |ui| {
-                    let scenes = self.files.0.scenes.clone();
-                    for file in scenes {
-                        if ui
-                            .selectable_label(file == self.options.scene, label(&file))
-                            .clicked()
-                        {
-                            let robot = self.options.robot.clone();
-                            let files = &mut *self.files;
-                            let pair = use_pair(robot, file, self.session, self.options, files);
-                            if let Err(e) = pair {
-                                self.session.error = Some(format!("{e:#}"));
-                            }
-                            ui.close();
-                        }
-                    }
-                });
-            })
-            .response
-            .on_disabled_hover_text(choose.unwrap_or_default());
-            if tip(ui, None, "Scenes…", SCENES) {
-                self.show.scenes = true;
-                front(ui, SCENES_TITLE);
-            }
+            self.files_menu(ui, "Choose a scene", Action::UseScene);
+            self.act(ui, Action::Scenes);
             ui.separator();
-            let open = editing.then_some("The scene editor is open already");
-            if tip(ui, not_real.or(open), "Scene editor…", EDIT_SCENE) {
-                self.editor.start(self.session, self.options);
-            }
-            self.add_model(ui);
-            self.add_robot(ui);
-            let laser = self.session.cfg.lidar().is_some();
-            let maps = match (self.session.is_arm(), laser) {
-                (true, _) => Some("An arm does not drive around to map"),
-                (false, false) => Some(NO_LASER),
-                (false, true) => not_editing,
-            };
-            if tip(ui, maps, "Map and make a scene from it", MAPS) {
-                self.show.map = true;
-                self.show.laser = true;
-                self.show.open_map = true;
-                self.show.navigation = true;
-                front(ui, "Navigation");
-            }
-            if tip(ui, not_real, "Make a scene from a floor plan…", FLOOR_PLAN) {
-                self.importer.floor_plan();
-            }
+            self.act(ui, Action::SceneEditor);
+            self.act(ui, Action::AddModel);
+            ui.separator();
+            self.act(ui, Action::FloorPlan);
         });
-        ui.menu_button("Run", |ui| {
-            let paused = self.session.paused;
-            let (text, hover) = if paused {
-                ("Continue", CONTINUE)
-            } else {
-                ("Pause", PAUSE)
-            };
-            if item(ui, free, text, "P", hover) {
-                self.session.paused = !paused;
-            }
-            let step = free.or((!paused).then_some(NOT_PAUSED));
-            if entry(ui, step, "Step 0.05 s", ".") {
-                self.session.step();
-            }
-            // It asks first, as the keys do.
-            if item(ui, free, "Start again…", "R, F5", START_AGAIN) {
-                self.show.restart = true;
-            }
-            ui.add_enabled_ui(free.is_none(), |ui| {
-                ui.menu_button("Speed", |ui| {
-                    for pace in [0.5, 1.0, 2.0, 5.0] {
-                        if ui
-                            .selectable_label(self.session.pace == pace, format!("{pace}x"))
-                            .clicked()
-                        {
-                            self.session.pace = pace;
-                            ui.close();
-                        }
-                    }
-                });
-            })
-            .response
-            .on_disabled_hover_text(free.unwrap_or_default());
+        ui.menu_button("Navigate", |ui| {
+            self.act(ui, Action::Navigation);
+            self.act(ui, Action::Mark);
+            self.act(ui, Action::Send);
             ui.separator();
-            if item(ui, None, "Stop the robot", "Space", STOP) {
-                self.session.stop_now();
-            }
+            self.act(ui, Action::MapScene);
+            self.act(ui, Action::MapReal);
+            self.act(ui, Action::ByHand);
+            self.act(ui, Action::Replay);
+            ui.separator();
+            self.act(ui, Action::Runs);
+            self.act(ui, Action::Graphs);
+            self.act(ui, Action::Sensors);
         });
         ui.menu_button("Program", |ui| {
-            if tip(ui, None, "Program…", PROGRAM) {
-                self.show.program = true;
-                front(ui, "Program");
-            }
-            if tip(ui, None, "Voice…", VOICE) {
-                self.voice.open = true;
-                front(ui, "Voice");
-            }
-            if tip(ui, None, "AI settings…", AI_SETTINGS) {
-                self.show.ai = true;
-                front(ui, "AI settings");
-            }
-            let missions = "The robot plans a task in steps and does it, with photos and tests";
-            if tip(ui, None, "AI missions…", missions) {
-                self.show.missions = true;
-                front(ui, "AI missions");
-            }
+            self.act(ui, Action::Program);
+            self.act(ui, Action::Missions);
+            self.act(ui, Action::Voice);
             ui.separator();
-            let python = "Robo-Sim's own Python, its extras, or this computer's Python";
-            if tip(ui, None, "Python setup…", python) {
-                self.show.python = true;
-                front(ui, "Python setup");
-            }
-            let terminal = "Run commands, such as pip install, with the chosen Python";
-            if tip(ui, None, "Terminal…", terminal) {
-                self.show.terminal = true;
-                front(ui, "Terminal");
-            }
+            self.act(ui, Action::Terminal);
+            self.act(ui, Action::Python);
+            self.act(ui, Action::AiSettings);
+        });
+        ui.menu_button("Simulation", |ui| {
+            self.act(ui, Action::Pause);
+            self.act(ui, Action::Step);
+            self.submenu(ui, "Speed", |a| matches!(a, Action::Speed(_)));
+            self.act(ui, Action::StartAgain);
+            ui.separator();
+            self.act(ui, Action::Stop);
+        });
+        ui.menu_button("Real robot", |ui| {
+            self.act(ui, Action::Connect);
+            self.act(ui, Action::RunReal);
+            self.act(ui, Action::ReadRobot);
+            ui.separator();
+            self.act(ui, Action::Disconnect);
         });
         ui.menu_button("View", |ui| {
-            if entry(ui, None, "Displays…", "") {
-                self.show.displays = true;
-                front(ui, "Displays");
-            }
-            ui.checkbox(&mut self.show.laser, "Laser")
-                .on_hover_text("What the laser scanner measures");
-            ui.checkbox(&mut self.show.map, "Map")
-                .on_hover_text("The map that the robot makes or uses");
-            ui.checkbox(&mut self.show.path, "Path")
-                .on_hover_text("The way the robot plans to go");
-            ui.checkbox(&mut self.show.frames, "Frames (tf)")
-                .on_hover_text("Arrows that show where each part of the robot is");
-            ui.checkbox(&mut self.show.costmaps, "Costmaps and plan")
-                .on_hover_text("Areas a real robot's own planner avoids, and the way it plans");
-            ui.checkbox(&mut self.show.grid, "Floor grid")
-                .on_hover_text("Lines every metre");
+            self.act(ui, Action::Displays);
             ui.separator();
-            let arm = self.session.is_arm();
-            let pad = egui::Checkbox::new(&mut self.show.pad, "Drive pad");
-            let pad = ui.add_enabled(!arm, pad).on_hover_text(PAD);
-            pad.on_disabled_hover_text("For robots that drive. An arm has Move the arm.");
-            // Also for an arm that a wheeled or legged robot carries.
-            let has_arm = self.session.has_arm();
-            let moves = egui::Checkbox::new(&mut self.show.arm, "Move the arm");
-            let moves = ui.add_enabled(has_arm, moves).on_hover_text(ARM);
-            moves.on_disabled_hover_text(NO_ARM);
+            self.act(ui, Action::Laser);
+            self.act(ui, Action::Map);
+            self.act(ui, Action::Path);
+            self.act(ui, Action::Frames);
+            self.act(ui, Action::Costmaps);
+            self.act(ui, Action::Grid);
+            self.act(ui, Action::Coverage);
+            self.act(ui, Action::Reach);
             ui.separator();
-            ui.label("Graphics");
-            let mut graphics = self.files.1.graphics;
-            let choices = [
-                (Graphics::Light, "Light: least power, no shadows"),
-                (Graphics::Full, "Full: shadows and smooth edges"),
-            ];
-            for (this, name) in choices {
-                ui.radio_value(&mut graphics, this, name);
-            }
-            if graphics != self.files.1.graphics {
-                self.files.1.graphics = graphics;
-                self.files.0.save_settings(&self.files.1);
-            }
-            ui.label("Style");
-            let mut theme = self.files.1.theme;
-            for this in Theme::ALL {
-                ui.radio_value(&mut theme, this, this.name());
-            }
-            if theme != self.files.1.theme {
-                self.files.1.theme = theme;
-                self.files.0.save_settings(&self.files.1);
-                set_theme(ui.ctx(), theme);
-            }
+            self.act(ui, Action::ZoomToRobot);
+            self.act(ui, Action::Follow);
             ui.separator();
-            if entry(ui, None, "Zoom to robot", "") {
-                self.options.look = true;
-            }
-            let follow =
-                egui::Button::selectable(self.show.follow, "Follow the robot").shortcut_text("F");
-            if ui.add(follow).clicked() {
-                self.show.follow = !self.show.follow;
-                ui.close();
-            }
-            let mut side = !self.files.1.panel_hidden;
-            let item = ui.checkbox(&mut side, "Side panel");
-            if item.on_hover_text(SIDE).changed() {
-                self.files.1.panel_hidden = !side;
-                self.files.0.save_settings(&self.files.1);
-            }
-            ui.checkbox(&mut self.show.toolbar, "Toolbar")
-                .on_hover_text(TOOLBAR);
-            ui.checkbox(&mut self.show.coverage, "Sensor coverage")
-                .on_hover_text("Shows what each sensor sees, around the robot in the 3D view.");
-            let reach = egui::Checkbox::new(&mut self.show.reach, "Arm reach");
-            let reach = ui.add_enabled(has_arm, reach);
-            let reach = reach.on_hover_text(crate::reach::TIP);
-            reach.on_disabled_hover_text(NO_ARM);
+            self.act(ui, Action::SidePanel);
+            self.act(ui, Action::Toolbar);
+            ui.separator();
+            ui.menu_button("Style", |ui| self.style(ui));
             ui.menu_button("Windows", |ui| self.windows(ui));
             ui.separator();
-            if tip(ui, None, "Settings…", SETTINGS) {
-                self.show.settings = true;
-                front(ui, "Settings");
-            }
+            self.act(ui, Action::Settings);
         });
         ui.menu_button("Help", |ui| {
-            if entry(ui, None, "User guide", "F1") {
-                update::open_page("https://github.com/jmazyar/Robo-Sim/blob/main/docs/guide.md");
-            }
-            if entry(ui, None, "Welcome", "") {
-                self.show.welcome = true;
-                front(ui, "Welcome to Robo-Sim");
-            }
-            if entry(ui, None, "Keyboard shortcuts", "") {
-                self.show.keys = true;
-                front(ui, "Keyboard shortcuts");
-            }
+            self.act(ui, Action::Find);
+            self.act(ui, Action::Guide);
+            self.act(ui, Action::Welcome);
+            self.act(ui, Action::Keys);
             ui.separator();
-            if entry(ui, None, "About Robo-Sim", "") {
-                self.show.about = true;
-                front(ui, "About Robo-Sim");
-            }
+            self.act(ui, Action::About);
         });
-        quit
     }
 }
 
@@ -1282,8 +1089,10 @@ fn shortcuts(ui: &mut egui::Ui) {
         ("Left drag", "Turn the view"),
         ("Shift+left drag", "Move the view"),
         ("Double-click", "Show the whole scene again"),
+        ("Ctrl+K", "Find an action by a word"),
         ("Ctrl+O", "Open a project"),
         ("Ctrl+S", "Save the project"),
+        ("Ctrl+,", "Settings"),
         ("F1", "The user guide"),
         ("", "In the scene editor"),
         ("R", "Turn the chosen thing"),
@@ -1354,7 +1163,7 @@ fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
 
 /// The title of the window that manages the scenes.
 const SCENES_TITLE: &str = "Scenes";
-const SCENES: &str = "Your scenes and the samples: use, rename, edit or delete them";
+pub const SCENES: &str = "Your scenes and the samples: use, rename, edit or delete them";
 const SCENES_ABOUT: &str = "Click a scene to use it. Your own can be renamed, or ticked and \
                             deleted: they go to the Deleted folder in Robo-Sim Data.";
 const SAMPLES_TIP: &str = "They come with the app and stay as they are. Edit one to save a copy \
@@ -1867,9 +1676,6 @@ fn sending_keys(arm: bool, sideways: bool) -> Vec<(&'static str, &'static str)> 
 
 const MORE_KEYS: &str = "The buttons over the 3D view pause, start again and move the view. \
                          Help > Keyboard shortcuts lists all keys.";
-
-const PUT: &str = "Click where it is to stand, and drag the way it is to face. Hold Shift as \
-                   you let go to keep that from it: can it find itself?";
 
 /// How long the hint on sending the robot stays, after a plain click.
 const HINT_TIME: Duration = Duration::from_secs(3);

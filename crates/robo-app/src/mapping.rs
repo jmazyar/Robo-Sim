@@ -29,7 +29,7 @@ const CONNECT: &str = "Connect the app to the robot, in the real robot window. I
 const CONNECT_WHY: &str = "The app draws the map from what the robot's laser scanner sees. No \
                            robot at hand? Choose Practise with a virtual robot there.";
 const NO_LASER: &str = "This robot has nothing to map with: it needs a laser scanner, a 3D \
-                        lidar, or a depth camera used as a scanner, in Robot > Choose sensors. A \
+                        lidar, or a depth camera used as a scanner, in Robots > Choose sensors. A \
                         map from the robot's own SLAM still works: see the next step.";
 const BY_HAND: &str = "No robot? Carry a 2D lidar, such as an RPLIDAR, through the place by \
                        hand, plugged into this computer by USB. The app draws the map from it.";

@@ -48,6 +48,8 @@ pub struct Pilot {
     /// Where the robot really was when its sensors measured, for `truth`
     /// while they arrive late: what arrives is told where it was then.
     history: VecDeque<(f64, Pose)>,
+    /// Since when it has had nothing to do, in simulated seconds.
+    calm_since: Option<f64>,
 }
 
 /// A step that the pilot does by itself, rather than the brain.
@@ -84,6 +86,10 @@ const FARTHEST_APPROACH: f64 = 100.0;
 /// The brain thinks at 20 Hz.
 const THINK_EVERY: u64 = 12;
 
+/// For how long a robot has nothing to do before it may rest, so that its
+/// laser scanners scan less, in seconds: see `Simulation::rests`.
+const CALM: f64 = 2.0;
+
 /// With several robots, each brain hears where the others are twice a
 /// second.
 const OTHERS_EVERY: u64 = STEPS_PER_SECOND as u64 / 2;
@@ -102,6 +108,9 @@ fn brain_for(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Box<dyn Brain>>
     let mut brain = make_brain(cfg)?;
     brain.set_obstacles(&scene.obstacles(cfg)?);
     brain.set_keep_out(&scene.keep_out());
+    // The floor is centred on 0, as the simulation's frame is.
+    let [l, w] = scene.floor.map(f64::from);
+    brain.set_area([0.0, 0.0, l, w]);
     Ok(brain)
 }
 
@@ -124,6 +133,7 @@ impl Pilot {
             arm_too: false,
             camera: cfg.camera().0,
             history: VecDeque::new(),
+            calm_since: None,
         }
     }
 
@@ -385,6 +395,20 @@ impl Pilot {
                 Step::Photo(cameras) => self.photos.push(cameras),
             }
         }
+        // A robot that has had nothing to do for a while may rest.
+        let now = sim.time();
+        let calm = self.manual.is_none()
+            && self.own.is_none()
+            && self.carry.is_none()
+            && !self.tell
+            && self.goals.is_empty()
+            && matches!(self.brain.state(), State::Idle | State::Reached);
+        self.calm_since = if calm {
+            Some(self.calm_since.unwrap_or(now))
+        } else {
+            None
+        };
+        sim.bodies[i].quiet = self.calm_since.is_some_and(|since| now - since >= CALM);
     }
 
     /// What it does after a step of the simulation, in which its robot
@@ -432,8 +456,16 @@ impl Pilot {
             s.located = Some(robo_msgs::PoseStamped { header, pose });
             self.tell = false;
         }
-        if let Some(s) = &sensors {
+        if let Some(s) = &mut sensors {
+            // Scans sent again while the robot rests need not be taken in
+            // again.
+            let again = sim.bodies[i].resent;
+            let scan = s.scan.take_if(|_| again);
             self.brain.sense(s, now);
+            if scan.is_some() {
+                self.brain.same_scan(now);
+                s.scan = scan;
+            }
         }
         if sim.steps.is_multiple_of(THINK_EVERY) {
             let own = self.carry_on(sim, now);
@@ -514,8 +546,8 @@ pub struct Runner {
 impl Runner {
     pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
         let mut brain = brain_for(cfg, scene)?;
-        let sim = Simulation::new(cfg, scene)?;
-        let truth = give_truth(&mut *brain, cfg, &sim)?;
+        let mut sim = Simulation::new(cfg, scene)?;
+        let truth = give_truth(&mut *brain, cfg, &mut sim)?;
         Ok(Self {
             sim,
             lead: Pilot::new(0, brain, truth, cfg),
@@ -542,7 +574,7 @@ impl Runner {
         };
         let mut brain = brain_for(cfg, own.as_ref().unwrap_or(scene))?;
         // Robots are not in the true map, so it is the same without it.
-        let truth = give_truth(&mut *brain, cfg, &self.sim)?;
+        let truth = give_truth(&mut *brain, cfg, &mut self.sim)?;
         let i = self.sim.add_robot(cfg, start)?;
         self.crew.push(Pilot::new(i, brain, truth, cfg));
         Ok(i)
@@ -570,7 +602,7 @@ impl Runner {
     pub fn renew_brain(&mut self, cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<()> {
         let mut brain = brain_for(cfg, scene)?;
         let lead = &mut self.lead;
-        lead.truth = give_truth(&mut *brain, cfg, &self.sim)?;
+        lead.truth = give_truth(&mut *brain, cfg, &mut self.sim)?;
         lead.brain = brain;
         lead.goal = None;
         lead.camera = cfg.camera().0;

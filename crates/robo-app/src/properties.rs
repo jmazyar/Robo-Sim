@@ -25,8 +25,8 @@ const SAVE: &str = "Writes the changes into the robot's file and starts the robo
 const UNDO: &str = "Puts back the values that the robot's file has.";
 const REDO: &str = "Brings back the changes that Undo changes took away.";
 const STALE: &str = "The changes made here earlier were left out: the robot's file changed since.";
-const SENSORS: &str = "To add or take away sensors, use Robot > Choose sensors… instead.";
-const SEVERAL: &str = "It has several of these. Move them in Robot > Choose sensors….";
+const SENSORS: &str = "To add or take away sensors, use Robots > Choose sensors… instead.";
+const SEVERAL: &str = "It has several of these. Move them in Robots > Choose sensors….";
 const IN_FILE: &str =
     "This is only in the robot's file. Change it in any text editor, then load the robot again.";
 const NAME: &str = "What the app calls this robot.";
@@ -37,14 +37,14 @@ const ADD_ARM: &str = "Puts an arm on the robot: on the middle of its back for a
                        at the top of its front for others. One of the arm robots \
                        in the library. Its tools and gripper come along. Move it with Mount \
                        below, then press Save.";
-const NO_ARMS: &str = "The library has no arm robots yet. Get one in Robot > Get robots…, or \
+const NO_ARMS: &str = "The library has no arm robots yet. Get one in Robots > Get robots…, or \
                        import an arm's URDF with File > Import…, then add it here.";
 const CARRIES: &str = "A wheeled or walking robot can carry an arm, such as a Unitree Go2 with \
-                       a D1 arm. Sensors can then sit on the arm's links, in Robot > Choose \
+                       a D1 arm. Sensors can then sit on the arm's links, in Robots > Choose \
                        sensors….";
 const REMOVE_ARM: &str = "Takes the arm off the robot when you press Save. Undo changes brings \
                           it back before that.";
-const ARM_IN_USE: &str = "Sensors sit on the arm. Put them on the robot first, in Robot > Choose \
+const ARM_IN_USE: &str = "Sensors sit on the arm. Put them on the robot first, in Robots > Choose \
                           sensors….";
 const SHARED_MODEL: &str = "The file with the arm's links and joints. The robot's file points to \
                             it where the arm robot keeps it, so both robots share it: keep their \

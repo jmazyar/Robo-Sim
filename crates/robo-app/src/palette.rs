@@ -1125,10 +1125,11 @@ impl Palette {
             let text = text.to_lowercase();
             words.iter().all(|word| text.contains(word))
         };
-        let table = ACTIONS.iter().map(|&(action, path, _)| (action, path));
-        for (action, path) in table.clone().filter(|&(_, path)| fits(path)) {
-            let path = Cow::Borrowed(path);
-            self.found.push(Found { action, path });
+        for &(action, path, _) in ACTIONS {
+            if fits(path) {
+                let path = Cow::Borrowed(path);
+                self.found.push(Found { action, path });
+            }
         }
         if words.is_empty() {
             return;
@@ -1162,10 +1163,11 @@ impl Palette {
             let path = format!("View › Style › {}", theme.name());
             more(A::Style(theme), path);
         }
-        let told = table.filter(|&(action, path)| !fits(path) && fits(hover(action)));
-        for (action, path) in told {
-            let path = Cow::Borrowed(path);
-            self.found.push(Found { action, path });
+        for &(action, path, _) in ACTIONS {
+            if !fits(path) && fits(hover(action)) {
+                let path = Cow::Borrowed(path);
+                self.found.push(Found { action, path });
+            }
         }
     }
 }

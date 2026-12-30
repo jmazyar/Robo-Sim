@@ -26,6 +26,7 @@ mod missions;
 mod mount;
 mod navigation;
 mod pad;
+mod palette;
 mod panel;
 mod programs;
 mod projects;
@@ -550,6 +551,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<navigation::Navigation>()
         .init_resource::<route::Route>()
         .init_resource::<settings::SettingsPage>()
+        .init_resource::<palette::Palette>()
         .init_resource::<projects::Projects>()
         .init_resource::<sources::Sources>()
         .add_systems(PreStartup, |mut egui: ResMut<EguiGlobalSettings>| {
@@ -786,15 +788,16 @@ fn close_requested(mut asked: MessageReader<WindowCloseRequested>, mut show: Res
     }
 }
 
-/// The shortcuts with Ctrl (Cmd on a Mac), the function keys and Esc. Ctrl+S
-/// and Ctrl+O work even while typing. The others wait until no text box has
-/// the keyboard, as Esc is for the text box then.
+/// The shortcuts with Ctrl (Cmd on a Mac), the function keys and Esc. Ctrl+S,
+/// Ctrl+O, Ctrl+K and Ctrl+, work even while typing. The others wait until no
+/// text box has the keyboard, as Esc is for the text box then.
 fn shortcuts(
     mut contexts: EguiContexts,
     mut show: ResMut<Show>,
     mut options: ResMut<Options>,
     session: Res<Session>,
     editor: Res<Editor>,
+    mut palette: ResMut<palette::Palette>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let focused = ctx.memory(|m| m.focused());
@@ -813,6 +816,14 @@ fn shortcuts(
     if command(egui::Key::O) {
         show.project = Some(projects::Ask::Open);
     }
+    // Find an action, and the settings, as in many apps.
+    if command(egui::Key::K) {
+        palette.toggle();
+    }
+    if command(egui::Key::Comma) {
+        show.settings = true;
+        dock::bring_to_front(ctx, "Settings");
+    }
     if typing {
         return Ok(());
     }
@@ -820,7 +831,7 @@ fn shortcuts(
     if pressed(egui::Key::F1) {
         update::open_page(GUIDE);
     }
-    // As Run > Start again…, for the simulation only.
+    // As Simulation > Start again…, for the simulation only.
     if pressed(egui::Key::F5) && !session.is_real() && !editor.open {
         show.restart = true;
     }

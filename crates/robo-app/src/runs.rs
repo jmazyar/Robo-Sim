@@ -95,7 +95,7 @@ const MEASURE: &str = "From the moments that the robot was driven at set speeds:
                        turned more than it was told.";
 const USE: &str = "Writes these numbers into the chosen robot's file, under [motors], and \
                    starts the simulation again, so that the simulated robot answers the same. \
-                   Robot → Faults still work on top of them.";
+                   Robots → Faults still work on top of them.";
 const SIMULATED_RUN: &str = "This is a run of the simulation: a run of a real robot shows how \
                              that robot answers.";
 const DRIVEN: &str = "Driving by hand and by a program both count: the drive pad, the arrow \
@@ -127,6 +127,18 @@ impl Plugin for RunsPlugin {
 /// Where a shape is: its position, and its rotation as x, y, z and w. z is
 /// up.
 pub type ShapePose = ([f32; 3], [f32; 4]);
+
+/// A shape's pose against the robot's first shape, kept small: the shape's
+/// number, its position in steps of [`STEP`] metres, and its rotation in
+/// steps of 1/32767.
+pub type Part = (u16, [i16; 3], [i16; 4]);
+
+/// Metres in a step of a part's position: parts up to 6.5 m from the
+/// robot's first shape are kept small.
+const STEP: f32 = 0.0002;
+/// Every this many frames, a frame has all parts, so that a moment is found
+/// without going far back.
+const KEY: usize = 50;
 
 /// A recorded run.
 #[derive(Serialize, Deserialize)]
@@ -181,8 +193,22 @@ pub struct Frame {
     pub at: [f32; 3],
     /// The way the robot faces, in radians.
     pub heading: f32,
-    /// Where each of the robot's shapes is.
+    /// Where each of the robot's shapes is. Runs recorded before `parts`
+    /// was have it in every frame; newer ones only where a part is too far
+    /// from the first shape to be kept small.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub poses: Vec<ShapePose>,
+    /// Where the robot's first shape is, if it moved since the frame before
+    /// or the frame is a key frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<ShapePose>,
+    /// The other shapes against the first: those that moved against it
+    /// since the frame before, or all of them in a key frame.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+    /// It has the first shape and all parts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub key: bool,
     pub joints: Vec<f32>,
     pub goal: Option<[f32; 3]>,
     /// One for each name; none where there was no value.
@@ -304,10 +330,129 @@ impl Tape {
             return false;
         };
         out.clear();
-        let (a, b) = (&self.frames[a].poses, &self.frames[b].poses);
-        out.extend(a.iter().zip(b).map(|(a, b)| between(*a, *b, share)));
+        self.shapes_into(a, out);
+        if a == b || share <= 0.0 {
+            return true;
+        }
+        // The second frame's after the first's, in the same list, so as not
+        // to allocate every frame.
+        let n = out.len();
+        self.shapes_into(b, out);
+        let both = n.min(out.len() - n);
+        let (first, second) = out.split_at_mut(n);
+        for (a, b) in first.iter_mut().zip(second.iter()) {
+            *a = between(*a, *b, share);
+        }
+        out.truncate(both);
         true
     }
+
+    /// Adds where the robot's shapes are in the `f`th frame to `out`: from
+    /// the key frame before it on, part by part. Nothing when no frame says.
+    fn shapes_into(&self, f: usize, out: &mut Vec<ShapePose>) {
+        let frames = &self.frames[..=f];
+        let Some(from) = frames.iter().rposition(|x| x.key || !x.poses.is_empty()) else {
+            return;
+        };
+        if !frames[from].poses.is_empty() {
+            // A frame after one with every pose is a key frame.
+            out.extend_from_slice(&frames[from].poses);
+            return;
+        }
+        let start = out.len();
+        let still = ([0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+        out.resize(start + self.shapes, still);
+        let mut base = None;
+        for frame in &frames[from..] {
+            base = frame.base.or(base);
+            for &(k, p, q) in &frame.parts {
+                if let Some(pose) = out.get_mut(start + usize::from(k)) {
+                    *pose = unpack(p, q);
+                }
+            }
+        }
+        let Some(base) = base else {
+            out.truncate(start);
+            return;
+        };
+        for pose in &mut out[start..] {
+            *pose = compose(base, *pose);
+        }
+    }
+}
+
+/// Keeps the poses of a run's frames small, as they are recorded: each part
+/// against the robot's first shape, only when it moved, and all of them in
+/// every [`KEY`]th frame.
+#[derive(Default)]
+struct Packer {
+    /// The first shape and the parts in the frame before, if it was packed.
+    base: Option<ShapePose>,
+    parts: Vec<([i16; 3], [i16; 4])>,
+    /// Frames since the last key frame.
+    since_key: usize,
+}
+
+impl Packer {
+    /// Moves `frame`'s poses into its `base` and `parts`. A frame whose
+    /// parts are too far from its first shape keeps its poses.
+    fn pack(&mut self, frame: &mut Frame) {
+        let Some(&first) = frame.poses.first() else {
+            return;
+        };
+        let packed: Option<Vec<_>> = (frame.poses[1..].iter())
+            .map(|pose| pack(relative(first, *pose)))
+            .collect();
+        let Some(packed) = packed else {
+            // The next frame that can be packed is a key frame.
+            self.base = None;
+            return;
+        };
+        let key = self.base.is_none() || self.since_key == 0 || self.parts.len() != packed.len();
+        frame.key = key;
+        frame.base = (key || self.base != Some(first)).then_some(first);
+        frame.parts = (packed.iter().enumerate())
+            .filter(|(k, part)| key || self.parts[*k] != **part)
+            .map(|(k, (p, q))| ((k + 1) as u16, *p, *q))
+            .collect();
+        frame.poses = Vec::new();
+        self.base = Some(first);
+        self.parts = packed;
+        self.since_key = (self.since_key + 1) % KEY;
+    }
+}
+
+/// `pose` against `base`.
+fn relative(base: ShapePose, pose: ShapePose) -> ShapePose {
+    let back = Quat::from_array(base.1).conjugate();
+    let at = back * (Vec3::from(pose.0) - Vec3::from(base.0));
+    (at.to_array(), (back * Quat::from_array(pose.1)).to_array())
+}
+
+/// `pose`, which is against `base`, in the world.
+fn compose(base: ShapePose, pose: ShapePose) -> ShapePose {
+    let turn = Quat::from_array(base.1);
+    let at = Vec3::from(base.0) + turn * Vec3::from(pose.0);
+    (at.to_array(), (turn * Quat::from_array(pose.1)).to_array())
+}
+
+/// A part's pose in steps, or None when it is too far to be kept so.
+fn pack((p, q): ShapePose) -> Option<([i16; 3], [i16; 4])> {
+    let most = f32::from(i16::MAX);
+    let step = |v: f32| {
+        let n = (v / STEP).round();
+        (n.abs() <= most).then_some(n as i16)
+    };
+    let at = [step(p[0])?, step(p[1])?, step(p[2])?];
+    Some((at, q.map(|v| (v.clamp(-1.0, 1.0) * most).round() as i16)))
+}
+
+/// A part's pose from its steps.
+fn unpack(p: [i16; 3], q: [i16; 4]) -> ShapePose {
+    let most = f32::from(i16::MAX);
+    let turn = Vec4::from_array(q.map(|v| f32::from(v) / most));
+    let turn = turn.try_normalize().unwrap_or(Vec4::W);
+    (p.map(|v| f32::from(v) * STEP), turn.to_array())
 }
 
 /// Part of the way from pose `a` to pose `b`: `share` 0 is `a`, and 1 is
@@ -360,6 +505,8 @@ struct Recorder {
     /// of the robot's orders then, as it ends when somebody stops the robot
     /// or tells it something else.
     aim: Option<([f32; 3], u32)>,
+    /// Keeps the frames' poses small.
+    packer: Packer,
     tape: Tape,
 }
 
@@ -379,6 +526,7 @@ impl Recorder {
             senders: Senders::default(),
             fresh: true,
             aim: None,
+            packer: Packer::default(),
             tape,
         }
     }
@@ -403,8 +551,9 @@ impl Recorder {
         self.last.is_none_or(|last| time - last >= every)
     }
 
-    fn add(&mut self, time: f64, frame: Frame) {
+    fn add(&mut self, time: f64, mut frame: Frame) {
         self.last = Some(time);
+        self.packer.pack(&mut frame);
         self.tape.frames.push(Frame {
             t: time - self.start,
             ..frame
@@ -1407,11 +1556,8 @@ fn ghost_meshes(
         let cube = meshes.add(Cuboid::from_length(BOX));
         return vec![cube; tape.shapes];
     };
-    let sim = session.sim();
-    let range = sim.robot_shapes_of(robot);
-    let all = sim.visuals();
-    let visuals = all.into_iter().skip(range.start).take(range.len());
-    visuals
+    // Only this robot's shapes, not the whole scene's.
+    (session.sim().visuals_of(robot).into_iter())
         .map(|v| {
             let (vertices, triangles) = match graphics {
                 Graphics::Light => simplify(v.vertices, v.triangles, MOST_TRIANGLES),
@@ -2164,6 +2310,44 @@ mod tests {
     }
 
     #[test]
+    fn poses_are_kept_small_and_come_back_the_same() {
+        let mut tape = Tape::new("AMR", "Empty", 3, false);
+        let mut packer = Packer::default();
+        let mut wanted = Vec::new();
+        for i in 0..120 {
+            let base = ([i as f32 * 0.05, 1.0, 0.0], Quat::from_rotation_z(0.3).to_array());
+            // The wheel turns for a while, then stops; the body never moves
+            // against the base.
+            let turn = Quat::from_rotation_y(i.min(60) as f32 * 0.1).to_array();
+            let body = compose(base, ([0.3, 0.0, 0.2], STRAIGHT));
+            let wheel = compose(base, ([0.1, 0.2, 0.05], turn));
+            let mut frame = Frame {
+                t: f64::from(i) * 0.1,
+                poses: vec![base, body, wheel],
+                ..Frame::default()
+            };
+            wanted.push(frame.poses.clone());
+            packer.pack(&mut frame);
+            assert!(frame.poses.is_empty());
+            tape.frames.push(frame);
+        }
+        // Only the base moves once the wheel stops.
+        let still = &tape.frames[70];
+        assert!(!still.key && still.parts.is_empty() && still.base.is_some());
+        assert_eq!(tape.frames[50].parts.len(), 2, "a key frame");
+        let mut poses = Vec::new();
+        for (frame, wanted) in tape.frames.iter().zip(&wanted) {
+            assert!(tape.poses_at(frame.t, &mut poses));
+            assert_eq!(poses.len(), 3);
+            for ((p, q), (wp, wq)) in poses.iter().zip(wanted) {
+                let off = Vec3::from(*p).distance(Vec3::from(*wp));
+                let turn = Vec4::from(*q).dot(Vec4::from(*wq)).abs();
+                assert!(off < 1e-3 && turn > 0.9999, "{off} {turn}");
+            }
+        }
+    }
+
+    #[test]
     fn before_the_first_frame_and_after_the_last() {
         let tape = two_frames();
         let mut poses = Vec::new();
@@ -2273,6 +2457,9 @@ mod tests {
             at: [1.0, 2.0, 0.0],
             heading: 0.5,
             poses: vec![([1.0, 2.0, 0.1], TURNED)],
+            base: None,
+            parts: Vec::new(),
+            key: false,
             joints: vec![0.25],
             goal: Some([3.0, 4.0, 0.0]),
             values: vec![None],

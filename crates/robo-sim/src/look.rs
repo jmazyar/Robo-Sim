@@ -453,7 +453,8 @@ fn in_parallel<T: Send>(
 /// takes a while on some systems.
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+    let count = || std::thread::available_parallelism().map_or(1, usize::from);
+    *THREADS.get_or_init(count)
 }
 
 /// Calls `work` with the index of each of `slots`, and the slot to fill, on

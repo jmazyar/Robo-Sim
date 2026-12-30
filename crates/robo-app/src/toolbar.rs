@@ -23,8 +23,8 @@ const ICON: f32 = 15.0;
 const ZOOM_IN: f32 = 0.8;
 const ZOOM_OUT: f32 = 1.25;
 
-/// The speeds of the time, as in Run > Speed: the speed, its name in the
-/// menu, and on the button.
+/// The speeds of the time, as in Simulation > Speed: the speed, its name in
+/// the menu, and on the button.
 const PACES: [(f64, &str, &str); 4] = [
     (0.5, "0.5x", "⏩ 0.5x"),
     (1.0, "1x", "⏩ 1x"),

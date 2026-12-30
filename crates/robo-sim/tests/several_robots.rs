@@ -3,6 +3,7 @@
 
 use robo_brain::State;
 use robo_msgs::{Command, LaserScan, Pose, RobotConfig, Twist, Words};
+use robo_sim::scene::{BoxItem, Surface};
 use robo_sim::suite::{Goal, Suite};
 use robo_sim::{MOST_ROBOTS, Runner, STEPS_PER_SECOND, Scene, Simulation};
 
@@ -62,11 +63,85 @@ fn a_scene_takes_a_few_robots() {
     let (cfg, scene) = load("amr", "empty");
     let mut sim = Simulation::new(&cfg, &scene).unwrap();
     for i in 1..MOST_ROBOTS {
-        let x = 2.0 * i as f32 - 8.0;
-        assert_eq!(sim.add_robot(&cfg, [x, 5.0, 0.0]).unwrap(), i);
+        // In rows of eight, 2 m apart, all on the floor.
+        let x = 2.0 * (i % 8) as f32 - 7.0;
+        let y = 2.0 * (i / 8) as f32 + 3.0;
+        assert_eq!(sim.add_robot(&cfg, [x, y, 0.0]).unwrap(), i);
     }
     assert!(sim.add_robot(&cfg, [0.0, -5.0, 0.0]).is_err());
     assert_eq!(sim.robots(), MOST_ROBOTS);
+}
+
+/// Many robots' scanners scan at once, on several threads: two runs of
+/// the same robots measure the same, ray for ray.
+#[test]
+fn many_robots_scan_the_same_every_time() {
+    let (cfg, scene) = load("amr", "empty");
+    let run = || {
+        let mut sim = Simulation::new(&cfg, &scene).unwrap();
+        for i in 1..MOST_ROBOTS {
+            let x = 2.0 * (i % 8) as f32 - 7.0;
+            let y = 2.0 * (i / 8) as f32 + 3.0;
+            sim.add_robot(&cfg, [x, y, 0.0]).unwrap();
+        }
+        let mut scans = Vec::new();
+        for _ in 0..STEPS_PER_SECOND / 4 {
+            let all = sim.step_all().into_iter().flatten();
+            scans.extend(all.filter_map(|s| s.scan).map(|s| s.ranges));
+        }
+        scans
+    };
+    let first = run();
+    assert_eq!(first.len(), 2 * MOST_ROBOTS);
+    assert!(first == run());
+}
+
+/// A robot that has had nothing to do for a while rests: its scanner scans
+/// once a second, and sends its last scan again in between, which its brain
+/// trusts. Given a goal, it scans as before and gets there.
+#[test]
+fn a_robot_that_rests_scans_less_until_it_has_a_goal() {
+    let (cfg, mut scene) = load("amr", "empty");
+    scene.start = [0.0, 0.0, 0.0];
+    // A wall to see.
+    scene.boxes.push(BoxItem {
+        pos: [3.0, 0.0, 0.5],
+        size: [0.2, 6.0, 1.0],
+        yaw: 0.0,
+        pitch: 0.0,
+        surface: Surface::Plain,
+        mass: None,
+        metal: false,
+        color: None,
+        name: None,
+        walk_to: None,
+        speed: 1.0,
+        walked: 0.0,
+    });
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let mut scans = Vec::new();
+    for _ in 0..4 * STEPS_PER_SECOND {
+        if let Some(scan) = run.step().unwrap().and_then(|s| s.scan) {
+            scans.push(scan);
+        }
+    }
+    // Ten a second all along, each stamped anew.
+    assert_eq!(scans.len(), 40);
+    let stamp = |s: &LaserScan| s.header.stamp.secs();
+    assert!(scans.windows(2).all(|w| stamp(&w[1]) > stamp(&w[0])));
+    // Each one new at first; in the last second, while it rested, few.
+    let new = |scans: &[LaserScan]| {
+        let pairs = scans.windows(2);
+        pairs.filter(|w| w[0].ranges != w[1].ranges).count()
+    };
+    assert_eq!(new(&scans[..10]), 9);
+    let rested = new(&scans[30..]);
+    assert!(rested <= 1, "{rested} new scans");
+    assert_eq!(run.lead.brain.state(), State::Idle);
+    // It goes as soon as it is told.
+    let (state, hit) = run.run_to(Pose::at([1.5, -1.0, 0.0]), 20.0).unwrap();
+    assert_eq!(state, State::Reached);
+    assert!(!hit);
 }
 
 /// The robots' laser scanners see each other, though not themselves.

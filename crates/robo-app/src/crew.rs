@@ -1,5 +1,5 @@
 //! Several robots in one scene: the list that chooses which robot the panel,
-//! the drive pad and the windows act on, Scene > Add a robot here…, and the
+//! the drive pad and the windows act on, Robots > Add a robot here, and the
 //! names and paths of the robots in the 3D view.
 
 use crate::editor::Editor;
@@ -37,7 +37,7 @@ impl Plugin for CrewPlugin {
 /// Said where robots are added.
 pub const SLOWER: &str = "More robots make it slower.";
 
-/// What Scene > Add a robot here… does.
+/// What Robots > Add a robot here does.
 pub const ADD_ROBOT: &str = "Another robot in this scene, with a brain of its own: choose one, \
                              then click in the view where it is to stand. It is saved in the \
                              scene. Simulation only.";
@@ -62,6 +62,22 @@ pub(crate) const COLORS: [[u8; 3]; MOST_ROBOTS] = [
     [160, 130, 255],
     [90, 230, 230],
     [255, 120, 120],
+    [180, 230, 90],
+    [255, 140, 200],
+    [140, 210, 255],
+    [230, 190, 120],
+    [200, 160, 255],
+    [120, 255, 210],
+    [255, 200, 80],
+    [170, 170, 255],
+    [255, 150, 100],
+    [100, 220, 140],
+    [230, 130, 255],
+    [150, 240, 255],
+    [255, 220, 160],
+    [190, 255, 140],
+    [255, 110, 160],
+    [130, 190, 200],
 ];
 
 /// "Robot: main", a list to choose the robot that the panel, the drive pad
@@ -87,7 +103,7 @@ pub fn chooser(ui: &mut egui::Ui, session: &mut Session, id: &str) {
     }
 }
 
-/// Why Scene > Add a robot here… cannot be used now, if it cannot.
+/// Why Robots > Add a robot here cannot be used now, if it cannot.
 pub fn cannot_add(session: &Session, options: &Options, editing: bool) -> Option<&'static str> {
     let why = if session.is_real() {
         ONLY_SIMULATED

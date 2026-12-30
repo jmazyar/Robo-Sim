@@ -1277,7 +1277,7 @@ const NO_LIDAR: &str = "Arms have no 3D lidar.";
 const MADE_UP_LIDAR: &str =
     "The robot's file has no 3D lidar, so this is what one on top of it would measure.";
 const SCAN: &str = "From above: up is ahead.";
-const NO_TOPIC: &str = "No topic is chosen for it yet. Choose it in Robot > Connect to a real \
+const NO_TOPIC: &str = "No topic is chosen for it yet. Choose it in Real robot > Connect to a real \
                         robot…, on the Check page under Topics, or in the robot's file.";
 const FIT: &str = "See all of it again, as large as the room allows.";
 const SEES: &str = "Boxes around the things that the robot recognizes in this picture, with \
@@ -1294,7 +1294,7 @@ const WHOSE: &str = "The robot whose sensors the views show: the same one that t
                      the drive pad act on. A view that records goes on with its own robot.";
 const ADD: &str = "Another view beside these, of another sensor or the same one: four at most.";
 const MOVE: &str = "Robot properties moves the sensors and writes their places into the \
-                    robot's file. Robot > Choose sensors… adds and takes them away.";
+                    robot's file. Robots > Choose sensors… adds and takes them away.";
 const CONNECT: &str = "Untick a sensor to see the robot without it: the simulation starts \
                        again, and the sensor sends nothing. The robot's file stays as it is; \
                        to keep it so, write connected = false in the sensor's table.";
