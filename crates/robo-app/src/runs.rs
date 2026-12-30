@@ -142,6 +142,11 @@ const STEP: f32 = 0.0002;
 /// Every this many frames, a frame has all parts, so that a moment is found
 /// without going far back.
 const KEY: usize = 50;
+/// A thing that can be pushed is kept again in a frame once it moved this
+/// many metres since it was last kept,
+const LOOSE_MOVED: f32 = 0.005;
+/// or turned about half a degree: the cosine of half that turn.
+const LOOSE_TURNED: f32 = 0.99999;
 
 /// A recorded run.
 #[derive(Serialize, Deserialize)]
@@ -246,6 +251,13 @@ pub struct Frame {
     /// once one of them left.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<[f32; 4]>,
+    /// Where the scene's things that move without walking were, such as
+    /// boxes that the robot pushed: each one's number, in the order of
+    /// `Simulation::loose_poses`, and its pose. The first frame has all of
+    /// them, the others only those that moved since they were last kept, to
+    /// put them there again for a dataset. Only the simulation knows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<(u16, ShapePose)>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -439,6 +451,33 @@ impl Packer {
     }
 }
 
+/// Keeps of `now`, where each of the scene's things that can be pushed is,
+/// only those that moved since `kept` had them, and notes them in `kept`.
+/// All of them when there is a different count of them than before.
+fn keep_moved(kept: &mut Vec<ShapePose>, now: &mut Vec<(u16, ShapePose)>) {
+    if kept.len() != now.len() {
+        kept.clear();
+    }
+    now.retain(|&(k, pose)| match kept.get_mut(usize::from(k)) {
+        Some(old) if !apart(*old, pose) => false,
+        Some(old) => {
+            *old = pose;
+            true
+        }
+        None => {
+            kept.push(pose);
+            true
+        }
+    });
+}
+
+/// Whether `b` is noticeably elsewhere than `a`: see [`LOOSE_MOVED`].
+fn apart(a: ShapePose, b: ShapePose) -> bool {
+    let far = Vec3::from(a.0).distance(Vec3::from(b.0)) > LOOSE_MOVED;
+    let same_turn = Quat::from_array(a.1).dot(Quat::from_array(b.1)).abs();
+    far || same_turn < LOOSE_TURNED
+}
+
 /// `pose` against `base`.
 fn relative(base: ShapePose, pose: ShapePose) -> ShapePose {
     let back = Quat::from_array(base.1).conjugate();
@@ -524,6 +563,8 @@ struct Recorder {
     aim: Option<([f32; 3], u32)>,
     /// Keeps the frames' poses small.
     packer: Packer,
+    /// Where the scene's things that move without walking were last kept.
+    loose: Vec<ShapePose>,
     tape: Tape,
 }
 
@@ -544,6 +585,7 @@ impl Recorder {
             fresh: true,
             aim: None,
             packer: Packer::default(),
+            loose: Vec::new(),
             tape,
         }
     }
@@ -572,6 +614,7 @@ impl Recorder {
     fn add(&mut self, time: f64, mut frame: Frame) {
         self.last = Some(time);
         self.packer.pack(&mut frame);
+        keep_moved(&mut self.loose, &mut frame.loose);
         self.tape.frames.push(Frame {
             t: time - self.start,
             ..frame
@@ -1429,6 +1472,13 @@ fn frame_now(session: &Session, tape: &mut Tape, live: bool) -> Frame {
         off,
         walked: if real { Vec::new() } else { sim.walked() },
         others: others_now(session, &tape.others),
+        // All of them: the recorder keeps those that moved.
+        loose: match real {
+            true => Vec::new(),
+            false => (sim.loose_poses().into_iter().enumerate())
+                .map(|(k, pose)| (k as u16, pose))
+                .collect(),
+        },
     }
 }
 
@@ -2584,6 +2634,23 @@ mod tests {
     }
 
     #[test]
+    fn only_things_that_moved_are_kept() {
+        let mut kept = Vec::new();
+        let still = ([1.0, 0.0, 0.25], STRAIGHT);
+        let mut now = vec![(0, still), (1, still)];
+        keep_moved(&mut kept, &mut now);
+        assert_eq!(now.len(), 2, "all of them at first");
+        let pushed = ([1.1, 0.0, 0.25], STRAIGHT);
+        let jiggled = ([1.001, 0.0, 0.25], STRAIGHT);
+        let mut now = vec![(0, jiggled), (1, pushed)];
+        keep_moved(&mut kept, &mut now);
+        assert_eq!(now, [(1, pushed)]);
+        let mut now = vec![(0, still), (1, ([1.1, 0.0, 0.25], TURNED))];
+        keep_moved(&mut kept, &mut now);
+        assert_eq!(now.iter().map(|l| l.0).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
     fn runs_survive_their_file() {
         let mut tape = Tape::new("AMR", "Empty", 1, false);
         tape.names = vec!["Speed m/s".into()];
@@ -2606,6 +2673,7 @@ mod tests {
             off: Some(0.2),
             walked: vec![[1.5, 0.25]],
             others: vec![[2.0, 1.0, 0.0, 0.5]],
+            loose: vec![(2, ([0.5, 0.5, 0.25], TURNED))],
         });
         tape.real = true;
         tape.keeps_told = true;
@@ -2636,6 +2704,7 @@ mod tests {
         );
         assert_eq!(frame.walked, [[1.5, 0.25]]);
         assert_eq!(frame.others, [[2.0, 1.0, 0.0, 0.5]]);
+        assert_eq!(frame.loose, [(2, ([0.5, 0.5, 0.25], TURNED))]);
         assert!(back.real && back.keeps_told);
         assert_eq!(back.told, tape.told);
         assert_eq!(list(&folder), [file]);

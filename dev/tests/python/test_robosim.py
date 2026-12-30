@@ -23,9 +23,10 @@ import robosim
 
 
 @contextlib.contextmanager
-def stand_in_app(state_at):
-    """A stand-in for the app, which answers with `state_at(time)`. Gives
-    what was asked."""
+def stand_in_app(state_at, refuse=lambda request: None):
+    """A stand-in for the app, which answers with `state_at(time)`, or
+    refuses a request with the reason `refuse` gives for it. Gives what was
+    asked."""
     server = socket.create_server(("127.0.0.1", 0))
     asked = []
 
@@ -37,7 +38,11 @@ def stand_in_app(state_at):
                 request = json.loads(line)
                 asked.append(request)
                 now += request.get("seconds", 0)
-                answer = {"ok": True, "state": state_at(now)}
+                why = refuse(request)
+                if why is None:
+                    answer = {"ok": True, "state": state_at(now)}
+                else:
+                    answer = {"ok": False, "error": why}
                 stream.write(json.dumps(answer) + "\n")
                 stream.flush()
 
@@ -1422,6 +1427,29 @@ class Test(unittest.TestCase):
             {"do": "export_run", "name": "", "every": 5},
             {"do": "export_run", "name": "Patrol", "every": 2, "folder": os.path.abspath("out")},
         ])
+
+    def test_export_run_says_why_it_cannot(self):
+        def state_at(now):
+            return {
+                "time": now,
+                "status": "idle",
+                "touching": False,
+                "scan": {"time": now, "ranges": [1.0], "start": 0.0, "step": 0.1},
+                "ranges": [],
+            }
+
+        def refuse(request):
+            if request["do"] == "export_run":
+                return "There is no run called Patrol."
+            return None
+
+        with stand_in_app(state_at, refuse):
+            with robosim.Simulation() as sim:
+                with self.assertRaises(robosim.RoboSimError) as raised:
+                    sim.export_run("Patrol")
+                self.assertEqual(str(raised.exception), "There is no run called Patrol.")
+                # The connection is still there after a refusal.
+                self.assertEqual(sim.time, 0.0)
 
 
 class PictureTest(unittest.TestCase):

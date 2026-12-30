@@ -11,8 +11,9 @@ use crate::theme::orange;
 use bevy::prelude::Mut;
 use bevy_egui::egui;
 use egui::RichText;
-use robo_link::Offer;
-use robo_msgs::{RobotConfig, RobotKind, SensorKind, Topics, first_connected};
+use robo_link::{Offer, Traffic};
+use robo_msgs::{Connection, RobotConfig, RobotKind, SensorKind, Topics, first_connected};
+use std::borrow::Cow;
 use std::path::Path;
 
 /// Something that the robot must send.
@@ -116,6 +117,36 @@ pub(super) fn inspect(
                         change.push((n.key, format!("{:?}", offer.topic)));
                     }
                 });
+            }
+        }
+    }
+    // Read and shown, but not needed to drive.
+    for (key, name, topic) in extras(&session.cfg) {
+        let heard = arriving(real, &topic);
+        match (heard, heard.and_then(|t| t.age)) {
+            (Some(t), Some(age)) if age < FRESH => {
+                let text = format!("{name}: {:.1} per second", t.rate);
+                check(ui, Some(true), text);
+                continue;
+            }
+            (Some(_), Some(age)) => {
+                let text = format!("{name}: nothing came on '{topic}' for {age:.0} s.");
+                check(ui, Some(false), text);
+                continue;
+            }
+            _ => check(ui, None, format!("{name}: waiting for '{topic}'")),
+        }
+        // Only the settings under [topics] can be chosen here.
+        if let Some(key) = key {
+            for offer in fitting_role(real, key) {
+                if offer.topic != topic {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("The robot has '{}' instead.", offer.topic));
+                        if ui.small_button("Use it").clicked() {
+                            change.push((key, format!("{:?}", offer.topic)));
+                        }
+                    });
+                }
             }
         }
     }
@@ -226,6 +257,7 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
     if cfg.imu().is_some() {
         all.push("imu");
     }
+    all.extend(DEVICES.into_iter().filter(|key| has_device(cfg, key)));
     all.extend(["camera", "depth", "cloud", "thermal", "audio", "speech"]);
     let ranges = cfg.ranges().len().min(RANGE_KEYS.len());
     all.extend(&RANGE_KEYS[..ranges]);
@@ -233,6 +265,61 @@ fn roles(cfg: &RobotConfig) -> Vec<&'static str> {
         all.extend(["costmap", "local_costmap", "plan"]);
     }
     all
+}
+
+/// The settings under `[topics]` for the robot's satellite positioning,
+/// compass and barometer, which it has only when its file says so.
+const DEVICES: [&str; 3] = ["gps", "compass", "barometer"];
+
+/// Whether the robot file has the device, sending, that a setting is for.
+fn has_device(cfg: &RobotConfig, key: &str) -> bool {
+    match key {
+        "gps" => cfg.gps().is_some_and(|g| g.connected),
+        "compass" => cfg.compass().is_some_and(|c| c.connected),
+        "barometer" => cfg.barometer().is_some_and(|b| b.connected),
+        _ => false,
+    }
+}
+
+/// Seconds after the last message, before a topic counts as quiet.
+const FRESH: f64 = 2.0;
+
+/// Something that the app reads from the robot, beside what it needs to
+/// drive: the setting under `[topics]`, if there is one, its name, and its
+/// topic.
+type Extra<'a> = (Option<&'static str>, Cow<'a, str>, Cow<'a, str>);
+
+/// What the app reads from the robot beside what it needs to drive: its
+/// satellite positioning, compass and barometer, and the joint angles of its
+/// other arms. Only over ROS 2 and Unitree's connection, which say how their
+/// topics arrive.
+fn extras(cfg: &RobotConfig) -> Vec<Extra<'_>> {
+    let mut all = Vec::new();
+    let topics = matches!(
+        cfg.connection,
+        Connection::Ros2 | Connection::Unitree | Connection::UnitreeG1 | Connection::UnitreeH1
+    );
+    if !topics {
+        return all;
+    }
+    for key in DEVICES {
+        if has_device(cfg, key) {
+            let topic = Cow::Borrowed(topic_of(&cfg.topics, key));
+            all.push((Some(key), Cow::Borrowed(role(key).0), topic));
+        }
+    }
+    for arm in cfg.more_arms() {
+        let name = format!("Joint angles of '{}'", arm.called());
+        let topic = Cow::Owned(arm.topic_of("joint_states"));
+        all.push((None, Cow::Owned(name), topic));
+    }
+    all
+}
+
+/// How the topic arrives, if the app listens to it.
+fn arriving<'a>(real: &'a RealRobot, topic: &str) -> Option<&'a Traffic> {
+    let topic = topic.trim_matches('/');
+    real.traffic.iter().find(|t| t.topic == topic)
 }
 
 /// Settings under `[topics]` that may be left empty.
@@ -301,6 +388,9 @@ fn role(key: &str) -> (&'static str, &'static [&'static str], bool) {
         "thermal" => ("Thermal camera", &["/Image", "/CompressedImage"], true),
         "audio" => ("Microphone", &["/AudioData"], true),
         "speech" => ("Speaker", &["/SoundRequest"], false),
+        "gps" => ("Satellite positioning (GPS)", &["/NavSatFix"], true),
+        "compass" => ("Compass", &["/MagneticField", "/Float64"], true),
+        "barometer" => ("Barometer", &["/FluidPressure"], true),
         _ => match range_index(key) {
             Some(i) => (RANGE_NAMES[i], &["/Range"], true),
             None => ("", &[], false),
@@ -329,6 +419,9 @@ fn explain(key: &str) -> &'static str {
         "imu" => "IMU: how the robot turns and speeds up.",
         "thermal" => "A thermal camera, which sees warmth. Optional.",
         "audio" | "speech" => VOICE_HELP,
+        "gps" => "Satellite positioning (GPS): where the robot is on the Earth. Outdoors only.",
+        "compass" => "Compass: which way the robot faces, from its magnetometer or its heading.",
+        "barometer" => "Barometer: how high the robot is, from the air's pressure.",
         _ => "A range sensor: one distance, to the nearest thing ahead of it. Optional.",
     }
 }
@@ -393,6 +486,9 @@ pub(crate) fn topic_of<'a>(t: &'a Topics, key: &str) -> &'a str {
         "thermal" => &t.thermal,
         "audio" => &t.audio,
         "speech" => &t.speech,
+        "gps" => &t.gps,
+        "compass" => &t.compass,
+        "barometer" => &t.barometer,
         _ => match range_index(key) {
             Some(i) => t.ranges.get(i).map_or("", String::as_str),
             None => "",
@@ -409,6 +505,19 @@ fn fitting<'a>(real: &'a RealRobot, kinds: &[&str], sends: bool) -> Vec<&'a Offe
     fit
 }
 
+/// The robot's topics that fit a setting under `[topics]`. A heading as a
+/// plain number fits the compass only on a topic that ends in "heading", as
+/// the app reads it.
+fn fitting_role<'a>(real: &'a RealRobot, key: &str) -> Vec<&'a Offer> {
+    let (_, kinds, sends) = role(key);
+    let mut fit = fitting(real, kinds, sends);
+    if key == "compass" {
+        let heading = |o: &&Offer| !o.kind.ends_with("/Float64") || o.topic.ends_with("heading");
+        fit.retain(heading);
+    }
+    fit
+}
+
 /// Every topic that the app uses, to choose from the robot's own. Returns
 /// the settings to change.
 fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'static str, String)> {
@@ -416,10 +525,10 @@ fn topics(ui: &mut egui::Ui, cfg: &RobotConfig, real: &RealRobot) -> Vec<(&'stat
     egui::CollapsingHeader::new("Topics").show(ui, |ui| {
         egui::Grid::new("topics").num_columns(3).show(ui, |ui| {
             for key in roles(cfg) {
-                let (name, kinds, sends) = role(key);
+                let name = role(key).0;
                 let optional = OPTIONAL.contains(&key) || range_index(key).is_some();
                 let now = topic_of(&cfg.topics, key);
-                let fit = fitting(real, kinds, sends);
+                let fit = fitting_role(real, key);
                 ui.label(name).on_hover_text(explain(key));
                 let shown = if now.is_empty() { "not used" } else { now };
                 egui::ComboBox::from_id_salt(key)
@@ -831,5 +940,68 @@ mod tests {
         assert_eq!(keys, ["camera", "depth", "cloud"]);
         assert_eq!(found[0].2, "camera/color/image_raw");
         assert_eq!(found[1].2, "camera/depth/image_rect_raw");
+    }
+
+    /// Satellite positioning, a compass and a barometer, for the AMR.
+    const DEVICES_TOML: &str = "\n[type.mobile.gps]\n[type.mobile.compass]\n\
+                                [type.mobile.barometer]\n";
+
+    #[test]
+    fn lists_satellite_positioning_compass_and_barometer_when_the_robot_has_them() {
+        let amr = include_str!("../../../../robots/amr.toml");
+        let cfg = RobotConfig::parse(amr).unwrap();
+        assert!(!roles(&cfg).contains(&"gps"));
+        assert!(extras(&cfg).is_empty());
+        let cfg = RobotConfig::parse(&format!("{amr}{DEVICES_TOML}")).unwrap();
+        let keys = roles(&cfg);
+        for key in DEVICES {
+            assert!(keys.contains(&key), "{key}");
+        }
+        let found = extras(&cfg);
+        let shown: Vec<_> = found.iter().map(|f| (f.0, &*f.2)).collect();
+        assert_eq!(
+            shown,
+            [
+                (Some("gps"), "gps/fix"),
+                (Some("compass"), "imu/mag"),
+                (Some("barometer"), "pressure"),
+            ]
+        );
+        // Nothing has come yet; then the positions come 5 times a second.
+        let mut real = RealRobot::default();
+        assert!(arriving(&real, "gps/fix").is_none());
+        real.traffic.push(Traffic {
+            topic: "gps/fix".into(),
+            rate: 5.0,
+            age: Some(0.1),
+        });
+        assert!(arriving(&real, "/gps/fix").is_some());
+    }
+
+    #[test]
+    fn a_heading_as_a_number_fits_the_compass_only_on_a_heading_topic() {
+        let offer = |topic: &str, kind: &str| Offer {
+            topic: topic.into(),
+            kind: kind.into(),
+            listens: false,
+        };
+        let real = RealRobot {
+            offers: vec![
+                offer("compass/heading", "std_msgs/msg/Float64"),
+                offer("imu/mag", "sensor_msgs/msg/MagneticField"),
+                offer("speed", "std_msgs/msg/Float64"),
+                offer("gps/fix", "sensor_msgs/msg/NavSatFix"),
+            ],
+            ..Default::default()
+        };
+        let fit = |key| {
+            fitting_role(&real, key)
+                .into_iter()
+                .map(|o| o.topic.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fit("compass"), ["compass/heading", "imu/mag"]);
+        assert_eq!(fit("gps"), ["gps/fix"]);
+        assert!(fit("barometer").is_empty());
     }
 }

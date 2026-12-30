@@ -2,7 +2,7 @@
 //! robot's poses, speeds and joints at every frame, and what its cameras and
 //! laser scanners saw at every few frames, made again in the simulation.
 
-use super::{Done, Frame, Runs, Tape, safe, stem};
+use super::{Done, Frame, Runs, ShapePose, Tape, safe, stem};
 use crate::Options;
 use crate::session::Session;
 use anyhow::Context;
@@ -31,8 +31,13 @@ const EXPORT: &str = "Writes the run into a folder of datasets, to learn from: f
 const EVERY: &str = "A picture and a scan at every so many frames: a run has ten frames a \
                      second.";
 const NOTE: &str = "Pictures and scans are made again in the simulation, with the robot, the \
-                    people and the other robots where the run had them: things that were \
-                    pushed stand where the scene starts them.";
+                    people, the other robots and the things that were pushed where the run \
+                    had them.";
+/// The note of runs recorded before runs kept where things that were pushed
+/// were.
+const UNPUSHED_NOTE: &str = "Pictures and scans are made again in the simulation, with the \
+                             robot, the people and the other robots where the run had them: \
+                             things that were pushed stand where the scene starts them.";
 /// The note of runs recorded before runs kept people and other robots.
 const OLDER_NOTE: &str = "Pictures and scans are made again in the simulation, with the robot \
                           where the run had it: people and things that move stand where the \
@@ -231,7 +236,12 @@ fn write(folder: &Path, job: &Job) -> anyhow::Result<()> {
         .collect();
     // Runs recorded before people and other robots were kept have none.
     let kept = !tape.others.is_empty() || tape.frames.iter().any(|f| !f.walked.is_empty());
-    let note = if kept { NOTE } else { OLDER_NOTE };
+    let pushed = tape.frames.iter().any(|f| !f.loose.is_empty());
+    let note = match (pushed, kept) {
+        (true, _) => NOTE,
+        (false, true) => UNPUSHED_NOTE,
+        (false, false) => OLDER_NOTE,
+    };
     let about = json!({
         "format": "robo-sim dataset 1",
         "robot": tape.robot,
@@ -277,8 +287,9 @@ fn sensors(cfg: &RobotConfig) -> (Vec<Camera>, Vec<Lidar>) {
     (cameras, lidars)
 }
 
-/// The pictures and scans of every `job.every`th frame, with the robot put
-/// where the run had it.
+/// The pictures and scans of every `job.every`th frame, with the robot, the
+/// people, the other robots and the things that were pushed put where the
+/// run had them.
 fn see(
     episode: &Path,
     job: &Job,
@@ -303,16 +314,30 @@ fn see(
         })
         .collect();
     let arm = matches!(cfg.kind, RobotKind::Arm(_));
-    for (n, frame) in tape.frames.iter().enumerate().step_by(job.every) {
+    // Where each thing that can be pushed was last kept: a frame has only
+    // those that moved, so every frame is read.
+    let mut loose: Vec<Option<ShapePose>> = Vec::new();
+    for (n, frame) in tape.frames.iter().enumerate() {
+        for &(k, pose) in &frame.loose {
+            let k = usize::from(k);
+            if loose.len() <= k {
+                loose.resize(k + 1, None);
+            }
+            loose[k] = Some(pose);
+        }
+        if !n.is_multiple_of(job.every) {
+            continue;
+        }
         sim.mirror_of(0, &measured(tape, frame, arm));
         for (k, &[x, y, z, heading]) in others.iter().zip(&frame.others) {
             if let Some(k) = *k {
                 sim.mirror_of(k, &standing([x, y, z], heading));
             }
         }
-        // People where they were, and the robots that were put somewhere
-        // seen there.
-        if more || !frame.walked.is_empty() {
+        // Things that were pushed and people where they were, and the
+        // robots that were put somewhere seen there.
+        sim.put_loose(&loose);
+        if more || !frame.walked.is_empty() || !loose.is_empty() {
             sim.put_walkers(&frame.walked);
         }
         for (camera, folder) in cameras.iter().zip(&folders) {

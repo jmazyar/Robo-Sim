@@ -237,6 +237,61 @@ impl crate::Simulation {
         self.world.step();
         self.moves += 1;
     }
+
+    /// Where each of the scene's things that move without walking is now,
+    /// such as boxes that robots push, and doors: in the same order in every
+    /// simulation of the same scene, to put them there again with
+    /// `put_loose`, as a recorded run does. People and other things that
+    /// walk are in `walked`.
+    pub fn loose_poses(&self) -> Vec<([f32; 3], [f32; 4])> {
+        let bodies = &self.world.bodies;
+        let pose = |b: RigidBodyHandle| crate::pair(*bodies[b].position());
+        self.loose_bodies().map(pose).collect()
+    }
+
+    /// Puts the scene's things that move without walking where `poses` has
+    /// them, by their order in `loose_poses`, at once: those without a pose
+    /// stay. To see a moment of a recorded run again: `put_walkers` then
+    /// takes the short step that cameras and scanners need.
+    pub fn put_loose(&mut self, poses: &[Option<([f32; 3], [f32; 4])>]) {
+        if poses.iter().all(Option::is_none) {
+            return;
+        }
+        let handles: Vec<RigidBodyHandle> = self.loose_bodies().collect();
+        for (&b, pose) in handles.iter().zip(poses) {
+            let Some((at, q)) = *pose else {
+                continue;
+            };
+            let turn = Rotation::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
+            let pose = Pose::from_parts(Vector::from(at), turn);
+            let body = &mut self.world.bodies[b];
+            body.set_position(pose, true);
+            body.set_linvel(Vector::ZERO, true);
+            body.set_angvel(Vector::ZERO, true);
+            if body.is_kinematic() {
+                body.set_next_kinematic_position(pose);
+            }
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.moves += 1;
+    }
+
+    /// The bodies of the scene's things that move without walking, each
+    /// once, in the order of `moving_visuals`.
+    fn loose_bodies(&self) -> impl Iterator<Item = RigidBodyHandle> + '_ {
+        let colliders = &self.world.colliders;
+        // Moved into the closures: the iterator outlives this call.
+        let walks = move |b: &RigidBodyHandle| self.walkers.iter().any(|w| w.body == *b);
+        // A body's shapes come one after another.
+        let mut last = None;
+        (self.moving.iter())
+            .take_while(move |&&k| k < self.scenery)
+            .filter_map(move |&k| colliders[self.colors[k].0].parent())
+            .filter(move |b| last.replace(*b) != Some(*b))
+            .filter(move |b| !walks(b))
+    }
 }
 
 /// Whether a box or cylinder is loose: it has a mass, and does not walk.
@@ -369,5 +424,40 @@ impl Scene {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Scene, Simulation};
+    use robo_msgs::RobotConfig;
+
+    /// A box that can be pushed is put again where a run had it; fixed
+    /// boxes and those that walk are not among them.
+    #[test]
+    fn things_that_can_be_pushed_are_put_back() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        let cfg = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
+        let scene = "name = \"Yard\"\nfloor = [20.0, 20.0]\n\
+                     [[box]]\npos = [-2.0, 3.0, 0.25]\nsize = [0.5, 0.5, 0.5]\n\
+                     [[box]]\npos = [2.0, 3.0, 0.25]\nsize = [0.5, 0.5, 0.5]\nmass = 5.0\n\
+                     [[box]]\npos = [0.0, -3.0, 0.25]\nsize = [0.5, 0.5, 0.5]\n\
+                     walk_to = [2.0, -3.0]\n";
+        let scene = Scene::parse(scene).unwrap();
+        let mut sim = Simulation::new(&cfg, &scene).unwrap();
+        let poses = sim.loose_poses();
+        assert_eq!(poses.len(), 1, "only the box with a mass");
+        let (at, _) = poses[0];
+        assert!((at[0] - 2.0).abs() < 0.01 && (at[1] - 3.0).abs() < 0.01, "{at:?}");
+        let turned = [0.0, 0.0, 0.5_f32.sin(), 0.5_f32.cos()];
+        sim.put_loose(&[Some(([4.0, 5.0, 0.25], turned))]);
+        let walked = sim.walked();
+        sim.put_walkers(&walked);
+        let (at, q) = sim.loose_poses()[0];
+        assert!((at[0] - 4.0).abs() < 0.02 && (at[1] - 5.0).abs() < 0.02, "{at:?}");
+        assert!((q[2] - turned[2]).abs() < 0.01, "{q:?}");
+        // Nothing to put: it stays.
+        sim.put_loose(&[None]);
+        assert!((sim.loose_poses()[0].0[0] - 4.0).abs() < 0.02);
     }
 }
