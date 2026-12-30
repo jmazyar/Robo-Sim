@@ -1401,6 +1401,28 @@ class Test(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("The crate is at", done.stdout)
 
+    def test_export_run_gives_the_datasets_folder(self):
+        def state_at(now):
+            return {
+                "time": now,
+                "status": "idle",
+                "touching": False,
+                "scan": {"time": now, "ranges": [1.0], "start": 0.0, "step": 0.1},
+                "ranges": [],
+                "dataset": "/data/datasets/run-1",
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation() as sim:
+                self.assertEqual(sim.export_run(), "/data/datasets/run-1")
+                folder = sim.export_run("Patrol", folder="out", every=2.7)
+        self.assertEqual(folder, "/data/datasets/run-1")
+        exports = [r for r in asked if r["do"] == "export_run"]
+        self.assertEqual(exports, [
+            {"do": "export_run", "name": "", "every": 5},
+            {"do": "export_run", "name": "Patrol", "every": 2, "folder": os.path.abspath("out")},
+        ])
+
 
 class PictureTest(unittest.TestCase):
     def test_a_colour_camera_measures_no_distance(self):
@@ -1412,6 +1434,29 @@ class PictureTest(unittest.TestCase):
         self.assertIsNone(picture.distance(1, 1))
         self.assertIsNone(picture.place(1, 1))
         self.assertEqual(picture.pixel(1, 1), (0, 0, 0))
+
+    def test_a_fisheye_pixel_is_placed_along_its_ray(self):
+        depth = struct.pack("<9H", *[2000] * 9)
+        data = {"width": 3, "height": 3, "rgb": base64.b64encode(bytes(27)).decode(),
+                "depth": base64.b64encode(depth).decode(), "fov": 90.0, "fisheye": True,
+                "position": [0.1, 0.0, 0.3], "tilt": 0.0, "things": []}
+        picture = robosim.Picture(data, ((0.0, 0.0, 0.0), 0.0), False)
+        self.assertTrue(picture.fisheye)
+        # The middle pixel looks straight ahead.
+        x, y, z = picture.place(1, 1)
+        self.assertAlmostEqual(x, 2.1)
+        self.assertAlmostEqual(y, 0.0)
+        self.assertAlmostEqual(z, 0.3)
+        # Half the view, 45 degrees, is 1.5 pixels evenly: the pixel left of
+        # the middle is 30 degrees off. Its 2 m are along its ray.
+        x, y, z = picture.place(0, 1)
+        self.assertAlmostEqual(math.hypot(x - 0.1, y), 2.0)
+        self.assertAlmostEqual(math.atan2(y, x - 0.1), math.radians(30))
+        self.assertAlmostEqual(picture.direction(0), math.radians(30))
+        self.assertAlmostEqual(z, 0.3)
+        # A camera without a fisheye lens measures how far ahead: 2 m.
+        flat = robosim.Picture(dict(data, fisheye=False), ((0.0, 0.0, 0.0), 0.0), False)
+        self.assertAlmostEqual(flat.place(0, 1)[0], 2.1)
 
 
 class HuggingFaceTest(unittest.TestCase):

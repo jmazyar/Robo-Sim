@@ -281,10 +281,15 @@ pub fn window(
     state.tools = tools;
     match order {
         // In the simulation, the tool of an arm beside the first goes along
-        // a straight line, as the first one's does; else, and as the next
-        // step, the arm goes there joint by joint.
+        // a straight line, as the first one's does, now or as the next step;
+        // else the arm goes there joint by joint.
         Some(Order::Tool(at, later)) if which > 0 => {
-            if later || !session.move_tool_of(which, at) {
+            let taken = if later {
+                session.line_of_later(which, at)
+            } else {
+                session.move_tool_of(which, at)
+            };
+            if !taken {
                 let goal = Pose {
                     position: at,
                     orientation: DOWN,

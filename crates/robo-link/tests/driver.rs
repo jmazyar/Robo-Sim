@@ -49,6 +49,7 @@ fn listens_first_and_then_drives_to_the_same_places() {
     let terms = |cfg: &RobotConfig| Terms {
         obstacles: scene.obstacles(cfg).unwrap(),
         keep_out: scene.keep_out(),
+        steep: Vec::new(),
         stands_at: None,
         map: None,
         find: false,
@@ -141,6 +142,7 @@ fn two_robots_are_driven_apart() {
         driver.drive(Terms {
             obstacles: scene.obstacles(&cfg).unwrap(),
             keep_out: scene.keep_out(),
+            steep: Vec::new(),
             stands_at: Some(at),
             map: None,
             find: false,
@@ -202,6 +204,7 @@ fn arm_steps_that_cannot_be_done_fail() {
         driver.drive(Terms {
             obstacles: scene.obstacles(&cfg).unwrap(),
             keep_out: scene.keep_out(),
+            steep: Vec::new(),
             stands_at: None,
             map: None,
             find: false,

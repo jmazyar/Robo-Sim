@@ -1545,6 +1545,10 @@ fn line(goal: &Goal, arm: bool, places: &[Place]) -> String {
             )
         }
         Goal::Body { body } => format!("robot.body_pose({:?})", body.as_str()),
+        Goal::Line { arm: Some(arm), .. } => format!(
+            "robot.arms[{:?}].move_tool({x}, {y}, {z}, straight=True)",
+            arm.as_str()
+        ),
         Goal::Line { .. } => format!("robot.move_tool({x}, {y}, {z}, straight=True)"),
         Goal::Posture(Posture::Sit) => "robot.sit()".to_owned(),
         Goal::Posture(Posture::Stand) => "robot.stand()".to_owned(),

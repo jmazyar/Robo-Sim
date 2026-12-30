@@ -471,6 +471,38 @@ fn the_other_arms_tool_moves_along_a_line() {
     assert!(moved < 0.02, "the robot moved {moved} m");
 }
 
+/// A line step that names the arm "left" moves that arm's tool, as a step
+/// of the robot's steps; a name that no arm has fails the steps.
+#[test]
+fn a_line_step_moves_the_named_arms_tool() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_two_arms();
+    cfg.navigation.localization = Localization::Perfect;
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    for _ in 0..STEPS_PER_SECOND {
+        run.step().unwrap();
+    }
+    let first = tip(&run.sim);
+    let from = run.sim.arm_tool_point_of(0, 1).expect("the left arm");
+    let goal = [from[0] + 0.05, from[1] + 0.05, from[2] + 0.1];
+    let left = Words::new("left").unwrap();
+    run.lead.goals = vec![Step::LineOf(left, Pose::at(goal))].into();
+    finish(&mut run, 15.0);
+    assert_eq!(run.lead.failed, None);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    let reached = run.sim.arm_tool_point_of(0, 1).expect("the left arm");
+    let off = distance(reached, goal);
+    assert!(off < 0.02, "the left tool stopped {off} m from the goal");
+    let still = distance(tip(&run.sim), first);
+    assert!(still < 0.02, "the first tool moved {still} m");
+    let right = Words::new("right").unwrap();
+    run.lead.goals = vec![Step::LineOf(right, Pose::at(goal))].into();
+    finish(&mut run, 1.0);
+    let failed = run.lead.failed.take().unwrap_or_default();
+    assert!(failed.contains("no arm called 'right'"), "{failed}");
+}
+
 /// A touch sensor in the table of the arm called "left" sits on that arm's
 /// tool, and feels what is around it there.
 #[test]

@@ -2783,6 +2783,8 @@ struct Real {
     asked_at: Instant,
     /// The scene's zones to keep out of, if one was given.
     keep_out: Vec<[f64; 4]>,
+    /// The scene's ground too steep for the robot.
+    steep: Vec<[f64; 4]>,
 }
 
 impl Real {
@@ -2802,7 +2804,8 @@ impl Real {
             "speed must be above 0 and at most 1"
         );
         let robot = RobotConfig::load(find_robot(data, robot)?)?;
-        let keep_out = scene.keep_out_for(&robot);
+        let keep_out = scene.zones_kept_out();
+        let steep = scene.steep_for(&robot);
         let mut slow = robot.clone();
         slow.slow_down(speed);
         let seat = Seat::new(0, robot, scene)?;
@@ -2818,6 +2821,7 @@ impl Real {
             start: Instant::now(),
             asked_at: Instant::now(),
             keep_out,
+            steep,
         };
         // Until the robot has said something.
         for _ in 0..100 {
@@ -2863,6 +2867,7 @@ impl Real {
                 cfg: self.slow.clone(),
                 obstacles: Vec::new(),
                 keep_out: self.keep_out.clone(),
+                steep: self.steep.clone(),
                 stands_at: None,
                 map: None,
                 find: false,

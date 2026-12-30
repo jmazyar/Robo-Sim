@@ -15,6 +15,9 @@ pub enum Order {
     Facing([f64; 3], f64),
     /// An arm's tool along a straight line.
     Line([f64; 3]),
+    /// The tool of the arm with this name, one beside the robot's first,
+    /// along a straight line.
+    LineOf([f64; 3], String),
     /// Closes the gripper, or turns the tool on, if true.
     Grip(bool),
     Tool(String),
@@ -35,7 +38,11 @@ impl Order {
         match *goal {
             Goal::At(at) => Order::At(at),
             Goal::Facing { at, heading } => Order::Facing(at, heading),
-            Goal::Line { line } => Order::Line(line),
+            Goal::Line { line, arm: None } => Order::Line(line),
+            Goal::Line {
+                line,
+                arm: Some(arm),
+            } => Order::LineOf(line, arm.to_string()),
             Goal::Hand(hand) => Order::Grip(matches!(hand, Hand::Close)),
             Goal::Tool { tool } => Order::Tool(tool.to_string()),
             Goal::Wait { wait } => Order::Wait(wait),
@@ -59,7 +66,14 @@ impl Order {
                 at: *at,
                 heading: *heading,
             },
-            Order::Line(line) => Goal::Line { line: *line },
+            Order::Line(line) => Goal::Line {
+                line: *line,
+                arm: None,
+            },
+            Order::LineOf(line, arm) => Goal::Line {
+                line: *line,
+                arm: Some(Words::new(arm).ok()?),
+            },
             Order::Grip(true) => Goal::Hand(Hand::Close),
             Order::Grip(false) => Goal::Hand(Hand::Open),
             Order::Tool(tool) => Goal::Tool {
@@ -91,7 +105,9 @@ impl Order {
     /// Where the step goes, if it goes somewhere.
     pub fn point(&self) -> Option<[f64; 3]> {
         match self {
-            Order::At(at) | Order::Facing(at, _) | Order::Line(at) => Some(*at),
+            Order::At(at) | Order::Facing(at, _) | Order::Line(at) | Order::LineOf(at, _) => {
+                Some(*at)
+            }
             _ => None,
         }
     }

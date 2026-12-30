@@ -334,6 +334,7 @@ mod tests {
             radius: 0.3,
             current: &[],
             keep_out: &[],
+            steep: &[],
             others: &[],
         }
     }

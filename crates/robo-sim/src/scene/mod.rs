@@ -509,13 +509,26 @@ impl Scene {
     /// The zones to keep out of, and the ground steeper than `limit`, in
     /// degrees.
     fn keep_out_steeper(&self, limit: f64) -> Vec<[f64; 4]> {
-        let area = |z: &Zone| [z.at[0], z.at[1], z.size[0], z.size[1]].map(f64::from);
-        let areas = self.zones.iter().filter(|z| z.keep_out);
-        let mut out: Vec<[f64; 4]> = areas.map(area).collect();
+        let mut out = self.zones_kept_out();
         if let Some(t) = &self.terrain {
             out.extend(t.steep_areas(limit));
         }
         out
+    }
+
+    /// Only the zones to keep out of, as `Brain::set_keep_out` takes them.
+    pub fn zones_kept_out(&self) -> Vec<[f64; 4]> {
+        let area = |z: &Zone| [z.at[0], z.at[1], z.size[0], z.size[1]].map(f64::from);
+        let areas = self.zones.iter().filter(|z| z.keep_out);
+        areas.map(area).collect()
+    }
+
+    /// Only the ground steeper than the `max_slope` of the robot made from
+    /// `robot`, as `Brain::set_steep` takes it.
+    pub fn steep_for(&self, robot: &RobotConfig) -> Vec<[f64; 4]> {
+        let limit = robot.max_slope().unwrap_or(STEEP);
+        let steep = self.terrain.as_ref().map(|t| t.steep_areas(limit));
+        steep.unwrap_or_default()
     }
 
     pub fn zone(&self, name: &str) -> Option<&Zone> {

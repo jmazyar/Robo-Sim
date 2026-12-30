@@ -163,8 +163,12 @@ fn unmet(states: &[&str], sim: &Simulation) -> anyhow::Result<Option<String>> {
 pub enum Goal {
     At([f64; 3]),
     /// An arm's tool along a straight line, written `{ line = [x, y, z] }`.
+    /// With `arm = "left"`, the tool of that arm, one of the robot's arms
+    /// beside its first.
     Line {
         line: [f64; 3],
+        #[serde(default)]
+        arm: Option<Words>,
     },
     /// A place to stand, facing `heading` degrees there: 0 along x, 90 along
     /// y. Written `{ at = [x, y, z], heading = 90.0 }`.
@@ -235,7 +239,11 @@ impl Goal {
     pub fn step(&self) -> Step {
         match self {
             Goal::At(p) => Step::Go(Pose::at(*p)),
-            Goal::Line { line } => Step::Line(Pose::at(*line)),
+            Goal::Line { line, arm: None } => Step::Line(Pose::at(*line)),
+            Goal::Line {
+                line,
+                arm: Some(arm),
+            } => Step::LineOf(*arm, Pose::at(*line)),
             Goal::Facing { at, heading } => Step::Go(facing(*at, *heading)),
             Goal::Hand(h) => Step::Grip(matches!(h, Hand::Close)),
             Goal::Tool { tool } => Step::UseTool(*tool),
@@ -252,7 +260,7 @@ impl Goal {
 
     pub fn point(&self) -> Option<[f64; 3]> {
         match self {
-            Goal::At(p) | Goal::Line { line: p } | Goal::Facing { at: p, .. } => Some(*p),
+            Goal::At(p) | Goal::Line { line: p, .. } | Goal::Facing { at: p, .. } => Some(*p),
             Goal::Hand(_) | Goal::Tool { .. } => None,
             Goal::Wait { .. } | Goal::Say { .. } | Goal::Find { .. } => None,
             Goal::Approach { .. } | Goal::Body { .. } => None,
@@ -821,6 +829,10 @@ impl Suite {
             // The tool of an arm that a robot carries goes to points in the
             // world.
             let tip = match goal {
+                Goal::Line { arm: Some(arm), .. } => {
+                    let k = robot.arm_index(arm.as_str());
+                    k.and_then(|k| run.sim.arm_tool_point_of(0, k))
+                }
                 Goal::Line { .. } if chain.is_none() => run.sim.tool_point(),
                 _ => None,
             };
@@ -1129,6 +1141,22 @@ mod tests {
         assert_eq!(Compare::split(plain)?.1, plain);
         let wrong = format!("{plain}[compare]\nplanner = [\"b-star\"]\n");
         assert!(Compare::split(&wrong).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_may_name_the_arm_whose_tool_goes() -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        struct Goals {
+            goals: Vec<Goal>,
+        }
+        let text = "goals = [{ line = [0.4, 0.0, 0.3] }, \
+                    { line = [0.1, 0.2, 0.3], arm = \"left\" }]";
+        let Goals { goals } = toml::from_str(text)?;
+        assert_eq!(goals[0].step(), Step::Line(Pose::at([0.4, 0.0, 0.3])));
+        let left = Step::LineOf(Words::new("left")?, Pose::at([0.1, 0.2, 0.3]));
+        assert_eq!(goals[1].step(), left);
+        assert_eq!(goals[1].point(), Some([0.1, 0.2, 0.3]));
         Ok(())
     }
 }

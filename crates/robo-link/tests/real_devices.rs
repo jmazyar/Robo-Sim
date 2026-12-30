@@ -199,6 +199,7 @@ fn an_extra_arm_moves_on_its_own_topics_and_stops() {
     driver.drive(Terms {
         obstacles: scene.obstacles(&cfg).unwrap(),
         keep_out: scene.keep_out(),
+        steep: Vec::new(),
         stands_at: None,
         map: None,
         find: false,
@@ -260,6 +261,7 @@ fn an_extra_arms_gripper_closes_on_its_own_topic() {
     driver.drive(Terms {
         obstacles: scene.obstacles(&cfg).unwrap(),
         keep_out: scene.keep_out(),
+        steep: Vec::new(),
         stands_at: None,
         map: None,
         find: false,

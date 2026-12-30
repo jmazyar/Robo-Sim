@@ -84,7 +84,8 @@ fn main() -> anyhow::Result<()> {
     if let Some(scene) = &args.scene {
         let scene = Scene::load(scene)?;
         brain.set_obstacles(&scene.obstacles(&cfg)?);
-        brain.set_keep_out(&scene.keep_out_for(&cfg));
+        brain.set_keep_out(&scene.zones_kept_out());
+        brain.set_steep(&scene.steep_for(&cfg));
     }
     if let Some(map) = &args.map {
         brain.set_map(GridMap::load(map)?);

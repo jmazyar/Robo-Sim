@@ -644,7 +644,8 @@ impl Session {
         };
         link.driver.drive(Terms {
             obstacles: scene.obstacles(&cfg)?,
-            keep_out: scene.keep_out_for(&cfg),
+            keep_out: scene.zones_kept_out(),
+            steep: scene.steep_for(&cfg),
             stands_at: stands,
             map,
             find,
@@ -1309,9 +1310,9 @@ impl Session {
         };
         let line = on_robot(robot, arm, Pose::at(at)).position;
         if later {
-            self.then(Goal::Line { line });
+            self.then(Goal::Line { line, arm: None });
         } else {
-            self.go_to(Goal::Line { line });
+            self.go_to(Goal::Line { line, arm: None });
             self.arm_order = Some((self.chosen, self.orders));
         }
     }
@@ -1344,6 +1345,32 @@ impl Session {
         }
         self.goal = Some(goal);
         self.arm_order = Some((self.chosen, self.orders));
+        true
+    }
+
+    /// As `move_tool_of`, as the next step: the tool of the robot's arm
+    /// number `arm`, one of those beside its first, goes to `at` along a
+    /// straight line after what the robot does now. Only in the simulation:
+    /// false when it was not taken, such as on a real robot.
+    pub fn line_of_later(&mut self, arm: usize, at: [f64; 3]) -> bool {
+        if arm == 0 || self.is_real() {
+            return false;
+        }
+        let Some(cfg) = self.cfg.more_arms().get(arm - 1) else {
+            return false;
+        };
+        let Ok(name) = Words::new(cfg.called()) else {
+            return false;
+        };
+        let Some(robot) = self.pose() else {
+            self.notice = Some(UNPLACED.into());
+            return true;
+        };
+        let line = on_robot(robot, cfg, Pose::at(at)).position;
+        self.then(Goal::Line {
+            line,
+            arm: Some(name),
+        });
         true
     }
 
@@ -1395,7 +1422,10 @@ impl Session {
         // Home is the same on every run; other angles go where the tool went.
         let record = match goal {
             _ if name == HOME_POSE => Some(Goal::Pose { pose: words }),
-            Some(g) if carried => Some(Goal::Line { line: g.position }),
+            Some(g) if carried => Some(Goal::Line {
+                line: g.position,
+                arm: None,
+            }),
             Some(g) => Some(Goal::At(g.position)),
             None => None,
         };
@@ -1611,7 +1641,11 @@ impl Session {
 
     fn step_for(&self, goal: &Goal) -> Step {
         match goal {
-            Goal::Line { line } => Step::Line(self.tool_pose(*line)),
+            Goal::Line { line, arm: None } => Step::Line(self.tool_pose(*line)),
+            Goal::Line {
+                line,
+                arm: Some(arm),
+            } => Step::LineOf(*arm, self.tool_pose(*line)),
             // Only robots that stand on the floor or fly face a way.
             Goal::Facing { .. } if !self.is_arm() => goal.step(),
             _ => match goal.point() {

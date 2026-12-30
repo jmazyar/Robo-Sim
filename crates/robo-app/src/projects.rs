@@ -176,7 +176,7 @@ impl SavedStep {
                 heading: Some(heading),
                 ..none
             },
-            Goal::Line { line } => Self {
+            Goal::Line { line, .. } => Self {
                 line: Some(line),
                 ..none
             },
@@ -237,7 +237,10 @@ impl SavedStep {
                 heading: *heading,
             },
             Self { at: Some(at), .. } => Goal::At(*at),
-            Self { line: Some(l), .. } => Goal::Line { line: *l },
+            Self { line: Some(l), .. } => Goal::Line {
+                line: *l,
+                arm: None,
+            },
             Self { hand: Some(h), .. } => match h.as_str() {
                 "close" | "on" => Goal::Hand(Hand::Close),
                 "open" | "off" => Goal::Hand(Hand::Open),
@@ -632,6 +635,7 @@ mod tests {
             },
             Goal::Line {
                 line: [0.4, 0.0, 0.3],
+                arm: None,
             },
             Goal::Hand(Hand::Close),
             Goal::Hand(Hand::Open),

@@ -183,6 +183,7 @@ impl Navigator {
             radius,
             current: &self.path,
             keep_out: &self.keep_out,
+            steep: &self.steep,
             others: &self.others,
         };
         Some(paths::plan(

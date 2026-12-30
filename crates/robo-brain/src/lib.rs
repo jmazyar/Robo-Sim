@@ -68,6 +68,10 @@ pub trait Brain: Send + Sync {
     /// Areas to keep out of, though nothing is there: x and y of the centre,
     /// the length along x, and the width along y.
     fn set_keep_out(&mut self, _areas: &[[f64; 4]]) {}
+    /// Ground too steep for the robot, as `set_keep_out` takes areas. Kept
+    /// out of the same way, though a goal there is refused with its own
+    /// reason.
+    fn set_steep(&mut self, _areas: &[[f64; 4]]) {}
     /// Other robots around it, which move: x and y of each on the map, and
     /// how far around that it takes room, in metres. Paths keep clear of
     /// them, as of people. A simulation with several robots tells each one

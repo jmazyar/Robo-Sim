@@ -87,6 +87,8 @@ pub struct Navigator {
     obstacles: Vec<Obstacle>,
     /// Areas that the path keeps out of, as `Brain::set_keep_out` gives them.
     keep_out: Vec<[f64; 4]>,
+    /// Ground too steep to go on, as `Brain::set_steep` gives it.
+    steep: Vec<[f64; 4]>,
     /// Other robots, as `Brain::set_others` gives them.
     others: Vec<[f64; 3]>,
     /// Where the robot can go, as `Brain::set_area` gives it.
@@ -239,6 +241,7 @@ impl Navigator {
             height: 0.3,
             obstacles: Vec::new(),
             keep_out: Vec::new(),
+            steep: Vec::new(),
             others: Vec::new(),
             area: None,
             range_sensors: Vec::new(),
@@ -469,6 +472,12 @@ impl Brain for Navigator {
 
     fn set_keep_out(&mut self, areas: &[[f64; 4]]) {
         self.keep_out = areas.to_vec();
+        self.path.clear();
+        self.planned_at = f64::NEG_INFINITY;
+    }
+
+    fn set_steep(&mut self, areas: &[[f64; 4]]) {
+        self.steep = areas.to_vec();
         self.path.clear();
         self.planned_at = f64::NEG_INFINITY;
     }
@@ -991,6 +1000,20 @@ mod tests {
         // At 0, 0.65 and 1.7 s, instead of 40 times.
         assert!(plans <= 4, "{plans}");
         assert_eq!(b.reason(), NoWay::KeptOut.says());
+    }
+
+    #[test]
+    fn a_goal_on_steep_ground_is_refused_as_too_steep() {
+        let mut b = brain();
+        b.set_steep(&[[3.0, 0.0, 1.0, 1.0]]);
+        b.set_goal(Pose::at([3.0, 0.0, 0.0]));
+        for i in 0..20 {
+            let t = i as f64 * 0.05;
+            b.sense(&sensors(t, f32::INFINITY), t);
+            b.think(t);
+        }
+        assert_eq!(b.state(), State::Blocked);
+        assert_eq!(b.reason(), NoWay::TooSteep.says());
     }
 
     #[test]

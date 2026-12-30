@@ -107,7 +107,8 @@ fn reason(why: &str) -> String {
 fn brain_for(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Box<dyn Brain>> {
     let mut brain = make_brain(cfg)?;
     brain.set_obstacles(&scene.obstacles(cfg)?);
-    brain.set_keep_out(&scene.keep_out_for(cfg));
+    brain.set_keep_out(&scene.zones_kept_out());
+    brain.set_steep(&scene.steep_for(cfg));
     // The floor is centred on 0, as the simulation's frame is.
     let [l, w] = scene.floor.map(f64::from);
     brain.set_area([0.0, 0.0, l, w]);
@@ -381,6 +382,14 @@ impl Pilot {
             match step {
                 Step::Go(pose) => self.brain.set_goal(pose),
                 Step::Line(pose) => self.brain.set_line(pose),
+                Step::LineOf(arm, pose) => {
+                    // The arms beside the first, by their names.
+                    let others = sim.bodies[i].robot.more_arms();
+                    match others.iter().position(|a| a.name() == arm.as_str()) {
+                        Some(k) => self.brain.set_line_of(k + 1, pose),
+                        None => self.fail(format!("the robot has no arm called '{arm}'")),
+                    }
+                }
                 Step::Grip(_) | Step::UseTool(_) if armless => self.fail(reason(NO_ARM)),
                 Step::Grip(close) => self.brain.grip(close),
                 Step::UseTool(name) => self.brain.use_tool(name),
@@ -496,6 +505,7 @@ impl Pilot {
             Some(Step::Grip(_) | Step::UseTool(_) | Step::Pose(_)) => true,
             Some(Step::Body(_)) => self.arm_too,
             Some(Step::Line(_)) => sim.bodies[i].robot.arm().is_some(),
+            Some(Step::LineOf(..)) => true,
             _ => false,
         };
         if arm_only

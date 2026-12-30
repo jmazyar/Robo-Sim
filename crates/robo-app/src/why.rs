@@ -46,6 +46,7 @@ const SLAM_PLACE: &str = "If its services are elsewhere, such as in a namespace,
 const WAY_GOAL: &str = "Choose a goal further from walls: the robot keeps room for its own size.";
 const WAY_GAP: &str = "Gaps narrower than the robot are closed for it. A wall on the map that is not really there closes them too: start the map again, or drive by hand.";
 const KEEP_OUT: &str = "Choose a goal outside the zone, or change the zone in the scene editor.";
+const STEEP: &str = "Choose a goal on flatter ground, or raise max_slope in the robot file if it really climbs steeper ground.";
 const FAR: &str = "Choose a closer goal, or start the robot nearer to it: its map covers the \
                    scene, or at least 40 m around where it began, and at most 200 m a side.";
 const LOST: &str = "Turn it a little where it stands, or put it at the start of the scene, and choose it on the Drive page.";
@@ -128,6 +129,8 @@ fn for_message(text: &str) -> &'static [&'static str] {
         &[WAY_GOAL]
     } else if has("zone to keep out of") {
         &[KEEP_OUT]
+    } else if has("too steep") {
+        &[STEEP]
     } else if has("too far away") {
         &[FAR]
     } else if has("No way") {
@@ -176,6 +179,10 @@ mod tests {
         assert_eq!(for_message("The arm cannot reach this point."), [ARM_REACH]);
         let bare = "No tool is fitted, so there is no gripper: fit one first.";
         assert_eq!(for_message(bare), [FIT_TOOL]);
+        let zone = "the goal is in a zone to keep out of";
+        assert_eq!(for_message(zone), [KEEP_OUT]);
+        let steep = "The goal is on ground too steep for the robot (steeper than its max_slope).";
+        assert_eq!(for_message(steep), [STEEP]);
         assert!(for_message("The map was saved.").is_empty());
     }
 }

@@ -55,6 +55,9 @@ const NO_SITTING: &str = "This robot cannot be told to sit or stand through its 
 /// Said when a real robot comes to a body pose, which it does not take.
 const NO_BODY: &str = "A body pose is shown only in the simulation: Robo-Sim does not move a \
                        real robot's joints.";
+/// Said for a straight line of the tool of an arm beside the first.
+const NO_LINE_OF: &str = "On a real robot, the arms beside the first go joint by joint: a \
+                          straight line of their tool is only in the simulation.";
 /// Said when a light, a head or another arm's tool is to be commanded while
 /// the robot only listens.
 const LISTENS: &str = "The robot only listens for now: choose Let it drive first.";
@@ -215,6 +218,8 @@ pub struct Terms {
     pub obstacles: Vec<Obstacle>,
     /// Areas to keep out of, as `Brain::set_keep_out` takes them.
     pub keep_out: Vec<[f64; 4]>,
+    /// Ground too steep for the robot, as `Brain::set_steep` takes it.
+    pub steep: Vec<[f64; 4]>,
     /// Where in the scene the robot stands now: x, y and heading. None if the
     /// positions that it reports are right already.
     pub stands_at: Option<[f64; 3]>,
@@ -741,6 +746,7 @@ impl Work {
                         cfg,
                         obstacles,
                         keep_out,
+                        steep,
                         stands_at,
                         map,
                         find,
@@ -749,6 +755,7 @@ impl Work {
                         Ok(mut brain) => {
                             brain.set_obstacles(&obstacles);
                             brain.set_keep_out(&keep_out);
+                            brain.set_steep(&steep);
                             let has_map = map.is_some();
                             if let Some(map) = map {
                                 brain.set_map(map);
@@ -1042,6 +1049,11 @@ impl Work {
                 return false;
             }
             Step::Body(_) => crate::lock(&self.shared).report.notice = Some(NO_BODY.into()),
+            Step::LineOf(..) => {
+                self.fail(NO_LINE_OF);
+                crate::lock(&self.shared).report.error = Some(NO_LINE_OF.into());
+                return false;
+            }
         }
         true
     }

@@ -54,9 +54,11 @@ pub(crate) type Surfaces = HashMap<Cell, Surface>;
 pub enum NoWay {
     /// The goal or the robot is off the map.
     Far,
-    /// The goal is in a zone to keep out of, or on ground too steep for the
-    /// robot: the brain is given both as areas to keep out of.
+    /// The goal is in a zone to keep out of.
     KeptOut,
+    /// The goal is on ground too steep for the robot: steeper than its
+    /// `max_slope`.
+    TooSteep,
     /// The goal is in an obstacle or a zone to keep out of, or too close to
     /// one for the robot's size.
     TooClose,
@@ -72,8 +74,9 @@ impl NoWay {
                 "The goal is too far away: it is off the robot's map, which reaches only \
                  so far around where the robot began, or around the scene.",
             ),
-            NoWay::KeptOut => Some(
-                "The goal is in a zone to keep out of, or on ground too steep for the robot.",
+            NoWay::KeptOut => Some("The goal is in a zone to keep out of."),
+            NoWay::TooSteep => Some(
+                "The goal is on ground too steep for the robot (steeper than its max_slope).",
             ),
             NoWay::TooClose => Some(
                 "The goal is too close to an obstacle or a zone to keep out of, for the \
@@ -174,6 +177,8 @@ pub(crate) struct Way<'a> {
     /// The path it is on.
     pub current: &'a [[f64; 2]],
     pub keep_out: &'a [[f64; 4]],
+    /// Ground too steep for the robot, kept out of as `keep_out` is.
+    pub steep: &'a [[f64; 4]],
     /// Other robots: x and y of each, and how far around that it takes
     /// room. See `Brain::set_others`.
     pub others: &'a [[f64; 3]],
@@ -511,6 +516,7 @@ impl GridMap {
             radius,
             current,
             keep_out,
+            steep: &[],
             others: &[],
         };
         self.search(&way, Planner::AStar, None)
@@ -527,6 +533,9 @@ impl GridMap {
             |[x, y, l, w]: [f64; 4]| (to[0] - x).abs() <= l / 2.0 && (to[1] - y).abs() <= w / 2.0;
         if way.keep_out.iter().any(|a| inside(*a)) {
             return Err(NoWay::KeptOut);
+        }
+        if way.steep.iter().any(|a| inside(*a)) {
+            return Err(NoWay::TooSteep);
         }
         let cost = self.cost_map(way, start);
         if cost[goal.1 * self.side + goal.0] == u8::MAX {
@@ -725,7 +734,7 @@ impl GridMap {
     /// their order does not matter: what walls cost is kept from plan to plan
     /// while the map's walls and the radius stay the same.
     fn cost_map(&self, way: &Way, start: Cell) -> Vec<u8> {
-        let (radius, keep_out) = (way.radius, way.keep_out);
+        let (radius, keep_out, steep) = (way.radius, way.keep_out, way.steep);
         let bits = radius.to_bits();
         let n = self.side;
         let mut walls = self.kept.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -770,7 +779,7 @@ impl GridMap {
             // Areas to keep out of are walls, unless the robot is in one
             // already: then it may cross it on its way out, though not for
             // free.
-            for &area in keep_out {
+            for &area in keep_out.iter().chain(steep) {
                 let leaving = self.area(area).any(|c| c == start);
                 for cell in self.area(area) {
                     if leaving {
@@ -1033,6 +1042,29 @@ mod tests {
     }
 
     #[test]
+    fn keeps_off_steep_ground_and_says_which_it_is() {
+        let map = GridMap::around([0.0, 0.0]);
+        let zone = [[0.0, 2.0, 1.0, 1.0]];
+        let steep = [[0.0, 0.0, 2.0, 2.0]];
+        let way = |to: [f64; 2]| Way {
+            from: [-4.0, 0.0],
+            to,
+            radius: 0.3,
+            current: &[],
+            keep_out: &zone,
+            steep: &steep,
+            others: &[],
+        };
+        let path = map.search(&way([4.0, 0.0]), Planner::AStar, None).unwrap();
+        assert!(path.iter().all(|p| p[0].abs() > 1.2 || p[1].abs() > 1.2));
+        let onto = map.search(&way([0.5, 0.0]), Planner::AStar, None);
+        assert_eq!(onto.err(), Some(NoWay::TooSteep));
+        let into = map.search(&way([0.0, 2.0]), Planner::AStar, None);
+        assert_eq!(into.err(), Some(NoWay::KeptOut));
+        assert_ne!(NoWay::TooSteep.says(), NoWay::KeptOut.says());
+    }
+
+    #[test]
     fn a_robot_inside_an_area_to_keep_out_of_can_leave_it() {
         let map = GridMap::around([0.0, 0.0]);
         let zone = [[0.0, 0.0, 4.0, 4.0]];
@@ -1050,6 +1082,7 @@ mod tests {
             radius: 0.3,
             current: &[],
             keep_out: &[],
+            steep: &[],
             others: &others,
         };
         let path = map.search(&way([0.0, 0.0]), Planner::AStar, None).unwrap();
@@ -1098,6 +1131,7 @@ mod tests {
                 radius: [0.3, 0.3, 0.2][round % 3],
                 current: &[],
                 keep_out: &[[1.0, 1.0, 0.4, 0.4]],
+                steep: &[[-1.0, 1.0, 0.4, 0.4]],
                 others: &[],
             };
             let kept = map.cost_map(&way, start);
@@ -1119,6 +1153,7 @@ mod tests {
             radius: 0.3,
             current: &[],
             keep_out: &[],
+            steep: &[],
             others: &[],
         };
         let start = a.cell([0.0, 0.0]).unwrap();

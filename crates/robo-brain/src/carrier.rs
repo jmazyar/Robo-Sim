@@ -409,6 +409,10 @@ impl Brain for Carrier {
         self.base.set_keep_out(areas);
     }
 
+    fn set_steep(&mut self, areas: &[[f64; 4]]) {
+        self.base.set_steep(areas);
+    }
+
     fn set_others(&mut self, others: &[[f64; 3]]) {
         self.base.set_others(others);
     }

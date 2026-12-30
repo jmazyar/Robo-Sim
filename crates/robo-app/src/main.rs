@@ -15,6 +15,7 @@ mod feeds;
 mod files;
 mod fit;
 mod floorplan;
+mod gamepad;
 mod graphs;
 mod helper;
 mod icon;
@@ -646,7 +647,7 @@ fn main() -> anyhow::Result<()> {
                 // The windows that dock, and the 3D view's place. Then the
                 // buttons over the view, where it now is.
                 (dock::dock, toolbar::toolbar).chain(),
-                pad::pad,
+                (pad::pad, gamepad::gamepad),
                 (arm::window, body::window),
                 settings::window,
                 ai::window,

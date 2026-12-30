@@ -656,6 +656,10 @@ pub enum Step {
     /// An arm's tool goes there along a straight line. Other robots go there
     /// as with `Go`.
     Line(Pose),
+    /// The tool of the arm with this name, one of a robot's arms beside its
+    /// first, goes there along a straight line, while the robot stands
+    /// still.
+    LineOf(Words, Pose),
     /// Turns an arm's tool on if true, off if false: closes a gripper or
     /// opens it.
     Grip(bool),
@@ -694,7 +698,7 @@ pub enum Step {
 impl Step {
     pub fn pose(&self) -> Option<&Pose> {
         match self {
-            Step::Go(p) | Step::Line(p) => Some(p),
+            Step::Go(p) | Step::Line(p) | Step::LineOf(_, p) => Some(p),
             Step::Grip(_) | Step::UseTool(_) => None,
             Step::Wait(_) | Step::Say(_) | Step::Find(_) => None,
             Step::Approach(..) | Step::Body(_) => None,

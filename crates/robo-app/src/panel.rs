@@ -1595,7 +1595,7 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>
                 .clicked()
             {
                 let line = options.tool;
-                session.then(Goal::Line { line });
+                session.then(Goal::Line { line, arm: None });
             }
         });
         let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.has_tool());

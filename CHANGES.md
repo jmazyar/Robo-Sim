@@ -39,6 +39,7 @@ version.
 - **Real lights and heads.** A light with `command = true` can be dimmed on `<name>/brightness`, and `robot.head.look_at(x, y, z)` aims a head on the body of a real robot, with the same permission as `pan_tilt`.
 - **Hills from a picture.** `[terrain]` takes `image = "hills.png"` and `height`. Each robot's `max_slope` (**Steepest ground** in **Robot properties**, 20° unless set) decides which ground it keeps out of, and its laser scanners no longer take drivable hillsides for walls. Robots can start on a slope. Scene export writes the ground: a heightfield in MuJoCo, a 3D model elsewhere. The scene editor edits hills under **Floor**, and renaming a door, conveyor, lift or valve keeps the buttons, triggers and gauges that name it linked.
 - **Datasets from programs.** `sim.export_run(name, folder)` exports a recorded run, as **Export as dataset…** does, and the pictures now show people and other robots where the run had them. Gas and sound sources show in the 3D view while **Sensor coverage** is on. Measuring in a fisheye picture, and `Picture.place`, follow the fisheye lens.
+- **Clearer refusals and more steps.** A goal on ground too steep for the robot now says so, with its own tip, apart from zones to keep out of. A straight-line step can name one of a robot's other arms (`{ line = [x, y, z], arm = "left" }`); adding the next step from that arm's tool in **Move the arm** makes one.
 
 ## v0.0.6
 

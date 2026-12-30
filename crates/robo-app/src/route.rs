@@ -1235,6 +1235,7 @@ impl Run {
 fn doing(step: &Step, stop: &str) -> String {
     let what = match step {
         Step::Go(_) | Step::Line(_) => return format!("going to {stop}"),
+        Step::LineOf(arm, _) => return format!("moving the {arm} arm's tool at {stop}"),
         Step::Sit => "sitting down",
         Step::Stand => "standing up",
         Step::Pose(_) => "moving the arm",
@@ -1255,6 +1256,7 @@ fn doing(step: &Step, stop: &str) -> String {
 fn step_text(step: &Step, stop: &str) -> String {
     match step {
         Step::Go(_) | Step::Line(_) => format!("Go to {stop}"),
+        Step::LineOf(arm, _) => format!("Move the {arm} arm's tool in a straight line"),
         Step::Sit => "Sit down".to_owned(),
         Step::Stand => "Stand up".to_owned(),
         Step::Pose(pose) => format!("Move the arm to {}", pose_text(pose.as_str())),
@@ -2930,6 +2932,7 @@ mod tests {
             },
             Goal::Line {
                 line: [0.4, 0.0, 0.3],
+                arm: None,
             },
         ];
         let (plan, left_out) = RoutePlan::from_goals(&goals, false);
