@@ -1882,14 +1882,20 @@ fn plain_number(message: &str) -> bool {
 /// What a device's plain numbers mean, after Scale and Offset.
 fn numbers(key: &str) -> &'static str {
     match key {
-        "compass" => "The robot's number × Scale + Offset: which way it faces, in degrees from \
-                      north, clockwise.",
+        "compass" => {
+            "The robot's number × Scale + Offset: which way it faces, in degrees from \
+                      north, clockwise."
+        }
         "barometer" => "The robot's number × Scale + Offset: how high it is, in metres.",
-        "gas_sensor" => "The robot's number × Scale + Offset: how much gas, in mg/m³, as the \
-                         simulation measures it.",
+        "gas_sensor" => {
+            "The robot's number × Scale + Offset: how much gas, in mg/m³, as the \
+                         simulation measures it."
+        }
         "microphone" => "The robot's number × Scale + Offset: how loud, in dB.",
-        "light" => "The brightness, from 0 to 1, − Offset, ÷ Scale: the number sent. A UInt8 \
-                    goes from 0 to 255.",
+        "light" => {
+            "The brightness, from 0 to 1, − Offset, ÷ Scale: the number sent. A UInt8 \
+                    goes from 0 to 255."
+        }
         _ => "The robot's number × Scale + Offset.",
     }
 }

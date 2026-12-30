@@ -103,7 +103,7 @@ impl View {
             Self::Touch => "Touch",
             Self::Labels => "Labels",
             Self::Radar => "Radar",
-            Self::Air => "Gas and sound",
+            Self::Air => "Gas, sound and force",
         }
     }
 

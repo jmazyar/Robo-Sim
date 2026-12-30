@@ -969,19 +969,19 @@ impl RobotConfig {
     }
 
     /// The message type that the `index`th device of kind `key` uses on a
-    /// real robot: its `real.message`, or else the usual one. A compass
-    /// whose topic ends in "heading" sends std_msgs/Float64, as before.
+    /// real robot: its `real.message`, or else the usual one. A compass on
+    /// the `[topics]` topic, when it ends in "heading", sends
+    /// std_msgs/Float64, as before.
     /// Empty without such a device.
     pub fn wire_message(&self, key: &str, index: usize) -> &str {
         let Some(wire) = self.wire(key, index) else {
             return "";
         };
-        let topic = match wire.topic.trim() {
-            "" => self.topics.compass.trim(),
-            topic => topic,
-        };
+        // As before `real`: a compass on `[topics]` "…heading" sends a number.
+        // A topic chosen in `real` has its message chosen there too.
         let usual = key == "compass" && wire.message.trim().is_empty();
-        if usual && topic.ends_with("heading") {
+        let older = wire.topic.trim().is_empty() && self.topics.compass.ends_with("heading");
+        if usual && older {
             "std_msgs/Float64"
         } else {
             wire.message_for(key)

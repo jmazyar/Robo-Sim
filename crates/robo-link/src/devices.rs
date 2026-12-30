@@ -297,6 +297,9 @@ impl Head {
     }
 }
 
+/// A radar's points: x, y and z in metres, in the radar's frame.
+type Points = Vec<[f32; 3]>;
+
 /// The robot's positioning, compass, barometer, radars, gas sensors and
 /// microphones, and the lights and heads that the app may command.
 pub(crate) struct Devices {
@@ -305,7 +308,7 @@ pub(crate) struct Devices {
     barometer: Option<Latest<Option<f64>>>,
     /// In the robot file's order, each kind.
     gas: Vec<Option<Latest<Option<f64>>>>,
-    radar: Vec<Option<Latest<Option<Vec<[f32; 3]>>>>>,
+    radar: Vec<Option<Latest<Option<Points>>>>,
     loudness: Vec<Option<Latest<Option<f64>>>>,
     /// In the order of `RobotConfig::all_arms`.
     force: Vec<Option<Latest<Option<[f64; 6]>>>>,
@@ -645,7 +648,9 @@ mod tests {
             orientation: [0.0, 0.0, (yaw / 2.0).sin(), (yaw / 2.0).cos()],
             ..Default::default()
         };
-        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-6);
+        // Round the circle: 359.999… is as near to 0 as 0.000… is.
+        let apart = |a: f64, b: f64| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs();
+        let near = |a: Option<f64>, b: f64| a.is_some_and(|a| apart(a, b) < 1e-6);
         let east: Imu = decode(&encode(&turned(0.0)).unwrap()).unwrap();
         // Yaw 0 faces east; a quarter turn to the left faces north.
         assert!(near(heading_of_imu(&east), 90.0));
