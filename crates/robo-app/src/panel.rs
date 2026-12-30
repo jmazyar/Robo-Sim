@@ -784,7 +784,6 @@ const PROJECT: &str = "The project open now: File > Open project… and File > S
                        changes that are not saved yet, in the program or the scene.";
 const START_AGAIN: &str = "Back to the start: the robot where the scene puts it, and the time \
                            at 0";
-const STOP: &str = "Stops the robot at once: driving, the mission and the arm";
 /// For a robot that carries an arm, in the panel.
 const CARRIED_ARM: &str = "The arm on the robot: drag its tip or turn its joints, and use its \
                            tool. The robot stands still while the arm moves.";

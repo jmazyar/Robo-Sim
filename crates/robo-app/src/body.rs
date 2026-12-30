@@ -441,14 +441,14 @@ pub fn window(
             let both = |name: &str| in_both(one, name);
             if let Some(skin) = skin {
                 let part = section(ui, "Body", fold, |ui| {
-                    body_part(ui, skin, &mut *posing, &mut asked, fold, &both)
+                    body_part(ui, skin, &mut *posing, &mut asked, fold, both)
                 });
                 order = part.flatten();
             }
             if let Some(arm) = arm {
                 let part = section(ui, "Arm", fold, |ui| match (arm_chain, &now) {
                     (Some(chain), Some(now)) => {
-                        arm_part(ui, arm, chain, now, moves, &mut asked, &both)
+                        arm_part(ui, arm, chain, now, moves, &mut asked, both)
                     }
                     _ => {
                         ui.weak("The arm's model could not be read.");
