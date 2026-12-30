@@ -194,11 +194,12 @@ const RADARS: [(&str, f64, f64, f64); 2] = [
 
 /// Gas sensors: the gas that each measures, as a scene's gas sources name
 /// it. The first is no model in particular.
-const GAS_SENSORS: [(&str, &str); 4] = [
+const GAS_SENSORS: [(&str, &str); 5] = [
     ("Generic CO2 sensor", "co2"),
     ("MQ-4, methane", "methane"),
     ("MQ-7, carbon monoxide", "co"),
     ("Sensirion SGP30, VOC", "voc"),
+    ("MQ-2, LPG and smoke", "lpg"),
 ];
 
 /// The things whose numbers + Add… and the editor take from a model.
