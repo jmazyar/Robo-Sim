@@ -1,6 +1,7 @@
 //! What else a real robot has besides its sensors and its arms, over ROS 2:
-//! satellite positioning, a compass, a barometer, radars, gas sensors and
-//! microphones, which the app reads, and the lights and pan-tilt heads that
+//! satellite positioning, a compass, a barometer, radars, gas sensors,
+//! microphones and the arms' force-torque sensors, which the app reads, and
+//! the lights and pan-tilt heads that
 //! its robot file lets the app command, with `command = true`. Nothing else
 //! is ever sent to them. A light is switched on `<name>/on` (std_msgs/Bool),
 //! coloured on `<name>/colour` (std_msgs/ColorRGBA) and dimmed on
@@ -11,7 +12,7 @@ use crate::ros::{Latest, Link};
 use robo_msgs::{
     Bool, ColorRgba, Float32, Float64, Float64MultiArray, FluidPressure, Imu, Int32, JointState,
     JointTrajectory, JointTrajectoryPoint, MagneticField, NavSatFix, NavSatStatus, PanTilt,
-    PointCloud2, RobotConfig, Time, UInt8, Wire, encode,
+    PointCloud2, RobotConfig, Time, UInt8, Wire, Wrench, WrenchStamped, encode,
 };
 use serde::de::DeserializeOwned;
 
@@ -32,6 +33,7 @@ const IMU: &str = "sensor_msgs/Imu";
 const PRESSURE: &str = "sensor_msgs/FluidPressure";
 const MULTI_ARRAY: &str = "std_msgs/Float64MultiArray";
 const JOINT_STATE: &str = "sensor_msgs/JointState";
+const WRENCH: &str = "geometry_msgs/Wrench";
 
 /// What a real robot's satellite positioning, compass, barometer, radars,
 /// gas sensors and microphones said last, and where its pan-tilt heads that
@@ -56,6 +58,11 @@ pub struct Readings {
     /// Each microphone's loudness in dB, in order, once known: only from one
     /// that sends it as a number. Sound (AudioData) goes to the app's audio.
     pub loudness: Vec<Option<f64>>,
+    /// What each arm's force-torque sensor measures, in the order of
+    /// `RobotConfig::all_arms`, once known: fx, fy, fz in newtons and tx,
+    /// ty, tz in newton metres, in the sensor's frame. None for an arm
+    /// without one.
+    pub force: Vec<Option<[f64; 6]>>,
 }
 
 impl Readings {
@@ -99,6 +106,13 @@ pub fn heading_of_imu(msg: &Imu) -> Option<f64> {
     let (sin, cos) = (2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z));
     let heading = (90.0 - sin.atan2(cos).to_degrees()).rem_euclid(360.0);
     (known && heading.is_finite()).then_some(heading)
+}
+
+/// What a force-torque sensor measures: fx, fy, fz, tx, ty and tz. None
+/// unless they are all plain numbers.
+pub fn force_of(msg: &Wrench) -> Option<[f64; 6]> {
+    let values = msg.values();
+    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 /// What a plain number `raw` from the robot means, as `wire` turns it. None
@@ -293,6 +307,8 @@ pub(crate) struct Devices {
     gas: Vec<Option<Latest<Option<f64>>>>,
     radar: Vec<Option<Latest<Option<Vec<[f32; 3]>>>>>,
     loudness: Vec<Option<Latest<Option<f64>>>>,
+    /// In the order of `RobotConfig::all_arms`.
+    force: Vec<Option<Latest<Option<[f64; 6]>>>>,
     /// The lights that the app may switch.
     lights: Vec<Lamp>,
     heads: Vec<Head>,
@@ -356,6 +372,18 @@ impl Devices {
                 numbers(link, &topic, message, &m.real)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let force = (cfg.all_arms().enumerate())
+            .map(|(k, a)| {
+                if !a.force_torque {
+                    return Ok(None);
+                }
+                let topic = cfg.wire_topic("force_torque", k);
+                match cfg.wire_message("force_torque", k) {
+                    WRENCH => listen(link, &topic, |m: Wrench| force_of(&m)),
+                    _ => listen(link, &topic, |m: WrenchStamped| force_of(&m.wrench)),
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let lights = (cfg.lights().iter().enumerate())
             .filter(|(_, l)| l.command)
             .map(|(k, l)| Lamp {
@@ -373,6 +401,7 @@ impl Devices {
             gas: vec![None; gas.len()],
             radar: vec![Vec::new(); radar.len()],
             loudness: vec![None; loudness.len()],
+            force: vec![None; force.len()],
             ..Readings::default()
         };
         Ok(Self {
@@ -382,6 +411,7 @@ impl Devices {
             gas,
             radar,
             loudness,
+            force,
             lights,
             heads,
             now,
@@ -412,6 +442,11 @@ impl Devices {
         }
         for (was, loud) in self.now.loudness.iter_mut().zip(&self.loudness) {
             if let Some(value) = loud.as_ref().and_then(Latest::take) {
+                (*was, new) = (value, true);
+            }
+        }
+        for (was, force) in self.now.force.iter_mut().zip(&self.force) {
+            if let Some(value) = force.as_ref().and_then(Latest::take) {
                 (*was, new) = (value, true);
             }
         }
@@ -645,6 +680,31 @@ mod tests {
         let cloud = PointCloud2::from_points(Header::new(1.0, "radar"), &points);
         let back: PointCloud2 = decode(&encode(&cloud).unwrap()).unwrap();
         assert_eq!(back.points().unwrap(), points);
+    }
+
+    #[test]
+    fn a_wrist_sends_its_force_and_torque() {
+        let wrench = Wrench {
+            force: [1.0, -2.0, 9.81],
+            torque: [0.1, 0.0, -0.25],
+        };
+        let stamped = WrenchStamped {
+            header: Header::new(2.5, "tool0"),
+            wrench,
+        };
+        let back: WrenchStamped = decode(&encode(&stamped).unwrap()).unwrap();
+        assert_eq!(back, stamped);
+        let values = [1.0, -2.0, 9.81, 0.1, 0.0, -0.25];
+        assert_eq!(force_of(&back.wrench), Some(values));
+        let bare: Wrench = decode(&encode(&wrench).unwrap()).unwrap();
+        assert_eq!(force_of(&bare), Some(values));
+        // Six numbers, 8 bytes each, after the 4 bytes that start a message.
+        assert_eq!(encode(&wrench).unwrap().len(), 4 + 6 * 8);
+        let lost = Wrench {
+            force: [f64::NAN, 0.0, 0.0],
+            ..wrench
+        };
+        assert_eq!(force_of(&lost), None);
     }
 
     #[test]

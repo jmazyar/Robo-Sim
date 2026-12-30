@@ -1090,6 +1090,34 @@ class Test(unittest.TestCase):
                                      {"do": "pose", "name": "up"},
                                      {"do": "pose", "name": "up"}])
 
+    def test_a_real_robots_radar_gas_sound_and_wrist(self):
+        # As the app answers for a real robot: what it said last, with what
+        # it does not tell left None.
+        def state_at(now):
+            return {
+                "time": now, "status": "idle", "real": True, "arm": "carried",
+                "position": [0, 0, 0], "tool": [0.4, 0.0, 0.3],
+                "devices": {"lights": {}, "heads": {}, "gps": None, "compass": None,
+                            "barometer": None, "touches": {},
+                            "force": [1.0, 0.0, -9.8, 0.0, 0.1, 0.0]},
+                "radar": {"name": "front", "echoes": [
+                    {"range": 2.5, "bearing": 10.0, "closing": None}]},
+                "gas": {"kind": "co2", "value": None},
+                "sound": {"loudness": 55.5, "bearing": None, "kind": None},
+            }
+
+        with stand_in_app(state_at) as asked:
+            with robosim.Simulation("amr_arm", "empty") as sim:
+                robot = sim.robot
+                echo, = robot.radar("front")
+                self.assertEqual((echo.range, echo.bearing, echo.closing), (2.5, 10.0, None))
+                self.assertIsNone(robot.gas("co2"))
+                self.assertEqual(robot.hear(), (55.5, None, None))
+                self.assertEqual(robot.arm.force(), (1.0, 0.0, -9.8, 0.0, 0.1, 0.0))
+        sensing = [r for r in asked if r["do"] in ("radar", "gas", "sound")]
+        self.assertEqual(sensing, [{"do": "radar", "name": "front"},
+                                   {"do": "gas", "kind": "co2"}, {"do": "sound"}])
+
     def test_sits_and_moves_the_arm_in_robo_serve(self):
         with robosim.Simulation("amr_arm", "empty") as sim:
             robot = sim.robot

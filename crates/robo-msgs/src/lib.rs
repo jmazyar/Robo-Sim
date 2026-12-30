@@ -401,6 +401,29 @@ pub struct TwistStamped {
     pub twist: Twist,
 }
 
+/// `geometry_msgs/Wrench`: a force in newtons and a torque in newton
+/// metres, such as a wrist's force-torque sensor measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Wrench {
+    pub force: [f64; 3],
+    pub torque: [f64; 3],
+}
+
+/// `geometry_msgs/WrenchStamped`
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WrenchStamped {
+    pub header: Header,
+    pub wrench: Wrench,
+}
+
+impl Wrench {
+    /// fx, fy, fz, tx, ty and tz.
+    pub fn values(&self) -> [f64; 6] {
+        let ([fx, fy, fz], [tx, ty, tz]) = (self.force, self.torque);
+        [fx, fy, fz, tx, ty, tz]
+    }
+}
+
 type Covariance = [[f64; 6]; 6];
 
 /// `nav_msgs/Odometry`

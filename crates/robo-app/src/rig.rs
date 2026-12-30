@@ -45,6 +45,8 @@ const REMOVE_ARM: &str = "Takes the arm off the robot, with its tools. Undo brin
 const EDIT_ARM: &str = "Where it sits, how fast it moves and its home pose, in Robot properties";
 const FORCE: &str = "Its wrist measures force and torque, as a force-torque sensor between the \
                      last link and the tool does";
+const EDIT_FORCE: &str = "Choose the topic and message that the real arm's force-torque sensor \
+                          sends its readings on";
 const FITTED: &str = "The tool on the arm when the robot starts. Programs change tools by name.";
 const REMOVE_TOOL: &str = "Takes this tool away from the ones the arm can change to";
 const ADD_ON: &str = "The link that what + Add… puts on this arm sits on";
@@ -316,6 +318,8 @@ struct ArmNode {
     /// Which tool is fitted at start.
     fitted: usize,
     force_torque: bool,
+    /// Where its force-torque readings come from on a real robot.
+    force_live: Live,
     /// The links that things can sit on, the tool point first.
     links: Vec<String>,
     /// The links that something sits on, in the order found.
@@ -397,6 +401,9 @@ enum Device {
     Gas(GasSensor),
     Microphone(Microphone),
     Touch(Touch),
+    /// An arm's force-torque sensor: how it talks to a real robot, and the
+    /// topic that it uses there when that names none.
+    ForceTorque(Wire, String),
 }
 
 struct Editing {
@@ -440,6 +447,7 @@ impl Device {
                 };
                 ("microphone", &mut m.real, usual)
             }
+            Self::ForceTorque(w, usual) => ("force_torque", w, usual.clone()),
             Self::Touch(_) => return None,
         })
     }
@@ -549,6 +557,10 @@ impl Tree {
                 true => Live::hears(&cfg.topics.joint_states),
                 false => Live::hears(&format!("{name}/joint_states")),
             };
+            let force_live = match a.force_torque {
+                true => Live::hears(&cfg.wire_topic("force_torque", k)),
+                false => Live::Simulated,
+            };
             arms.push(ArmNode {
                 title: format!("Arm: {name}"),
                 name,
@@ -557,6 +569,7 @@ impl Tree {
                 tools: a.tools().into_iter().map(|t| (t.name, t.kind)).collect(),
                 fitted: a.start_index(),
                 force_torque: a.force_torque,
+                force_live,
                 links,
                 groups: Vec::new(),
                 busy: false,
@@ -1217,7 +1230,7 @@ fn arm(ui: &mut egui::Ui, v: &mut View<'_>, k: usize, arm_on: &mut [String]) {
     };
     node(ui, &a.title, ("rig_arm", k), |ui| {
         if let Some(real) = v.real {
-            arm_now(ui, v, a, k, &real.traffic);
+            arm_now(ui, v, a, k, real);
             return;
         }
         let mut ask = None;
@@ -1241,6 +1254,24 @@ fn arm(ui: &mut egui::Ui, v: &mut View<'_>, k: usize, arm_on: &mut [String]) {
         let tick = ui.checkbox(&mut force, "Force-torque sensor at the wrist");
         if tick.on_hover_text(FORCE).changed() {
             ask = Some(Ask::ForceTorque(k, force));
+        }
+        if a.force_torque {
+            ui.horizontal(|ui| {
+                ui.weak("Its readings on the real robot");
+                let edit = ui.small_button("Edit");
+                if edit.on_hover_text(EDIT_FORCE).clicked() {
+                    ask = Some(Ask::Edit("force_torque", k));
+                }
+            });
+            let (cfg, offers) = (v.cfg, v.offers);
+            let editing = v.editing.as_mut();
+            if let Some(e) = editing.filter(|e| e.key == "force_torque" && e.i == k) {
+                match editor(ui, e, cfg, offers) {
+                    Some(true) => ask = Some(Ask::Save),
+                    Some(false) => *v.editing = None,
+                    None => {}
+                }
+            }
         }
         ui.label(RichText::new("Tools and end-effectors").strong());
         for (t, (name, kind)) in a.tools.iter().enumerate() {
@@ -1291,16 +1322,24 @@ fn arm(ui: &mut egui::Ui, v: &mut View<'_>, k: usize, arm_on: &mut [String]) {
     });
 }
 
-/// An arm of a real robot, as it is: its joints' dot, its tools and what
-/// sits on its links.
-fn arm_now(ui: &mut egui::Ui, v: &mut View<'_>, a: &ArmNode, k: usize, traffic: &[Traffic]) {
+/// An arm of a real robot, as it is: its joints' dot, its force-torque
+/// sensor's, with the force that it measured last, its tools and what sits
+/// on its links.
+fn arm_now(ui: &mut egui::Ui, v: &mut View<'_>, a: &ArmNode, k: usize, real: &RealRobot) {
     ui.horizontal(|ui| {
-        dot(ui, &a.live, traffic);
+        dot(ui, &a.live, &real.traffic);
         ui.label("Joint angles");
         ui.weak(a.model.as_str());
     });
     if a.force_torque {
-        ui.weak("Force-torque sensor at the wrist, simulated only");
+        ui.horizontal(|ui| {
+            dot(ui, &a.force_live, &real.traffic);
+            ui.label("Force-torque sensor at the wrist");
+            if let Some([fx, fy, fz, ..]) = real.readings.force.get(k).copied().flatten() {
+                let force = (fx * fx + fy * fy + fz * fz).sqrt();
+                ui.label(format!("{force:.1} N")).on_hover_text(READING);
+            }
+        });
     }
     for (t, (name, kind)) in a.tools.iter().enumerate() {
         ui.horizontal(|ui| {
@@ -1617,6 +1656,10 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing, cfg: &RobotConfig, seen: &[Offer])
                 metres(ui, "At", &mut t.position);
                 number(ui, "Feels within", &mut t.radius, (" m", 0.005), RADIUS);
                 good
+            }
+            Device::ForceTorque(..) => {
+                ui.weak("The force-torque sensor at the wrist");
+                true
             }
         };
         let wired = match e.device.wire(&cfg.topics, e.i) {
@@ -1963,7 +2006,10 @@ fn act(
         }
         Ask::Undo => kept.undo_change().context(NOTHING),
         Ask::Save => match rig.editing.take() {
-            Some(e) => saved(&session.cfg, e),
+            Some(e) => {
+                let robot = rig.file.get(session, options).ok();
+                saved(&session.cfg, robot.as_deref(), e)
+            }
             None => return,
         },
         ask => {
@@ -2041,6 +2087,11 @@ fn editing(cfg: &RobotConfig, key: &'static str, i: usize) -> Option<Editing> {
         "radar" => Device::Radar(cfg.radars().get(i)?.clone()),
         "gas_sensor" => Device::Gas(cfg.gas_sensors().get(i)?.clone()),
         "microphone" => Device::Microphone(cfg.microphones().get(i)?.clone()),
+        "force_torque" => {
+            let a = cfg.all_arms().nth(i).filter(|a| a.force_torque)?;
+            let usual = cfg.usual_topic("force_torque", i, "");
+            Device::ForceTorque(a.force_torque_real.clone(), usual)
+        }
         _ => return None,
     };
     Some(Editing { key, i, device })
@@ -2294,7 +2345,7 @@ fn moved(
 }
 
 /// The change that writes a light, a head or such as it was changed.
-fn saved(cfg: &RobotConfig, e: Editing) -> anyhow::Result<Change> {
+fn saved(cfg: &RobotConfig, robot: Option<&Path>, e: Editing) -> anyhow::Result<Change> {
     let (key, i) = (e.key, e.i);
     match e.device {
         Device::Light(new) => reworked(cfg.lights(), i, key, light_text, |l| *l = new),
@@ -2308,7 +2359,20 @@ fn saved(cfg: &RobotConfig, e: Editing) -> anyhow::Result<Change> {
         Device::Microphone(new) => {
             reworked(cfg.microphones(), i, key, microphone_text, |m| *m = new)
         }
+        Device::ForceTorque(w, _) => {
+            let text = std::fs::read_to_string(robot.context(NO_FILE)?)?;
+            force_saved(cfg, &text, i, &w)
+        }
     }
+}
+
+/// The change that writes how the force-torque sensor of arm `k`, by its
+/// place among all arms, talks to a real robot into the arm's own table of
+/// the robot file's text `text`: `force_torque_real = { ... }` with only what
+/// is not usual, or none when all is.
+fn force_saved(cfg: &RobotConfig, text: &str, k: usize, w: &Wire) -> anyhow::Result<Change> {
+    let value = wire_table("force_torque", w);
+    arm_edited(cfg, text, k, ArmEdit::Key("force_torque_real", value))
 }
 
 /// The change that `edit` makes to thing `i` of a list in the robot's file.
@@ -2492,6 +2556,11 @@ fn microphone_text(m: &Microphone) -> String {
 /// How device `key` talks to a real robot, as its table in the robot's file
 /// has it: `real = { ... }` with only what is not usual, or none when all is.
 fn wire_text(key: &str, w: &Wire) -> Option<String> {
+    wire_table(key, w).map(|table| format!("real = {table}"))
+}
+
+/// As `wire_text`, only the table: `{ ... }`.
+fn wire_table(key: &str, w: &Wire) -> Option<String> {
     let mut parts = Vec::new();
     let topic = w.topic.trim();
     if !topic.is_empty() {
@@ -2511,7 +2580,7 @@ fn wire_text(key: &str, w: &Wire) -> Option<String> {
     if parts.is_empty() {
         return None;
     }
-    Some(format!("real = {{ {} }}", parts.join(", ")))
+    Some(format!("{{ {} }}", parts.join(", ")))
 }
 
 /// `wire_text` after a comma, to end a table with: empty when all is usual.
@@ -3037,7 +3106,7 @@ mod tests {
         w.topic = "air/co2_ppm".to_owned();
         w.message = "std_msgs/Float64".to_owned();
         w.scale = 1.8;
-        let text = after(&text, &saved(&cfg, e)?)?;
+        let text = after(&text, &saved(&cfg, None, e)?)?;
         let written = "real = { topic = \"air/co2_ppm\", message = \"std_msgs/Float64\", \
                        scale = 1.8 }";
         assert!(text.contains(written), "{text}");
@@ -3060,8 +3129,44 @@ mod tests {
         if let Some((_, w, _)) = e.device.wire(&cfg.topics, 0) {
             *w = Wire::default();
         }
-        let text = after(&text, &saved(&cfg, e)?)?;
+        let text = after(&text, &saved(&cfg, None, e)?)?;
         assert!(!text.contains("real"), "{text}");
+        Ok(())
+    }
+
+    /// An arm's force-torque sensor whose topic on a real robot is chosen
+    /// keeps it in the arm's own table, beside the arm's other keys; a usual
+    /// one writes nothing.
+    #[test]
+    fn a_chosen_force_torque_wire_is_written_and_read_back() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(DOG)?;
+        let force = ArmEdit::Key("force_torque", Some("true".into()));
+        let text = after(DOG, &arm_edited(&cfg, DOG, 0, force)?)?;
+        let cfg = RobotConfig::parse(&text)?;
+        assert!(editing(&cfg, "force_torque", 1).is_none());
+        let mut e = editing(&cfg, "force_torque", 0).expect("its sensor");
+        let (key, w, usual) = e.device.wire(&cfg.topics, 0).expect("its wire");
+        assert_eq!((key, usual.as_str()), ("force_torque", "force_torque"));
+        // Usual, nothing is written.
+        let same = force_saved(&cfg, &text, 0, w)?;
+        assert!(!after(&text, &same)?.contains("force_torque_real"));
+        w.topic = "ft/wrench".to_owned();
+        w.message = "geometry_msgs/Wrench".to_owned();
+        let text = after(&text, &force_saved(&cfg, &text, 0, w)?)?;
+        let written = "force_torque_real = { topic = \"ft/wrench\", \
+                       message = \"geometry_msgs/Wrench\" }";
+        assert!(text.contains(written), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        let arm = cfg.arm().expect("the arm");
+        assert!(arm.force_torque && arm.home.len() == 6);
+        assert_eq!(cfg.wire_topic("force_torque", 0), "ft/wrench");
+        let message = cfg.wire_message("force_torque", 0);
+        assert_eq!(message, "geometry_msgs/Wrench");
+        // Back to usual, the arm's table has no force_torque_real again.
+        let text = after(&text, &force_saved(&cfg, &text, 0, &Wire::default())?)?;
+        assert!(!text.contains("force_torque_real"), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        assert!(cfg.arm().is_some_and(|a| a.force_torque));
         Ok(())
     }
 

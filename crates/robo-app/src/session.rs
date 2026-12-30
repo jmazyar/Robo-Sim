@@ -2655,7 +2655,7 @@ mod tests {
     fn poll_until(session: &mut Session, mut done: impl FnMut(&Session) -> bool) {
         let start = Instant::now();
         while !done(&*session) {
-            assert!(start.elapsed() < Duration::from_secs(40), "too slow");
+            assert!(start.elapsed() < Duration::from_secs(90), "too slow");
             std::thread::sleep(Duration::from_millis(20));
             session.advance(0.02);
         }

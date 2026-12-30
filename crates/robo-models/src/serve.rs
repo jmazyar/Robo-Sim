@@ -376,14 +376,16 @@ fn devices_value(sim: &robo_sim::Simulation, i: usize) -> Option<Value> {
 }
 
 /// What a real robot's lights, pan-tilt heads, satellite positioning,
-/// compass and barometer tell, for a program, as far as it reports them: a
-/// light's state is not known, and `commanded` says whether the app may
-/// switch it, or turn a head. None without any of them.
+/// compass, barometer and first arm's force-torque sensor tell, for a
+/// program, as far as it reports them: a light's state is not known, and
+/// `commanded` says whether the app may switch it, or turn a head. None
+/// without any of them.
 fn real_devices(robot: &RobotConfig, readings: &robo_link::Readings) -> Option<Value> {
     let (lights, heads) = (robot.lights(), robot.pan_tilts());
     let none = lights.is_empty() && heads.is_empty();
     let positioning = robot.gps().is_some() || robot.compass().is_some();
-    if none && !positioning && robot.barometer().is_none() {
+    let wrist = robot.arm().is_some_and(|a| a.force_torque);
+    if none && !positioning && !wrist && robot.barometer().is_none() {
         return None;
     }
     let lights: serde_json::Map<String, Value> = (lights.iter())
@@ -405,6 +407,7 @@ fn real_devices(robot: &RobotConfig, readings: &robo_link::Readings) -> Option<V
             (h.name.clone(), head)
         })
         .collect();
+    let force = readings.force.first().copied().flatten();
     Some(json!({
         "lights": lights,
         "heads": heads,
@@ -412,13 +415,87 @@ fn real_devices(robot: &RobotConfig, readings: &robo_link::Readings) -> Option<V
         "compass": readings.heading.map(round),
         "barometer": readings.height.map(round),
         "touches": {},
-        "force": null,
+        "force": force.map(|f| f.map(round)),
     }))
 }
 
 /// Said when a program asks a real robot for what only the simulation has.
-const SIMULATED_SENSING: &str = "Simulated only: labelled pictures, radars, gas sensors and the \
-                                 scene's sounds come from the simulation, not from a real robot.";
+const SIMULATED_SENSING: &str =
+    "Simulated only: labelled pictures come from the simulation, not from a real robot.";
+
+/// What a real robot's radar, gas sensor or microphone in `robot`'s file
+/// said last, in the shape that a simulated one's has, as far as the robot
+/// tells: a radar's echoes have no closing speed, and a microphone's
+/// loudness has no bearing and no kind. A reading not heard yet is null.
+fn real_sensing(
+    ask: &Sensing,
+    robot: &RobotConfig,
+    readings: &robo_link::Readings,
+) -> anyhow::Result<(&'static str, Value)> {
+    Ok(match ask {
+        Sensing::Labels(_) => bail!(SIMULATED_SENSING),
+        Sensing::Radar(name) => {
+            let k = radar_index(robot, name.as_deref())?;
+            let points = readings.radar.get(k).map_or(&[][..], Vec::as_slice);
+            let echoes = real_echoes(points);
+            let radar = json!({"name": robot.radars()[k].called(), "echoes": echoes});
+            ("radar", radar)
+        }
+        Sensing::Gas(kind) => {
+            let sensors = robot.gas_sensors();
+            let same = |g: &robo_msgs::GasSensor| g.kind.trim().eq_ignore_ascii_case(kind.trim());
+            let found = sensors.iter().position(same);
+            let k = found.with_context(|| {
+                let all: Vec<&str> = sensors.iter().map(|g| g.kind.trim()).collect();
+                format!("the robot has no '{kind}' gas sensor; its gas sensors: {all:?}")
+            })?;
+            let value = readings.gas.get(k).copied().flatten().map(round);
+            ("gas", json!({"kind": sensors[k].kind, "value": value}))
+        }
+        Sensing::Sound => {
+            ensure!(
+                !robot.microphones().is_empty(),
+                "the robot has no microphone in its file"
+            );
+            let loudness = readings.loudness.first().copied().flatten().map(round);
+            let sound = json!({"loudness": loudness, "bearing": null, "kind": null});
+            ("sound", sound)
+        }
+    })
+}
+
+/// Which radar in `robot`'s file is called `name`, or its first.
+fn radar_index(robot: &RobotConfig, name: Option<&str>) -> anyhow::Result<usize> {
+    let radars = robot.radars();
+    ensure!(!radars.is_empty(), "the robot has no radar in its file");
+    let Some(name) = name else {
+        return Ok(0);
+    };
+    let found = radars.iter().position(|r| r.called() == name);
+    found.with_context(|| {
+        let all: Vec<&str> = radars.iter().map(|r| r.called()).collect();
+        format!("the robot has no radar called '{name}'; its radars: {all:?}")
+    })
+}
+
+/// The echoes of a real radar's points, x, y and z in its frame: each one's
+/// range in metres and bearing in degrees, + to the left, the nearest
+/// first. A point cloud tells no speed, so the closing speed is null.
+fn real_echoes(points: &[[f32; 3]]) -> Vec<Value> {
+    let mut echoes: Vec<[f64; 2]> = (points.iter())
+        .map(|&p| {
+            let [x, y, z] = p.map(f64::from);
+            [(x * x + y * y + z * z).sqrt(), y.atan2(x).to_degrees()]
+        })
+        .collect();
+    echoes.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    (echoes.iter())
+        .map(|&[range, bearing]| {
+            let (range, bearing) = (round(range), round(bearing));
+            json!({"range": range, "bearing": bearing, "closing": null})
+        })
+        .collect()
+}
 
 /// What `labels`, `radar`, `gas` and `sound` ask for.
 enum Sensing {
@@ -633,10 +710,10 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
         state["captures"] = json!(captures.to_string_lossy());
     }
     if let Some(ask) = sensing {
-        let Run::Sim(run) = run else {
-            bail!(SIMULATED_SENSING);
+        let (key, value) = match run {
+            Run::Sim(run) => run.sensing(&ask)?,
+            Run::Real(run) => real_sensing(&ask, &run.seat.robot, run.body().readings)?,
         };
-        let (key, value) = run.sensing(&ask)?;
         state[key] = value;
     }
     if say {
@@ -2266,10 +2343,15 @@ impl Seat {
         let [look, feel] = asked_cameras(&request);
         let photo = asked_photos(&request);
         let (say, hear) = talks(&request);
+        let sensing = Sensing::of(&request);
         if let Some(seconds) = self.act_real(body, request, name)? {
             return Ok(Answer::After(seconds));
         }
         let mut state = self.real_state(body, names);
+        if let Some(ask) = sensing {
+            let (key, value) = real_sensing(&ask, &self.robot, body.readings)?;
+            state[key] = value;
+        }
         if let Some(camera) = look {
             state["picture"] = self.real_picture(body, camera.as_deref())?;
         }
@@ -2461,10 +2543,9 @@ impl Seat {
             Request::Thing { .. } => {
                 bail!("a scene's doors, valves, buttons and lifts are only in a simulation")
             }
-            Request::Labels { .. } | Request::Radar { .. } | Request::Gas { .. } => {
-                bail!(SIMULATED_SENSING)
-            }
-            Request::Sound => bail!(SIMULATED_SENSING),
+            Request::Labels { .. } => bail!(SIMULATED_SENSING),
+            // Answered with the state, from what the robot said last.
+            Request::Radar { .. } | Request::Gas { .. } | Request::Sound => {}
             Request::ExportRun(_) => bail!(APP_ONLY),
             // Only those that the robot file lets the app command.
             Request::Light {
@@ -4143,5 +4224,46 @@ name = "crate"
             "{pan} {tilt}"
         );
         assert!(aim_head(&robot, "tail", [0.0; 3], &at).is_err());
+    }
+
+    /// A real robot's radar, gas sensor, microphone and wrist answer as a
+    /// simulated one's do, with what the robot does not tell left null.
+    #[test]
+    fn a_real_robots_sensing_is_told_as_far_as_it_is_known() {
+        let arm = include_str!("../../../robots/amr_arm.toml");
+        let wrist = "[type.mobile.arm]\nforce_torque = true\n";
+        let arm = arm.replace("[type.mobile.arm]\n", wrist);
+        let more = "\n[[type.mobile.radar]]\nname = \"front\"\nposition = [0.3, 0.0, 0.2]\n\
+                    \n[[type.mobile.gas_sensor]]\nkind = \"co2\"\n\
+                    \n[[type.mobile.microphone]]\nposition = [0.0, 0.0, 0.3]\n";
+        let robot = RobotConfig::parse(&format!("{arm}{more}")).unwrap();
+        let readings = robo_link::Readings {
+            gas: vec![None],
+            radar: vec![vec![[4.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+            loudness: vec![Some(55.5)],
+            force: vec![Some([1.0, 0.0, -9.8, 0.0, 0.1, 0.0])],
+            ..Default::default()
+        };
+        let devices = real_devices(&robot, &readings).unwrap();
+        assert_eq!(devices["force"], json!([1.0, 0.0, -9.8, 0.0, 0.1, 0.0]));
+        let ask = |s: Sensing| real_sensing(&s, &robot, &readings);
+        let (key, radar) = ask(Sensing::Radar(None)).unwrap();
+        assert_eq!((key, &radar["name"]), ("radar", &json!("front")));
+        // The nearest first: 1.41 m at 45° to the left, without a speed.
+        let near = &radar["echoes"][0];
+        assert!((near["range"].as_f64().unwrap() - 2f64.sqrt()).abs() < 1e-6);
+        assert!((near["bearing"].as_f64().unwrap() - 45.0).abs() < 1e-6);
+        assert!(near["closing"].is_null());
+        assert_eq!(radar["echoes"][1]["range"], json!(4.0));
+        let (_, gas) = ask(Sensing::Gas("CO2".into())).unwrap();
+        assert_eq!(gas, json!({"kind": "co2", "value": null}));
+        assert!(ask(Sensing::Gas("methane".into())).is_err());
+        let (_, sound) = ask(Sensing::Sound).unwrap();
+        assert_eq!(
+            sound,
+            json!({"loudness": 55.5, "bearing": null, "kind": null})
+        );
+        assert!(ask(Sensing::Labels(None)).is_err());
+        assert!(ask(Sensing::Radar(Some("rear".into()))).is_err());
     }
 }

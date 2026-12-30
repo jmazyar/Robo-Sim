@@ -807,6 +807,12 @@ fn has_air(cfg: &RobotConfig) -> bool {
     !cfg.gas_sensors().is_empty() || !cfg.microphones().is_empty()
 }
 
+/// Whether one of its arms has a force-torque sensor, which a real robot
+/// sends readings of.
+fn has_force(cfg: &RobotConfig) -> bool {
+    cfg.all_arms().any(|a| a.force_torque)
+}
+
 /// The things that a labelled picture shows most, with their kinds and
 /// numbers, for the words beside it.
 fn legend(labels: &robo_sim::Labels) -> Vec<(String, String)> {
@@ -892,8 +898,9 @@ fn air(sim: &robo_sim::Simulation, i: usize, cfg: &RobotConfig) -> Vec<(String, 
     out
 }
 
-/// What a real robot's gas sensors and microphones said last, for an Air
-/// view, or the points that one of its radars sent last, for a Radar view.
+/// What a real robot's gas sensors, microphones and arms' force-torque
+/// sensors said last, for an Air view, or the points that one of its radars
+/// sent last, for a Radar view.
 fn real_devices(cfg: &RobotConfig, heard: &robo_link::Readings, tile: &Tile, shown: &mut Shown) {
     shown.problem = None;
     if tile.view != View::Radar {
@@ -914,7 +921,28 @@ fn real_devices(cfg: &RobotConfig, heard: &robo_link::Readings, tile: &Tile, sho
             };
             out.push((what, format!("{loud:.0} dB")));
         }
-        if out.is_empty() {
+        let any = !out.is_empty();
+        // Each arm's force-torque sensor, by its place among all arms.
+        for (k, a) in cfg.all_arms().enumerate() {
+            if !a.force_torque {
+                continue;
+            }
+            let arm = match a.name.trim() {
+                "" => "arm",
+                name => name,
+            };
+            let what = format!("Force and torque, {arm}");
+            let value = match heard.force.get(k).copied().flatten() {
+                Some([fx, fy, fz, tx, ty, tz]) => {
+                    let force = (fx * fx + fy * fy + fz * fz).sqrt();
+                    let torque = (tx * tx + ty * ty + tz * tz).sqrt();
+                    format!("{force:.1} N, {torque:.2} N·m")
+                }
+                None => "nothing came yet".to_owned(),
+            };
+            out.push((what, value));
+        }
+        if !any && has_air(cfg) {
             shown.problem = Some(REAL_AIR_WAITS.to_owned());
         }
         shown.readout = out;
@@ -1467,7 +1495,7 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
             View::Labels => real || !gives_labels(cfg),
             // A real robot's radars and gas sensors send what they measure.
             View::Radar => arm || (real && cfg.radars().is_empty()),
-            View::Air => !has_air(cfg),
+            View::Air => !has_air(cfg) && !(real && has_force(cfg)),
             _ => false,
         };
         if skip {

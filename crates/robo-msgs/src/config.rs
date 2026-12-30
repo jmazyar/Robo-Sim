@@ -1108,6 +1108,12 @@ pub struct Arm {
     /// between the last link and the tool does.
     #[serde(default)]
     pub force_torque: bool,
+    /// How a real arm's force-torque sensor talks: `force_torque_real =
+    /// { topic = "ft/wrench", message = "geometry_msgs/Wrench" }`. Empty:
+    /// geometry_msgs/WrenchStamped on "force_torque" for the first arm, or
+    /// "<name>/force_torque" for one of `more_arms`.
+    #[serde(default)]
+    pub force_torque_real: Wire,
     /// Touch sensors on its links, `[[type.arm.touch]]`.
     #[serde(rename = "touch", default)]
     pub touches: Vec<Touch>,

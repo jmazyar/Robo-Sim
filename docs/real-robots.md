@@ -282,8 +282,11 @@ Each of these devices may take another topic or message with a `real` table in i
 | Microphone | `[topics] audio` for sound, `loudness` for a number (the second one's `loudness_2`) | audio_common_msgs/AudioData, std_msgs/Float32 or Float64 (loudness in dB) |
 | Light `front` | `front/brightness` | std_msgs/Float32 or Float64 (0 to 1), Bool (on above 0), UInt8 (0 to 255: `scale = 0.0039216`) |
 | Head `head` | `head/joint_trajectory` | trajectory_msgs/JointTrajectory, std_msgs/Float64MultiArray (pan and tilt in radians), sensor_msgs/JointState |
+| Wrist force-torque sensor (`force_torque = true`) | `force_torque` for the first arm, `<arm name>/force_torque` for the others | geometry_msgs/WrenchStamped or Wrench (newtons and newton metres, in the sensor's frame) |
 
-A light's `on` and `colour`, and a head's `joint_states`, keep their usual topics.
+A light's `on` and `colour`, and a head's `joint_states`, keep their usual topics. An arm's force-torque sensor takes its choice as `force_torque_real = { topic = "ft/wrench", message = "geometry_msgs/Wrench" }` in the arm's table.
+
+Programs read them the same way as in a simulation: `robot.radar()`, `robot.gas("co2")`, `robot.hear()` and `robot.arm.force()` give what the robot said last, or None before it said. A radar's point cloud tells no speed, so each echo's `closing` is None; a microphone tells only its loudness, as a number, so the bearing and the kind are None.
 
 ## Several robots at once
 

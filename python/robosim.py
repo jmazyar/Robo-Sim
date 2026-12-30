@@ -829,7 +829,7 @@ class Robot:
         topic. None without one, or before it said."""
         return self._devices.get("barometer")
 
-    # Labelled pictures, radar, gas and sound: only in a simulation.
+    # Labelled pictures, only in a simulation; radar, gas and sound.
 
     def labels(self, name=None):
         """The labelled picture of the camera called `name`, or of the first
@@ -842,15 +842,18 @@ class Robot:
     def radar(self, name=None):
         """What the radar called `name`, or the first one, sees now: a list
         of Echo, the nearest first, each with its range, bearing and closing
-        speed. A robot without a radar in its file gets one to try out. Only
-        in a simulation."""
+        speed. A robot without a radar in its file gets one to try out.
+        A real robot's comes from its radar's point cloud, as it said last:
+        its closing speed is None, as a point cloud tells no speed."""
         answer = self._ask("radar", **_with_name(name))
         return [Echo(e) for e in _value(answer, "radar")["echoes"]]
 
     def gas(self, kind="co2"):
         """How much of the gas `kind` its gas sensor smells now, in mg/m3
         above what the air has anyway: the scene's [[gas]] sources spread it,
-        and the wind carries it. Only in a simulation."""
+        and the wind carries it. A real robot's is the number that its gas
+        sensor of that kind said last, as its robot file turns it; None
+        before it said."""
         answer = self._ask("gas", kind=str(kind))
         return _value(answer, "gas")["value"]
 
@@ -858,8 +861,10 @@ class Robot:
         """What its microphone hears of the scene's [[sound]] sources now:
         (loudness in decibels, bearing of the loudest sound in degrees from
         its front with + to the left, and what that sound is). The bearing
-        and the kind are None when nothing is louder than the room. Only in
-        a simulation."""
+        and the kind are None when nothing is louder than the room. A real
+        robot's first microphone tells only its loudness, when it sends it
+        as a number: the bearing and the kind are None, and so is the
+        loudness before it said."""
         sound = _value(self._ask("sound"), "sound")
         return sound["loudness"], sound["bearing"], sound["kind"]
 
@@ -1694,7 +1699,8 @@ class Arm:
         tx, ty, tz), the force in newtons and the torque in newton metres, in
         the tool's frame. Approximate: the weight of what it holds, and what
         the tool pushes against. None without one (force_torque = true in the
-        arm's table), and for a real robot."""
+        arm's table). A real robot's first arm's comes as it said last, in
+        its sensor's frame (see force_torque_real); None before it said."""
         f = self._robot._devices.get("force")
         return f and tuple(f)
 

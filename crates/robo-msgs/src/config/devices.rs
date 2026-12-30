@@ -477,6 +477,15 @@ impl RobotConfig {
                 t.radius
             );
         }
+        for (k, a) in self.all_arms().enumerate() {
+            let table = match (k, &self.kind) {
+                (0, RobotKind::Arm(_)) => section.to_owned(),
+                (0, _) => format!("{section}.arm"),
+                _ => format!("{section}.more_arms[{:?}]", a.name),
+            };
+            let at = format!("{table}.force_torque_real");
+            check_wire_at(&at, "force_torque", &a.force_torque_real)?;
+        }
         self.check_sensing(section)
     }
 }
@@ -850,7 +859,8 @@ impl Wire {
 
 /// The message types that device `key` can use on a real robot, the usual
 /// one first. Keys are the robot file's: "gps", "compass", "barometer",
-/// "radar", "gas_sensor", "microphone", "light", "pan_tilt".
+/// "radar", "gas_sensor", "microphone", "light", "pan_tilt", and
+/// "force_torque" for an arm's force-torque sensor.
 pub fn wire_messages(key: &str) -> &'static [&'static str] {
     match key {
         "gps" => &["sensor_msgs/NavSatFix"],
@@ -882,6 +892,7 @@ pub fn wire_messages(key: &str) -> &'static [&'static str] {
             "std_msgs/Float64MultiArray",
             "sensor_msgs/JointState",
         ],
+        "force_torque" => &["geometry_msgs/WrenchStamped", "geometry_msgs/Wrench"],
         _ => &[],
     }
 }
@@ -896,6 +907,7 @@ impl RobotConfig {
     /// How the device of kind `key` (as `wire_messages` takes it) talks to
     /// a real robot: the `index`th of its kind in the robot file. GPS,
     /// compass and barometer are one each: their `index` does not count.
+    /// A force-torque sensor's `index` is its arm's in `all_arms`.
     pub fn wire(&self, key: &str, index: usize) -> Option<&Wire> {
         match key {
             "gps" => self.gps().map(|g| &g.real),
@@ -906,6 +918,7 @@ impl RobotConfig {
             "microphone" => self.microphones().get(index).map(|m| &m.real),
             "light" => self.lights().get(index).map(|l| &l.real),
             "pan_tilt" => self.pan_tilts().get(index).map(|h| &h.real),
+            "force_torque" => self.all_arms().nth(index).map(|a| &a.force_torque_real),
             _ => None,
         }
     }
@@ -914,7 +927,9 @@ impl RobotConfig {
     /// robot when its `real.topic` is empty, for `message`: `[topics]` gps,
     /// compass and barometer; `<name>/points` for a radar, `gas/<kind>` for
     /// a gas sensor, `<name>/brightness` for a light, and
-    /// `<name>/joint_trajectory` for a head. A microphone's sound comes on
+    /// `<name>/joint_trajectory` for a head, "force_torque" for the first
+    /// arm's force-torque sensor and `<arm name>/force_torque` for those of
+    /// `more_arms`. A microphone's sound comes on
     /// `[topics]` audio, its loudness as a number on "loudness" (the second
     /// one's on "loudness_2", and so on). Empty without such a device.
     pub fn usual_topic(&self, key: &str, index: usize, message: &str) -> String {
@@ -942,6 +957,13 @@ impl RobotConfig {
             "pan_tilt" => (self.pan_tilts().get(index))
                 .map(|h| format!("{}/joint_trajectory", h.name.trim()))
                 .unwrap_or_default(),
+            "force_torque" => match (index, self.arm()) {
+                (0, Some(_)) => "force_torque".to_owned(),
+                _ => (index.checked_sub(1))
+                    .and_then(|k| self.more_arms().get(k))
+                    .map(|a| format!("{}/force_torque", a.name.trim()))
+                    .unwrap_or_default(),
+            },
             _ => String::new(),
         }
     }
@@ -983,21 +1005,26 @@ impl RobotConfig {
 /// Checks how a device of kind `key` talks to a real robot: a message that
 /// it can use, and plain numbers to turn its readings.
 fn check_wire(at: &str, key: &str, wire: &Wire) -> anyhow::Result<()> {
+    check_wire_at(&format!("{at}.real"), key, wire)
+}
+
+/// As `check_wire`, for the table at `at`, such as `type.arm.force_torque_real`.
+fn check_wire_at(at: &str, key: &str, wire: &Wire) -> anyhow::Result<()> {
     let messages = wire_messages(key);
     let message = wire.message.trim();
     anyhow::ensure!(
         message.is_empty() || messages.contains(&message),
-        "{at}.real.message is \"{message}\"; it must be one of {}",
+        "{at}.message is \"{message}\"; it must be one of {}",
         messages.join(", ")
     );
     anyhow::ensure!(
         wire.scale.is_finite() && wire.scale != 0.0,
-        "{at}.real.scale is {}; it must be a plain number other than 0",
+        "{at}.scale is {}; it must be a plain number other than 0",
         wire.scale
     );
     anyhow::ensure!(
         wire.offset.is_finite(),
-        "{at}.real.offset is {}; it must be a plain number",
+        "{at}.offset is {}; it must be a plain number",
         wire.offset
     );
     Ok(())
@@ -1046,6 +1073,27 @@ mod tests {
             let text = format!("{amr}{gas}real = {{ {wrong} }}\n");
             assert!(RobotConfig::parse(&text).is_err(), "{wrong}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrist_force_torque_sensor_may_say_how_it_talks() -> anyhow::Result<()> {
+        let arm = include_str!("../../../../robots/amr_arm.toml");
+        let cfg = RobotConfig::parse(arm)?;
+        assert_eq!(cfg.wire_topic("force_torque", 0), "force_torque");
+        let usual = cfg.wire_message("force_torque", 0);
+        assert_eq!(usual, "geometry_msgs/WrenchStamped");
+        let real = "\n[type.mobile.arm.force_torque_real]\ntopic = \"ft/wrench\"\n\
+                    message = \"geometry_msgs/Wrench\"\n";
+        let cfg = RobotConfig::parse(&format!("{arm}{real}"))?;
+        assert_eq!(cfg.wire_topic("force_torque", 0), "ft/wrench");
+        assert_eq!(cfg.wire_message("force_torque", 0), "geometry_msgs/Wrench");
+        let wrong = "\n[type.mobile.arm.force_torque_real]\nmessage = \"std_msgs/Float32\"\n";
+        let error = match RobotConfig::parse(&format!("{arm}{wrong}")) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(error.contains("force_torque_real.message"), "{error}");
         Ok(())
     }
 }

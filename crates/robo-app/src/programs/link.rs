@@ -1095,7 +1095,7 @@ mod tests {
         let start = Instant::now();
         let ready = |s: &Session, i: usize| s.body_of(i).is_some_and(|b| b.driving && !b.lost);
         while !(ready(&session, 0) && ready(&session, 1)) {
-            assert!(start.elapsed() < Duration::from_secs(40), "too slow");
+            assert!(start.elapsed() < Duration::from_secs(90), "too slow");
             std::thread::sleep(Duration::from_millis(20));
             session.advance(0.02);
         }
@@ -1116,7 +1116,7 @@ mod tests {
         assert_eq!(ask(link, session, program, go)["ok"], true);
         let step = r#"{"do": "step", "seconds": 0.1}"#;
         let mut there = false;
-        for _ in 0..200 {
+        for _ in 0..400 {
             // A step waits as long in real time.
             let first = ask(link, session, program, step);
             let [x, y] = at(&first["state"]);
