@@ -40,8 +40,9 @@ features = [
     "std", "multi_threaded", "bevy_log", "bevy_asset", "bevy_winit", "bevy_window",
     "x11", "wayland", "bevy_core_pipeline", "bevy_pbr", "bevy_gizmos", "bevy_gizmos_render",
     "png",
-    # Game controllers: robots can be driven with one.
-    "gamepad",
+    # Game controllers: robots can be driven with one. bevy_gilrs reads them,
+    # and needs libudev-dev to build on Linux.
+    "gamepad", "bevy_gilrs",
 ]
 
 [build-dependencies]

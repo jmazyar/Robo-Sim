@@ -1158,8 +1158,8 @@ fn lost(ui: &mut egui::Ui, v: &mut View<'_>) {
     });
 }
 
-/// + Add…: what can go on this part. `on`: the part, as its arm's prefix
-/// and its name, or none for the body.
+/// The menu + Add…: what can go on this part. `on`: the part, as its arm's
+/// prefix and its name, or none for the body.
 fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot) {
     // Nothing is added while a real robot is connected.
     if v.real.is_some() {

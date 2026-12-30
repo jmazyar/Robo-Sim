@@ -13,7 +13,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential git curl ca-certificates pkg-config \
         libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 \
-        libx11-dev libxcursor1 libxi6 libxrandr2 libx11-xcb1 \
+        libx11-dev libxcursor1 libxi6 libxrandr2 libx11-xcb1 libudev-dev \
         mesa-vulkan-drivers xvfb xauth \
     && rm -rf /var/lib/apt/lists/*
 
