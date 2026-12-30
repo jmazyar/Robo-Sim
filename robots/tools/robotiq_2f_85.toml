@@ -1,0 +1,7 @@
+# A Robotiq 2F-85: a two-finger gripper whose fingers open 85 mm apart. It
+# takes what is between its fingers when it closes.
+kind = "gripper"
+offset = [0.0, 0.0, 0.15]   # about where the fingertips meet
+mass = 0.925                # kg
+reach = 0.04                # about half of the 85 mm opening, in metres
+payload = 5.0               # kg

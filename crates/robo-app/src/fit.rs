@@ -165,15 +165,22 @@ const DIRECTIONS: [(f64, &str); 8] = [
 /// in metres, and noise. The first is no model in particular.
 type ScannerModel = (&'static str, f64, usize, f64, f64, f64);
 
-const SCANNERS: [ScannerModel; 8] = [
+const SCANNERS: [ScannerModel; 15] = [
     ("Generic laser scanner", 360.0, 360, 0.12, 10.0, 0.01),
     ("Slamtec RPLIDAR A1", 360.0, 360, 0.15, 12.0, 0.01),
     ("Slamtec RPLIDAR A2M8", 360.0, 400, 0.15, 12.0, 0.01),
+    ("Slamtec RPLIDAR C1", 360.0, 500, 0.05, 12.0, 0.03),
     ("Slamtec RPLIDAR S2", 360.0, 3200, 0.05, 30.0, 0.03),
+    ("Slamtec RPLIDAR S3", 360.0, 3200, 0.05, 40.0, 0.03),
     ("LDS-01 (TurtleBot3)", 360.0, 360, 0.12, 3.5, 0.015),
-    ("LDRobot LD19", 360.0, 450, 0.02, 12.0, 0.01),
+    ("LDRobot LD06/LD19", 360.0, 450, 0.02, 12.0, 0.01),
+    ("YDLIDAR X4", 360.0, 720, 0.12, 10.0, 0.02),
+    ("Hokuyo URG-04LX", 240.0, 683, 0.06, 4.0, 0.01),
     ("Hokuyo UST-10LX", 270.0, 1081, 0.06, 10.0, 0.02),
-    ("SICK TiM571", 270.0, 811, 0.05, 25.0, 0.02),
+    ("Hokuyo UST-20LX", 270.0, 1081, 0.06, 20.0, 0.02),
+    ("SICK TiM561", 270.0, 811, 0.05, 10.0, 0.02),
+    ("SICK TiM571/TiM781", 270.0, 811, 0.05, 25.0, 0.02),
+    ("SICK LMS111", 270.0, 541, 0.5, 20.0, 0.02),
 ];
 
 type Lidar3dModel = (&'static str, usize, usize, [f64; 2], f64, f64);
@@ -181,11 +188,14 @@ type Lidar3dModel = (&'static str, usize, usize, [f64; 2], f64, f64);
 /// 3D lidars: lines, rays on each, how far down and up in degrees, and
 /// nearest and farthest in metres. Lines times rays is about how many points
 /// one turn gives. The first is no model in particular.
-const LIDARS_3D: [Lidar3dModel; 7] = [
+const LIDARS_3D: [Lidar3dModel; 10] = [
     ("Generic 3D lidar", 16, 720, [15.0, 15.0], 0.3, 20.0),
     ("Velodyne VLP-16", 16, 1800, [15.0, 15.0], 0.5, 100.0),
+    ("Velodyne VLP-32C", 32, 1800, [25.0, 15.0], 0.5, 200.0),
     ("Ouster OS1-32", 32, 1024, [22.5, 22.5], 0.5, 90.0),
     ("Ouster OS1-64", 64, 1024, [22.5, 22.5], 0.5, 90.0),
+    ("Ouster OS1-128", 128, 512, [22.5, 22.5], 0.5, 90.0),
+    ("Hesai PandarXT-16", 16, 1000, [15.0, 15.0], 0.05, 120.0),
     ("Hesai PandarXT-32", 32, 1000, [16.0, 15.0], 0.05, 120.0),
     ("Livox Mid-360", 20, 1000, [7.0, 52.0], 0.1, 40.0),
     ("Unitree L1 (Go2)", 18, 120, [30.0, 60.0], 0.05, 30.0),
@@ -193,16 +203,22 @@ const LIDARS_3D: [Lidar3dModel; 7] = [
 
 /// Depth cameras: how wide they see, pixels as simulated, and farthest. The
 /// first is no model in particular.
-const CAMERAS: [(&str, f64, [usize; 2], f64); 9] = [
+const CAMERAS: [(&str, f64, [usize; 2], f64); 15] = [
     ("Generic depth camera", 70.0, [160, 120], 8.0),
     ("Intel RealSense D435", 87.0, [212, 120], 10.0),
-    ("Intel RealSense D455", 87.0, [192, 108], 20.0),
+    ("Intel RealSense D455/D457", 87.0, [192, 108], 20.0),
+    ("Intel RealSense D415", 65.0, [192, 108], 10.0),
+    ("Intel RealSense D405 (wrist)", 87.0, [160, 90], 0.5),
     ("Orbbec Gemini 2", 91.0, [160, 100], 10.0),
     ("Orbbec Gemini 335/336", 90.0, [160, 100], 20.0),
+    ("Orbbec Gemini 335L/336L", 94.0, [160, 100], 20.0),
     ("Stereolabs ZED 2i", 110.0, [192, 108], 20.0),
+    ("Stereolabs ZED X", 110.0, [192, 120], 20.0),
+    ("Stereolabs ZED Mini", 90.0, [192, 108], 15.0),
     ("Luxonis OAK-D Pro", 72.0, [160, 100], 12.0),
+    ("Luxonis OAK-D Lite", 73.0, [160, 120], 8.0),
     ("Orbbec Astra", 60.0, [160, 120], 8.0),
-    ("Azure Kinect", 75.0, [160, 144], 5.5),
+    ("Azure Kinect, Orbbec Femto Bolt/Mega", 75.0, [160, 144], 5.5),
 ];
 
 /// Colour cameras, which measure no depth: how wide they see, in degrees
@@ -210,7 +226,7 @@ const CAMERAS: [(&str, f64, [usize; 2], f64); 9] = [
 /// pictures. The first is no model in particular.
 const COLOUR_CAMERAS: [(&str, f64, [usize; 2]); 7] = [
     ("Generic USB webcam", 60.0, [160, 120]),
-    ("Logitech C920", 70.4, [192, 108]),
+    ("Logitech C920/C922", 70.4, [192, 108]),
     ("Logitech C270", 49.0, [160, 90]),
     ("Raspberry Pi Camera Module 3", 66.0, [192, 108]),
     ("Raspberry Pi Camera Module 3 Wide", 102.0, [192, 108]),
@@ -223,11 +239,12 @@ const COLOUR_RANGE: f64 = 20.0;
 
 /// Thermal cameras: how wide they see, and pixels. The first is no model in
 /// particular.
-const THERMALS: [(&str, f64, [usize; 2]); 5] = [
+const THERMALS: [(&str, f64, [usize; 2]); 6] = [
     ("Generic thermal camera", 56.0, [160, 120]),
+    ("FLIR Lepton 2.5", 51.0, [80, 60]),
     ("FLIR Lepton 3.5", 57.0, [160, 120]),
     ("FLIR Boson 320", 50.0, [320, 256]),
-    ("InfiRay P2 Pro", 56.0, [256, 192]),
+    ("InfiRay P2 Pro, TOPDON TC001", 56.0, [256, 192]),
     ("Seek Mosaic Core", 56.0, [320, 240]),
 ];
 
@@ -1325,7 +1342,7 @@ fn short_name(model: &str) -> &'static str {
     match model {
         "Generic depth camera" => "camera",
         "Generic USB webcam" => "webcam",
-        "Logitech C920" => "c920",
+        m if m.starts_with("Logitech C920") => "c920",
         "Logitech C270" => "c270",
         m if m.starts_with("Raspberry Pi Camera") => "picam",
         "Arducam OV5647" => "arducam",
@@ -1336,20 +1353,20 @@ fn short_name(model: &str) -> &'static str {
         m if m.starts_with("Slamtec") => "rplidar",
         m if m.starts_with("Ouster") => "ouster",
         m if m.starts_with("FLIR") => "flir",
-        "Orbbec Gemini 2" => "gemini",
-        "Orbbec Gemini 335/336" => "gemini",
+        m if m.starts_with("Orbbec Gemini") => "gemini",
         "Orbbec Astra" => "astra",
-        "Stereolabs ZED 2i" => "zed",
-        "Luxonis OAK-D Pro" => "oak",
-        "Azure Kinect" => "kinect",
-        "InfiRay P2 Pro" => "infiray",
+        m if m.starts_with("Stereolabs ZED") => "zed",
+        m if m.starts_with("Luxonis OAK-D") => "oak",
+        m if m.starts_with("Azure Kinect") => "kinect",
+        m if m.starts_with("InfiRay") => "infiray",
         "Seek Mosaic Core" => "seek",
         "LDS-01 (TurtleBot3)" => "lds",
-        "LDRobot LD19" => "ld19",
-        "Hokuyo UST-10LX" => "hokuyo",
-        "SICK TiM571" => "sick",
-        "Velodyne VLP-16" => "velodyne",
-        "Hesai PandarXT-32" => "hesai",
+        m if m.starts_with("LDRobot") => "ld19",
+        "YDLIDAR X4" => "ydlidar",
+        m if m.starts_with("Hokuyo") => "hokuyo",
+        m if m.starts_with("SICK") => "sick",
+        m if m.starts_with("Velodyne") => "velodyne",
+        m if m.starts_with("Hesai") => "hesai",
         "Livox Mid-360" => "livox",
         "Unitree L1 (Go2)" => "unitree_l1",
         "Infrared, as Sharp GP2Y0A21" => "infrared",
@@ -2119,6 +2136,32 @@ mod tests {
                 i += 1;
             }
             assert!(i > 1, "{key}");
+        }
+    }
+
+    /// A sensor's model is found back from its numbers, so no two models of
+    /// a kind may share them.
+    #[test]
+    fn every_model_is_told_apart() {
+        for (i, a) in CAMERAS.iter().enumerate() {
+            let first = (CAMERAS.iter()).position(|m| near(m.1, a.1) && m.2 == a.2);
+            assert_eq!(first, Some(i), "{}", a.0);
+        }
+        for (i, a) in COLOUR_CAMERAS.iter().enumerate() {
+            let first = (COLOUR_CAMERAS.iter()).position(|m| near(m.1, a.1) && m.2 == a.2);
+            assert_eq!(first, Some(i), "{}", a.0);
+        }
+        for (i, a) in THERMALS.iter().enumerate() {
+            let first = (THERMALS.iter()).position(|m| near(m.1, a.1) && m.2 == a.2);
+            assert_eq!(first, Some(i), "{}", a.0);
+        }
+        for (i, a) in SCANNERS.iter().enumerate() {
+            let same = |m: &ScannerModel| m.2 == a.2 && near(m.1, a.1) && near(m.4, a.4);
+            assert_eq!(SCANNERS.iter().position(same), Some(i), "{}", a.0);
+        }
+        for (i, a) in LIDARS_3D.iter().enumerate() {
+            let same = |m: &Lidar3dModel| m.1 == a.1 && m.2 == a.2 && near(m.5, a.5);
+            assert_eq!(LIDARS_3D.iter().position(same), Some(i), "{}", a.0);
         }
     }
 

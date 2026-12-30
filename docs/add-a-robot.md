@@ -69,7 +69,8 @@ changer = "manual"        # a real arm may change tools, by hand
 
 [[type.arm.tool]]
 name = "suction"
-use = "suction"           # gripper, suction, magnet, pen, torch or screwdriver
+use = "suction"           # gripper, suction, magnet, pen, torch or screwdriver, or a real
+                          # gripper: robotiq_2f_85, robotiq_2f_140, onrobot_rg2, franka_hand
 offset = [0.0, 0.0, 0.06] # from the flange to the tool point, in metres
 mass = 0.4
 payload = 2.0             # the most it lifts, in kg

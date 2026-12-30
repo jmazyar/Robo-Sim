@@ -71,6 +71,12 @@ const NEW_POSE: &str = "Opens the Poses window: move the robot's joints there, a
                         pose with a name";
 const POSES: &str = "The robot moves its joints to a pose that was saved. A pose of the body \
                      moves only the 3D model, not a real robot; an arm's pose moves the arm.";
+const IN_SCENE: &str = "In the scene, in metres, as the 3D view's grid has it: z is up";
+const LINE: &str = "The arm's tool goes there along a straight line, pointing down. x, y and z \
+                    are in the scene, in metres, as the 3D view's grid has them, with z up. \
+                    The line starts where the tool is then.";
+/// A tool that points straight down: x, y, z and w.
+const DOWN: [f64; 4] = [0.0, 1.0, 0.0, 0.0];
 const MAKERS: &str = "The command that the robot's maker gives it, sent through its connection";
 
 /// Where photos go, in the data folder.
@@ -144,6 +150,10 @@ pub enum Action {
     /// finds it and goes up to it, `FOLLOW_GAP` metres behind it, again and
     /// again.
     Follow(String),
+    /// The tool of an arm goes to this point along a straight line, pointing
+    /// down: x, y and z in the scene, in metres, as the 3D view's grid has
+    /// them, z up. The arm by its name: empty for the first.
+    Line([f64; 3], String),
 }
 
 /// An action as a project file has it: `do`, and what it needs.
@@ -163,6 +173,14 @@ pub struct SavedAction {
     /// front of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     distance: Option<f64>,
+    /// For a straight line of a tool: the point that it goes to, x, y and z
+    /// in the scene, in metres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<[f64; 3]>,
+    /// For a straight line of a tool: the arm, by its name. Empty for the
+    /// first.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    arm: String,
 }
 
 impl From<Action> for SavedAction {
@@ -194,6 +212,11 @@ impl From<Action> for SavedAction {
                 ..named("find", thing)
             },
             Action::Follow(thing) => named("follow", thing),
+            Action::Line(at, arm) => SavedAction {
+                at: Some(at),
+                arm,
+                ..named("line", String::new())
+            },
         }
     }
 }
@@ -215,6 +238,10 @@ impl TryFrom<SavedAction> for Action {
             "tool" => Action::Tool(saved.name),
             "find" => Action::Find(saved.name, saved.distance),
             "follow" => Action::Follow(saved.name),
+            "line" => match saved.at {
+                Some(at) => Action::Line(at, saved.arm),
+                None => return Err("a route's straight line has no point, `at`".into()),
+            },
             other => return Err(format!("a route's action is '{other}', which is unknown")),
         })
     }
@@ -345,8 +372,9 @@ impl RoutePlan {
     }
 
     /// The route that old steps make: a place to go becomes a spot, and the
-    /// steps after it what is done there. An arm's moves are left out: their
-    /// number is returned too.
+    /// steps after it what is done there. A straight line of a tool is done
+    /// there too. An arm's moves to a point are left out: their number is
+    /// returned too.
     pub fn from_goals(goals: &[Goal], arm: bool) -> (Self, usize) {
         let mut plan = Self::default();
         let mut left_out = 0;
@@ -360,9 +388,13 @@ impl RoutePlan {
                     plan.stops.push(Stop::spot(at, Some(heading)));
                     continue;
                 }
-                Goal::At(_) | Goal::Facing { .. } | Goal::Line { .. } => {
+                Goal::At(_) | Goal::Facing { .. } => {
                     left_out += 1;
                     continue;
+                }
+                Goal::Line { line, arm: which } => {
+                    let which = which.map(|a| a.to_string()).unwrap_or_default();
+                    Action::Line(line, which)
                 }
                 Goal::Hand(hand) => Action::Grip(matches!(hand, Hand::Close)),
                 Goal::Tool { tool } => Action::Tool(tool.to_string()),
@@ -528,6 +560,19 @@ fn action_step(action: &Action, cfg: &RobotConfig) -> Result<(Step, Option<Step>
             let near = Step::Approach(thing, FOLLOW_GAP);
             return Ok((Step::Find(thing), Some(near)));
         }
+        Action::Line(at, arm) => {
+            // In the scene, pointing down, as a click in the 3D view moves it.
+            let mut goal = Pose::at(*at);
+            goal.orientation = DOWN;
+            let name = arm.trim();
+            match cfg.arm_index(name) {
+                _ if cfg.arm().is_none() => return Err("The robot has no arm.".into()),
+                Some(0) => Step::Line(goal),
+                None if name.is_empty() => Step::Line(goal),
+                Some(_) => Step::LineOf(words(name, "Moving the tool")?, goal),
+                None => return Err(format!("The robot has no arm called '{name}'.")),
+            }
+        }
     };
     Ok((step, None))
 }
@@ -621,6 +666,8 @@ struct Choices {
     arm: bool,
     /// It is an arm, which stands where it is bolted.
     is_arm: bool,
+    /// The names of its arms, the first first: a chooser shows for several.
+    arms: Vec<String>,
     /// The arm's poses: "home" first.
     poses: Vec<String>,
     tools: Vec<String>,
@@ -675,6 +722,7 @@ impl Choices {
             model: skin.is_some_and(|s| s.model.is_some()),
             arm: arm.is_some(),
             is_arm: session.is_arm(),
+            arms: cfg.all_arms().map(|a| a.called().to_owned()).collect(),
             poses,
             tools: tools.into_iter().map(|t| t.name).collect(),
             cameras: cameras.map(|c| c.name.clone()).collect(),
@@ -1234,7 +1282,8 @@ impl Run {
 /// 2", "taking a photo at Spot 1".
 fn doing(step: &Step, stop: &str) -> String {
     let what = match step {
-        Step::Go(_) | Step::Line(_) => return format!("going to {stop}"),
+        Step::Go(_) => return format!("going to {stop}"),
+        Step::Line(_) => "moving the tool",
         Step::LineOf(arm, _) => return format!("moving the {arm} arm's tool at {stop}"),
         Step::Sit => "sitting down",
         Step::Stand => "standing up",
@@ -1255,7 +1304,8 @@ fn doing(step: &Step, stop: &str) -> String {
 /// A step as the list of steps has it: "Go to Spot 1", "Take a photo".
 fn step_text(step: &Step, stop: &str) -> String {
     match step {
-        Step::Go(_) | Step::Line(_) => format!("Go to {stop}"),
+        Step::Go(_) => format!("Go to {stop}"),
+        Step::Line(_) => "Move the tool in a straight line".to_owned(),
         Step::LineOf(arm, _) => format!("Move the {arm} arm's tool in a straight line"),
         Step::Sit => "Sit down".to_owned(),
         Step::Stand => "Stand up".to_owned(),
@@ -1346,7 +1396,9 @@ impl Board {
                 more = more.saturating_sub(1);
             } else {
                 let action = match step {
-                    Step::Go(_) | Step::Line(_) => None,
+                    // Going to the stop: a straight line of a tool is done
+                    // there.
+                    Step::Go(_) => None,
                     _ => {
                         done += 1;
                         Some(done - 1)
@@ -1854,7 +1906,12 @@ pub fn ui(
     }
     ui.add_enabled_ui(!running, |ui| add_row(ui, route, session));
     route.refresh(session);
-    stops(ui, route, files.1.angles, running);
+    // Where a new straight line of the tool goes at first: where it is.
+    let tool = match route.choices.arm {
+        true => session.sim().tool_point_of(session.chosen()),
+        false => None,
+    };
+    stops(ui, route, files.1.angles, running, tool);
     // Only then: it shows in the 3D view while it is open.
     // The chosen robot's own route's last run.
     let robot = route.robot();
@@ -1921,6 +1978,8 @@ struct List<'a> {
     angles: Angles,
     names: &'a [String],
     choices: &'a Choices,
+    /// Where the tool of the first arm is now, in the scene.
+    tool: Option<[f64; 3]>,
     new_pose: &'a mut bool,
     naming: &'a mut Option<(usize, String)>,
     asked: &'a mut Option<Asked>,
@@ -1930,7 +1989,13 @@ struct List<'a> {
 /// with its lines, going there, then what is done there. While the route
 /// runs, and after it ended, each line has a mark at its start: done (✔),
 /// being done (▶), failed (✖, with why under it) or to come (•).
-fn stops(ui: &mut egui::Ui, route: &mut Route, angles: Angles, running: bool) {
+fn stops(
+    ui: &mut egui::Ui,
+    route: &mut Route,
+    angles: Angles,
+    running: bool,
+    tool: Option<[f64; 3]>,
+) {
     let planned = &route.plan.stops;
     if route.last.as_ref().is_some_and(|b| b.stops != *planned) {
         route.last = None;
@@ -1954,6 +2019,7 @@ fn stops(ui: &mut egui::Ui, route: &mut Route, angles: Angles, running: bool) {
         angles,
         names: &route.names,
         choices: &route.choices,
+        tool,
         new_pose: &mut route.new_pose,
         naming: &mut route.naming,
         asked: &mut route.asked,
@@ -2175,7 +2241,7 @@ fn actions(ui: &mut egui::Ui, list: &mut List, i: usize, actions: &mut Vec<Actio
         }
         ui.menu_button("+ Do…", |ui| {
             let mut new = false;
-            let chosen = add_menu(ui, list.choices, &mut new);
+            let chosen = add_menu(ui, list.choices, list.tool, &mut new);
             if new {
                 *list.new_pose = true;
                 ui.close();
@@ -2191,8 +2257,14 @@ fn actions(ui: &mut egui::Ui, list: &mut List, i: usize, actions: &mut Vec<Actio
 }
 
 /// The menu of what the robot can do at a stop. "Make a new pose…" sets
-/// `new_pose`, to open the Poses window.
-fn add_menu(ui: &mut egui::Ui, choices: &Choices, new_pose: &mut bool) -> Option<Action> {
+/// `new_pose`, to open the Poses window. A straight line of the tool goes
+/// to `tool` at first, where the tool is now.
+fn add_menu(
+    ui: &mut egui::Ui,
+    choices: &Choices,
+    tool: Option<[f64; 3]>,
+    new_pose: &mut bool,
+) -> Option<Action> {
     let mut chosen = None;
     // Every pose in one place: the 3D model's, then the arm's.
     let can_make = choices.model || choices.arm;
@@ -2251,6 +2323,13 @@ fn add_menu(ui: &mut egui::Ui, choices: &Choices, new_pose: &mut bool) -> Option
         }
         if ui.button("Let go").clicked() {
             chosen = Some(Action::Grip(false));
+        }
+        let line = ui.button("Move the tool in a straight line");
+        if line.on_hover_text(LINE).clicked() {
+            // To centimetres, so that the numbers read well.
+            let at = tool.unwrap_or([0.0, 0.0, 0.5]);
+            let at = at.map(|v| (v * 100.0).round() / 100.0);
+            chosen = Some(Action::Line(at, String::new()));
         }
         if choices.tools.len() > 1 {
             ui.menu_button("Use another tool", |ui| {
@@ -2374,7 +2453,40 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, choices: &Choices) {
                     }
                 });
         }
+        Action::Line(at, arm) => {
+            let label = ui.label("Move the tool in a straight line to");
+            label.on_hover_text(LINE);
+            for (value, axis) in at.iter_mut().zip(["x ", "y ", "z "]) {
+                let field = egui::DragValue::new(value)
+                    .speed(0.01)
+                    .prefix(axis)
+                    .suffix(" m");
+                ui.add(field).on_hover_text(IN_SCENE);
+            }
+            if choices.arms.len() > 1 {
+                which_arm(ui, arm, &choices.arms);
+            }
+        }
     }
+}
+
+/// The chooser of the arm whose tool moves, for a robot with several:
+/// `arm` is its name, empty for the first.
+fn which_arm(ui: &mut egui::Ui, arm: &mut String, arms: &[String]) {
+    ui.label("Arm:");
+    let shown = match arm.as_str() {
+        "" => arms.first().map_or("", String::as_str),
+        name => name,
+    };
+    egui::ComboBox::from_id_salt("line arm")
+        .selected_text(shown.to_owned())
+        .show_ui(ui, |ui| {
+            for (k, name) in arms.iter().enumerate() {
+                // The first is kept without its name, as the first.
+                let value = if k == 0 { String::new() } else { name.clone() };
+                ui.selectable_value(arm, value, name.as_str());
+            }
+        });
 }
 
 /// A label and a short text to type.
@@ -2936,7 +3048,7 @@ mod tests {
             },
         ];
         let (plan, left_out) = RoutePlan::from_goals(&goals, false);
-        assert_eq!(left_out, 1);
+        assert_eq!(left_out, 0);
         let wheres: Vec<Where> = plan.stops.iter().map(Stop::place_of).collect();
         let expected = [
             Where::Here,
@@ -2946,10 +3058,22 @@ mod tests {
         assert_eq!(wheres, expected);
         assert_eq!(plan.stops[0].actions, [Action::Say("start".into())]);
         assert_eq!(plan.stops[1].actions, [Action::Wait(1.5), Action::Sit]);
-        let last = [Action::Grip(true), Action::Arm("up".into())];
+        // A straight line of the tool is kept, with its point.
+        let line = Action::Line([0.4, 0.0, 0.3], String::new());
+        let mut last = vec![Action::Grip(true), Action::Arm("up".into())];
+        last.push(line.clone());
         assert_eq!(plan.stops[2].actions, last);
         let (arm, left_out) = RoutePlan::from_goals(&goals, true);
-        assert_eq!((arm.stops.len(), left_out), (1, 3));
+        assert_eq!((arm.stops.len(), left_out), (1, 2));
+        assert_eq!(arm.stops[0].actions.last(), Some(&line));
+        // That of another arm keeps the arm's name.
+        let left = [Goal::Line {
+            line: [0.1, 0.2, 0.3],
+            arm: Some(Words::new("left")?),
+        }];
+        let (plan, _) = RoutePlan::from_goals(&left, false);
+        let left = [Action::Line([0.1, 0.2, 0.3], "left".into())];
+        assert_eq!(plan.stops[0].actions, left);
         Ok(())
     }
 
@@ -2965,6 +3089,8 @@ mod tests {
             Action::Body("wave".into()),
             Action::Say("hello".into()),
             Action::Photo(Vec::new()),
+            Action::Line([0.4, -0.1, 0.25], String::new()),
+            Action::Line([1.0, 2.0, 0.5], "left".into()),
         ];
         let plan = RoutePlan {
             rounds: 3,
@@ -2980,6 +3106,47 @@ mod tests {
         let old = toml::from_str::<RoutePlan>(old)?;
         let printer = [Action::Find("printer".into(), None)];
         assert_eq!(old.stops[0].actions, printer);
+        // A straight line needs its point.
+        let pointless = "[[stops]]\n[[stops.actions]]\ndo = \"line\"\n";
+        assert!(toml::from_str::<RoutePlan>(pointless).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_straight_line_moves_the_tool_of_the_arm_chosen() -> anyhow::Result<()> {
+        let one = |cfg: &RobotConfig, arm: &str| {
+            let line = Action::Line([1.0, 2.0, 0.5], arm.to_owned());
+            let stops = [Stop {
+                actions: vec![line],
+                ..Stop::default()
+            }];
+            round_steps(&stops, &[], cfg).map(|steps| steps[0].1)
+        };
+        let mut cfg = dog();
+        let armless = one(&cfg, "").unwrap_err();
+        assert!(armless.contains("no arm"), "{armless}");
+        // The walking robot with an arm, and another called "left".
+        let arm6 = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
+        let RobotKind::Arm(arm) = arm6.kind else {
+            anyhow::bail!("an arm");
+        };
+        let RobotKind::Legged(legged) = &mut cfg.kind else {
+            anyhow::bail!("a walking robot");
+        };
+        let mut left = arm.clone();
+        left.name = "left".into();
+        legged.arm = Some(arm);
+        legged.more_arms.push(left);
+        let mut down = Pose::at([1.0, 2.0, 0.5]);
+        down.orientation = DOWN;
+        assert_eq!(one(&cfg, ""), Ok(Step::Line(down)));
+        let called = Words::new("left")?;
+        assert_eq!(one(&cfg, "left"), Ok(Step::LineOf(called, down)));
+        let unknown = one(&cfg, "right").unwrap_err();
+        assert!(unknown.contains("'right'"), "{unknown}");
+        // As the list of steps has it.
+        let text = step_text(&Step::Line(down), "Spot 1");
+        assert_eq!(text, "Move the tool in a straight line");
         Ok(())
     }
 

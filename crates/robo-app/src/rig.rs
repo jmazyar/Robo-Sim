@@ -117,6 +117,82 @@ const HEAD_AT: [f64; 2] = [0.5, 1.0];
 const TOUCH_AT: [f64; 2] = [1.0, 0.3];
 const GPS_AT: [f64; 2] = [0.0, 1.0];
 
+const LIKE: &str = "A real model, or a usual kind, to take its numbers from. Change any of them \
+                    after.";
+const GPS_ABOUT: &str = "Where it is on the Earth, outdoors";
+const COMPASS_ABOUT: &str = "Which way it faces, from north";
+const BAROMETER_ABOUT: &str = "How high it is";
+
+/// Pan-tilt heads: how far they pan and tilt, in degrees, and how fast they
+/// turn, in degrees a second. Usual kinds, no model in particular; the first
+/// is what a new head had before.
+const HEADS: [(&str, [f64; 2], [f64; 2], f64); 3] = [
+    ("Turns all round", [-170.0, 170.0], [-30.0, 90.0], 90.0),
+    ("Hobby servos", [-90.0, 90.0], [-45.0, 45.0], 180.0),
+    ("PTZ dome camera", [-170.0, 170.0], [0.0, 90.0], 120.0),
+];
+
+/// GPS receivers: noise in metres and fixes a second. The first is no model
+/// in particular.
+const GPS_MODELS: [(&str, f64, f64); 3] = [
+    ("Generic GPS", 1.5, 5.0),
+    ("u-blox NEO-M8N", 2.5, 5.0),
+    ("u-blox ZED-F9P with RTK", 0.02, 10.0),
+];
+
+/// Compasses: noise in degrees. The first is no model in particular.
+const COMPASSES: [(&str, f64); 2] = [("Generic compass", 2.0), ("Honeywell HMC5883L", 1.5)];
+
+/// Barometers: noise of the height, in metres. The first is no model in
+/// particular.
+const BAROMETERS: [(&str, f64); 4] = [
+    ("Generic barometer", 0.3),
+    ("TE MS5611", 0.1),
+    ("Bosch BMP388", 0.66),
+    ("Bosch BMP280", 1.0),
+];
+
+/// The things whose numbers + Add… and the editor take from a model.
+#[derive(Clone, Copy)]
+enum Kit {
+    Head,
+    Gps,
+    Compass,
+    Barometer,
+}
+
+impl Kit {
+    /// Model `m`'s name, or none past the last.
+    fn model(self, m: usize) -> Option<&'static str> {
+        match self {
+            Self::Head => HEADS.get(m).map(|h| h.0),
+            Self::Gps => GPS_MODELS.get(m).map(|g| g.0),
+            Self::Compass => COMPASSES.get(m).map(|c| c.0),
+            Self::Barometer => BAROMETERS.get(m).map(|b| b.0),
+        }
+    }
+
+    /// Its name in + Add…, and what it does.
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Head => ("Pan-tilt head", PAN),
+            Self::Gps => ("GPS", GPS_ABOUT),
+            Self::Compass => ("Compass", COMPASS_ABOUT),
+            Self::Barometer => ("Barometer", BAROMETER_ABOUT),
+        }
+    }
+
+    /// What adding one like model `m` asks for.
+    fn what(self, m: usize) -> What {
+        match self {
+            Self::Head => What::PanTilt(m),
+            Self::Gps => What::Gps(m),
+            Self::Compass => What::Compass(m),
+            Self::Barometer => What::Barometer(m),
+        }
+    }
+}
+
 /// Where a thing sits, as the tree shows it.
 #[derive(Clone, Debug, PartialEq)]
 enum At {
@@ -221,10 +297,11 @@ enum What {
     /// A sensor of a kind of Choose sensors, like one of its models.
     Sensor(&'static str, usize),
     Light(LightKind),
-    PanTilt,
-    Gps,
-    Compass,
-    Barometer,
+    /// Each like one of its models, by its place among them.
+    PanTilt(usize),
+    Gps(usize),
+    Compass(usize),
+    Barometer(usize),
     Touch,
 }
 
@@ -1092,7 +1169,7 @@ fn tool_menu(ui: &mut egui::Ui) -> Option<&'static str> {
     let mut tool = None;
     let menu = ui.menu_button("+ Add a tool…", |ui| {
         for base in robo_msgs::READY_MADE_TOOLS {
-            if ui.button(base).clicked() {
+            if ui.button(tool_label(base)).clicked() {
                 tool = Some(base);
                 ui.close();
             }
@@ -1100,6 +1177,17 @@ fn tool_menu(ui: &mut egui::Ui) -> Option<&'static str> {
     });
     menu.response.on_hover_text(ADD_TOOL);
     tool
+}
+
+/// A ready-made tool's name in + Add a tool…: for a real one, its model.
+fn tool_label(base: &'static str) -> &'static str {
+    match base {
+        "robotiq_2f_85" => "Robotiq 2F-85 gripper, opens 85 mm",
+        "robotiq_2f_140" => "Robotiq 2F-140 gripper, opens 140 mm",
+        "onrobot_rg2" => "OnRobot RG2 gripper, opens 110 mm",
+        "franka_hand" => "Franka Hand gripper, opens 80 mm",
+        _ => base,
+    }
 }
 
 /// What a tool does, in a word or two.
@@ -1178,19 +1266,19 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
                 }
             });
             // A head does not sit on another head.
-            if spot != Spot::Head && pick(ui, "Pan-tilt head", PAN) {
-                what = Some(What::PanTilt);
+            if spot != Spot::Head {
+                models(ui, Kit::Head, &mut what);
             }
         }
         if spot == Spot::Body && !tree.arm_robot {
-            if cfg.gps().is_none() && pick(ui, "GPS", "Where it is on the Earth, outdoors") {
-                what = Some(What::Gps);
+            if cfg.gps().is_none() {
+                models(ui, Kit::Gps, &mut what);
             }
-            if cfg.compass().is_none() && pick(ui, "Compass", "Which way it faces, from north") {
-                what = Some(What::Compass);
+            if cfg.compass().is_none() {
+                models(ui, Kit::Compass, &mut what);
             }
-            if cfg.barometer().is_none() && pick(ui, "Barometer", "How high it is") {
-                what = Some(What::Barometer);
+            if cfg.barometer().is_none() {
+                models(ui, Kit::Barometer, &mut what);
             }
         }
         if pick(ui, "Touch sensor", "Tells when this part touches something") {
@@ -1221,6 +1309,45 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
         let on = on.map(|(prefix, link)| format!("{prefix}{link}"));
         v.ask = Some(Ask::Add(what, on));
     }
+}
+
+/// A menu of the models of `kit`, to add one like the model chosen.
+fn models(ui: &mut egui::Ui, kit: Kit, what: &mut Option<What>) {
+    let (text, about) = kit.words();
+    let menu = ui.menu_button(text, |ui| {
+        let mut m = 0;
+        while let Some(name) = kit.model(m) {
+            if ui.button(name).clicked() {
+                *what = Some(kit.what(m));
+            }
+            m += 1;
+        }
+    });
+    menu.response.on_hover_text(about);
+}
+
+/// The models of `kit` to take the numbers from; `now`: the one whose
+/// numbers it has. Returns the one chosen.
+fn like(ui: &mut egui::Ui, kit: Kit, now: Option<usize>) -> Option<usize> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.label("Like").on_hover_text(LIKE);
+        let shown = now.and_then(|m| kit.model(m));
+        egui::ComboBox::from_id_salt(("rig_like", kit.words().0))
+            .width(220.0)
+            .selected_text(shown.unwrap_or("its own numbers"))
+            .show_ui(ui, |ui| {
+                let mut m = 0;
+                while let Some(name) = kit.model(m) {
+                    let item = ui.selectable_label(now == Some(m), name);
+                    if item.clicked() && now != Some(m) {
+                        chosen = Some(m);
+                    }
+                    m += 1;
+                }
+            });
+    });
+    chosen
 }
 
 /// A button in a menu, with what it does. Returns whether it was clicked.
@@ -1265,6 +1392,12 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing) -> Option<bool> {
             Device::Light(l) => light_fields(ui, l),
             Device::PanTilt(h) => {
                 ui.weak(format!("What sits on it has on = {:?}.", h.name));
+                let now = HEADS
+                    .iter()
+                    .position(|m| (m.1, m.2, m.3) == (h.pan, h.tilt, h.speed));
+                if let Some(m) = like(ui, Kit::Head, now) {
+                    (_, h.pan, h.tilt, h.speed) = HEADS[m];
+                }
                 metres(ui, "At", &mut h.position);
                 degrees(ui, "Pans", &mut h.pan, PAN);
                 degrees(ui, "Tilts", &mut h.tilt, TILTS);
@@ -1274,16 +1407,30 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing) -> Option<bool> {
                 true
             }
             Device::Gps(g) => {
+                let now = GPS_MODELS
+                    .iter()
+                    .position(|m| (m.1, m.2) == (g.noise, g.rate));
+                if let Some(m) = like(ui, Kit::Gps, now) {
+                    (_, g.noise, g.rate) = GPS_MODELS[m];
+                }
                 metres(ui, "At", &mut g.position);
                 number(ui, "Noise", &mut g.noise, (" m", 0.01), NOISE);
                 number(ui, "Fixes a second", &mut g.rate, ("", 0.1), RATE);
                 true
             }
             Device::Compass(c) => {
+                let now = COMPASSES.iter().position(|m| m.1 == c.noise);
+                if let Some(m) = like(ui, Kit::Compass, now) {
+                    c.noise = COMPASSES[m].1;
+                }
                 number(ui, "Noise", &mut c.noise, ("°", 0.1), NOISE);
                 true
             }
             Device::Barometer(b) => {
+                let now = BAROMETERS.iter().position(|m| m.1 == b.noise);
+                if let Some(m) = like(ui, Kit::Barometer, now) {
+                    b.noise = BAROMETERS[m].1;
+                }
                 number(ui, "Noise", &mut b.noise, (" m", 0.01), NOISE);
                 true
             }
@@ -1565,14 +1712,15 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
             all.push(light);
             Change::new("light", Some(list(&all, light_text)))
         }
-        What::PanTilt => {
+        What::PanTilt(m) => {
             let names: Vec<&str> = cfg.pan_tilts().iter().map(|h| h.name.as_str()).collect();
+            let (_, pan, tilt, speed) = *HEADS.get(m).context(GONE)?;
             let head = PanTilt {
                 name: unique("head", &names),
                 position: at(HEAD_AT),
-                pan: [-170.0, 170.0],
-                tilt: [-30.0, 90.0],
-                speed: 90.0,
+                pan,
+                tilt,
+                speed,
                 on,
                 command: false,
             };
@@ -1580,21 +1728,34 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
             all.push(head);
             Change::new("pan_tilt", Some(list(&all, head_text)))
         }
-        What::Gps => {
+        What::Gps(m) => {
             anyhow::ensure!(cfg.gps().is_none(), HAS_ONE);
+            let (_, noise, rate) = *GPS_MODELS.get(m).context(GONE)?;
             let gps = Gps {
+                noise,
+                rate,
                 position: at(GPS_AT),
                 ..Gps::default()
             };
             Change::new("gps", Some(gps_text(&gps)))
         }
-        What::Compass => {
+        What::Compass(m) => {
             anyhow::ensure!(cfg.compass().is_none(), HAS_ONE);
-            Change::new("compass", Some(compass_text(&Compass::default())))
+            let (_, noise) = *COMPASSES.get(m).context(GONE)?;
+            let compass = Compass {
+                noise,
+                ..Compass::default()
+            };
+            Change::new("compass", Some(compass_text(&compass)))
         }
-        What::Barometer => {
+        What::Barometer(m) => {
             anyhow::ensure!(cfg.barometer().is_none(), HAS_ONE);
-            Change::new("barometer", Some(barometer_text(&Barometer::default())))
+            let (_, noise) = *BAROMETERS.get(m).context(GONE)?;
+            let barometer = Barometer {
+                noise,
+                ..Barometer::default()
+            };
+            Change::new("barometer", Some(barometer_text(&barometer)))
         }
         What::Touch => {
             let names: Vec<&str> = cfg.touches().iter().map(|t| t.name.as_str()).collect();
@@ -2139,7 +2300,7 @@ mod tests {
         let text = after(&text, &wrist)?;
         let cfg = RobotConfig::parse(&text)?;
         assert_eq!(cfg.cameras()[0].on.as_deref(), Some("Link6"));
-        let head = added(&cfg, What::PanTilt, None)?;
+        let head = added(&cfg, What::PanTilt(0), None)?;
         let text = after(&text, &head)?;
         let cfg = RobotConfig::parse(&text)?;
         assert_eq!(cfg.pan_tilts()[0].name, "head");
@@ -2225,6 +2386,40 @@ mod tests {
         assert_eq!(arm.start_tool, None);
         assert!(text.starts_with("# A generic 6-axis arm"), "{text}");
         Ok(())
+    }
+
+    #[test]
+    fn every_model_fills_in_its_numbers() -> anyhow::Result<()> {
+        // The first of each is what a new one had before.
+        let gps = Gps::default();
+        assert_eq!((GPS_MODELS[0].1, GPS_MODELS[0].2), (gps.noise, gps.rate));
+        assert_eq!(COMPASSES[0].1, Compass::default().noise);
+        assert_eq!(BAROMETERS[0].1, Barometer::default().noise);
+        let cfg = RobotConfig::parse(DOG)?;
+        for kit in [Kit::Head, Kit::Gps, Kit::Compass, Kit::Barometer] {
+            let mut m = 0;
+            while kit.model(m).is_some() {
+                let text = after(DOG, &added(&cfg, kit.what(m), None)?)?;
+                RobotConfig::parse(&text)?;
+                m += 1;
+            }
+            assert!(m > 1, "{}", kit.words().0);
+        }
+        let rtk = added(&cfg, What::Gps(2), None)?;
+        let cfg = RobotConfig::parse(&after(DOG, &rtk)?)?;
+        let gps = cfg.gps().expect("the GPS");
+        assert_eq!((gps.noise, gps.rate), (0.02, 10.0));
+        let servo = added(&cfg, What::PanTilt(1), None)?;
+        let cfg = RobotConfig::parse(&after(DOG, &servo)?)?;
+        assert_eq!(cfg.pan_tilts()[0].pan, [-90.0, 90.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn real_grippers_have_their_names_in_the_menu() {
+        for &base in &robo_msgs::READY_MADE_TOOLS[6..] {
+            assert_ne!(tool_label(base), base);
+        }
     }
 
     #[test]

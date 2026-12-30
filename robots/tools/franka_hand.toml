@@ -1,0 +1,6 @@
+# The Franka Hand of the Franka arms: two fingers that open 80 mm apart.
+kind = "gripper"
+offset = [0.0, 0.0, 0.1034] # where the fingertips meet
+mass = 0.73                 # kg
+reach = 0.04                # half of the 80 mm opening, in metres
+payload = 3.0               # kg: the most the arm carries

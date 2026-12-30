@@ -220,14 +220,18 @@ impl TryFrom<ToolFile> for Tool {
 }
 
 /// The ready-made tools of `robots/tools`, which a robot file takes with
-/// `use = "..."`.
-pub const READY_MADE_TOOLS: [&str; 6] = [
+/// `use = "..."`: first one of each kind, then real grippers that are sold.
+pub const READY_MADE_TOOLS: [&str; 10] = [
     "gripper",
     "suction",
     "magnet",
     "pen",
     "torch",
     "screwdriver",
+    "robotiq_2f_85",
+    "robotiq_2f_140",
+    "onrobot_rg2",
+    "franka_hand",
 ];
 
 fn ready_made(name: &str) -> anyhow::Result<ToolFile> {
@@ -238,6 +242,10 @@ fn ready_made(name: &str) -> anyhow::Result<ToolFile> {
         "pen" => include_str!("../../../robots/tools/pen.toml"),
         "torch" => include_str!("../../../robots/tools/torch.toml"),
         "screwdriver" => include_str!("../../../robots/tools/screwdriver.toml"),
+        "robotiq_2f_85" => include_str!("../../../robots/tools/robotiq_2f_85.toml"),
+        "robotiq_2f_140" => include_str!("../../../robots/tools/robotiq_2f_140.toml"),
+        "onrobot_rg2" => include_str!("../../../robots/tools/onrobot_rg2.toml"),
+        "franka_hand" => include_str!("../../../robots/tools/franka_hand.toml"),
         _ => bail!(
             "there is no ready-made tool '{name}', only {}",
             READY_MADE_TOOLS.join(", ")
@@ -643,9 +651,22 @@ mod tests {
         let a = arm(include_str!("../../../robots/arm6.toml"))?;
         assert_eq!(a.fitted_at_start().name, GRIPPER);
         assert_eq!(a.tools().len(), 6);
-        for name in READY_MADE_TOOLS {
+        for name in &READY_MADE_TOOLS[..6] {
             assert!(a.tool(name).is_some(), "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn every_ready_made_tool_loads() -> anyhow::Result<()> {
+        for name in READY_MADE_TOOLS {
+            let a = arm(&format!("{ARM}[[type.arm.tool]]\nuse = \"{name}\"\n"))?;
+            let tool = a.tool(name).with_context(|| format!("no {name}"))?;
+            assert!(tool.mass > 0.0 && tool.reach > 0.0, "{name}");
+        }
+        let hand = arm(&format!("{ARM}[[type.arm.tool]]\nuse = \"franka_hand\"\n"))?;
+        let hand = hand.tool("franka_hand").context("no hand")?;
+        assert_eq!((hand.kind, hand.payload), (ToolKind::Gripper, Some(3.0)));
         Ok(())
     }
 

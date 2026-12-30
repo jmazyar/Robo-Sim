@@ -626,6 +626,23 @@ mod tests {
     }
 
     #[test]
+    fn an_older_projects_straight_line_stays_in_its_route() -> anyhow::Result<()> {
+        let text = "robot = \"robots/amr.toml\"\nscene = \"scenes/home.toml\"\n\
+                    [[steps]]\nline = [0.4, 0.0, 0.3]\n";
+        let project = toml::from_str::<Project>(text)?;
+        let steps: Vec<Goal> = project.steps.iter().map(|s| s.goal().unwrap()).collect();
+        let (route, left_out) = old_route(None, &steps, false);
+        assert_eq!(left_out, 0);
+        let line = crate::route::Action::Line([0.4, 0.0, 0.3], String::new());
+        assert_eq!(route.stops[0].actions, [line]);
+        // The route keeps it, and reads it back the same.
+        let saved = toml::to_string(&route)?;
+        assert!(saved.contains("do = \"line\""), "{saved}");
+        assert_eq!(toml::from_str::<RoutePlan>(&saved)?, route);
+        Ok(())
+    }
+
+    #[test]
     fn every_kind_of_step_is_kept() -> anyhow::Result<()> {
         let goals = [
             Goal::At([1.0, 2.0, 0.0]),

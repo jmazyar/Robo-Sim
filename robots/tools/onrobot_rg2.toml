@@ -1,0 +1,6 @@
+# An OnRobot RG2: a two-finger gripper whose fingers open 110 mm apart.
+kind = "gripper"
+offset = [0.0, 0.0, 0.2]    # about where the fingertips meet
+mass = 0.8                  # kg, about
+reach = 0.055               # about half of the 110 mm opening, in metres
+payload = 2.0               # kg
