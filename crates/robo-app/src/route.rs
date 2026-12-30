@@ -1143,7 +1143,7 @@ impl Run {
     /// Gives the robot the steps of a round, instead of what it does now.
     fn send(&mut self, session: &mut Session) -> bool {
         let steps = self.steps.iter().map(|(_, step)| *step).collect();
-        if !session.run_steps_of(self.robot, steps) {
+        if !session.run_scene_steps_of(self.robot, steps) {
             return false;
         }
         self.orders = session.orders_of(self.robot);

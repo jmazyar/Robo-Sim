@@ -2715,7 +2715,9 @@ fn with_key(block: &str, key: &str, value: Option<&str>) -> String {
             next += 1;
         }
         let code = properties::split_note(lines[i]).0;
-        let set = code.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+        // `key = ...`, or a dotted `key.part = ...` that sets part of it.
+        let named = |k: &str| k.split('.').next().is_some_and(|k| k.trim() == key);
+        let set = code.split_once('=').is_some_and(|(k, _)| named(k));
         let old = set && i > 0 && i < own;
         if !old {
             out.extend(lines[i..next].iter().map(|l| (*l).to_owned()));
@@ -2726,6 +2728,24 @@ fn with_key(block: &str, key: &str, value: Option<&str>) -> String {
         i = next;
     }
     out.join("\n")
+}
+
+/// `block`, an arm's tables whose own is `prefix`, without the table
+/// `[prefix.name]` and those under it: a key written as its own table, which
+/// would clash with the same key set in the arm's table.
+fn without_table(block: &str, prefix: &str, name: &str) -> String {
+    let lines: Vec<&str> = block.lines().collect();
+    let heads = heads(&lines);
+    let own = format!("[{prefix}.{name}");
+    let top = heads.first().copied().unwrap_or(lines.len());
+    let mut out: Vec<&str> = lines[..top].to_vec();
+    for (n, &start) in heads.iter().enumerate() {
+        let end = heads.get(n + 1).copied().unwrap_or(lines.len());
+        if under(header(lines[start]), &own).is_none() {
+            out.extend(&lines[start..end]);
+        }
+    }
+    out.join("\n").trim_end().to_owned()
 }
 
 /// `block`, an arm's tables whose own is `prefix`, without its listed tool
@@ -2856,7 +2876,10 @@ fn arm_edited(
     let block = old[j].as_str();
     let new = match edit {
         ArmEdit::Off => None,
-        ArmEdit::Key(name, value) => Some(with_key(block, name, value.as_deref())),
+        ArmEdit::Key(name, value) => {
+            let block = without_table(block, &prefix, name);
+            Some(with_key(&block, name, value.as_deref()))
+        }
         ArmEdit::AddTool(base, taken) => Some(tool_added(block, &prefix, base, taken)),
         ArmEdit::RemoveTool(t, fitted) => {
             let block = without_tool(block, &prefix, t).context(TOOLS_ONE_LINE)?;
@@ -3173,6 +3196,29 @@ mod tests {
         assert!(!text.contains("force_torque_real"), "{text}");
         let cfg = RobotConfig::parse(&text)?;
         assert!(cfg.arm().is_some_and(|a| a.force_torque));
+        Ok(())
+    }
+
+    /// A force-torque wire written as its own table, by hand, is replaced
+    /// when it is chosen in the app, not set twice.
+    #[test]
+    fn a_force_torque_wire_in_its_own_table_is_replaced() -> anyhow::Result<()> {
+        let table = "force_torque = true\n\
+                     [type.legged.arm.force_torque_real]\ntopic = \"old/wrench\"\n";
+        let text = format!("{DOG}{table}");
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.wire_topic("force_torque", 0), "old/wrench");
+        let w = Wire {
+            topic: "ft/wrench".to_owned(),
+            ..Wire::default()
+        };
+        let text = after(&text, &force_saved(&cfg, &text, 0, &w)?)?;
+        assert_eq!(text.matches("force_torque_real").count(), 1, "{text}");
+        assert!(!text.contains("old/wrench"), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.wire_topic("force_torque", 0), "ft/wrench");
+        let arm = cfg.arm().expect("the arm");
+        assert!(arm.force_torque && arm.home.len() == 6);
         Ok(())
     }
 

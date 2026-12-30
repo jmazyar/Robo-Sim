@@ -1222,6 +1222,38 @@ impl Session {
         self.arm.is_some()
     }
 
+    /// `pose`, a goal in the scene, as the chosen robot takes it: from the
+    /// base of an arm in the simulation, which stands at its start, and as
+    /// it is for other robots and real arms.
+    pub fn from_scene(&self, pose: Pose) -> Pose {
+        match self.is_arm() && !self.is_real() {
+            true => from_base(self.true_pose(), pose),
+            false => pose,
+        }
+    }
+
+    /// `pose`, a goal of the chosen robot, in the scene: `from_scene` the
+    /// other way.
+    pub fn in_scene(&self, pose: Pose) -> Pose {
+        match self.is_arm() && !self.is_real() {
+            true => on_base(self.true_pose(), pose),
+            false => pose,
+        }
+    }
+
+    /// `run_steps_of` with steps whose tool goals are in the scene, as a
+    /// route has them.
+    pub fn run_scene_steps_of(&mut self, i: usize, steps: Vec<Step>) -> bool {
+        self.as_robot(i, |s| {
+            let steps = steps.into_iter().map(|step| match step {
+                Step::Line(pose) => Step::Line(s.from_scene(pose)),
+                other => other,
+            });
+            let steps = steps.collect();
+            s.run_steps(steps)
+        })
+    }
+
     /// Whether the robot has an arm: it is one, or it carries one.
     pub fn has_arm(&self) -> bool {
         self.cfg.arm().is_some()
@@ -2303,6 +2335,45 @@ fn on_robot(robot: Pose, arm: &Arm, pose: Pose) -> Pose {
 }
 
 /// The orientation `q`, x, y, z and w, turned `angle` radians about z.
+/// `pose`, in the world, from an arm's base at `base`, which stands level on
+/// the floor: as `on_robot`, the other way.
+fn from_base(base: Pose, pose: Pose) -> Pose {
+    let heading = base.yaw();
+    let [x, y, z] = pose.position;
+    let [bx, by, _] = base.position;
+    let (s, c) = heading.sin_cos();
+    let (dx, dy) = (x - bx, y - by);
+    let position = [c * dx + s * dy, c * dy - s * dx, z];
+    let orientation = if pose.has_orientation() {
+        about_z(-heading, pose.orientation)
+    } else {
+        pose.orientation
+    };
+    Pose {
+        position,
+        orientation,
+    }
+}
+
+/// `pose`, from an arm's base at `base`, in the world: `from_base` the
+/// other way.
+fn on_base(base: Pose, pose: Pose) -> Pose {
+    let heading = base.yaw();
+    let [x, y, z] = pose.position;
+    let [bx, by, _] = base.position;
+    let (s, c) = heading.sin_cos();
+    let position = [bx + c * x - s * y, by + s * x + c * y, z];
+    let orientation = if pose.has_orientation() {
+        about_z(heading, pose.orientation)
+    } else {
+        pose.orientation
+    };
+    Pose {
+        position,
+        orientation,
+    }
+}
+
 fn about_z(angle: f64, [x, y, z, w]: [f64; 4]) -> [f64; 4] {
     let (s, c) = (angle / 2.0).sin_cos();
     [c * x - s * y, c * y + s * x, c * z + s * w, c * w - s * z]
@@ -2553,6 +2624,30 @@ mod tests {
         let any = on_robot(robot, &arm, Pose::at([0.0; 3]));
         assert!(!any.has_orientation());
         Ok(())
+    }
+
+    /// A point of the scene, for an arm whose base stands away from the
+    /// scene's centre and turned, is from that base.
+    #[test]
+    fn scene_goals_of_an_arm_are_from_its_base() {
+        // Facing along y, at (1, 2).
+        let base = Pose::facing([1.0, 2.0, 0.0], std::f64::consts::FRAC_PI_2);
+        let mut goal = Pose::at([1.0, 2.5, 0.3]);
+        goal.orientation = DOWN;
+        let seen = from_base(base, goal);
+        let [x, y, z] = seen.position;
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(x, 0.5) && near(y, 0.0) && near(z, 0.3), "{x} {y} {z}");
+        // It still points down.
+        let [qx, qy, qz, qw] = seen.orientation;
+        assert!(qz.abs() < 1e-9 && qw.abs() < 1e-9);
+        assert!((qx * qx + qy * qy - 1.0).abs() < 1e-9);
+        // And back.
+        let back = on_base(base, seen).position;
+        assert!((0..3).all(|k| near(back[k], goal.position[k])), "{back:?}");
+        // At the scene's centre, facing along x, nothing changes.
+        let still = from_base(Pose::at([0.0; 3]), goal);
+        assert_eq!(still.position, goal.position);
     }
 
     /// The same, with a second AMR beside it, called "helper".

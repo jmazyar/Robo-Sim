@@ -1241,6 +1241,8 @@ pub fn click_goal(
         return;
     };
     let goal = [p.x as f64, p.y as f64, height];
+    // An arm's goal is from its base.
+    let goal = session.from_scene(Pose::at(goal)).position;
     if session.is_arm() {
         options.tool = goal;
     }
@@ -1510,6 +1512,8 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
     let carries = session.cfg.carried_arm().is_some();
     let tool = |goal: &Pose| session.is_arm() || (carries && goal.position[2] > 0.01);
     for goal in session.later() {
+        // An arm's goals are from its base.
+        let goal = session.in_scene(goal);
         let color = Color::srgb(0.5, 0.8, 0.6);
         let at = Isometry3d::new(
             point(goal.position) + Vec3::Y * 0.02,
@@ -1520,7 +1524,7 @@ pub fn draw_overlays(session: Res<Session>, show: Res<Show>, mut gizmos: Gizmos)
             draw_heading(&mut gizmos, &goal, color);
         }
     }
-    if let Some(goal) = session.goal {
+    if let Some(goal) = session.goal.map(|g| session.in_scene(g)) {
         let color = Color::srgb(0.2, 0.95, 0.5);
         let arm = tool(&goal);
         if goal.has_orientation() && !arm {
