@@ -26,7 +26,7 @@ const UNDO: &str = "Puts back the values that the robot's file has.";
 const REDO: &str = "Brings back the changes that Undo changes took away.";
 const STALE: &str = "The changes made here earlier were left out: the robot's file changed since.";
 const SENSORS: &str = "To add or take away sensors, use Robots > Choose sensors… instead.";
-const MOUNT: &str = "Everything on the robot in one tree: sensors, lights, pan-tilt heads, more \
+const OPEN_MOUNT: &str = "Everything on the robot in one tree: sensors, lights, pan-tilt heads, more \
                      arms, and the tools on each arm.";
 const SEVERAL: &str = "It has several of these. Move them in Robots > Choose sensors….";
 const IN_FILE: &str =
@@ -669,7 +669,7 @@ fn contents(
     ui.add_space(4.0);
     ui.weak(SENSORS);
     // More arms, tools, lights and heads: all in one place.
-    let mount = ui.button("Open Mount…").on_hover_text(MOUNT).clicked();
+    let mount = ui.button("Open Mount…").on_hover_text(OPEN_MOUNT).clicked();
     ui.separator();
     let edited = v.edited;
     if let Some(wrong) = v.wrong.get("") {

@@ -58,7 +58,11 @@ impl Robots {
         let sim = session.sim();
         let robot = |i: usize| {
             let name = super::name_of(session, i).to_owned();
-            (name, session.cfg_of(i).clone(), sim.robot_shapes_of(i).len())
+            (
+                name,
+                session.cfg_of(i).clone(),
+                sim.robot_shapes_of(i).len(),
+            )
         };
         Self((0..sim.robots()).map(robot).collect())
     }

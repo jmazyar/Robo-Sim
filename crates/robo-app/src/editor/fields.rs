@@ -410,7 +410,8 @@ fn picture(ui: &mut egui::Ui, t: &mut Terrain, data: &Path) -> bool {
         });
     }
     if t.image.is_some() {
-        ui.label("white").on_hover_text("How high white is in the picture.");
+        ui.label("white")
+            .on_hover_text("How high white is in the picture.");
         let before = t.height;
         busy |= number(ui, &mut t.height, 0.0..=100.0, " m");
         if t.height != before && before > 0.0 {

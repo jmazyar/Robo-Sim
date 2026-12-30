@@ -44,7 +44,10 @@ pub fn gamepad(
     let moved = gamepads.iter().find_map(|g| {
         let (left, right) = (g.left_stick(), g.right_stick());
         let sticks = [left.y, -left.x, -right.x, right.y].map(off_middle);
-        sticks.iter().any(|v| *v != 0.0).then_some((sticks, fast(g)))
+        sticks
+            .iter()
+            .any(|v| *v != 0.0)
+            .then_some((sticks, fast(g)))
     });
     match moved {
         Some(([ahead, turn, left, up], fast)) => {

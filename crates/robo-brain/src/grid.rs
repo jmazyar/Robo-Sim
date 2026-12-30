@@ -75,9 +75,9 @@ impl NoWay {
                  so far around where the robot began, or around the scene.",
             ),
             NoWay::KeptOut => Some("The goal is in a zone to keep out of."),
-            NoWay::TooSteep => Some(
-                "The goal is on ground too steep for the robot (steeper than its max_slope).",
-            ),
+            NoWay::TooSteep => {
+                Some("The goal is on ground too steep for the robot (steeper than its max_slope).")
+            }
             NoWay::TooClose => Some(
                 "The goal is too close to an obstacle or a zone to keep out of, for the \
                  robot's size.",

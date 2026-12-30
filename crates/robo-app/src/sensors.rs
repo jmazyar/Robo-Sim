@@ -2966,7 +2966,10 @@ mod tests {
         // A real robot's depth comes only from its first camera.
         assert!(depth_views(both, true)?.is_empty());
         let (sight, depth) = camera_lens(&RobotConfig::parse(amr)?, "");
-        assert!(depth && sight.fov > 0.0, "the made-up camera measures depth");
+        assert!(
+            depth && sight.fov > 0.0,
+            "the made-up camera measures depth"
+        );
         Ok(())
     }
 

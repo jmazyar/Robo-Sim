@@ -105,7 +105,8 @@ pub(super) struct Link {
     lead: usize,
     /// The dataset that the program asked for with `export_run`, while it
     /// is being written on another thread: its answer waits until then.
-    exporting: Option<mpsc::Receiver<Exported>>,
+    /// Behind a lock only so that the app's resources stay shareable.
+    exporting: Option<Mutex<mpsc::Receiver<Exported>>>,
 }
 
 impl Link {
@@ -358,7 +359,7 @@ impl Link {
             if line.contains("export_run")
                 && let Some(asked) = export_asked(&line)
             {
-                self.exporting = Some(begin_export(asked, &self.guest, session));
+                self.exporting = Some(Mutex::new(begin_export(asked, &self.guest, session)));
                 return;
             }
             // For the robot that it names, which has sensors of its own.
@@ -423,7 +424,7 @@ impl Link {
             if line.contains("export_run")
                 && let Some(asked) = export_asked(&line)
             {
-                self.exporting = Some(begin_export(asked, &self.guest, session));
+                self.exporting = Some(Mutex::new(begin_export(asked, &self.guest, session)));
                 return;
             }
             let robot = match self.guest.robot_for(&line) {
@@ -459,10 +460,14 @@ impl Link {
     /// `state` asks its guest for, and where the dataset is. False while it
     /// is being written: the program's next lines wait for it.
     fn answer_export(&mut self, state: impl FnOnce(&mut Guest) -> Answer) -> bool {
-        let Some(exporting) = &self.exporting else {
+        let Some(exporting) = &mut self.exporting else {
             return true;
         };
-        let done = match exporting.try_recv() {
+        let tried = match exporting.get_mut() {
+            Ok(receiver) => receiver.try_recv(),
+            Err(_) => Err(mpsc::TryRecvError::Disconnected),
+        };
+        let done = match tried {
             Ok(done) => done,
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => Err("the dataset was not written".into()),

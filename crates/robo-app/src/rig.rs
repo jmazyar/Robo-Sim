@@ -418,9 +418,7 @@ impl Tree {
                 "light" => match cfg.lights().get(item.i) {
                     Some(l) if l.command => {
                         let name = l.called();
-                        Live::Commands(format!(
-                            "{name}/on, {name}/colour and {name}/brightness"
-                        ))
+                        Live::Commands(format!("{name}/on, {name}/colour and {name}/brightness"))
                     }
                     _ => Live::Simulated,
                 },
