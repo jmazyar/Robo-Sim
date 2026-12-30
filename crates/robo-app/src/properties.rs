@@ -1130,6 +1130,7 @@ fn sensors(
                 form.numbers(ui, &POSITION, &mut l.position);
                 form.number(ui, &RANGE, &mut l.range);
                 form.number(ui, &MIN_RANGE, &mut l.min_range);
+                form.number(ui, &SCAN_WIDTH, &mut l.fov);
                 form.number(ui, &NOISE, &mut l.noise);
             });
         }

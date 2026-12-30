@@ -2119,7 +2119,10 @@ mod tests {
         assert_eq!((l.fov, l.name.as_str()), (70.4, "livox"));
         assert_eq!(l.model("lidar_3d"), Some(avia));
         // The same lines and rays all the way around are no Avia.
-        let round = Lidar3d { fov: 360.0, ..l.clone() };
+        let round = Lidar3d {
+            fov: 360.0,
+            ..l.clone()
+        };
         assert_eq!(round.model("lidar_3d"), None);
         Ok(())
     }

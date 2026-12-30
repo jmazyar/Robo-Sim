@@ -628,24 +628,21 @@ impl Tree {
                 ..radar
             });
         }
-        // Gas sensors and microphones sit on the body only.
         for (i, g) in cfg.gas_sensors().iter().enumerate() {
-            let gas = self.item("gas_sensor", i, g.kind.trim(), None);
+            let gas = self.item("gas_sensor", i, g.kind.trim(), g.on.as_deref());
             self.items.push(Item {
                 kind: "Gas sensor",
-                moves: false,
                 ..gas
             });
         }
-        for i in 0..cfg.microphones().len() {
+        for (i, m) in cfg.microphones().iter().enumerate() {
             let name = match i {
                 0 => "microphone".to_owned(),
                 _ => format!("microphone{}", i + 1),
             };
-            let microphone = self.item("microphone", i, &name, None);
+            let microphone = self.item("microphone", i, &name, m.on.as_deref());
             self.items.push(Item {
                 kind: "Microphone",
-                moves: false,
                 ..microphone
             });
         }
@@ -1351,6 +1348,10 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
                 models(ui, Kit::Head, &mut what);
             }
             models(ui, Kit::Radar, &mut what);
+            models(ui, Kit::Gas, &mut what);
+            if pick(ui, "Microphone", MICROPHONE_ABOUT) {
+                what = Some(What::Microphone);
+            }
         }
         if spot == Spot::Body && !tree.arm_robot {
             if cfg.gps().is_none() {
@@ -1361,10 +1362,6 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
             }
             if cfg.barometer().is_none() {
                 models(ui, Kit::Barometer, &mut what);
-            }
-            models(ui, Kit::Gas, &mut what);
-            if pick(ui, "Microphone", MICROPHONE_ABOUT) {
-                what = Some(What::Microphone);
             }
         }
         if pick(ui, "Touch sensor", "Tells when this part touches something") {
@@ -1929,10 +1926,10 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
             Change::new("radar", Some(list(&all, radar_text)))
         }
         What::Gas(m) => {
-            anyhow::ensure!(!sits, CANNOT);
             let (_, kind) = *GAS_SENSORS.get(m).context(GONE)?;
             let gas = GasSensor {
                 position: at(GAS_AT),
+                on,
                 ..GasSensor::usual(kind)
             };
             let mut all = cfg.gas_sensors().to_vec();
@@ -1940,9 +1937,9 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
             Change::new("gas_sensor", Some(list(&all, gas_text)))
         }
         What::Microphone => {
-            anyhow::ensure!(!sits, CANNOT);
             let microphone = Microphone {
                 position: at(MICROPHONE_AT),
+                on,
                 ..Microphone::usual()
             };
             let mut all = cfg.microphones().to_vec();
@@ -2020,6 +2017,16 @@ fn moved(
             let place = new_place(cfg, sits, RADAR_AT);
             let put = |r: &mut Radar| (r.position, r.on) = (place, on);
             reworked(cfg.radars(), i, key, radar_text, put)
+        }
+        "gas_sensor" => {
+            let place = new_place(cfg, sits, GAS_AT);
+            let put = |g: &mut GasSensor| (g.position, g.on) = (place, on);
+            reworked(cfg.gas_sensors(), i, key, gas_text, put)
+        }
+        "microphone" => {
+            let place = new_place(cfg, sits, MICROPHONE_AT);
+            let put = |m: &mut Microphone| (m.position, m.on) = (place, on);
+            reworked(cfg.microphones(), i, key, microphone_text, put)
         }
         _ => fit::sensor_moved(cfg, key, i, on).context(GONE),
     }
@@ -2193,19 +2200,26 @@ fn radar_text(r: &Radar) -> String {
     }
     parts.push(format!("position = {at}, yaw = {:?}", r.yaw));
     let (fov, range, beams) = (r.fov, r.range, r.resolution);
-    parts.push(format!("fov = {fov:?}, range = {range:?}, resolution = {beams:?}"));
+    parts.push(format!(
+        "fov = {fov:?}, range = {range:?}, resolution = {beams:?}"
+    ));
     parts.extend(fit::on_text(r.on.as_deref()));
     format!("{{ {} }}", parts.join(", "))
 }
 
 fn gas_text(g: &GasSensor) -> String {
     let (kind, at, noise) = (g.kind.trim(), trio(g.position), g.noise);
-    format!("{{ kind = {kind:?}, position = {at}, noise = {noise:?} }}")
+    let mut parts = vec![format!("kind = {kind:?}, position = {at}")];
+    parts.push(format!("noise = {noise:?}"));
+    parts.extend(fit::on_text(g.on.as_deref()));
+    format!("{{ {} }}", parts.join(", "))
 }
 
 fn microphone_text(m: &Microphone) -> String {
     let (at, noise) = (trio(m.position), m.noise);
-    format!("{{ position = {at}, noise = {noise:?} }}")
+    let mut parts = vec![format!("position = {at}, noise = {noise:?}")];
+    parts.extend(fit::on_text(m.on.as_deref()));
+    format!("{{ {} }}", parts.join(", "))
 }
 
 /// Whether `key` is an arm's tables, which the robot file has as tables of
@@ -2671,8 +2685,10 @@ mod tests {
         assert_eq!(names, ["radar", "radar2"]);
         assert_eq!(cfg.gas_sensors()[0].kind, "methane");
         assert_eq!(cfg.microphones().len(), 1);
-        // Gas sensors and microphones sit on the body only.
-        assert!(added(&cfg, What::Microphone, Some(TOOL.into())).is_err());
+        // A microphone goes on the arm too.
+        let on_arm = added(&cfg, What::Microphone, Some(TOOL.into()))?;
+        let two = RobotConfig::parse(&after(&text, &on_arm)?)?;
+        assert_eq!(two.microphones()[1].on.as_deref(), Some(TOOL));
         // The tree shows each; the radar moves onto the arm and back.
         let tree = Tree::build(&cfg, Path::new("dog.toml"), Vec::new(), Vec::new());
         let kinds = ["radar", "gas_sensor", "microphone"];
@@ -2684,6 +2700,12 @@ mod tests {
         assert_eq!(cfg.radars()[1].on.as_deref(), Some(TOOL));
         let back = now_text(&cfg, "radar").expect("the radars");
         assert!(back.contains("on = \"tool\""), "{back}");
+        // So does the gas sensor, and back onto the body.
+        text = after(&text, &moved(&cfg, "gas_sensor", 0, Some(TOOL.into()))?)?;
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.gas_sensors()[0].on.as_deref(), Some(TOOL));
+        text = after(&text, &moved(&cfg, "gas_sensor", 0, None)?)?;
+        assert!(RobotConfig::parse(&text)?.gas_sensors()[0].on.is_none());
         // Taken off one by one, they leave nothing in the file.
         for key in ["radar", "radar", "gas_sensor", "microphone"] {
             let cfg = RobotConfig::parse(&text)?;

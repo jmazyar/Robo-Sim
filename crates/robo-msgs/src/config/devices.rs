@@ -589,6 +589,9 @@ pub struct GasSensor {
     /// Standard deviation of what it reads, in mg/m³.
     #[serde(default = "GasSensor::default_noise")]
     pub noise: f64,
+    /// What it sits on, as a sensor's `on`. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
 }
 
 impl GasSensor {
@@ -603,6 +606,7 @@ impl GasSensor {
             kind: kind.trim().to_owned(),
             position: Self::default_position(),
             noise: Self::default_noise(),
+            on: None,
         }
     }
 
@@ -622,6 +626,9 @@ pub struct Microphone {
     /// Standard deviation of the loudness, in decibels.
     #[serde(default = "Microphone::default_noise")]
     pub noise: f64,
+    /// What it sits on, as a sensor's `on`. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
 }
 
 impl Microphone {
@@ -635,6 +642,7 @@ impl Microphone {
         Self {
             position: Self::default_position(),
             noise: Self::default_noise(),
+            on: None,
         }
     }
 
@@ -716,7 +724,7 @@ impl RobotConfig {
                 kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
                 "{at}: the kind \"{kind}\" may only have letters, digits and _"
             );
-            check_place(&at, g.position, None, mount)?;
+            check_place(&at, g.position, g.on.as_deref(), mount)?;
             ensure!(
                 g.noise.is_finite() && g.noise >= 0.0,
                 "{at}.noise is {}; it must not be below 0",
@@ -725,13 +733,36 @@ impl RobotConfig {
         }
         for m in self.microphones() {
             let at = format!("{section}.microphone");
-            check_place(&at, m.position, None, mount)?;
+            check_place(&at, m.position, m.on.as_deref(), mount)?;
             ensure!(
                 m.noise.is_finite() && m.noise >= 0.0,
                 "{at}.noise is {}; it must not be below 0",
                 m.noise
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RobotConfig;
+
+    #[test]
+    fn gas_sensors_and_microphones_sit_where_on_says() -> anyhow::Result<()> {
+        let sensing = "\n[[type.mobile.gas_sensor]]\nkind = \"co2\"\non = \"tool\"\n\
+                       \n[[type.mobile.microphone]]\nposition = [0.0, 0.0, 0.1]\n";
+        let arm = include_str!("../../../../robots/amr_arm.toml");
+        let cfg = RobotConfig::parse(&format!("{arm}{sensing}"))?;
+        assert_eq!(cfg.gas_sensors()[0].on.as_deref(), Some("tool"));
+        assert!(cfg.microphones()[0].on.is_none());
+        // A robot without an arm, head or 3D model has nothing to put it on.
+        let amr = include_str!("../../../../robots/amr.toml");
+        let error = match RobotConfig::parse(&format!("{amr}{sensing}")) {
+            Ok(_) => String::new(),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(error.contains("nothing to put it on"), "{error}");
         Ok(())
     }
 }

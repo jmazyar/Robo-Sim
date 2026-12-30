@@ -656,7 +656,7 @@ impl Simulation {
         if i >= self.bodies.len() {
             return None;
         }
-        let (at, _) = self.mount(i, None, sensor.position);
+        let (at, _) = self.mount(i, sensor.on.as_deref(), sensor.position);
         let tick = self.steps / COMPASS_EVERY;
         let mut noise = Noise::new(self.seed ^ ((i as u64) << 40) ^ tick.wrapping_mul(0x6A5));
         let off = f64::from(noise.gauss()) * sensor.noise;
@@ -671,7 +671,7 @@ impl Simulation {
         if i >= self.bodies.len() {
             return None;
         }
-        let (at, turn) = self.mount(i, None, microphone.position);
+        let (at, turn) = self.mount(i, microphone.on.as_deref(), microphone.position);
         let blocks = |h: ColliderHandle, c: &Collider| self.solid_for(i, h, c);
         let query = self
             .world
