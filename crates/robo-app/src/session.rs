@@ -858,11 +858,6 @@ impl Session {
         self.names.iter().position(|n| n == name)
     }
 
-    /// `run_steps` for the `i`th robot, chosen or not.
-    pub fn run_steps_of(&mut self, i: usize, steps: Vec<Step>) -> bool {
-        self.as_robot(i, |s| s.run_steps(steps))
-    }
-
     /// `queued` for the `i`th robot.
     pub fn queued_of(&self, i: usize) -> usize {
         match &self.mode {
@@ -1225,14 +1220,14 @@ impl Session {
     /// `pose`, a goal in the scene, as the chosen robot takes it: from the
     /// base of an arm in the simulation, which stands at its start, and as
     /// it is for other robots and real arms.
-    pub fn from_scene(&self, pose: Pose) -> Pose {
+    pub fn arm_goal(&self, pose: Pose) -> Pose {
         match self.is_arm() && !self.is_real() {
             true => from_base(self.true_pose(), pose),
             false => pose,
         }
     }
 
-    /// `pose`, a goal of the chosen robot, in the scene: `from_scene` the
+    /// `pose`, a goal of the chosen robot, in the scene: `arm_goal` the
     /// other way.
     pub fn in_scene(&self, pose: Pose) -> Pose {
         match self.is_arm() && !self.is_real() {
@@ -1241,12 +1236,12 @@ impl Session {
         }
     }
 
-    /// `run_steps_of` with steps whose tool goals are in the scene, as a
-    /// route has them.
+    /// `run_steps` for the `i`th robot, chosen or not, with steps whose tool
+    /// goals are in the scene, as a route has them.
     pub fn run_scene_steps_of(&mut self, i: usize, steps: Vec<Step>) -> bool {
         self.as_robot(i, |s| {
             let steps = steps.into_iter().map(|step| match step {
-                Step::Line(pose) => Step::Line(s.from_scene(pose)),
+                Step::Line(pose) => Step::Line(s.arm_goal(pose)),
                 other => other,
             });
             let steps = steps.collect();

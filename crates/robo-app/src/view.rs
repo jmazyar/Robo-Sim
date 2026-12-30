@@ -1242,7 +1242,7 @@ pub fn click_goal(
     };
     let goal = [p.x as f64, p.y as f64, height];
     // An arm's goal is from its base.
-    let goal = session.from_scene(Pose::at(goal)).position;
+    let goal = session.arm_goal(Pose::at(goal)).position;
     if session.is_arm() {
         options.tool = goal;
     }
