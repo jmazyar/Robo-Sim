@@ -250,8 +250,9 @@ impl Cloud {
     /// A laser scan of the points between `band` metres below and above the
     /// sensor, as pointcloud_to_laserscan makes one, for a 3D lidar that
     /// serves as the robot's scanner. `lidar` has the rays, all the way
-    /// around, as the robot file makes them of the 3D lidar: each keeps the
-    /// nearest point in its direction, and reads infinity without one.
+    /// around or as wide as the 3D lidar looks, as the robot file makes them
+    /// of it: each keeps the nearest point in its direction, and reads
+    /// infinity without one.
     pub fn scan(
         &self,
         lidar: &robo_msgs::Lidar,
@@ -259,8 +260,13 @@ impl Cloud {
         header: robo_msgs::Header,
     ) -> LaserScan {
         let rays = lidar.rays.max(1);
-        let step = std::f32::consts::TAU / rays as f32;
-        let start = -std::f32::consts::PI;
+        let full = lidar.fov >= 360.0;
+        let (start, step) = if full {
+            (-std::f32::consts::PI, std::f32::consts::TAU / rays as f32)
+        } else {
+            let wide = (lidar.fov.max(1.0) as f32).to_radians();
+            (-wide / 2.0, wide / (rays - 1).max(1) as f32)
+        };
         let (near, far) = (lidar.min_range as f32, lidar.range as f32);
         let mut ranges = vec![f32::INFINITY; rays];
         for &[x, y, z] in &self.points {
@@ -268,8 +274,13 @@ impl Cloud {
             if !(band[0]..=band[1]).contains(&z) || !(near..=far).contains(&range) {
                 continue;
             }
-            // The ray nearest its direction: past the last is the first.
-            let ray = ((y.atan2(x) - start) / step).round() as usize % rays;
+            // The ray nearest its direction: all the way around, past the
+            // last is the first; narrower, beside it is none.
+            let ray = ((y.atan2(x) - start) / step).round();
+            if !full && !(0.0..rays as f32).contains(&ray) {
+                continue;
+            }
+            let ray = ray as usize % rays;
             ranges[ray] = ranges[ray].min(range);
         }
         LaserScan {

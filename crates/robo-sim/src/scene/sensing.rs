@@ -448,13 +448,19 @@ mod tests {
         let poses = sim.loose_poses();
         assert_eq!(poses.len(), 1, "only the box with a mass");
         let (at, _) = poses[0];
-        assert!((at[0] - 2.0).abs() < 0.01 && (at[1] - 3.0).abs() < 0.01, "{at:?}");
+        assert!(
+            (at[0] - 2.0).abs() < 0.01 && (at[1] - 3.0).abs() < 0.01,
+            "{at:?}"
+        );
         let turned = [0.0, 0.0, 0.5_f32.sin(), 0.5_f32.cos()];
         sim.put_loose(&[Some(([4.0, 5.0, 0.25], turned))]);
         let walked = sim.walked();
         sim.put_walkers(&walked);
         let (at, q) = sim.loose_poses()[0];
-        assert!((at[0] - 4.0).abs() < 0.02 && (at[1] - 5.0).abs() < 0.02, "{at:?}");
+        assert!(
+            (at[0] - 4.0).abs() < 0.02 && (at[1] - 5.0).abs() < 0.02,
+            "{at:?}"
+        );
         assert!((q[2] - turned[2]).abs() < 0.01, "{q:?}");
         // Nothing to put: it stays.
         sim.put_loose(&[None]);

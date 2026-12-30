@@ -183,26 +183,34 @@ const SCANNERS: [ScannerModel; 15] = [
     ("SICK LMS111", 270.0, 541, 0.5, 20.0, 0.02),
 ];
 
-type Lidar3dModel = (&'static str, usize, usize, [f64; 2], f64, f64);
+type Lidar3dModel = (&'static str, usize, usize, [f64; 2], f64, f64, f64);
 
-/// 3D lidars: lines, rays on each, how far down and up in degrees, and
-/// nearest and farthest in metres. Lines times rays is about how many points
-/// one turn gives. The first is no model in particular.
-const LIDARS_3D: [Lidar3dModel; 10] = [
-    ("Generic 3D lidar", 16, 720, [15.0, 15.0], 0.3, 20.0),
-    ("Velodyne VLP-16", 16, 1800, [15.0, 15.0], 0.5, 100.0),
-    ("Velodyne VLP-32C", 32, 1800, [25.0, 15.0], 0.5, 200.0),
-    ("Ouster OS1-32", 32, 1024, [22.5, 22.5], 0.5, 90.0),
-    ("Ouster OS1-64", 64, 1024, [22.5, 22.5], 0.5, 90.0),
-    ("Ouster OS1-128", 128, 512, [22.5, 22.5], 0.5, 90.0),
-    ("Hesai PandarXT-16", 16, 1000, [15.0, 15.0], 0.05, 120.0),
-    ("Hesai PandarXT-32", 32, 1000, [16.0, 15.0], 0.05, 120.0),
-    ("Livox Mid-360", 20, 1000, [7.0, 52.0], 0.1, 40.0),
-    ("Unitree L1 (Go2)", 18, 120, [30.0, 60.0], 0.05, 30.0),
+/// 3D lidars: lines, rays on each, how far down and up in degrees, nearest
+/// and farthest in metres, and how wide in degrees: 360 all the way around.
+/// Lines times rays is about how many points one sweep gives. The first is
+/// no model in particular. Livox's forward ones fill their view in a pattern
+/// that does not repeat; here lines and rays stand in for it.
+// One model to a line, as a table.
+#[rustfmt::skip]
+const LIDARS_3D: [Lidar3dModel; 12] = [
+    ("Generic 3D lidar", 16, 720, [15.0, 15.0], 0.3, 20.0, 360.0),
+    ("Velodyne VLP-16", 16, 1800, [15.0, 15.0], 0.5, 100.0, 360.0),
+    ("Velodyne VLP-32C", 32, 1800, [25.0, 15.0], 0.5, 200.0, 360.0),
+    ("Ouster OS1-32", 32, 1024, [22.5, 22.5], 0.5, 90.0, 360.0),
+    ("Ouster OS1-64", 64, 1024, [22.5, 22.5], 0.5, 90.0, 360.0),
+    ("Ouster OS1-128", 128, 512, [22.5, 22.5], 0.5, 90.0, 360.0),
+    ("Hesai PandarXT-16", 16, 1000, [15.0, 15.0], 0.05, 120.0, 360.0),
+    ("Hesai PandarXT-32", 32, 1000, [16.0, 15.0], 0.05, 120.0, 360.0),
+    ("Livox Mid-360", 20, 1000, [7.0, 52.0], 0.1, 40.0, 360.0),
+    ("Unitree L1 (Go2)", 18, 120, [30.0, 60.0], 0.05, 30.0, 360.0),
+    ("Livox Avia (forward)", 48, 500, [38.6, 38.6], 1.0, 190.0, 70.4),
+    ("Livox HAP (forward)", 32, 1400, [12.5, 12.5], 0.5, 150.0, 120.0),
 ];
 
 /// Depth cameras: how wide they see, pixels as simulated, and farthest. The
 /// first is no model in particular.
+// One model to a line, as a table.
+#[rustfmt::skip]
 const CAMERAS: [(&str, f64, [usize; 2], f64); 15] = [
     ("Generic depth camera", 70.0, [160, 120], 8.0),
     ("Intel RealSense D435", 87.0, [212, 120], 10.0),
@@ -221,17 +229,24 @@ const CAMERAS: [(&str, f64, [usize; 2], f64); 15] = [
     ("Azure Kinect, Orbbec Femto Bolt/Mega", 75.0, [160, 144], 5.5),
 ];
 
+type ColourModel = (&'static str, f64, [usize; 2], bool);
+
 /// Colour cameras, which measure no depth: how wide they see, in degrees
-/// across, and pixels as simulated, as wide for their height as the real
-/// pictures. The first is no model in particular.
-const COLOUR_CAMERAS: [(&str, f64, [usize; 2]); 7] = [
-    ("Generic USB webcam", 60.0, [160, 120]),
-    ("Logitech C920/C922", 70.4, [192, 108]),
-    ("Logitech C270", 49.0, [160, 90]),
-    ("Raspberry Pi Camera Module 3", 66.0, [192, 108]),
-    ("Raspberry Pi Camera Module 3 Wide", 102.0, [192, 108]),
-    ("Raspberry Pi Camera Module 2", 62.2, [160, 120]),
-    ("Arducam OV5647", 54.0, [160, 120]),
+/// across, pixels as simulated, as wide for their height as the real
+/// pictures, and whether through a fisheye lens. The first is no model in
+/// particular.
+// One model to a line, as a table.
+#[rustfmt::skip]
+const COLOUR_CAMERAS: [ColourModel; 9] = [
+    ("Generic USB webcam", 60.0, [160, 120], false),
+    ("Logitech C920/C922", 70.4, [192, 108], false),
+    ("Logitech C270", 49.0, [160, 90], false),
+    ("Raspberry Pi Camera Module 3", 66.0, [192, 108], false),
+    ("Raspberry Pi Camera Module 3 Wide", 102.0, [192, 108], false),
+    ("Raspberry Pi Camera Module 2", 62.2, [160, 120], false),
+    ("Arducam OV5647", 54.0, [160, 120], false),
+    ("Generic fisheye camera, 180°", 180.0, [160, 160], true),
+    ("Generic fisheye camera, 220°", 220.0, [160, 160], true),
 ];
 
 /// How far a colour camera sees, in metres: past it, the sky shows.
@@ -1367,7 +1382,8 @@ fn short_name(model: &str) -> &'static str {
         m if m.starts_with("SICK") => "sick",
         m if m.starts_with("Velodyne") => "velodyne",
         m if m.starts_with("Hesai") => "hesai",
-        "Livox Mid-360" => "livox",
+        m if m.starts_with("Livox") => "livox",
+        m if m.starts_with("Generic fisheye") => "fisheye",
         "Unitree L1 (Go2)" => "unitree_l1",
         "Infrared, as Sharp GP2Y0A21" => "infrared",
         "Ultrasonic, as HC-SR04" => "sonar",
@@ -1623,13 +1639,17 @@ impl Fitted for Camera {
             key
         }
     }
-    /// A colour camera's among colour cameras, so that it stays one.
+    /// A colour camera's among colour cameras, so that it stays one. Depth
+    /// camera models have no fisheye lens.
     fn model(&self, key: &str) -> Option<usize> {
-        let (fov, size) = (self.fov, self.size);
+        let (fov, size, fisheye) = (self.fov, self.size, self.fisheye);
         if key == "thermal" {
             (THERMALS.iter()).position(|m| near(m.1, fov) && m.2 == size)
         } else if !self.depth {
-            (COLOUR_CAMERAS.iter()).position(|m| near(m.1, fov) && m.2 == size)
+            let same = |m: &ColourModel| m.3 == fisheye && m.2 == size;
+            (COLOUR_CAMERAS.iter()).position(|m| same(m) && near(m.1, fov))
+        } else if fisheye {
+            None
         } else {
             (CAMERAS.iter()).position(|m| near(m.1, fov) && m.2 == size)
         }
@@ -1640,11 +1660,13 @@ impl Fitted for Camera {
                 (self.fov, self.size, self.range) = (fov, size, 30.0);
             }
         } else if !self.depth {
-            if let Some(&(_, fov, size)) = COLOUR_CAMERAS.get(i) {
+            if let Some(&(_, fov, size, fisheye)) = COLOUR_CAMERAS.get(i) {
                 (self.fov, self.size, self.range) = (fov, size, COLOUR_RANGE);
+                self.fisheye = fisheye;
             }
         } else if let Some(&(_, fov, size, range)) = CAMERAS.get(i) {
             (self.fov, self.size, self.range) = (fov, size, range);
+            self.fisheye = false;
         }
     }
     /// Only a camera that measures depth can serve as the scanner.
@@ -1715,13 +1737,14 @@ impl Fitted for Lidar3d {
         &mut self.on
     }
     fn model(&self, _key: &str) -> Option<usize> {
-        let (channels, rays, range) = (self.channels, self.rays, self.range);
-        (LIDARS_3D.iter()).position(|m| m.1 == channels && m.2 == rays && near(m.5, range))
+        let (channels, rays, range, fov) = (self.channels, self.rays, self.range, self.fov);
+        let same = |m: &Lidar3dModel| m.1 == channels && m.2 == rays && near(m.6, fov);
+        (LIDARS_3D.iter()).position(|m| same(m) && near(m.5, range))
     }
     fn take_model(&mut self, _key: &str, i: usize) {
-        if let Some(&(_, channels, rays, spread, nearest, range)) = LIDARS_3D.get(i) {
+        if let Some(&(_, channels, rays, spread, nearest, range, fov)) = LIDARS_3D.get(i) {
             (self.channels, self.rays, self.spread) = (channels, rays, spread);
-            (self.min_range, self.range) = (nearest, range);
+            (self.min_range, self.range, self.fov) = (nearest, range, fov);
         }
     }
     fn scan(&self, _key: &str) -> Option<bool> {
@@ -1872,6 +1895,12 @@ fn camera_text(c: &Camera, usual: &str) -> String {
     if c.yaw != 0.0 {
         parts.push(format!("yaw = {:?}", c.yaw));
     }
+    if c.fisheye {
+        parts.push("fisheye = true".to_owned());
+    }
+    if c.labels {
+        parts.push("labels = true".to_owned());
+    }
     parts.extend(on_text(c.on.as_deref()));
     parts.extend(told_apart(c, usual));
     format!("{{ {} }}", parts.join(", "))
@@ -1905,6 +1934,9 @@ fn lidar_3d_text(l: &Lidar3d, usual: &str) -> String {
         format!("channels = {channels}, rays = {rays}, spread = [{down:?}, {up:?}]"),
         format!("min_range = {near:?}, range = {far:?}, noise = {noise:?}"),
     ];
+    if l.fov != 360.0 {
+        parts.push(format!("fov = {:?}", l.fov));
+    }
     if l.scan {
         parts.push("scan = true".to_owned());
     }
@@ -2011,12 +2043,12 @@ mod tests {
         let another = new_part(&cfg, "camera", 1).expect("a camera");
         let text = after(&text, &add_change(&cfg, another))?;
         let cfg = RobotConfig::parse(&text)?;
-        let gemini = new_part(&cfg, "camera", 3).expect("a camera");
+        let gemini = new_part(&cfg, "camera", 5).expect("a camera");
         let text = after(&text, &add_change(&cfg, gemini))?;
         let cfg = RobotConfig::parse(&text)?;
         let names: Vec<&str> = cfg.cameras().iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["realsense", "realsense2", "gemini"]);
-        assert_eq!(cfg.cameras()[2].model("camera"), Some(3));
+        assert_eq!(cfg.cameras()[2].model("camera"), Some(5));
         // None sits inside another.
         let at: Vec<[f64; 3]> = cfg.cameras().iter().map(|c| c.position).collect();
         assert!(!close(at[0], at[1]) && !close(at[1], at[2]) && !close(at[0], at[2]));
@@ -2049,6 +2081,46 @@ mod tests {
         assert!(matches!(&realsense, Part::Camera(c) if c.depth));
         let arm = RobotConfig::parse(include_str!("../../../robots/arm6.toml"))?;
         assert!(can_add(&arm, "colour_camera"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_fisheye_model_gives_a_fisheye_lens() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(AMR)?;
+        let wide = (COLOUR_CAMERAS.iter()).position(|m| m.3 && m.1 > 200.0);
+        let wide = wide.expect("a 220° fisheye");
+        let fisheye = new_part(&cfg, "colour_camera", wide).expect("a fisheye");
+        let text = after(AMR, &add_change(&cfg, fisheye))?;
+        assert!(text.contains("fisheye = true"), "{text}");
+        let cfg = RobotConfig::parse(&text)?;
+        let c = &cfg.cameras()[0];
+        assert!(c.fisheye && !c.depth);
+        assert_eq!((c.fov, c.name.as_str()), (220.0, "fisheye"));
+        assert_eq!(c.model("camera"), Some(wide));
+        // A usual lens again, with a model that has one.
+        let change = edited(cfg.cameras(), "camera", 0, Edit::Model(0));
+        let cfg = RobotConfig::parse(&after(&text, &change)?)?;
+        let c = &cfg.cameras()[0];
+        assert!(!c.fisheye);
+        assert_eq!(c.model("camera"), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_forward_3d_lidar_keeps_its_width() -> anyhow::Result<()> {
+        let blind = RobotConfig::remove(AMR, "type.mobile", "lidar")?;
+        let cfg = RobotConfig::parse(&blind)?;
+        let avia = (LIDARS_3D.iter()).position(|m| m.0.starts_with("Livox Avia"));
+        let avia = avia.expect("a Livox Avia");
+        let part = new_part(&cfg, "lidar_3d", avia).expect("a 3D lidar");
+        let text = after(&blind, &add_change(&cfg, part))?;
+        let cfg = RobotConfig::parse(&text)?;
+        let l = &cfg.lidars_3d()[0];
+        assert_eq!((l.fov, l.name.as_str()), (70.4, "livox"));
+        assert_eq!(l.model("lidar_3d"), Some(avia));
+        // The same lines and rays all the way around are no Avia.
+        let round = Lidar3d { fov: 360.0, ..l.clone() };
+        assert_eq!(round.model("lidar_3d"), None);
         Ok(())
     }
 
@@ -2148,7 +2220,8 @@ mod tests {
             assert_eq!(first, Some(i), "{}", a.0);
         }
         for (i, a) in COLOUR_CAMERAS.iter().enumerate() {
-            let first = (COLOUR_CAMERAS.iter()).position(|m| near(m.1, a.1) && m.2 == a.2);
+            let same = |m: &ColourModel| m.3 == a.3 && m.2 == a.2;
+            let first = (COLOUR_CAMERAS.iter()).position(|m| same(m) && near(m.1, a.1));
             assert_eq!(first, Some(i), "{}", a.0);
         }
         for (i, a) in THERMALS.iter().enumerate() {
@@ -2161,7 +2234,8 @@ mod tests {
         }
         for (i, a) in LIDARS_3D.iter().enumerate() {
             let same = |m: &Lidar3dModel| m.1 == a.1 && m.2 == a.2 && near(m.5, a.5);
-            assert_eq!(LIDARS_3D.iter().position(same), Some(i), "{}", a.0);
+            let first = LIDARS_3D.iter().position(|m| same(m) && near(m.6, a.6));
+            assert_eq!(first, Some(i), "{}", a.0);
         }
     }
 

@@ -157,8 +157,12 @@ enum Cover {
     },
     /// A 2D laser scanner: how wide it looks, and how far.
     Scan { fov: f64, far: f64 },
-    /// A 3D lidar: how far down and up it looks, and how far.
-    Spread { spread: [f64; 2], far: f64 },
+    /// A 3D lidar: how far down and up it looks, how wide, and how far.
+    Spread {
+        spread: [f64; 2],
+        fov: f64,
+        far: f64,
+    },
     /// A range sensor's narrow cone: how wide, and how far.
     Cone { fov: f64, far: f64 },
 }
@@ -235,6 +239,7 @@ fn each<'a>(cfg: &'a RobotConfig, mut f: impl FnMut(Mark<'a>)) {
             connected: l.connected,
             cover: Cover::Spread {
                 spread: l.spread,
+                fov: l.fov,
                 far: l.range,
             },
             rgb: LIDAR_3D,
@@ -471,14 +476,21 @@ fn draw_cover(gizmos: &mut Gizmos, frame: Frame, mark: &Mark, strong: bool) {
             let fan = std::iter::once(middle).chain(fan).chain([middle]);
             gizmos.linestrip(fan, color);
         }
-        Cover::Spread { spread, far } => {
+        Cover::Spread { spread, fov, far } => {
             let far = reach(far);
+            // Half its width, for the edge on the left of one that looks
+            // only forward.
+            let half = (fov.clamp(1.0, 360.0) / 2.0).to_radians() as f32;
             for a in [spread[1], -spread[0]] {
                 let a = (a as f32).to_radians();
                 let (radius, up) = (far * a.cos(), far * a.sin());
-                gizmos.linestrip(arc(360.0, radius, up).map(put), color);
-                for p in arc(360.0, radius, up).step_by(ROUND / 8) {
+                gizmos.linestrip(arc(fov, radius, up).map(put), color);
+                for p in arc(fov, radius, up).step_by(ROUND / 8) {
                     gizmos.line(middle, put(p), color);
+                }
+                if fov < 360.0 {
+                    let edge = Vec3::new(radius * half.cos(), radius * half.sin(), up);
+                    gizmos.line(middle, put(edge), color);
                 }
             }
         }

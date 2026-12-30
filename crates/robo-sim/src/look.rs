@@ -292,6 +292,17 @@ impl Simulation {
         let range = lidar.range as f32;
         let spread = lidar.noise as f32;
         let nearest = lidar.min_range as f32;
+        // All the way around, the last ray would meet the first, so the rays
+        // part the circle evenly; narrower, they reach both edges, centred
+        // straight ahead.
+        let (start, step) = if lidar.fov >= 360.0 {
+            (-PI, TAU / rays as f32)
+        } else if rays > 1 {
+            let width = (lidar.fov.max(1.0) as f32).to_radians();
+            (-width / 2.0, width / (rays - 1) as f32)
+        } else {
+            (0.0, 0.0)
+        };
         let some_channels = |channels_here: Range<usize>| {
             let stops = |h: ColliderHandle, c: &Collider| self.stops_light(i, h, c);
             let filter = QueryFilter::new().predicate(&stops);
@@ -303,7 +314,7 @@ impl Simulation {
                 // Each line's own noise, new in every sweep.
                 let mut noise = Noise::new(self.steps.wrapping_mul(131) + c as u64);
                 for r in 0..rays {
-                    let a = -PI + r as f32 * TAU / rays as f32;
+                    let a = start + r as f32 * step;
                     let level = Vector::new(a.cos(), a.sin(), 0.0) * pitch.cos();
                     let dir = rotation * (level + Vector::new(0.0, 0.0, pitch.sin()));
                     let hit = query.cast_ray_and_get_normal(&Ray::new(origin, dir), range, true);

@@ -17,8 +17,8 @@ use bevy_egui::egui;
 use egui::RichText;
 use robo_link::Traffic;
 use robo_msgs::{
-    Barometer, Compass, Gps, Light, LightKind, PanTilt, RobotConfig, RobotKind, Sensor, SensorInfo,
-    SensorKind, ToolKind, Touch,
+    Barometer, Compass, GasSensor, Gps, Light, LightKind, Microphone, PanTilt, Radar, RobotConfig,
+    RobotKind, Sensor, SensorInfo, SensorKind, ToolKind, Touch,
 };
 use std::path::{Path, PathBuf};
 
@@ -116,12 +116,24 @@ const LIGHT_AT: [f64; 2] = [1.0, 1.0];
 const HEAD_AT: [f64; 2] = [0.5, 1.0];
 const TOUCH_AT: [f64; 2] = [1.0, 0.3];
 const GPS_AT: [f64; 2] = [0.0, 1.0];
+const RADAR_AT: [f64; 2] = [1.0, 0.5];
+const GAS_AT: [f64; 2] = [-0.5, 1.0];
+const MICROPHONE_AT: [f64; 2] = [0.25, 1.0];
 
 const LIKE: &str = "A real model, or a usual kind, to take its numbers from. Change any of them \
                     after.";
 const GPS_ABOUT: &str = "Where it is on the Earth, outdoors";
 const COMPASS_ABOUT: &str = "Which way it faces, from north";
 const BAROMETER_ABOUT: &str = "How high it is";
+const RADAR_ABOUT: &str = "Finds what stands and moves around, how far and how fast, through \
+                           rain, fog and smoke";
+const GAS_ABOUT: &str = "How much of one gas is in the air, from the scene's gas sources";
+const MICROPHONE_ABOUT: &str = "How loud the scene's sounds are, and from where";
+const LOOKS: &str = "Which way it looks, in degrees: 0 ahead, 90 to the left";
+const FOV: &str = "How wide it sees";
+const RANGE: &str = "The farthest it sees";
+const BEAMS: &str = "Things closer together than this look like one";
+const GAS: &str = "The gas that it measures, as the scene's gas sources name it, such as co2";
 
 /// Pan-tilt heads: how far they pan and tilt, in degrees, and how fast they
 /// turn, in degrees a second. Usual kinds, no model in particular; the first
@@ -152,6 +164,23 @@ const BAROMETERS: [(&str, f64); 4] = [
     ("Bosch BMP280", 1.0),
 ];
 
+/// Radars: how wide they see, in degrees, how far, in metres, and the
+/// degrees between their beams. The first is no model in particular, as a
+/// radar of a robot file without these numbers.
+const RADARS: [(&str, f64, f64, f64); 2] = [
+    ("Generic radar", 120.0, 40.0, 2.0),
+    ("TI IWR6843 mmWave, 60 GHz", 120.0, 40.0, 15.0),
+];
+
+/// Gas sensors: the gas that each measures, as a scene's gas sources name
+/// it. The first is no model in particular.
+const GAS_SENSORS: [(&str, &str); 4] = [
+    ("Generic CO2 sensor", "co2"),
+    ("MQ-4, methane", "methane"),
+    ("MQ-7, carbon monoxide", "co"),
+    ("Sensirion SGP30, VOC", "voc"),
+];
+
 /// The things whose numbers + Add… and the editor take from a model.
 #[derive(Clone, Copy)]
 enum Kit {
@@ -159,6 +188,8 @@ enum Kit {
     Gps,
     Compass,
     Barometer,
+    Radar,
+    Gas,
 }
 
 impl Kit {
@@ -169,6 +200,8 @@ impl Kit {
             Self::Gps => GPS_MODELS.get(m).map(|g| g.0),
             Self::Compass => COMPASSES.get(m).map(|c| c.0),
             Self::Barometer => BAROMETERS.get(m).map(|b| b.0),
+            Self::Radar => RADARS.get(m).map(|r| r.0),
+            Self::Gas => GAS_SENSORS.get(m).map(|g| g.0),
         }
     }
 
@@ -179,6 +212,8 @@ impl Kit {
             Self::Gps => ("GPS", GPS_ABOUT),
             Self::Compass => ("Compass", COMPASS_ABOUT),
             Self::Barometer => ("Barometer", BAROMETER_ABOUT),
+            Self::Radar => ("Radar", RADAR_ABOUT),
+            Self::Gas => ("Gas sensor", GAS_ABOUT),
         }
     }
 
@@ -189,6 +224,8 @@ impl Kit {
             Self::Gps => What::Gps(m),
             Self::Compass => What::Compass(m),
             Self::Barometer => What::Barometer(m),
+            Self::Radar => What::Radar(m),
+            Self::Gas => What::Gas(m),
         }
     }
 }
@@ -302,6 +339,9 @@ enum What {
     Gps(usize),
     Compass(usize),
     Barometer(usize),
+    Radar(usize),
+    Gas(usize),
+    Microphone,
     Touch,
 }
 
@@ -335,6 +375,9 @@ enum Device {
     Gps(Gps),
     Compass(Compass),
     Barometer(Barometer),
+    Radar(Radar),
+    Gas(GasSensor),
+    Microphone(Microphone),
     Touch(Touch),
 }
 
@@ -576,6 +619,34 @@ impl Tree {
             self.items.push(Item {
                 kind: "Touch sensor",
                 ..touch
+            });
+        }
+        for (i, r) in cfg.radars().iter().enumerate() {
+            let radar = self.item("radar", i, r.called(), r.on.as_deref());
+            self.items.push(Item {
+                kind: "Radar",
+                ..radar
+            });
+        }
+        // Gas sensors and microphones sit on the body only.
+        for (i, g) in cfg.gas_sensors().iter().enumerate() {
+            let gas = self.item("gas_sensor", i, g.kind.trim(), None);
+            self.items.push(Item {
+                kind: "Gas sensor",
+                moves: false,
+                ..gas
+            });
+        }
+        for i in 0..cfg.microphones().len() {
+            let name = match i {
+                0 => "microphone".to_owned(),
+                _ => format!("microphone{}", i + 1),
+            };
+            let microphone = self.item("microphone", i, &name, None);
+            self.items.push(Item {
+                kind: "Microphone",
+                moves: false,
+                ..microphone
             });
         }
     }
@@ -1000,11 +1071,21 @@ fn row(ui: &mut egui::Ui, v: &mut View<'_>, n: usize) {
 /// Whether the window changes a thing of `key` itself, rather than Choose
 /// sensors.
 fn is_device(key: &str) -> bool {
-    matches!(
-        key,
-        "light" | "pan_tilt" | "touch" | "gps" | "compass" | "barometer"
-    )
+    DEVICES.contains(&key)
 }
+
+/// The things that the window changes itself, by their keys.
+const DEVICES: [&str; 9] = [
+    "light",
+    "pan_tilt",
+    "touch",
+    "gps",
+    "compass",
+    "barometer",
+    "radar",
+    "gas_sensor",
+    "microphone",
+];
 
 /// What a link is called in the window.
 fn link_name(link: &str) -> &str {
@@ -1269,6 +1350,7 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
             if spot != Spot::Head {
                 models(ui, Kit::Head, &mut what);
             }
+            models(ui, Kit::Radar, &mut what);
         }
         if spot == Spot::Body && !tree.arm_robot {
             if cfg.gps().is_none() {
@@ -1279,6 +1361,10 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
             }
             if cfg.barometer().is_none() {
                 models(ui, Kit::Barometer, &mut what);
+            }
+            models(ui, Kit::Gas, &mut what);
+            if pick(ui, "Microphone", MICROPHONE_ABOUT) {
+                what = Some(What::Microphone);
             }
         }
         if pick(ui, "Touch sensor", "Tells when this part touches something") {
@@ -1434,6 +1520,22 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing) -> Option<bool> {
                 number(ui, "Noise", &mut b.noise, (" m", 0.01), NOISE);
                 true
             }
+            Device::Radar(r) => radar_fields(ui, r),
+            Device::Gas(g) => {
+                let now = GAS_SENSORS.iter().position(|m| m.1 == g.kind);
+                if let Some(m) = like(ui, Kit::Gas, now) {
+                    g.kind = GAS_SENSORS[m].1.to_owned();
+                }
+                let good = word_field(ui, ("Gas", GAS), &mut g.kind, false);
+                metres(ui, "At", &mut g.position);
+                number(ui, "Noise", &mut g.noise, (" mg/m³", 0.05), NOISE);
+                good
+            }
+            Device::Microphone(m) => {
+                metres(ui, "At", &mut m.position);
+                number(ui, "Noise", &mut m.noise, (" dB", 0.1), NOISE);
+                true
+            }
             Device::Touch(t) => {
                 let good = name_field(ui, &mut t.name, false);
                 metres(ui, "At", &mut t.position);
@@ -1496,16 +1598,48 @@ fn light_fields(ui: &mut egui::Ui, l: &mut Light) -> bool {
     good
 }
 
+/// A radar's fields. Returns whether they can be so.
+fn radar_fields(ui: &mut egui::Ui, r: &mut Radar) -> bool {
+    let good = name_field(ui, &mut r.name, true);
+    let now = RADARS
+        .iter()
+        .position(|m| (m.1, m.2, m.3) == (r.fov, r.range, r.resolution));
+    if let Some(m) = like(ui, Kit::Radar, now) {
+        (_, r.fov, r.range, r.resolution) = RADARS[m];
+    }
+    metres(ui, "At", &mut r.position);
+    ui.horizontal(|ui| {
+        ui.label("Turned").on_hover_text(LOOKS);
+        let yaw = egui::DragValue::new(&mut r.yaw).suffix("°");
+        ui.add(yaw.range(-180.0..=180.0)).on_hover_text(LOOKS);
+    });
+    number(ui, "Sees across", &mut r.fov, ("°", 1.0), FOV);
+    number(ui, "Sees up to", &mut r.range, (" m", 0.5), RANGE);
+    number(ui, "Beams apart", &mut r.resolution, ("°", 0.1), BEAMS);
+    good
+}
+
 /// A name's field. Returns whether the name can be so.
 fn name_field(ui: &mut egui::Ui, name: &mut String, may_be_empty: bool) -> bool {
+    word_field(ui, ("Name", NAMING), name, may_be_empty)
+}
+
+/// A field of letters, digits and _, with its label and what it is for.
+/// Returns whether the text can be so.
+fn word_field(
+    ui: &mut egui::Ui,
+    (label, help): (&str, &str),
+    name: &mut String,
+    may_be_empty: bool,
+) -> bool {
     let letters = name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let good = letters && (may_be_empty || !name.is_empty());
     ui.horizontal(|ui| {
-        ui.label("Name");
+        ui.label(label);
         let field = egui::TextEdit::singleline(name)
             .desired_width(120.0)
             .char_limit(40);
-        ui.add(field).on_hover_text(NAMING);
+        ui.add(field).on_hover_text(help);
         if !good {
             ui.colored_label(ui.visuals().error_fg_color, BAD_NAME);
         }
@@ -1649,6 +1783,9 @@ fn editing(cfg: &RobotConfig, key: &'static str, i: usize) -> Option<Editing> {
         "gps" => Device::Gps(*cfg.gps()?),
         "compass" => Device::Compass(*cfg.compass()?),
         "barometer" => Device::Barometer(*cfg.barometer()?),
+        "radar" => Device::Radar(cfg.radars().get(i)?.clone()),
+        "gas_sensor" => Device::Gas(cfg.gas_sensors().get(i)?.clone()),
+        "microphone" => Device::Microphone(cfg.microphones().get(i)?.clone()),
         _ => return None,
     };
     Some(Editing { key, i, device })
@@ -1769,6 +1906,49 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
             all.push(touch);
             Change::new("touch", Some(list(&all, touch_text)))
         }
+        What::Radar(m) => {
+            let (_, fov, range, resolution) = *RADARS.get(m).context(GONE)?;
+            let names: Vec<&str> = cfg.radars().iter().map(Radar::called).collect();
+            let radar = Radar {
+                name: unique("radar", &names),
+                position: at(RADAR_AT),
+                yaw: 0.0,
+                fov,
+                range,
+                resolution,
+                on,
+            };
+            let mut all = cfg.radars().to_vec();
+            // With two or more, each needs a name.
+            for r in &mut all {
+                if r.name.trim().is_empty() {
+                    r.name = "radar".to_owned();
+                }
+            }
+            all.push(radar);
+            Change::new("radar", Some(list(&all, radar_text)))
+        }
+        What::Gas(m) => {
+            anyhow::ensure!(!sits, CANNOT);
+            let (_, kind) = *GAS_SENSORS.get(m).context(GONE)?;
+            let gas = GasSensor {
+                position: at(GAS_AT),
+                ..GasSensor::usual(kind)
+            };
+            let mut all = cfg.gas_sensors().to_vec();
+            all.push(gas);
+            Change::new("gas_sensor", Some(list(&all, gas_text)))
+        }
+        What::Microphone => {
+            anyhow::ensure!(!sits, CANNOT);
+            let microphone = Microphone {
+                position: at(MICROPHONE_AT),
+                ..Microphone::usual()
+            };
+            let mut all = cfg.microphones().to_vec();
+            all.push(microphone);
+            Change::new("microphone", Some(list(&all, microphone_text)))
+        }
     };
     Ok(change)
 }
@@ -1802,6 +1982,9 @@ fn removed(cfg: &RobotConfig, key: &'static str, i: usize) -> anyhow::Result<Cha
         "light" => without(cfg.lights(), i, light_text)?,
         "pan_tilt" => without(cfg.pan_tilts(), i, head_text)?,
         "touch" => without(cfg.touches(), i, touch_text)?,
+        "radar" => without(cfg.radars(), i, radar_text)?,
+        "gas_sensor" => without(cfg.gas_sensors(), i, gas_text)?,
+        "microphone" => without(cfg.microphones(), i, microphone_text)?,
         "gps" | "compass" | "barometer" => None,
         _ => return fit::sensor_change(cfg, key, i, Edit::Remove).context(GONE),
     };
@@ -1833,6 +2016,11 @@ fn moved(
             let put = |t: &mut Touch| (t.position, t.on) = (place, on);
             reworked(cfg.touches(), i, key, touch_text, put)
         }
+        "radar" => {
+            let place = new_place(cfg, sits, RADAR_AT);
+            let put = |r: &mut Radar| (r.position, r.on) = (place, on);
+            reworked(cfg.radars(), i, key, radar_text, put)
+        }
         _ => fit::sensor_moved(cfg, key, i, on).context(GONE),
     }
 }
@@ -1847,6 +2035,11 @@ fn saved(cfg: &RobotConfig, e: Editing) -> anyhow::Result<Change> {
         Device::Gps(g) => Ok(Change::new(key, Some(gps_text(&g)))),
         Device::Compass(c) => Ok(Change::new(key, Some(compass_text(&c)))),
         Device::Barometer(b) => Ok(Change::new(key, Some(barometer_text(&b)))),
+        Device::Radar(new) => reworked(cfg.radars(), i, key, radar_text, |r| *r = new),
+        Device::Gas(new) => reworked(cfg.gas_sensors(), i, key, gas_text, |g| *g = new),
+        Device::Microphone(new) => {
+            reworked(cfg.microphones(), i, key, microphone_text, |m| *m = new)
+        }
     }
 }
 
@@ -1885,6 +2078,9 @@ pub(crate) fn now_text(cfg: &RobotConfig, key: &str) -> Option<String> {
         "gps" => cfg.gps().map(gps_text),
         "compass" => cfg.compass().map(compass_text),
         "barometer" => cfg.barometer().map(barometer_text),
+        "radar" => some(cfg.radars(), radar_text),
+        "gas_sensor" => some(cfg.gas_sensors(), gas_text),
+        "microphone" => some(cfg.microphones(), microphone_text),
         _ => None,
     }
 }
@@ -1987,6 +2183,29 @@ fn touch_text(t: &Touch) -> String {
     parts.push(format!("radius = {:?}", t.radius));
     parts.extend(fit::on_text(t.on.as_deref()));
     format!("{{ {} }}", parts.join(", "))
+}
+
+fn radar_text(r: &Radar) -> String {
+    let at = trio(r.position);
+    let mut parts = Vec::new();
+    if !r.name.is_empty() {
+        parts.push(format!("name = {:?}", r.name));
+    }
+    parts.push(format!("position = {at}, yaw = {:?}", r.yaw));
+    let (fov, range, beams) = (r.fov, r.range, r.resolution);
+    parts.push(format!("fov = {fov:?}, range = {range:?}, resolution = {beams:?}"));
+    parts.extend(fit::on_text(r.on.as_deref()));
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn gas_text(g: &GasSensor) -> String {
+    let (kind, at, noise) = (g.kind.trim(), trio(g.position), g.noise);
+    format!("{{ kind = {kind:?}, position = {at}, noise = {noise:?} }}")
+}
+
+fn microphone_text(m: &Microphone) -> String {
+    let (at, noise) = (trio(m.position), m.noise);
+    format!("{{ position = {at}, noise = {noise:?} }}")
 }
 
 /// Whether `key` is an arm's tables, which the robot file has as tables of
@@ -2296,7 +2515,7 @@ mod tests {
         assert_eq!(cfg.lights().len(), 1);
         assert_eq!(cfg.lights()[0].name, "spot");
         assert_eq!(cfg.lights()[0].on, None);
-        let wrist = added(&cfg, What::Sensor("camera", 3), Some("Link6".into()))?;
+        let wrist = added(&cfg, What::Sensor("camera", 5), Some("Link6".into()))?;
         let text = after(&text, &wrist)?;
         let cfg = RobotConfig::parse(&text)?;
         assert_eq!(cfg.cameras()[0].on.as_deref(), Some("Link6"));
@@ -2396,7 +2615,15 @@ mod tests {
         assert_eq!(COMPASSES[0].1, Compass::default().noise);
         assert_eq!(BAROMETERS[0].1, Barometer::default().noise);
         let cfg = RobotConfig::parse(DOG)?;
-        for kit in [Kit::Head, Kit::Gps, Kit::Compass, Kit::Barometer] {
+        let kits = [
+            Kit::Head,
+            Kit::Gps,
+            Kit::Compass,
+            Kit::Barometer,
+            Kit::Radar,
+            Kit::Gas,
+        ];
+        for kit in kits {
             let mut m = 0;
             while kit.model(m).is_some() {
                 let text = after(DOG, &added(&cfg, kit.what(m), None)?)?;
@@ -2412,6 +2639,62 @@ mod tests {
         let servo = added(&cfg, What::PanTilt(1), None)?;
         let cfg = RobotConfig::parse(&after(DOG, &servo)?)?;
         assert_eq!(cfg.pan_tilts()[0].pan, [-90.0, 90.0]);
+        let ti = added(&cfg, What::Radar(1), None)?;
+        let cfg = RobotConfig::parse(&after(DOG, &ti)?)?;
+        let r = &cfg.radars()[0];
+        assert_eq!((r.fov, r.range, r.resolution), (120.0, 40.0, 15.0));
+        let sgp30 = added(&cfg, What::Gas(3), None)?;
+        let cfg = RobotConfig::parse(&after(DOG, &sgp30)?)?;
+        assert_eq!(cfg.gas_sensors()[0].kind, "voc");
+        Ok(())
+    }
+
+    #[test]
+    fn radars_gas_sensors_and_microphones_go_on_and_come_off() -> anyhow::Result<()> {
+        // The first radar is as one without numbers in the robot file.
+        let usual = Radar::usual();
+        let first = (RADARS[0].1, RADARS[0].2, RADARS[0].3);
+        assert_eq!(first, (usual.fov, usual.range, usual.resolution));
+        let mut text = DOG.to_owned();
+        let all = [
+            What::Radar(0),
+            What::Radar(1),
+            What::Gas(1),
+            What::Microphone,
+        ];
+        for what in all {
+            let cfg = RobotConfig::parse(&text)?;
+            text = after(&text, &added(&cfg, what, None)?)?;
+        }
+        let cfg = RobotConfig::parse(&text)?;
+        let names: Vec<&str> = cfg.radars().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["radar", "radar2"]);
+        assert_eq!(cfg.gas_sensors()[0].kind, "methane");
+        assert_eq!(cfg.microphones().len(), 1);
+        // Gas sensors and microphones sit on the body only.
+        assert!(added(&cfg, What::Microphone, Some(TOOL.into())).is_err());
+        // The tree shows each; the radar moves onto the arm and back.
+        let tree = Tree::build(&cfg, Path::new("dog.toml"), Vec::new(), Vec::new());
+        let kinds = ["radar", "gas_sensor", "microphone"];
+        let shown = tree.items.iter().filter(|i| kinds.contains(&i.key));
+        assert_eq!(shown.count(), 4);
+        assert!(tree.items.iter().any(|i| i.name == "methane"));
+        text = after(&text, &moved(&cfg, "radar", 1, Some(TOOL.into()))?)?;
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.radars()[1].on.as_deref(), Some(TOOL));
+        let back = now_text(&cfg, "radar").expect("the radars");
+        assert!(back.contains("on = \"tool\""), "{back}");
+        // Taken off one by one, they leave nothing in the file.
+        for key in ["radar", "radar", "gas_sensor", "microphone"] {
+            let cfg = RobotConfig::parse(&text)?;
+            text = after(&text, &removed(&cfg, key, 0)?)?;
+        }
+        for key in kinds {
+            assert!(!text.contains(key), "{text}");
+        }
+        let cfg = RobotConfig::parse(&text)?;
+        assert!(cfg.radars().is_empty() && cfg.gas_sensors().is_empty());
+        assert!(cfg.microphones().is_empty());
         Ok(())
     }
 

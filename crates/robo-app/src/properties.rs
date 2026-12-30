@@ -1767,6 +1767,9 @@ fn lidar_3d_text(l: &Lidar3d) -> String {
         format!("range = {}", num(l.range)),
         format!("noise = {}", num(l.noise)),
     ];
+    if l.fov != 360.0 {
+        parts.push(format!("fov = {}", num(l.fov)));
+    }
     if l.scan {
         parts.push("scan = true".to_owned());
     }

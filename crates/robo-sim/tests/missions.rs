@@ -914,6 +914,14 @@ fn cameras_and_3d_lidars_see_the_scene_but_not_the_robot() {
     assert!(on_box > 50, "{on_box} points on the box");
     let near = points.iter().filter(|p| p[0].hypot(p[1]) < 0.5).count();
     assert_eq!(near, 0, "the lidar saw the robot");
+    // One that looks only forward measures only within its width.
+    let ahead = robo_msgs::Lidar3d { fov: 70.0, ..lidar };
+    let points = sim.sweep(&ahead);
+    let on_box = points.iter().filter(|p| (p[0] - 1.9).abs() < 0.06).count();
+    assert!(on_box > 50, "{on_box} points on the box ahead");
+    let bearing = |p: &[f32; 3]| p[1].atan2(p[0]).to_degrees().abs();
+    let wide = points.iter().filter(|p| bearing(p) > 36.0).count();
+    assert_eq!(wide, 0, "a point beside its width");
 }
 
 /// A camera tells which named things it sees, and where in the picture.

@@ -1240,7 +1240,7 @@ impl Lidar {
     }
 
     /// The scanner that a 3D lidar makes of what it measures around its own
-    /// height, as pointcloud_to_laserscan does in ROS: all the way around,
+    /// height, as pointcloud_to_laserscan does in ROS: as wide as it looks,
     /// with as many rays as it has on each line.
     pub fn from_lidar_3d(lidar: &Lidar3d) -> Self {
         Self {
@@ -1250,7 +1250,7 @@ impl Lidar {
             range: lidar.range,
             noise: lidar.noise,
             spinning: true,
-            fov: 360.0,
+            fov: lidar.fov,
             name: lidar.name.clone(),
             connected: lidar.connected,
             topic: String::new(),
@@ -1465,7 +1465,7 @@ impl Camera {
 }
 
 /// A lidar that measures in 3D: laser lines above each other, each all the
-/// way around.
+/// way around, or as wide as its `fov`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Lidar3d {
@@ -1480,6 +1480,11 @@ pub struct Lidar3d {
     /// How far down and up the lowest and highest lines look, in degrees.
     #[serde(default = "Lidar3d::default_spread")]
     pub spread: [f64; 2],
+    /// How wide it looks, in degrees, around straight ahead: less than 360
+    /// for one that looks only forward, such as a Livox Avia. 360: all the
+    /// way around.
+    #[serde(default = "Lidar3d::all_around")]
+    pub fov: f64,
     /// The farthest it measures, in metres.
     #[serde(default = "Lidar3d::default_range")]
     pub range: f64,
@@ -1526,6 +1531,10 @@ impl Lidar3d {
         [15.0, 15.0]
     }
 
+    fn all_around() -> f64 {
+        360.0
+    }
+
     fn default_range() -> f64 {
         20.0
     }
@@ -1546,6 +1555,7 @@ impl Lidar3d {
             channels: Self::default_channels(),
             rays: Self::default_rays(),
             spread: Self::default_spread(),
+            fov: Self::all_around(),
             range: Self::default_range(),
             noise: Self::default_noise(),
             min_range: Self::default_min_range(),
@@ -1569,7 +1579,9 @@ fn made_scanner(lidar: &Lidar3d) -> Option<Lidar> {
     let fits = made.noise >= 0.0
         && made.min_range.is_finite()
         && made.range.is_finite()
-        && made.range > made.min_range.max(0.0);
+        && made.range > made.min_range.max(0.0)
+        && made.fov >= 1.0
+        && made.fov <= 360.0;
     fits.then_some(made)
 }
 
@@ -2378,6 +2390,14 @@ impl RobotConfig {
         let lidars_3d = |all: &[Lidar3d]| -> anyhow::Result<()> {
             let table = format!("{section}.lidar_3d");
             check_names(&table, all)?;
+            for l in all {
+                ensure!(
+                    l.fov >= 1.0 && l.fov <= 360.0,
+                    "{}.fov is {}; it must be from 1 to 360",
+                    sensor_at(&table, all, l),
+                    l.fov
+                );
+            }
             if let Some(l) = all.iter().find(|l| l.scan && l.on.is_some()) {
                 let at = sensor_at(&table, all, l);
                 anyhow::bail!(
@@ -2976,6 +2996,29 @@ mod tests {
         let own = RobotConfig::parse(&own)?;
         assert_eq!(own.lidars().len(), 1);
         assert!(own.lidar().is_some_and(|l| !l.is_made()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_3d_lidar_may_look_only_forward() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let blind = RobotConfig::remove(amr, "type.mobile", "lidar")?;
+        // Without fov, all the way around, as before.
+        let round = "{ position = [0.0, 0.0, 0.4] }";
+        let round = RobotConfig::change(&blind, "type.mobile", "lidar_3d", round)?;
+        let cfg = RobotConfig::parse(&round)?;
+        assert_eq!(cfg.lidars_3d()[0].fov, 360.0);
+        let ahead = "{ position = [0.0, 0.0, 0.4], fov = 70.4 }";
+        let ahead = RobotConfig::change(&blind, "type.mobile", "lidar_3d", ahead)?;
+        let cfg = RobotConfig::parse(&ahead)?;
+        assert_eq!(cfg.lidars_3d()[0].fov, 70.4);
+        // Its scanner looks as wide.
+        assert!(cfg.lidar().is_some_and(|l| l.fov == 70.4));
+        for wrong in ["0.5", "361.0", "nan"] {
+            let bad = format!("{{ position = [0.0, 0.0, 0.4], fov = {wrong} }}");
+            let bad = RobotConfig::change(&blind, "type.mobile", "lidar_3d", &bad);
+            assert!(bad.is_err(), "fov = {wrong}");
+        }
         Ok(())
     }
 
