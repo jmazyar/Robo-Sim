@@ -5,7 +5,7 @@
 //! much worse than they used to, some guesses start anew at random free
 //! places, so that a robot that was carried away finds itself again.
 
-use crate::grid::{CELL, GridMap, N, OCCUPIED};
+use crate::grid::{CELL, GridMap, OCCUPIED};
 use nalgebra::{Isometry2, Point2, Vector2};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -369,9 +369,10 @@ impl Particles {
 /// The middles of the cells that the map has seen free.
 fn free_places(map: &GridMap) -> Vec<[f64; 2]> {
     let mut out = Vec::new();
+    let n = map.side;
     for y in map.rows.clone() {
-        for x in 0..N {
-            if map.cells[y * N + x] < 0 {
+        for x in 0..n {
+            if map.cells[y * n + x] < 0 {
                 out.push(map.center((x, y)));
             }
         }
@@ -385,8 +386,9 @@ fn reachable(all: &[[f64; 4]], map: &GridMap, reach: f64) -> [Range<usize>; 2] {
     let span = |i: usize| {
         let low = all.iter().map(|p| p[i]).fold(f64::INFINITY, f64::min);
         let high = all.iter().map(|p| p[i]).fold(f64::NEG_INFINITY, f64::max);
-        let cell = |v: f64| ((v - map.origin[i]) / CELL).floor().clamp(0.0, N as f64) as usize;
-        cell(low - reach)..(cell(high + reach) + 1).min(N)
+        let n = map.side;
+        let cell = |v: f64| ((v - map.origin[i]) / CELL).floor().clamp(0.0, n as f64) as usize;
+        cell(low - reach)..(cell(high + reach) + 1).min(n)
     };
     [span(0), span(1)]
 }
@@ -414,16 +416,17 @@ struct NearWalls {
 impl NearWalls {
     /// For the cells in `area`, x and y.
     fn of(map: &GridMap, area: [Range<usize>; 2]) -> Self {
+        let n = map.side;
         let low = |v: usize| v.saturating_sub(2);
-        let high = |v: usize| (v + 3).min(N);
+        let high = |v: usize| (v + 3).min(n);
         // The walls within two cells of `area`, and where each is within its
         // cell, if that is known.
-        let around = |r: &Range<usize>| low(r.start)..(r.end + 2).min(N);
+        let around = |r: &Range<usize>| low(r.start)..(r.end + 2).min(n);
         let (wx, wy) = (around(&area[0]), around(&area[1]));
         let rows = wy.start.max(map.rows.start)..wy.end.min(map.rows.end);
         let walls: Vec<((usize, usize), [f64; 2])> = rows
             .flat_map(|y| wx.clone().map(move |x| (x, y)))
-            .filter(|&(x, y)| map.cells[y * N + x] >= OCCUPIED)
+            .filter(|&(x, y)| map.cells[y * n + x] >= OCCUPIED)
             .map(|c| match map.walls.get(&c) {
                 Some((mean, _)) => (c, [mean.x, mean.y]),
                 None => (c, map.center(c)),
@@ -582,9 +585,10 @@ mod tests {
                 return f64::INFINITY;
             };
             let mut nearest = f64::INFINITY;
-            for y in cy.saturating_sub(2)..(cy + 3).min(N) {
-                for x in cx.saturating_sub(2)..(cx + 3).min(N) {
-                    if map.cells[y * N + x] >= crate::grid::OCCUPIED {
+            let n = map.side;
+            for y in cy.saturating_sub(2)..(cy + 3).min(n) {
+                for x in cx.saturating_sub(2)..(cx + 3).min(n) {
+                    if map.cells[y * n + x] >= crate::grid::OCCUPIED {
                         let [wx, wy] = match map.walls.get(&(x, y)) {
                             Some((mean, _)) => [mean.x, mean.y],
                             None => map.center((x, y)),
@@ -595,7 +599,7 @@ mod tests {
             }
             nearest
         };
-        let near = NearWalls::of(&map, [0..N, 0..N]);
+        let near = NearWalls::of(&map, [0..map.side, 0..map.side]);
         // Worked out only where a scan of 2 m from a guess near a wall lands.
         let guess = [3.5, 2.0];
         let part = NearWalls::of(&map, reachable(&[[3.5, 2.0, 0.0, 1.0]], &map, 2.0));

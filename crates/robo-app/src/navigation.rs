@@ -155,6 +155,11 @@ pub fn tab(
         }
     });
     ui.separator();
+    // With several robots: which one the window acts on.
+    if session.names.len() >= 2 {
+        let name = session.chosen_name();
+        ui.weak(format!("Acting on: {name} — choose another at the top of the panel"));
+    }
     match nav.page {
         Page::Route => crate::route::ui(ui, &mut route, session, &files, &mut runs),
         Page::Map => {
@@ -448,7 +453,93 @@ fn map(
     map_picture(ui, &mut nav.picture, session);
 }
 
-/// The map seen from above, kept until the map or its room changes.
+/// The most pixels along a side of a map's picture of the walls.
+const MOST_PIXELS: f32 = 4096.0;
+
+/// The walls of a map's picture as one image, drawn when the picture is
+/// made: each frame then shows one image, not a square for every cell.
+/// Shared by the Map tab and the Route tab.
+#[derive(Default)]
+pub(crate) struct Walls {
+    texture: Option<egui::TextureHandle>,
+    /// The size of the picture, in points, and the squares to draw in it:
+    /// their middles from its top left corner, in points, and their side.
+    /// Drawn into the image when it is shown next.
+    due: Option<(egui::Vec2, Vec<egui::Pos2>, f32)>,
+}
+
+impl Walls {
+    /// Squares of `side` points at `cells`, measured from the top left
+    /// corner of a picture of `size` points, to draw when it shows next.
+    /// The image of the picture before, if any, is drawn over.
+    pub(crate) fn new(
+        size: egui::Vec2,
+        cells: Vec<egui::Pos2>,
+        side: f32,
+        before: Option<Walls>,
+    ) -> Self {
+        Self {
+            texture: before.and_then(|b| b.texture),
+            due: Some((size, cells, side)),
+        }
+    }
+
+    /// Draws the image if it is due, and shows it in `rect`.
+    pub(crate) fn paint(&mut self, painter: &egui::Painter, rect: egui::Rect) {
+        self.prepare(painter.ctx());
+        self.show(painter, rect);
+    }
+
+    /// Draws the image if it is due.
+    pub(crate) fn prepare(&mut self, ctx: &egui::Context) {
+        let Some((size, cells, side)) = self.due.take() else {
+            return;
+        };
+        let image = walls_image(size, &cells, side, ctx.pixels_per_point());
+        let options = egui::TextureOptions::NEAREST;
+        match &mut self.texture {
+            Some(texture) => texture.set(image, options),
+            None => self.texture = Some(ctx.load_texture("map walls", image, options)),
+        }
+    }
+
+    /// Shows the image in `rect`.
+    pub(crate) fn show(&self, painter: &egui::Painter, rect: egui::Rect) {
+        if let Some(texture) = &self.texture {
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(texture.id(), rect, uv, Color32::WHITE);
+        }
+    }
+}
+
+/// The walls' squares in an image with as many pixels as the screen has for
+/// a picture of `size` points, at `ppp` pixels per point.
+fn walls_image(size: egui::Vec2, cells: &[egui::Pos2], side: f32, ppp: f32) -> egui::ColorImage {
+    let along = |points: f32| (points * ppp).clamp(1.0, MOST_PIXELS).ceil();
+    let (w, h) = (along(size.x), along(size.y));
+    // Pixels per point, as the image has them.
+    let k = w / size.x.max(1.0);
+    let mut pixels = vec![Color32::TRANSPARENT; w as usize * h as usize];
+    let half = (side * k / 2.0).max(0.5);
+    for c in cells {
+        let (x, y) = (c.x * k, c.y * k);
+        let x0 = (x - half).round().clamp(0.0, w) as usize;
+        let x1 = (x + half).round().clamp(0.0, w) as usize;
+        let y0 = (y - half).round().clamp(0.0, h) as usize;
+        let y1 = (y + half).round().clamp(0.0, h) as usize;
+        for row in y0..y1.max(y0 + 1).min(h as usize) {
+            let start = row * w as usize;
+            let end = x1.max(x0 + 1).min(w as usize);
+            if x0 < end {
+                pixels[start + x0..start + end].fill(WALL);
+            }
+        }
+    }
+    egui::ColorImage::new([w as usize, h as usize], pixels)
+}
+
+/// The map seen from above, kept until the map or the size of its room
+/// changes.
 struct Picture {
     /// The map that it shows, and the robot, by its number, that drew it.
     map: Arc<Vec<[f64; 2]>>,
@@ -460,13 +551,18 @@ struct Picture {
     middle: [f64; 2],
     /// Points per metre.
     scale: f32,
-    /// The walls, as one mesh.
-    walls: egui::Shape,
+    walls: Walls,
 }
 
 impl Picture {
-    /// Fits `map` into `rect`, with a metre to spare around it.
-    fn new(map: Arc<Vec<[f64; 2]>>, rect: egui::Rect, built: Instant) -> Self {
+    /// Fits `map` into `rect`, with a metre to spare around it. The walls
+    /// of `before` are drawn over.
+    fn new(
+        map: Arc<Vec<[f64; 2]>>,
+        rect: egui::Rect,
+        built: Instant,
+        before: Option<Picture>,
+    ) -> Self {
         let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
         for &[x, y] in map.iter() {
             low = [low[0].min(x), low[1].min(y)];
@@ -486,15 +582,13 @@ impl Picture {
             built,
             middle,
             scale,
-            walls: egui::Shape::Noop,
+            walls: Walls::default(),
         };
         let side = (CELL as f32 * scale).max(1.5);
-        let mut mesh = egui::Mesh::default();
-        for p in picture.map.iter() {
-            let cell = egui::Rect::from_center_size(picture.at(*p), egui::vec2(side, side));
-            mesh.add_colored_rect(cell, WALL);
-        }
-        picture.walls = egui::Shape::mesh(mesh);
+        let from_corner = |p: &[f64; 2]| (picture.at(*p) - rect.min).to_pos2();
+        let cells = picture.map.iter().map(from_corner).collect();
+        let before = before.map(|b| b.walls);
+        picture.walls = Walls::new(rect.size(), cells, side, before);
         picture
     }
 
@@ -507,13 +601,13 @@ impl Picture {
     }
 }
 
-/// The map that a picture shows, where, and when it was made.
-type Shown<'a> = (&'a Arc<Vec<[f64; 2]>>, egui::Rect, Instant);
+/// The map that a picture shows, the size of its room, and when it was made.
+type Shown<'a> = (&'a Arc<Vec<[f64; 2]>>, egui::Vec2, Instant);
 
 /// Whether the picture must be made again: the map is another one, or the
-/// room for it changed. A map that grows is drawn again twice a second at
-/// most, and one that was cleared at once. `kept` is the map that the picture
-/// shows, where, and when it was made.
+/// size of the room for it changed. A map that grows is drawn again twice a
+/// second at most, and one that was cleared at once. `kept` is the map that
+/// the picture shows, the size of its room, and when it was made.
 fn stale(
     kept: Option<Shown<'_>>,
     map: &Arc<Vec<[f64; 2]>>,
@@ -523,7 +617,7 @@ fn stale(
     let Some((shown, room, built)) = kept else {
         return true;
     };
-    if room != rect {
+    if room != rect.size() {
         return true;
     }
     if Arc::ptr_eq(shown, map) {
@@ -551,19 +645,22 @@ fn map_picture(ui: &mut egui::Ui, kept: &mut Option<Picture>, session: &Session)
     // Another robot was chosen: its own map shows at once.
     let robot = session.chosen();
     let shown = kept.as_ref().filter(|p| p.robot == robot);
-    let shown = shown.map(|p| (&p.map, p.rect, p.built));
+    let shown = shown.map(|p| (&p.map, p.rect.size(), p.built));
     if stale(shown, map, rect, now) {
-        let mut picture = Picture::new(map.clone(), rect, now);
+        let mut picture = Picture::new(map.clone(), rect, now, kept.take());
         picture.robot = robot;
         *kept = Some(picture);
     }
-    let Some(picture) = kept.as_ref() else {
+    let Some(picture) = kept.as_mut() else {
         return;
     };
+    // Scrolled: the same picture, somewhere else.
+    picture.rect = rect;
     let painter = ui.painter_at(rect);
     let round = egui::CornerRadius::same(4);
     painter.rect_filled(rect, round, ui.visuals().extreme_bg_color);
-    painter.add(picture.walls.clone());
+    picture.walls.paint(&painter, rect);
+    let picture = &*picture;
     let flat = |p: &[f64; 3]| picture.at([p[0], p[1]]);
     for pair in session.view.path.windows(2) {
         let line = [flat(&pair[0]), flat(&pair[1])];
@@ -625,16 +722,28 @@ mod tests {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 100.0));
         let built = Instant::now();
         let (soon, later) = (built + Duration::from_millis(100), built + REDRAW);
-        let kept = Some((&map, rect, built));
+        let kept = Some((&map, rect.size(), built));
         assert!(stale(None, &map, rect, soon));
         assert!(!stale(kept, &map, rect, later), "the same map");
         let grown = Arc::new(vec![[1.0, 2.0], [3.0, 4.0]]);
         assert!(!stale(kept, &grown, rect, soon), "twice a second at most");
         assert!(stale(kept, &grown, rect, later));
         let moved = rect.translate(egui::vec2(0.0, 30.0));
-        assert!(stale(kept, &map, moved, soon));
+        assert!(!stale(kept, &map, moved, soon), "scrolled");
+        let wider = egui::Rect::from_min_size(rect.min, egui::vec2(300.0, 100.0));
+        assert!(stale(kept, &map, wider, soon));
         assert!(stale(kept, &Arc::new(Vec::new()), rect, soon), "cleared");
-        let picture = Picture::new(grown.clone(), rect, built);
+        let picture = Picture::new(grown.clone(), rect, built, None);
         assert!(grown.iter().all(|p| rect.contains(picture.at(*p))));
+    }
+
+    #[test]
+    fn the_walls_are_drawn_into_one_image() {
+        let size = egui::vec2(20.0, 10.0);
+        let image = walls_image(size, &[egui::pos2(5.0, 5.0)], 2.0, 2.0);
+        assert_eq!(image.size, [40, 20]);
+        let at = |x: usize, y: usize| image.pixels[y * 40 + x];
+        assert_eq!(at(10, 10), WALL);
+        assert_eq!(at(30, 10), Color32::TRANSPARENT);
     }
 }

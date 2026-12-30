@@ -8,6 +8,7 @@ use robo_msgs::{Camera, Lidar3d};
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// Where a camera sees nothing.
 const SKY: [u8; 4] = [178, 200, 222, 255];
@@ -434,8 +435,7 @@ fn in_parallel<T: Send>(
     if count.saturating_mul(each) < FEW_RAYS {
         return vec![work(0..count)];
     }
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    let size = count.div_ceil(threads.min(4)).max(1);
+    let size = count.div_ceil(threads().min(4)).max(1);
     let work = &work;
     std::thread::scope(|s| {
         // The first run is this thread's own.
@@ -447,4 +447,47 @@ fn in_parallel<T: Send>(
         runs.extend(others.into_iter().map(|run| run.join().unwrap()));
         runs
     })
+}
+
+/// How many threads the computer runs at once: asked only once, as asking
+/// takes a while on some systems.
+fn threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// Calls `work` with the index of each of `slots`, and the slot to fill, on
+/// a few threads when they cast `rays` rays in all, in the order of the
+/// slots on each. What each slot gets does not depend on the threads. Few
+/// rays are all cast on this thread.
+pub(crate) fn each_in_parallel<T: Send>(
+    slots: &mut [T],
+    rays: usize,
+    work: impl Fn(usize, &mut T) + Sync,
+) {
+    let many = threads().min(4).min(slots.len());
+    if rays < FEW_RAYS || many < 2 {
+        for (i, slot) in slots.iter_mut().enumerate() {
+            work(i, slot);
+        }
+        return;
+    }
+    let size = slots.len().div_ceil(many);
+    let work = &work;
+    let run = move |first: usize, part: &mut [T]| {
+        for (k, slot) in part.iter_mut().enumerate() {
+            work(first + k, slot);
+        }
+    };
+    std::thread::scope(|s| {
+        let mut runs = slots.chunks_mut(size).enumerate();
+        // The first run is this thread's own.
+        let own = runs.next();
+        for (k, slots) in runs {
+            s.spawn(move || run(k * size, slots));
+        }
+        if let Some((_, slots)) = own {
+            run(0, slots);
+        }
+    });
 }

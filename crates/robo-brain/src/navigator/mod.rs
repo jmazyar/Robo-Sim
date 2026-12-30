@@ -81,6 +81,8 @@ pub struct Navigator {
     keep_out: Vec<[f64; 4]>,
     /// Other robots, as `Brain::set_others` gives them.
     others: Vec<[f64; 3]>,
+    /// Where the robot can go, as `Brain::set_area` gives it.
+    area: Option<[f64; 4]>,
     /// The range sensors, and where their newest readings found something,
     /// in the robot's frame.
     range_sensors: Vec<RangeSensor>,
@@ -227,6 +229,7 @@ impl Navigator {
             obstacles: Vec::new(),
             keep_out: Vec::new(),
             others: Vec::new(),
+            area: None,
             range_sensors: Vec::new(),
             near: Vec::new(),
             odoms: VecDeque::new(),
@@ -279,7 +282,8 @@ impl Navigator {
     /// Without a laser scanner, the map starts from the one it was given, and
     /// holds the obstacles that were given.
     fn draw_known_map(&mut self, at: [f64; 2], height: f64) {
-        let mut map = self.known.clone().unwrap_or_else(|| GridMap::around(at));
+        let area = self.area;
+        let mut map = self.known.clone().unwrap_or_else(|| new_map(at, area));
         for p in &self.bumps {
             map.block(*p);
         }
@@ -453,6 +457,17 @@ impl Brain for Navigator {
         self.others.extend_from_slice(others);
     }
 
+    /// Maps made from now on cover it.
+    fn set_area(&mut self, area: [f64; 4]) {
+        self.area = Some(area);
+    }
+
+    fn same_scan(&mut self, now: f64) {
+        if self.lidar.is_some() {
+            self.scan_at = now;
+        }
+    }
+
     fn cancel(&mut self) {
         self.goal = None;
         self.path.clear();
@@ -486,6 +501,15 @@ impl Brain for Navigator {
 
     fn pose(&self) -> Option<Pose> {
         self.odoms.back().map(|o| self.corrected(&o.pose))
+    }
+}
+
+/// A new map of the robot's own around `at`, its start, which covers
+/// `area`, where it can go, if it was told one.
+fn new_map(at: [f64; 2], area: Option<[f64; 4]>) -> GridMap {
+    match area {
+        Some(area) => GridMap::covering(at, area),
+        None => GridMap::around(at),
     }
 }
 

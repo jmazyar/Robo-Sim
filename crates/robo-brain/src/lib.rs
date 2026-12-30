@@ -16,7 +16,7 @@ mod planner;
 pub mod reach;
 mod workings;
 
-pub use grid::{CELL, GridMap, NoWay};
+pub use grid::{CELL, GridMap, MOST_CELLS, NoWay};
 pub use maps::Found;
 pub use workings::Workings;
 
@@ -65,6 +65,15 @@ pub trait Brain: Send + Sync {
     /// them, as of people. A simulation with several robots tells each one
     /// now and then; until then there are none.
     fn set_others(&mut self, _others: &[[f64; 3]]) {}
+    /// Where the robot can go, such as a simulated scene's floor, in the
+    /// frame of its odometry: x and y of the middle, the length along x, and
+    /// the width along y. The maps that it draws itself then cover it, up to
+    /// `MOST_CELLS` cells a side; without, they reach 40 m around its start.
+    fn set_area(&mut self, _area: [f64; 4]) {}
+    /// The laser scans that came with the last `sense` were those of before,
+    /// sent again, and left out: the robot and what it sees stood still. Its
+    /// map need not take them in again, but its scanner still works.
+    fn same_scan(&mut self, _now: f64) {}
     fn cancel(&mut self);
     /// Starts from a map, such as one that was saved before. Positions are
     /// then on that map.

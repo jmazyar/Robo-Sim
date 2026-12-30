@@ -1,10 +1,10 @@
 //! Where the robot is: its map, drawn from what it senses, and its odometry,
 //! corrected by the map.
 
-use super::{DOUBTS, LEVEL, Motion, Navigator, SEARCH_EVERY, TOLD, flat, rotation};
+use super::{DOUBTS, LEVEL, Motion, Navigator, SEARCH_EVERY, TOLD, flat, new_map, rotation};
 use crate::localize::{align, contradicts};
 use crate::particles::Particles;
-use crate::{Found, GridMap, SENSOR_TIMEOUT};
+use crate::{Found, SENSOR_TIMEOUT};
 use nalgebra::{Isometry2, Point2, UnitQuaternion, Vector2, Vector3};
 use robo_msgs::{LaserScan, Localization, MapMethod, Odometry, Pose};
 
@@ -150,9 +150,9 @@ impl Navigator {
                 (sensor, end, hit)
             })
             .collect();
-        let map = self
-            .map
-            .get_or_insert_with(|| GridMap::around([pose.position[0], pose.position[1]]));
+        let area = self.area;
+        let start = [pose.position[0], pose.position[1]];
+        let map = self.map.get_or_insert_with(|| new_map(start, area));
         map.begin_scan(f64::from(scan.angle_increment).abs());
         for (sensor, end, hit) in rays {
             // A tilted drone sees the floor or looks over obstacles. Those rays

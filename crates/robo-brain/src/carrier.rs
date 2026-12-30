@@ -195,6 +195,14 @@ impl Brain for Carrier {
         self.base.set_map(map);
     }
 
+    fn set_area(&mut self, area: [f64; 4]) {
+        self.base.set_area(area);
+    }
+
+    fn same_scan(&mut self, now: f64) {
+        self.base.same_scan(now);
+    }
+
     fn find_position(&mut self) {
         self.base.find_position();
     }

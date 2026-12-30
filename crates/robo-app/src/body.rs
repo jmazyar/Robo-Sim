@@ -589,7 +589,11 @@ fn folds(ui: &mut egui::Ui, asked: &mut Asked) -> Option<bool> {
         if ui.small_button("Fold all").on_hover_text(FOLD).clicked() {
             asked.fold = Some((false, FOLD_FRAMES));
         }
-        if ui.small_button("Unfold all").on_hover_text(UNFOLD).clicked() {
+        if ui
+            .small_button("Unfold all")
+            .on_hover_text(UNFOLD)
+            .clicked()
+        {
             asked.fold = Some((true, FOLD_FRAMES));
         }
     });
@@ -1776,7 +1780,10 @@ mod tests {
     #[test]
     fn joints_are_grouped_by_their_names() {
         assert_eq!(group_of("left_knee_joint").as_deref(), Some("Left leg"));
-        assert_eq!(group_of("FR_calf_joint").as_deref(), Some("Front right leg"));
+        assert_eq!(
+            group_of("FR_calf_joint").as_deref(),
+            Some("Front right leg")
+        );
         assert_eq!(group_of("head_yaw").as_deref(), Some("Head"));
         assert_eq!(group_of("joint_3"), None);
         let joints = [joint("joint_1", None), joint("l_elbow", None)];

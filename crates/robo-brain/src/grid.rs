@@ -7,10 +7,19 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 pub const CELL: f64 = 0.1;
-/// Cells per side: the map covers 80 m x 80 m around the starting point.
+/// Cells per side, at least: a map covers 80 m x 80 m around the starting
+/// point. Maps of larger scenes have more, up to `MOST_CELLS`.
 pub(crate) const N: usize = 800;
+/// The most cells per side: 200 m x 200 m. Such a map takes 4 MB, and
+/// planning on it some 40 MB more. Cells stay 0.1 m: coarser cells for
+/// larger maps would need the stamps, rings and planners to follow.
+pub const MOST_CELLS: usize = 2000;
+/// Room kept around an area or a known map that a map is made to cover, in
+/// metres.
+pub(crate) const MARGIN: f64 = 2.0;
 
 const HIT: i8 = 30;
 const MISS: i8 = -10;
@@ -59,8 +68,8 @@ impl NoWay {
     pub fn says(self) -> Option<&'static str> {
         match self {
             NoWay::Far => Some(
-                "The goal is too far away: the robot's map reaches only 40 m from its \
-                 middle, where the robot began.",
+                "The goal is too far away: it is off the robot's map, which reaches only \
+                 so far around where the robot began, or around the scene.",
             ),
             NoWay::KeptOut => Some("The goal is in a zone to keep out of."),
             NoWay::TooClose => Some(
@@ -77,29 +86,28 @@ impl NoWay {
 /// the large arrays are not made anew every time; `touched` are the cells to
 /// set back, and `open` the cells to visit next.
 ///
-/// `cost_map` keeps here what walls cost, in `walls`, and the stamps for
-/// each radius, in `rings`: for up to `KEPT` of each, the last used first,
-/// so that several robots thinking on one thread do not push each other's
-/// out. It fills `spare` with the costs, and `give_back` returns it.
+/// `cost_map` keeps here the stamps for each radius, in `rings`: for up to
+/// `RINGS` of them, the last used first, so that several robots thinking on
+/// one thread do not push each other's out. What walls cost each map keeps
+/// itself. It fills `spare` with the costs, and `give_back` returns it.
 #[derive(Default)]
 struct Scratch {
     best: Vec<u32>,
     parent: Vec<u32>,
     touched: Vec<u32>,
     open: BinaryHeap<Reverse<(u32, u32, Cell)>>,
-    walls: Vec<WallCosts>,
     rings: Vec<Rings>,
     spare: Vec<u8>,
 }
 
-/// How many maps and radii `Scratch` keeps the costs of walls for: as many
-/// as robots that may think on one thread.
-const KEPT: usize = 8;
+/// How many radii `Scratch` keeps the stamps for: robots of several sizes
+/// may think on one thread.
+const RINGS: usize = 16;
+/// How many radii a map keeps the costs of its walls for.
+const KEPT: usize = 2;
 
 /// What the walls of one version of a map cost, for one radius.
 struct WallCosts {
-    /// `GridMap::id` of the map.
-    map: u64,
     version: u64,
     /// The bits of the radius.
     radius: u64,
@@ -137,8 +145,18 @@ impl Rings {
 /// Versions of maps: every change to where walls are takes the next one, so
 /// that two maps with the same version have the same walls.
 static VERSIONS: AtomicU64 = AtomicU64::new(0);
-/// Every new map takes the next one, for `GridMap::id`.
-static IDS: AtomicU64 = AtomicU64::new(0);
+
+/// What a map's walls cost, as `cost_map` worked them out, for up to `KEPT`
+/// radii, the last used first. Each map keeps its own, so that many robots
+/// do not push each other's out; a copy of a map starts without.
+#[derive(Default)]
+struct Kept(Mutex<Vec<WallCosts>>);
+
+impl Clone for Kept {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
@@ -161,7 +179,10 @@ pub(crate) struct Way<'a> {
 #[derive(Clone)]
 pub struct GridMap {
     pub(crate) origin: [f64; 2],
-    /// Evidence per cell: above `OCCUPIED` is a wall, 0 is unknown.
+    /// Cells per side: the map is square, `side` x `side` cells.
+    pub(crate) side: usize,
+    /// Evidence per cell, row by row: above `OCCUPIED` is a wall, 0 is
+    /// unknown.
     pub(crate) cells: Vec<i8>,
     /// The rows that walls were ever seen in, to skip the rest of the map.
     pub(crate) rows: Range<usize>,
@@ -178,16 +199,50 @@ pub struct GridMap {
     version: u64,
     /// The same, and also whenever a wall moves within its cell.
     fine: u64,
-    /// Which map this is, or which one it was copied from.
-    id: u64,
+    kept: Kept,
 }
 
 impl GridMap {
+    /// An empty map of 80 m x 80 m around `center`.
     pub fn around(center: [f64; 2]) -> Self {
-        let half = N as f64 * CELL / 2.0;
+        Self::square(center, N)
+    }
+
+    /// An empty map around `center` that also covers `area`, as
+    /// `Brain::set_area` gives it: x and y of its middle, its length along x
+    /// and its width along y. As `around` when that covers it already, and
+    /// otherwise larger, around both, up to `MOST_CELLS` cells a side.
+    pub fn covering(center: [f64; 2], area: [f64; 4]) -> Self {
+        let [x, y, l, w] = area;
+        if !area.iter().all(|v| v.is_finite()) {
+            return Self::around(center);
+        }
+        let low = [(x - l / 2.0).min(center[0]), (y - w / 2.0).min(center[1])];
+        let high = [(x + l / 2.0).max(center[0]), (y + w / 2.0).max(center[1])];
+        let half = N as f64 * CELL / 2.0 - MARGIN;
+        let fits = (0..2).all(|i| low[i] >= center[i] - half && high[i] <= center[i] + half);
+        if fits {
+            return Self::around(center);
+        }
+        let span = (high[0] - low[0]).max(high[1] - low[1]) + 2.0 * MARGIN;
+        let middle = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
+        Self::square(middle, Self::side_for(span))
+    }
+
+    /// How many cells a side of a map takes that is `span` metres wide: at
+    /// least `N`, and at most `MOST_CELLS`.
+    pub(crate) fn side_for(span: f64) -> usize {
+        let cells = (span.max(0.0) / CELL).ceil();
+        (cells.min(MOST_CELLS as f64) as usize).clamp(N, MOST_CELLS)
+    }
+
+    /// An empty map of `side` x `side` cells around `center`.
+    pub(crate) fn square(center: [f64; 2], side: usize) -> Self {
+        let half = side as f64 * CELL / 2.0;
         Self {
             origin: [center[0] - half, center[1] - half],
-            cells: vec![0; N * N],
+            side,
+            cells: vec![0; side * side],
             rows: 0..0,
             scans: 0,
             step: 0.02,
@@ -195,8 +250,13 @@ impl GridMap {
             walls: HashMap::new(),
             version: VERSIONS.fetch_add(1, Ordering::Relaxed),
             fine: VERSIONS.fetch_add(1, Ordering::Relaxed),
-            id: IDS.fetch_add(1, Ordering::Relaxed),
+            kept: Kept::default(),
         }
+    }
+
+    /// How long each side of the map is, in metres: it is square.
+    pub fn reach(&self) -> f64 {
+        self.side as f64 * CELL
     }
 
     /// Call this after walls changed, or where they are in their cells.
@@ -230,14 +290,14 @@ impl GridMap {
     pub fn cell(&self, p: [f64; 2]) -> Option<Cell> {
         let x = (p[0] - self.origin[0]) / CELL;
         let y = (p[1] - self.origin[1]) / CELL;
-        let ok = |v: f64| v >= 0.0 && v < N as f64;
+        let ok = |v: f64| v >= 0.0 && v < self.side as f64;
         (ok(x) && ok(y)).then_some((x as usize, y as usize))
     }
 
     /// Whether the map has seen `p` free many times.
     pub(crate) fn is_free(&self, p: [f64; 2]) -> bool {
         self.cell(p)
-            .is_some_and(|(x, y)| self.cells[y * N + x] <= FREE)
+            .is_some_and(|(x, y)| self.cells[y * self.side + x] <= FREE)
     }
 
     pub(crate) fn center(&self, (x, y): Cell) -> [f64; 2] {
@@ -248,7 +308,7 @@ impl GridMap {
     }
 
     fn add(&mut self, (x, y): Cell, delta: i8) {
-        let c = &mut self.cells[y * N + x];
+        let c = &mut self.cells[y * self.side + x];
         let before = *c;
         *c = c.saturating_add(delta).clamp(-LIMIT, LIMIT);
         let after = *c;
@@ -279,7 +339,7 @@ impl GridMap {
             {
                 // A wall may be in another part of the cell. Only a ray that
                 // would have hit it shows that it is gone.
-                let free = self.cells[c.1 * N + c.0] < 0;
+                let free = self.cells[c.1 * self.side + c.0] < 0;
                 let gone = free
                     || self.walls.get(&c).is_none_or(|(wall, _)| {
                         let to_wall = wall - Vector2::from(from);
@@ -294,7 +354,7 @@ impl GridMap {
             last = c;
         }
         if let (true, Some(c)) = (hit, end) {
-            let before = self.cells[c.1 * N + c.0];
+            let before = self.cells[c.1 * self.side + c.0];
             let part = self.part(c);
             if before <= FREE {
                 self.moving.push((c, self.scans));
@@ -307,7 +367,7 @@ impl GridMap {
             }
             self.add(c, HIT);
             // Whatever is there now counts at once.
-            let cell = &mut self.cells[c.1 * N + c.0];
+            let cell = &mut self.cells[c.1 * self.side + c.0];
             *cell = (*cell).max(OCCUPIED);
             self.use_row(c.1);
             // It is a wall now: one more, or one that may have moved to
@@ -335,14 +395,15 @@ impl GridMap {
     }
 
     /// The cells around `cell`, two to each side.
-    fn cells_near((x, y): Cell) -> impl Iterator<Item = Cell> {
-        let side = |v: usize| v.saturating_sub(2)..(v + 3).min(N);
+    fn cells_near(&self, (x, y): Cell) -> impl Iterator<Item = Cell> {
+        let n = self.side;
+        let side = move |v: usize| v.saturating_sub(2)..(v + 3).min(n);
         side(x).flat_map(move |x| side(y).map(move |y| (x, y)))
     }
 
     /// A cell whose wall is known well, and where in it the wall is.
     fn known(&self, c: Cell) -> Option<(Cell, Vector2<f64>)> {
-        if self.cells[c.1 * N + c.0] < OCCUPIED {
+        if self.cells[c.1 * self.side + c.0] < OCCUPIED {
             return None;
         }
         let (mean, hits) = self.walls.get(&c)?;
@@ -351,14 +412,14 @@ impl GridMap {
 
     /// The known wall nearest to `p`: its cell, and where in it the wall is.
     pub(crate) fn nearest_wall(&self, p: Vector2<f64>) -> Option<(Cell, Vector2<f64>)> {
-        Self::cells_near(self.cell(p.into())?)
+        self.cells_near(self.cell(p.into())?)
             .filter_map(|c| self.known(c))
             .min_by(|a, b| (a.1 - p).norm().total_cmp(&(b.1 - p).norm()))
     }
 
     /// `surface` for the wall at `wall` in `cell`.
     fn surface_at(&self, cell: Cell, wall: Vector2<f64>) -> Surface {
-        let near: Vec<_> = Self::cells_near(cell)
+        let near: Vec<_> = (self.cells_near(cell))
             .filter_map(|c| self.known(c))
             .map(|(_, m)| m)
             .collect();
@@ -386,7 +447,7 @@ impl GridMap {
     /// Marks a place as occupied for good.
     pub fn block(&mut self, p: [f64; 2]) {
         if let Some((x, y)) = self.cell(p) {
-            self.cells[y * N + x] = LIMIT;
+            self.cells[y * self.side + x] = LIMIT;
             self.use_row(y);
             self.changed();
         }
@@ -405,8 +466,9 @@ impl GridMap {
     }
 
     pub(crate) fn occupied_cells(&self) -> impl Iterator<Item = Cell> + '_ {
-        self.rows.clone().flat_map(|y| {
-            let row = self.cells[y * N..][..N].iter().enumerate();
+        let n = self.side;
+        self.rows.clone().flat_map(move |y| {
+            let row = self.cells[y * n..][..n].iter().enumerate();
             row.filter(|(_, c)| **c >= OCCUPIED)
                 .map(move |(x, _)| (x, y))
         })
@@ -456,7 +518,7 @@ impl GridMap {
             return Err(NoWay::KeptOut);
         }
         let cost = self.cost_map(way, start);
-        if cost[goal.1 * N + goal.0] == u8::MAX {
+        if cost[goal.1 * self.side + goal.0] == u8::MAX {
             give_back(cost);
             return Err(NoWay::TooClose);
         }
@@ -484,6 +546,7 @@ impl GridMap {
             let (dx, dy) = (x.abs_diff(goal.0) as u32, y.abs_diff(goal.1) as u32);
             10 * dx.max(dy) + 4 * dx.min(dy)
         };
+        let n = self.side;
         let found = SCRATCH.with_borrow_mut(|scratch| {
             let Scratch {
                 best,
@@ -498,15 +561,15 @@ impl GridMap {
                 parent[i as usize] = u32::MAX;
             }
             touched.clear();
-            best.resize(N * N, u32::MAX);
-            parent.resize(N * N, u32::MAX);
+            best.resize(n * n, u32::MAX);
+            parent.resize(n * n, u32::MAX);
             open.clear();
-            let first = start.1 * N + start.0;
+            let first = start.1 * n + start.0;
             best[first] = 0;
             touched.push(first as u32);
             open.push(Reverse((h(start), 0u32, start)));
             while let Some(Reverse((_, g, c))) = open.pop() {
-                let i = c.1 * N + c.0;
+                let i = c.1 * n + c.0;
                 if g > best[i] {
                     continue;
                 }
@@ -523,7 +586,7 @@ impl GridMap {
                     let mut path = vec![to];
                     let mut at = parent[i];
                     while at != u32::MAX {
-                        path.push(self.center((at as usize % N, at as usize / N)));
+                        path.push(self.center((at as usize % n, at as usize / n)));
                         at = parent[at as usize];
                     }
                     path.reverse();
@@ -544,20 +607,20 @@ impl GridMap {
                     (-1, -1, 14),
                 ] {
                     let (x, y) = (c.0 as i32 + dx, c.1 as i32 + dy);
-                    if x < 0 || y < 0 || x >= N as i32 || y >= N as i32 {
+                    if x < 0 || y < 0 || x >= n as i32 || y >= n as i32 {
                         continue;
                     }
-                    let j = y as usize * N + x as usize;
+                    let j = y as usize * n + x as usize;
                     if cost[j] == u8::MAX {
                         continue;
                     }
-                    let n = (x as usize, y as usize);
+                    let next = (x as usize, y as usize);
                     let mut g = g + len + cost[j] as u32;
                     let mut via = i as u32;
                     if any_angle && parent[i] != u32::MAX {
                         // Straight from the parent, if nothing is in between.
                         let p = parent[i] as usize;
-                        if let Some(straight) = self.sight(&cost, (p % N, p / N), n)
+                        if let Some(straight) = self.sight(&cost, (p % n, p / n), next)
                             && best[p] + straight <= g
                         {
                             (g, via) = (best[p] + straight, p as u32);
@@ -569,7 +632,7 @@ impl GridMap {
                         }
                         best[j] = g;
                         parent[j] = via;
-                        open.push(Reverse((g + h(n), g, n)));
+                        open.push(Reverse((g + h(next), g, next)));
                     }
                 }
             }
@@ -595,7 +658,7 @@ impl GridMap {
             if (x, y) == last {
                 continue;
             }
-            let c = cost[y * N + x];
+            let c = cost[y * self.side + x];
             if c == u8::MAX {
                 return None;
             }
@@ -620,7 +683,7 @@ impl GridMap {
         let mut sum = 0;
         for pair in path.windows(2) {
             let (x, y) = self.cell(pair[1])?;
-            let c = cost[y * N + x];
+            let c = cost[y * self.side + x];
             if c == u8::MAX {
                 return None;
             }
@@ -632,10 +695,11 @@ impl GridMap {
     /// The cells that an area touches: x and y of its centre, its length along
     /// x, and its width along y.
     fn area(&self, [x, y, l, w]: [f64; 4]) -> impl Iterator<Item = Cell> {
+        let last = self.side as f64 - 1.0;
         let span = |middle: f64, size: f64, origin: f64| {
             let low = ((middle - size / 2.0 - origin) / CELL).floor().max(0.0);
             let high = ((middle + size / 2.0 - origin) / CELL).floor();
-            let high = high.min(N as f64 - 1.0);
+            let high = high.min(last);
             // Empty when the area is off the map.
             low as usize..(high + 1.0).max(low) as usize
         };
@@ -652,18 +716,15 @@ impl GridMap {
     fn cost_map(&self, way: &Way, start: Cell) -> Vec<u8> {
         let (radius, keep_out) = (way.radius, way.keep_out);
         let bits = radius.to_bits();
+        let n = self.side;
+        let mut walls = self.kept.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cost = SCRATCH.with_borrow_mut(|scratch| {
-            let Scratch {
-                walls,
-                rings,
-                spare,
-                ..
-            } = scratch;
+            let Scratch { rings, spare, .. } = scratch;
             // The last used comes first.
             match rings.iter().position(|r| r.radius.to_bits() == bits) {
                 Some(i) => rings[..=i].rotate_right(1),
                 None => {
-                    rings.truncate(KEPT - 1);
+                    rings.truncate(RINGS - 1);
                     rings.insert(0, Rings::new(radius));
                 }
             }
@@ -672,19 +733,18 @@ impl GridMap {
             match walls.iter().position(|w| (w.version, w.radius) == of) {
                 Some(i) => walls[..=i].rotate_right(1),
                 None => {
-                    // What this map's walls cost before they changed, or the
-                    // costs used longest ago, make room.
+                    // What the walls cost before they changed, or the costs
+                    // used longest ago, make room.
                     let old = (walls.iter())
-                        .position(|w| (w.map, w.radius) == (self.id, bits))
+                        .position(|w| w.radius == bits)
                         .or_else(|| (walls.len() >= KEPT).then_some(KEPT - 1));
                     let mut kept = old.map(|i| walls.remove(i).cost).unwrap_or_default();
                     kept.clear();
-                    kept.resize(N * N, 0);
+                    kept.resize(n * n, 0);
                     for cell in self.occupied_cells() {
-                        apply(&mut kept, cell, &rings.walls[self.part(cell)]);
+                        apply(&mut kept, n, cell, &rings.walls[self.part(cell)]);
                     }
                     let costs = WallCosts {
-                        map: self.id,
                         version: self.version,
                         radius: bits,
                         cost: kept,
@@ -703,14 +763,15 @@ impl GridMap {
                 let leaving = self.area(area).any(|c| c == start);
                 for cell in self.area(area) {
                     if leaving {
-                        apply(&mut cost, cell, &[(0, 0, LEAVING)]);
+                        apply(&mut cost, n, cell, &[(0, 0, LEAVING)]);
                     } else {
-                        apply(&mut cost, cell, &rings.walls[4]);
+                        apply(&mut cost, n, cell, &rings.walls[4]);
                     }
                 }
             }
             cost
         });
+        drop(walls);
         // Other robots: never closer than both together, and kept as far
         // away as people beyond that. A robot that is already closer may
         // still go anywhere, though away is cheaper, or neither could move.
@@ -726,13 +787,13 @@ impl GridMap {
             } else {
                 ring(0.0, apart + MOVING_COMFORT, 120.0, at)
             };
-            apply(&mut cost, c, &stamp);
+            apply(&mut cost, n, c, &stamp);
         }
         // A robot that is already too close to a wall must be able to leave.
         let r = (radius / CELL).ceil() as i32;
-        for y in (start.1 as i32 - r).max(0)..(start.1 as i32 + r + 1).min(N as i32) {
-            for x in (start.0 as i32 - r).max(0)..(start.0 as i32 + r + 1).min(N as i32) {
-                let i = y as usize * N + x as usize;
+        for y in (start.1 as i32 - r).max(0)..(start.1 as i32 + r + 1).min(n as i32) {
+            for x in (start.0 as i32 - r).max(0)..(start.0 as i32 + r + 1).min(n as i32) {
+                let i = y as usize * n + x as usize;
                 if cost[i] == u8::MAX && self.cells[i] < OCCUPIED {
                     cost[i] = 100;
                 }
@@ -760,7 +821,7 @@ impl GridMap {
         cells.sort_unstable();
         cells.dedup();
         for &c in &cells {
-            if self.cells[c.1 * N + c.0] < OCCUPIED {
+            if self.cells[c.1 * self.side + c.0] < OCCUPIED {
                 continue;
             }
             // Those within three cells: their x is within three, and they
@@ -771,7 +832,7 @@ impl GridMap {
                 .filter(|o| o.1.abs_diff(c.1) <= 3)
                 .count();
             if group >= 3 {
-                apply(cost, c, people);
+                apply(cost, self.side, c, people);
             }
         }
     }
@@ -783,12 +844,12 @@ pub(crate) fn give_back(cost: Vec<u8>) {
 }
 
 /// Raises the cells around `cell` to what `stamp` says they cost, where it
-/// says more.
-fn apply(cost: &mut [u8], (cx, cy): Cell, stamp: &[(i32, i32, u8)]) {
+/// says more, on a map of `n` cells a side.
+fn apply(cost: &mut [u8], n: usize, (cx, cy): Cell, stamp: &[(i32, i32, u8)]) {
     for &(dx, dy, v) in stamp {
         let (x, y) = (cx as i32 + dx, cy as i32 + dy);
-        if x >= 0 && y >= 0 && x < N as i32 && y < N as i32 {
-            let c = &mut cost[y as usize * N + x as usize];
+        if x >= 0 && y >= 0 && x < n as i32 && y < n as i32 {
+            let c = &mut cost[y as usize * n + x as usize];
             *c = (*c).max(v);
         }
     }
@@ -945,14 +1006,14 @@ mod tests {
                 others: &[],
             };
             let kept = map.cost_map(&way, start);
-            SCRATCH.with_borrow_mut(|s| s.walls.clear());
+            map.kept.0.lock().unwrap().clear();
             let fresh = map.cost_map(&way, start);
             assert!(kept == fresh, "round {round}");
         }
     }
 
     #[test]
-    fn keeps_the_costs_of_walls_of_several_maps() {
+    fn each_map_keeps_the_costs_of_its_own_walls() {
         let mut a = GridMap::around([0.0, 0.0]);
         let mut b = GridMap::around([0.0, 0.0]);
         wall(&mut a, 2.0, -5..5);
@@ -966,23 +1027,42 @@ mod tests {
             others: &[],
         };
         let start = a.cell([0.0, 0.0]).unwrap();
+        let kept = |map: &GridMap| -> Vec<u64> {
+            let walls = map.kept.0.lock().unwrap();
+            walls.iter().map(|w| w.version).collect()
+        };
         for _ in 0..3 {
             give_back(a.cost_map(&way, start));
             give_back(b.cost_map(&way, start));
-            let kept: Vec<u64> = SCRATCH.with_borrow(|s| {
-                let versions = s.walls.iter().map(|w| w.version);
-                versions.collect()
-            });
-            assert!(kept.contains(&a.version()) && kept.contains(&b.version()));
+            assert_eq!(kept(&a), [a.version()]);
+            assert_eq!(kept(&b), [b.version()]);
         }
-        // A map that changed takes the place of what it was.
+        // A map that changed keeps what its new walls cost in the place of
+        // the old, and a copy starts without.
         a.block([1.0, 1.0]);
         give_back(a.cost_map(&way, start));
-        let of_a = SCRATCH.with_borrow(|s| {
-            let mine = s.walls.iter().filter(|w| w.map == a.id);
-            mine.count()
-        });
-        assert_eq!(of_a, 1);
+        assert_eq!(kept(&a), [a.version()]);
+        assert!(kept(&a.clone()).is_empty());
+    }
+
+    #[test]
+    fn a_map_covers_a_large_area_and_no_more_than_it_must() {
+        // A small scene fits in the usual map.
+        let small = GridMap::covering([1.0, 2.0], [0.0, 0.0, 20.0, 14.0]);
+        assert_eq!(small.side, N);
+        assert_eq!(small.cell([1.0, 2.0]), GridMap::around([1.0, 2.0]).cell([1.0, 2.0]));
+        // A long one gets a larger map, which holds all of it.
+        let long = GridMap::covering([-50.0, 0.0], [0.0, 0.0, 150.0, 20.0]);
+        assert!(long.side > N && long.side <= MOST_CELLS);
+        for p in [[-74.0, -9.0], [74.0, 9.0], [-50.0, 0.0]] {
+            assert!(long.cell(p).is_some(), "{p:?}");
+        }
+        let way = long.plan([-70.0, 0.0], [70.0, 0.0], 0.3, &[], &[]);
+        assert!(way.is_ok_and(|path| path.len() > 1000));
+        // None is larger than the most.
+        let huge = GridMap::covering([0.0, 0.0], [0.0, 0.0, 900.0, 900.0]);
+        assert_eq!(huge.side, MOST_CELLS);
+        assert_eq!(huge.reach(), MOST_CELLS as f64 * CELL);
     }
 
     #[test]

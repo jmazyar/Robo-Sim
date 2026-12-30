@@ -7,6 +7,7 @@
 use crate::Options;
 use crate::editor::Editor;
 use crate::library::Angles;
+use crate::navigation::Walls;
 use crate::panel::Files;
 use crate::runs::Runs;
 use crate::session::Session;
@@ -94,7 +95,6 @@ const FARTHEST: f64 = 10.0;
 const INDENT: f32 = 18.0;
 
 /// The colours of the map's picture.
-const WALL: Color32 = Color32::from_rgb(191, 115, 255);
 const PATH: Color32 = Color32::from_rgb(51, 242, 128);
 const PLACE: Color32 = Color32::from_rgb(90, 166, 255);
 const ROBOT: Color32 = Color32::from_rgb(255, 150, 40);
@@ -2438,13 +2438,19 @@ struct Picture {
     middle: [f64; 2],
     /// Points per metre.
     scale: f32,
-    /// The walls, as one mesh.
-    walls: egui::Shape,
+    walls: Walls,
 }
 
 impl Picture {
-    /// Fits the floor and `map` into `rect`, with half a metre to spare.
-    fn new(map: Arc<Vec<[f64; 2]>>, floor: [f32; 2], rect: egui::Rect, built: Instant) -> Self {
+    /// Fits the floor and `map` into `rect`, with half a metre to spare. The
+    /// walls of `before` are drawn over.
+    fn new(
+        map: Arc<Vec<[f64; 2]>>,
+        floor: [f32; 2],
+        rect: egui::Rect,
+        built: Instant,
+        before: Option<Picture>,
+    ) -> Self {
         let [fx, fy] = floor.map(|v| f64::from(v.max(2.0)) / 2.0);
         let (mut low, mut high) = ([-fx, -fy], [fx, fy]);
         for &[x, y] in map.iter() {
@@ -2462,15 +2468,13 @@ impl Picture {
             built,
             middle,
             scale,
-            walls: egui::Shape::Noop,
+            walls: Walls::default(),
         };
         let side = (CELL as f32 * scale).max(1.5);
-        let mut mesh = egui::Mesh::default();
-        for p in picture.map.iter() {
-            let cell = egui::Rect::from_center_size(picture.at(*p), egui::vec2(side, side));
-            mesh.add_colored_rect(cell, WALL);
-        }
-        picture.walls = egui::Shape::mesh(mesh);
+        let from_corner = |p: &[f64; 2]| (picture.at(*p) - rect.min).to_pos2();
+        let cells = picture.map.iter().map(from_corner).collect();
+        let before = before.map(|b| b.walls);
+        picture.walls = Walls::new(rect.size(), cells, side, before);
         picture
     }
 
@@ -2490,11 +2494,12 @@ impl Picture {
     }
 }
 
-/// The map, the floor and the room that a picture shows, and when it was
-/// made.
-type Shown<'a> = (&'a Arc<Vec<[f64; 2]>>, [f32; 2], egui::Rect, Instant);
+/// The map, the floor and the size of the room that a picture shows, and
+/// when it was made.
+type Shown<'a> = (&'a Arc<Vec<[f64; 2]>>, [f32; 2], egui::Vec2, Instant);
 
-/// Whether the picture must be made again: another map, floor or room. A
+/// Whether the picture must be made again: another map, floor or size of
+/// room. A
 /// map that grows is drawn again twice a second at most, and one that was
 /// cleared at once.
 fn stale(
@@ -2507,7 +2512,7 @@ fn stale(
     let Some((shown, size, room, built)) = kept else {
         return true;
     };
-    if room != rect || size != floor {
+    if room != rect.size() || size != floor {
         return true;
     }
     if Arc::ptr_eq(shown, map) {
@@ -2534,11 +2539,15 @@ fn map_picture(ui: &mut egui::Ui, route: &mut Route, session: &mut Session) {
         let now = Instant::now();
         let map = &session.view.map;
         let kept = route.picture.as_ref();
-        let shown = kept.map(|p| (&p.map, p.floor, p.rect, p.built));
+        let shown = kept.map(|p| (&p.map, p.floor, p.rect.size(), p.built));
         if stale(shown, map, floor, rect, now) {
-            route.picture = Some(Picture::new(map.clone(), floor, rect, now));
+            let before = route.picture.take();
+            route.picture = Some(Picture::new(map.clone(), floor, rect, now, before));
         }
-        if let Some(picture) = route.picture.take() {
+        if let Some(mut picture) = route.picture.take() {
+            // Scrolled: the same picture, somewhere else.
+            picture.rect = rect;
+            picture.walls.prepare(ui.ctx());
             if !running {
                 mouse(ui, &response, &picture, route, session);
             }
@@ -2609,7 +2618,7 @@ fn draw(ui: &egui::Ui, picture: &Picture, route: &Route, session: &Session) {
     let [fx, fy] = picture.floor.map(|v| f64::from(v) / 2.0);
     let floor = egui::Rect::from_two_pos(picture.at([-fx, -fy]), picture.at([fx, fy]));
     painter.rect_filled(floor, 0.0, looks.faint_bg_color);
-    painter.add(picture.walls.clone());
+    picture.walls.show(&painter, picture.rect);
     let flat = |p: &[f64; 3]| picture.at([p[0], p[1]]);
     for pair in session.view.path.windows(2) {
         painter.line_segment([flat(&pair[0]), flat(&pair[1])], Stroke::new(2.0, PATH));
@@ -3031,7 +3040,7 @@ mod tests {
         let built = Instant::now();
         let (soon, later) = (built + Duration::from_millis(100), built + REDRAW);
         let floor = [10.0, 8.0];
-        let kept = Some((&map, floor, rect, built));
+        let kept = Some((&map, floor, rect.size(), built));
         assert!(stale(None, &map, floor, rect, soon));
         assert!(!stale(kept, &map, floor, rect, later), "the same map");
         let grown = Arc::new(vec![[1.0, 2.0], [3.0, 4.0]]);
@@ -3041,7 +3050,9 @@ mod tests {
         );
         assert!(stale(kept, &grown, floor, rect, later));
         assert!(stale(kept, &map, [12.0, 8.0], rect, soon), "another floor");
-        let picture = Picture::new(grown, floor, rect, built);
+        let moved = rect.translate(egui::vec2(0.0, 30.0));
+        assert!(!stale(kept, &map, floor, moved, soon), "scrolled");
+        let picture = Picture::new(grown, floor, rect, built, None);
         let back = picture.floor_at(picture.at([3.0, -2.0]));
         assert!((back[0] - 3.0).abs() < 1e-4 && (back[1] + 2.0).abs() < 1e-4);
         assert!(rect.contains(picture.at([5.0, 4.0])), "the floor's corner");

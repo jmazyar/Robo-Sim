@@ -3,11 +3,11 @@
 //! is fitted, the lines one by one as they are drawn.
 
 use crate::session::Session;
-use crate::view::to_bevy;
+use crate::view::{mesh, to_bevy};
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use robo_sim::Visual;
+use robo_sim::Stroke;
 use std::collections::HashMap;
 
 pub struct ToolsPlugin;
@@ -17,6 +17,9 @@ const LINE: Cylinder = Cylinder {
     radius: 0.5,
     half_height: 0.5,
 };
+
+/// Lines are joined into meshes this many at a time.
+const JOIN: usize = 256;
 
 impl Plugin for ToolsPlugin {
     fn build(&self, app: &mut App) {
@@ -56,6 +59,10 @@ struct Kit {
     lines_for: Option<u32>,
     /// How many lines are drawn.
     lines: usize,
+    /// How many of them are joined into meshes, `JOIN` at a time; the
+    /// others are drawn one by one, by these.
+    joined: usize,
+    loose: Vec<Entity>,
     /// Holds the lines.
     group: Option<Entity>,
 }
@@ -131,7 +138,7 @@ fn draw_tool(
             let paint = paint(&mut drawn.paints, &mut materials, v.color);
             let part = commands
                 .spawn((
-                    Mesh3d(meshes.add(mesh(v))),
+                    Mesh3d(meshes.add(mesh(v.vertices, v.triangles))),
                     MeshMaterial3d(paint),
                     Transform::default(),
                 ))
@@ -164,6 +171,8 @@ fn draw_lines(
                 commands.entity(group).despawn();
             }
             kit.lines = 0;
+            kit.joined = 0;
+            kit.loose.clear();
             kit.lines_for = Some(session.generation);
         }
         if strokes.len() == kit.lines {
@@ -176,8 +185,25 @@ fn draw_lines(
             commands.entity(*root).add_child(group);
             group
         });
+        // Every `JOIN` lines become one mesh for each colour, so that even
+        // thousands of them are few things to draw.
+        while strokes.len() - kit.joined >= JOIN {
+            let lines = &strokes[kit.joined..kit.joined + JOIN];
+            for (color, parts) in join_lines(lines) {
+                let paint = paint(&mut drawn.paints, &mut materials, color);
+                let form = Mesh3d(meshes.add(parts.mesh()));
+                let joined = commands.spawn((form, MeshMaterial3d(paint), Transform::default()));
+                let joined = joined.id();
+                commands.entity(group).add_child(joined);
+            }
+            // Those drawn one by one so far are among them.
+            for line in kit.loose.drain(..) {
+                commands.entity(line).despawn();
+            }
+            kit.joined += JOIN;
+        }
         let cylinder = drawn.line_mesh.get_or_insert_with(|| meshes.add(LINE));
-        for s in &strokes[kit.lines..] {
+        for s in &strokes[kit.lines.max(kit.joined)..] {
             let (from, to) = (Vec3::from(s.from), Vec3::from(s.to));
             let along = to - from;
             let length = along.length();
@@ -197,6 +223,7 @@ fn draw_lines(
                 .spawn((Mesh3d(cylinder.clone()), MeshMaterial3d(paint), at))
                 .id();
             commands.entity(group).add_child(line);
+            kit.loose.push(line);
         }
         kit.lines = strokes.len();
     }
@@ -219,14 +246,80 @@ fn paint(
     paint.clone()
 }
 
-/// Triangles with flat shading, as the robot's own shapes.
-fn mesh(v: Visual) -> Mesh {
-    Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, v.vertices)
-    .with_inserted_indices(Indices::U32(v.triangles.into_iter().flatten().collect()))
-    .with_duplicated_vertices()
-    .with_computed_flat_normals()
+/// The sides of a joined line, around.
+const SIDES: usize = 12;
+
+/// Lines joined into one mesh: corners, their normals, and triangles.
+#[derive(Default)]
+struct Joined {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+impl Joined {
+    /// A line as a tube with closed ends, as the cylinder that draws a
+    /// line alone: as long again as it is wide, so that lines join up.
+    fn add(&mut self, s: &Stroke) {
+        let (from, to) = (Vec3::from(s.from), Vec3::from(s.to));
+        let way = (to - from).try_normalize().unwrap_or(Vec3::Y);
+        let half = way * ((to - from).length() + s.width) / 2.0;
+        let middle = (from + to) / 2.0;
+        let (ends, radius) = ([middle - half, middle + half], s.width / 2.0);
+        let (u, v) = way.any_orthonormal_pair();
+        let around = |j: usize| {
+            let (sin, cos) = (std::f32::consts::TAU * j as f32 / SIDES as f32).sin_cos();
+            u * cos + v * sin
+        };
+        // The side: a pair of corners for each step around.
+        let first = self.positions.len() as u32;
+        for j in 0..SIDES {
+            let out = around(j);
+            for end in ends {
+                self.positions.push((end + out * radius).to_array());
+                self.normals.push(out.to_array());
+            }
+        }
+        for j in 0..SIDES as u32 {
+            let next = (j + 1) % SIDES as u32;
+            let [a, b, c, d] = [2 * j, 2 * j + 1, 2 * next, 2 * next + 1].map(|i| first + i);
+            self.indices.extend([a, c, b, b, c, d]);
+        }
+        // The ends: a middle, and the corners around it.
+        for (end, facing) in ends.into_iter().zip([-way, way]) {
+            let middle = self.positions.len() as u32;
+            self.positions.push(end.to_array());
+            self.normals.push(facing.to_array());
+            for j in 0..SIDES {
+                self.positions.push((end + around(j) * radius).to_array());
+                self.normals.push(facing.to_array());
+            }
+            for j in 0..SIDES as u32 {
+                let (a, b) = (middle + 1 + j, middle + 1 + (j + 1) % SIDES as u32);
+                let turn = if facing == way { [middle, a, b] } else { [middle, b, a] };
+                self.indices.extend(turn);
+            }
+        }
+    }
+
+    fn mesh(self) -> Mesh {
+        let mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        let mesh = mesh.with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        let mesh = mesh.with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.with_inserted_indices(Indices::U32(self.indices))
+    }
+}
+
+/// `lines` joined into one mesh for each colour.
+fn join_lines(lines: &[Stroke]) -> Vec<([f32; 3], Joined)> {
+    let mut by_colour: HashMap<[u32; 3], ([f32; 3], Joined)> = HashMap::new();
+    for s in lines {
+        let key = s.color.map(f32::to_bits);
+        let (_, joined) = by_colour.entry(key).or_insert_with(|| (s.color, Joined::default()));
+        joined.add(s);
+    }
+    by_colour.into_values().collect()
 }

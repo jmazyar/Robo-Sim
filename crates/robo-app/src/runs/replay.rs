@@ -64,8 +64,7 @@ pub(super) fn cannot(tape: &Tape, session: &Session) -> Option<&'static str> {
 /// chosen one.
 pub(super) fn robot_for(tape: &Tape, session: &Session) -> usize {
     let chosen = session.chosen();
-    let own = super::robot_of(tape, session)
-        .filter(|&i| same_kind(tape, session, i));
+    let own = super::robot_of(tape, session).filter(|&i| same_kind(tape, session, i));
     own.unwrap_or(chosen)
 }
 

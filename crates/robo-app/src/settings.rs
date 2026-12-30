@@ -172,9 +172,7 @@ pub fn window(
                                     folder(ui, library);
                                     false
                                 }
-                                Section::Reset => {
-                                    reset(ui, library, settings, &mut page.reset)
-                                }
+                                Section::Reset => reset(ui, library, settings, &mut page.reset),
                             };
                         });
                 });
@@ -446,13 +444,21 @@ fn reset(ui: &mut egui::Ui, library: &Library, settings: &mut Settings, what: &m
     let any = what.look || what.lists || what.real || what.programs || what.sources || what.welcome;
     if !what.asking {
         let button = ui.add_enabled(any, egui::Button::new("Reset the chosen settings…"));
-        if button.on_disabled_hover_text("Choose at least one").clicked() {
+        if button
+            .on_disabled_hover_text("Choose at least one")
+            .clicked()
+        {
             what.asking = true;
         }
         return false;
     }
-    ui.colored_label(crate::theme::orange(), "This cannot be undone from the app. Reset?");
-    ui.weak(format!("The settings as they are now are kept as {BEFORE_RESET}."));
+    ui.colored_label(
+        crate::theme::orange(),
+        "This cannot be undone from the app. Reset?",
+    );
+    ui.weak(format!(
+        "The settings as they are now are kept as {BEFORE_RESET}."
+    ));
     let mut changed = false;
     ui.horizontal(|ui| {
         if ui.button("Yes, reset").clicked() {

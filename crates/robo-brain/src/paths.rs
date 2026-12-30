@@ -6,7 +6,7 @@
 //! cheaper.
 
 use crate::Workings;
-use crate::grid::{CELL, GridMap, KEEP, N, NoWay, Way, densify, give_back};
+use crate::grid::{CELL, GridMap, KEEP, NoWay, Way, densify, give_back};
 use robo_msgs::Planner;
 
 /// The longest branch of the tree, in metres.
@@ -191,7 +191,7 @@ fn grow(
         for k in 1..=steps {
             let f = k as f64 / steps as f64;
             let (x, y) = map.cell([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])])?;
-            let c = cost[y * N + x];
+            let c = cost[y * map.side + x];
             if c == u8::MAX {
                 return None;
             }
@@ -215,7 +215,7 @@ fn grow(
     // Where the random points may fall: around the robot and the goal, on
     // the map.
     let edge = [0, 1].map(|i| map.origin[i] + CELL);
-    let far = [0, 1].map(|i| map.origin[i] + (N - 1) as f64 * CELL);
+    let far = [0, 1].map(|i| map.origin[i] + (map.side - 1) as f64 * CELL);
     let low = [0, 1].map(|i| (from[i].min(to[i]) - ROOM).max(edge[i]));
     let high = [0, 1].map(|i| (from[i].max(to[i]) + ROOM).min(far[i]));
     let mut seed = 7u64;

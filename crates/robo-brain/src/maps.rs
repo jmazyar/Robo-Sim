@@ -3,7 +3,7 @@
 //! so can a robot's own map as ROS sends it. Also finds where on a map the
 //! robot stands.
 
-use crate::grid::{CELL, Cell, GridMap, LIMIT, N, OCCUPIED, WALL_HITS};
+use crate::grid::{CELL, Cell, GridMap, LIMIT, MARGIN, MOST_CELLS, OCCUPIED, WALL_HITS};
 use crate::localize::align;
 use anyhow::{Context, bail, ensure};
 use nalgebra::{Isometry2, Vector2};
@@ -31,10 +31,11 @@ pub enum Found {
 impl GridMap {
     /// Writes the YAML file `path` and an image beside it with the same name.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let known = |x: usize, y: usize| self.cells[y * N + x] != 0;
-        let (mut x0, mut y0, mut x1, mut y1) = (N, N, 0, 0);
-        for y in 0..N {
-            for x in 0..N {
+        let n = self.side;
+        let known = |x: usize, y: usize| self.cells[y * n + x] != 0;
+        let (mut x0, mut y0, mut x1, mut y1) = (n, n, 0, 0);
+        for y in 0..n {
+            for x in 0..n {
                 if known(x, y) {
                     (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
                 }
@@ -46,7 +47,7 @@ impl GridMap {
         // The image's first row is the top of the map.
         for y in (y0..=y1).rev() {
             for x in x0..=x1 {
-                let c = self.cells[y * N + x];
+                let c = self.cells[y * n + x];
                 image.push(match c {
                     _ if c >= OCCUPIED => 0,
                     _ if c < 0 => 254,
@@ -173,8 +174,9 @@ impl GridMap {
     /// A map from a grid of `size` cells of `resolution` metres. `corner` is
     /// where the corner of cell (0, 0) is, with x along the rows. `wall`
     /// tells for a column and a row, counted from that corner, whether the
-    /// cell is a wall, free, or unknown (None). Fails if walls or free space
-    /// lie outside the 80 m x 80 m that maps cover.
+    /// cell is a wall, free, or unknown (None). The map covers the grid,
+    /// and at least 80 m x 80 m around its middle. Fails if walls or free
+    /// space lie outside the most that maps cover: see `MOST_CELLS`.
     fn from_cells(
         [w, h]: [usize; 2],
         resolution: f64,
@@ -183,8 +185,11 @@ impl GridMap {
     ) -> anyhow::Result<Self> {
         let size = Vector2::new(w as f64, h as f64) * resolution;
         let middle = corner * nalgebra::Point2::from(size / 2.0);
-        let mut map = GridMap::around([middle.x, middle.y]);
         let turned = corner.rotation.angle().abs() > 1e-6;
+        // A turned grid needs room for its diagonal.
+        let span = if turned { size.norm() } else { size.max() };
+        let side = GridMap::side_for(span + 2.0 * MARGIN);
+        let mut map = GridMap::square([middle.x, middle.y], side);
         if !turned {
             // The cells line up with the grid's corner, so a saved map comes
             // back in the same cells.
@@ -218,18 +223,18 @@ impl GridMap {
                         };
                         if is_wall {
                             map.mark_wall(c, p.coords);
-                        } else if map.cells[c.1 * N + c.0] == 0 {
-                            map.cells[c.1 * N + c.0] = LOADED_FREE;
+                        } else if map.cells[c.1 * side + c.0] == 0 {
+                            map.cells[c.1 * side + c.0] = LOADED_FREE;
                         }
                     }
                 }
                 lost += usize::from(outside);
             }
         }
-        let side = N as f64 * CELL;
+        let most = MOST_CELLS as f64 * CELL;
         ensure!(
             lost == 0,
-            "the map is {:.0} m x {:.0} m, but maps here reach only {side:.0} m x {side:.0} m \
+            "the map is {:.0} m x {:.0} m, but maps here reach only {most:.0} m x {most:.0} m \
              around their middle: {lost} of its cells would be lost",
             size.x,
             size.y
@@ -244,7 +249,7 @@ impl GridMap {
     }
 
     fn mark_wall(&mut self, c: Cell, at: Vector2<f64>) {
-        self.cells[c.1 * N + c.0] = LIMIT;
+        self.cells[c.1 * self.side + c.0] = LIMIT;
         let (mean, hits) = self.walls.entry(c).or_insert((Vector2::zeros(), 0));
         *hits += 1;
         *mean += (at - *mean) / f64::from(*hits);
@@ -269,7 +274,7 @@ impl GridMap {
         // Every free place, and every heading in 5 degree steps.
         let free: Vec<Cell> = (field.y.clone())
             .flat_map(|y| field.x.clone().map(move |x| (x, y)))
-            .filter(|&(x, y)| self.cells[y * N + x] < 0)
+            .filter(|&(x, y)| self.cells[y * self.side + x] < 0)
             .collect();
         let stride = if free.len() > 120_000 { 4 } else { 2 };
         let headings: Vec<(f64, Vec<Vector2<f64>>)> = (0..72)
@@ -390,13 +395,13 @@ impl Field {
         let walls: Vec<Cell> = map
             .walls
             .keys()
-            .filter(|c| map.cells[c.1 * N + c.0] >= OCCUPIED)
+            .filter(|c| map.cells[c.1 * map.side + c.0] >= OCCUPIED)
             .copied()
             .collect();
         let x0 = walls.iter().map(|c| c.0).min()?.saturating_sub(10);
         let y0 = walls.iter().map(|c| c.1).min()?.saturating_sub(10);
-        let x1 = (walls.iter().map(|c| c.0).max()? + 11).min(N);
-        let y1 = (walls.iter().map(|c| c.1).max()? + 11).min(N);
+        let x1 = (walls.iter().map(|c| c.0).max()? + 11).min(map.side);
+        let y1 = (walls.iter().map(|c| c.1).max()? + 11).min(map.side);
         let w = x1 - x0;
         let mut d = vec![u8::MAX; w * (y1 - y0)];
         for c in &walls {
@@ -685,7 +690,7 @@ mod tests {
 
     fn value(map: &GridMap, p: nalgebra::Point2<f64>) -> i8 {
         let c = map.cell([p.x, p.y]).unwrap();
-        map.cells[c.1 * N + c.0]
+        map.cells[c.1 * map.side + c.0]
     }
 
     #[test]
@@ -717,15 +722,37 @@ mod tests {
 
     #[test]
     fn a_map_larger_than_maps_reach_is_an_error() {
-        // 100 m x 10 m of walls, in cells of 1 m.
+        // 300 m x 10 m of walls, in cells of 1 m.
         let mut big = grid();
         big.info.resolution = 1.0;
-        (big.info.width, big.info.height) = (100, 10);
-        big.data = vec![100; 1000];
+        (big.info.width, big.info.height) = (300, 10);
+        big.data = vec![100; 3000];
         let Err(e) = GridMap::from_grid(&big, Isometry2::identity()) else {
             panic!("no error");
         };
-        assert!(e.to_string().contains("80 m"), "{e}");
+        assert!(e.to_string().contains("200 m"), "{e}");
+    }
+
+    #[test]
+    fn a_map_larger_than_80_m_fits_in_a_larger_grid() {
+        // 150 m x 10 m, walls all around, in cells of 1 m.
+        let mut long = grid();
+        long.info.resolution = 1.0;
+        (long.info.width, long.info.height) = (150, 10);
+        long.info.origin.position = [0.0; 3];
+        long.data = (0..1500)
+            .map(|i| {
+                let (x, y) = (i % 150, i / 150);
+                let edge = x == 0 || x == 149 || y == 0 || y == 9;
+                if edge { 100 } else { 0 }
+            })
+            .collect();
+        let map = GridMap::from_grid(&long, Isometry2::identity()).unwrap();
+        assert!(map.reach() > 150.0);
+        // Both ends are walls, and the middle is free.
+        let at = |x: f64, y: f64| value(&map, nalgebra::Point2::new(x, y));
+        assert!(at(0.5, 5.0) >= OCCUPIED && at(149.5, 5.0) >= OCCUPIED);
+        assert_eq!(at(75.0, 5.0), LOADED_FREE);
     }
 
     #[test]

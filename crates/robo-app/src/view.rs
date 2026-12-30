@@ -4,6 +4,7 @@
 use crate::displays::{DEPTH_COLOUR, Displays, LIDAR_COLOUR};
 use crate::editor::Editor;
 use crate::library::Graphics;
+use crate::lighter::Parts;
 use crate::mount::Mount;
 use crate::panel::Files;
 use crate::route::{Route, RoutePlan};
@@ -14,7 +15,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::camera::{CameraOutputMode, visibility::RenderLayers};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
-use bevy::light::CascadeShadowConfigBuilder;
+use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, NotShadowCaster};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
@@ -24,6 +25,7 @@ use robo_link::Costmap;
 use robo_msgs::{Pose, RobotKind};
 use robo_sim::scene::{Place, Zone};
 use robo_sim::suite::Goal;
+use robo_sim::{Simulation, Visual};
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -45,6 +47,9 @@ const AXES: [(Vec3, Color); 3] = [
 /// More points than this make the view slow, so only some are drawn.
 const MOST_POINTS: usize = 20_000;
 
+/// How often a growing map is drawn again in the 3D view, at most.
+const MAP_REDRAW: Duration = Duration::from_millis(500);
+
 /// With light graphics, larger meshes are drawn with fewer triangles.
 pub(crate) const MOST_TRIANGLES: usize = 4_000;
 
@@ -55,8 +60,10 @@ fn point(p: [f64; 3]) -> Vec3 {
 #[derive(Component)]
 pub struct Root;
 
+/// One of the simulation's shapes, drawn alone. Those that never move may
+/// be joined into one mesh instead.
 #[derive(Component)]
-pub struct Shape(usize);
+pub struct Shape;
 
 /// The light that casts shadows.
 #[derive(Component)]
@@ -83,6 +90,9 @@ pub struct Drawn {
     /// The size of the floor.
     grid: Option<[f32; 2]>,
     map: Option<Arc<Vec<[f64; 2]>>>,
+    /// When the map was drawn, and the robot, by its number, whose it is.
+    map_at: Option<Instant>,
+    map_of: usize,
     costmaps: [Option<Arc<Costmap>>; 2],
     /// When the points were measured.
     points: Option<Instant>,
@@ -117,6 +127,20 @@ pub struct Shapes {
     /// Different meshes and paints, which the shapes share.
     pub meshes: usize,
     pub paints: usize,
+    /// The scene's own shapes.
+    scenery: Scenery,
+    /// The robots' shapes, in the order of `Simulation::visuals`, and the
+    /// triangles drawn of them and in their models.
+    robots: Vec<Entity>,
+    robots_drawn: (usize, usize),
+    /// The robots that the shapes were built for, how often things had
+    /// moved then, and the simulated time.
+    then: (usize, u64, f64),
+    /// Kept between builds, so that a mesh is made once.
+    forms: Forms,
+    paints_of: HashMap<[u32; 3], Handle<StandardMaterial>>,
+    /// The floor that the shadows were fitted to.
+    floor: Option<[f32; 2]>,
 }
 
 /// How often the app draws, for Help > About.
@@ -233,65 +257,149 @@ pub fn graphics(
     }
 }
 
-/// Builds the 3D objects when another robot or scene was loaded.
+/// Builds the 3D objects when another robot or scene was loaded. When only
+/// robots were added, the scene's shapes stay; when the scene is the same,
+/// so do they; and a mesh is made once for every form, and kept while it is
+/// still used.
 #[allow(clippy::too_many_arguments)] // a system, which gets what it needs
 pub fn rebuild(
     mut commands: Commands,
     session: Res<Session>,
     mut shapes: ResMut<Shapes>,
-    root: Single<(Entity, Option<&Children>), With<Root>>,
+    root: Single<Entity, With<Root>>,
     mut orbit: Single<&mut Orbit>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut sun: Single<&mut CascadeShadowConfig, With<Sun>>,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
     files: Res<Files>,
 ) {
     let graphics = files.1.graphics;
     if shapes.generation == Some(session.generation) && shapes.graphics == Some(graphics) {
         return;
     }
-    let (root, children) = *root;
-    for child in children.into_iter().flatten() {
-        commands.entity(*child).despawn();
+    let shapes = &mut *shapes;
+    let sim = session.sim();
+    let light = graphics == Graphics::Light;
+    let robots = sim.robots();
+    let scenery = sim.robot_shapes_of(0).start;
+    let poses = sim.poses();
+    // The scene's shapes that move, such as people who walk and boxes that
+    // can be pushed. The others stand still.
+    let mut still = vec![true; scenery];
+    for &k in sim.moving_visuals() {
+        if let Some(s) = still.get_mut(k) {
+            *s = false;
+        }
     }
-    let visuals = session.sim().visuals();
-    shapes.count = visuals.len();
-    shapes.triangles = 0;
-    shapes.detailed = 0;
-    // Shapes of one colour share their paint, and shapes of one form their
-    // mesh, so that the graphics card holds each only once.
-    let mut paints = HashMap::new();
-    let mut forms = HashMap::new();
-    for (i, v) in visuals.into_iter().enumerate() {
-        let [r, g, b] = v.color;
-        let key = v.color.map(f32::to_bits);
-        let paint = paints.entry(key).or_insert_with(|| {
-            materials.add(StandardMaterial {
-                base_color: Color::srgb(r, g, b),
-                perceptual_roughness: 0.75,
-                ..default()
-            })
-        });
-        shapes.detailed += v.triangles.len();
-        let (vertices, triangles) = match graphics {
-            Graphics::Light => crate::lighter::simplify(v.vertices, v.triangles, MOST_TRIANGLES),
-            Graphics::Full => (v.vertices, v.triangles),
-        };
-        shapes.triangles += triangles.len();
-        let form = forms
-            .entry(fingerprint(&vertices, &triangles))
-            .or_insert_with(|| meshes.add(mesh(vertices, triangles)));
-        let shape = commands
-            .spawn((
-                Shape(i),
-                Mesh3d(form.clone()),
-                MeshMaterial3d(paint.clone()),
-                Transform::default(),
-            ))
-            .id();
-        commands.entity(root).add_child(shape);
+    let squashed: Vec<(usize, f32)> = (0..robots).filter_map(|i| sim.squash_of(i)).collect();
+    let place = |k: usize| placed(poses[k], squashed.iter().find(|s| s.0 == k).map(|s| s.1));
+    let quick = Quick {
+        name: session.scene_name.clone(),
+        light,
+        shapes: scenery,
+        poses: poses_print(&poses[..scenery], &still),
+    };
+    // Robots were added to the same simulation, and nothing else changed.
+    let (before, moves, time) = shapes.then;
+    let added = shapes.scenery.quick.as_ref() == Some(&quick)
+        && before > 0
+        && robots > before
+        && sim.moves() >= moves
+        && sim.time() >= time
+        && sim.robot_shapes_of(before - 1).end == scenery + shapes.robots.len();
+    let mut maker = Maker {
+        commands: &mut commands,
+        meshes: &mut meshes,
+        materials: &mut materials,
+        root: *root,
+        light,
+        forms: &mut shapes.forms,
+        old: HashMap::new(),
+        paints: &mut shapes.paints_of,
+        triangles: 0,
+        detailed: 0,
+    };
+    if added {
+        for i in before..robots {
+            for (k, v) in sim.robot_shapes_of(i).zip(sim.visuals_of(i)) {
+                let print = fingerprint(&v.vertices, &v.triangles);
+                shapes.robots.push(maker.shape(v, print, place(k)));
+            }
+        }
+        shapes.robots_drawn.0 += maker.triangles;
+        shapes.robots_drawn.1 += maker.detailed;
+    } else {
+        // Meshes that are not used again are dropped, so that memory does
+        // not grow from scene to scene.
+        maker.old = std::mem::take(&mut *maker.forms);
+        for shape in shapes.robots.drain(..) {
+            maker.commands.entity(shape).despawn();
+        }
+        let mut visuals = sim.visuals();
+        let mut prints: Vec<_> = (visuals.iter())
+            .map(|v| fingerprint(&v.vertices, &v.triangles))
+            .collect();
+        let own = visuals.split_off(scenery);
+        let own_prints = prints.split_off(scenery);
+        let print = scenery_print(&visuals, &prints, quick.poses, &still, light);
+        let kept = &mut shapes.scenery;
+        if kept.print != Some(print) {
+            for shape in kept.entities.drain(..) {
+                maker.commands.entity(shape).despawn();
+            }
+            kept.moving.clear();
+            // With light graphics, the shapes that never move are joined
+            // into one mesh for each paint: few meshes draw faster.
+            let mut fixed = Vec::new();
+            for (k, (v, print)) in visuals.into_iter().zip(prints).enumerate() {
+                if light && still[k] {
+                    fixed.push((v, poses[k]));
+                    continue;
+                }
+                let shape = maker.shape(v, print, place(k));
+                kept.entities.push(shape);
+                if !still[k] {
+                    kept.moving.push((k, shape));
+                }
+            }
+            let joined = maker.joined(fixed);
+            kept.joined = joined.len();
+            kept.entities.extend(joined);
+            kept.drawn = (maker.triangles, maker.detailed);
+            kept.print = Some(print);
+            (maker.triangles, maker.detailed) = (0, 0);
+        } else {
+            // The scene's shapes are kept, and so are their meshes.
+            for print in prints {
+                if let Some(made) = maker.old.remove(&(print, light)) {
+                    maker.forms.insert((print, light), made);
+                }
+            }
+        }
+        for (k, (v, print)) in (scenery..).zip(own.into_iter().zip(own_prints)) {
+            shapes.robots.push(maker.shape(v, print, place(k)));
+        }
+        shapes.robots_drawn = (maker.triangles, maker.detailed);
     }
-    shapes.meshes = forms.len();
-    shapes.paints = paints.len();
+    shapes.scenery.quick = Some(quick);
+    shapes.then = (robots, sim.moves(), sim.time());
+    shapes.count = poses.len();
+    shapes.triangles = shapes.scenery.drawn.0 + shapes.robots_drawn.0;
+    shapes.detailed = shapes.scenery.drawn.1 + shapes.robots_drawn.1;
+    shapes.meshes = shapes.forms.len() + shapes.scenery.joined;
+    shapes.paints = shapes.paints_of.len();
+
+    // The shadows reach over the whole floor, as far as they can stay sharp.
+    let floor = sim.floor();
+    if shapes.floor != Some(floor) {
+        shapes.floor = Some(floor);
+        let across = Vec2::from(floor).length();
+        **sun = CascadeShadowConfigBuilder {
+            num_cascades: 1,
+            maximum_distance: across.clamp(SHADOWS, MOST_SHADOWS),
+            ..default()
+        }
+        .build();
+    }
 
     // Look at the whole scene the first time, then leave the camera alone
     // unless the robot asks for another distance.
@@ -303,6 +411,207 @@ pub fn rebuild(
     shapes.generation = Some(session.generation);
     shapes.graphics = Some(graphics);
 }
+
+/// How far shadows reach at least, and at most, in metres.
+const SHADOWS: f32 = 60.0;
+const MOST_SHADOWS: f32 = 400.0;
+
+/// Parts smaller than this, in metres, cast no shadow: it could hardly be
+/// seen, and costs as much as a large one's.
+const SMALL: f32 = 0.05;
+
+/// The fingerprint of a mesh, as [`fingerprint`] gives it.
+type Print = (u64, usize, usize);
+
+/// A pose as `Simulation::poses` gives it: position, and rotation as x, y,
+/// z, w.
+type Placed = ([f32; 3], [f32; 4]);
+
+/// The same scene of the same simulation, as far as can be told without
+/// making its shapes: for when only robots were added.
+#[derive(PartialEq)]
+struct Quick {
+    name: String,
+    light: bool,
+    /// How many shapes the scene has, and where those that stand still are.
+    shapes: usize,
+    poses: u64,
+}
+
+/// The scene's own shapes, kept while only the robots change.
+#[derive(Default)]
+struct Scenery {
+    /// What they are: see [`scenery_print`].
+    print: Option<u64>,
+    quick: Option<Quick>,
+    /// Their objects, those that were joined too.
+    entities: Vec<Entity>,
+    /// Those that move, by their number in `Simulation::visuals`.
+    moving: Vec<(usize, Entity)>,
+    /// How many meshes were joined from shapes that stand still.
+    joined: usize,
+    /// Triangles drawn, and in the models.
+    drawn: (usize, usize),
+}
+
+/// The meshes of every form, and how many triangles each has. By the form's
+/// fingerprint, and whether it was made lighter.
+type Forms = HashMap<(Print, bool), (Handle<Mesh>, usize)>;
+
+/// Makes the 3D objects of shapes, which share their meshes and paints.
+struct Maker<'a, 'w, 's> {
+    commands: &'a mut Commands<'w, 's>,
+    meshes: &'a mut Assets<Mesh>,
+    materials: &'a mut Assets<StandardMaterial>,
+    root: Entity,
+    light: bool,
+    forms: &'a mut Forms,
+    /// Those of before: the ones still used are taken from them.
+    old: Forms,
+    paints: &'a mut HashMap<[u32; 3], Handle<StandardMaterial>>,
+    /// Triangles drawn, and in the models, of what was made.
+    triangles: usize,
+    detailed: usize,
+}
+
+impl Maker<'_, '_, '_> {
+    /// The paint of a colour, made once.
+    fn paint(&mut self, [r, g, b]: [f32; 3]) -> Handle<StandardMaterial> {
+        let materials = &mut *self.materials;
+        let paint = self.paints.entry([r, g, b].map(f32::to_bits));
+        let paint = paint.or_insert_with(|| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(r, g, b),
+                perceptual_roughness: 0.75,
+                ..default()
+            })
+        });
+        paint.clone()
+    }
+
+    /// The corners and triangles of `v`, fewer with light graphics.
+    fn lighter(&self, v: Visual) -> Parts {
+        if self.light {
+            crate::lighter::simplify(v.vertices, v.triangles, MOST_TRIANGLES)
+        } else {
+            (v.vertices, v.triangles)
+        }
+    }
+
+    /// The mesh of `v`, whose fingerprint is `print`, made once for all
+    /// shapes of its form, and how many triangles it has.
+    fn form(&mut self, v: Visual, print: Print) -> (Handle<Mesh>, usize) {
+        let key = (print, self.light);
+        if let Some(made) = self.forms.get(&key) {
+            return made.clone();
+        }
+        let made = match self.old.remove(&key) {
+            Some(made) => made,
+            None => {
+                let (vertices, triangles) = self.lighter(v);
+                let count = triangles.len();
+                (self.meshes.add(mesh(vertices, triangles)), count)
+            }
+        };
+        self.forms.insert(key, made.clone());
+        made
+    }
+
+    /// One shape, at `at`.
+    fn shape(&mut self, v: Visual, print: Print, at: Transform) -> Entity {
+        self.detailed += v.triangles.len();
+        let small = is_small(&v.vertices);
+        let paint = self.paint(v.color);
+        let (form, triangles) = self.form(v, print);
+        self.triangles += triangles;
+        let shape = (Shape, Mesh3d(form), MeshMaterial3d(paint), at);
+        let shape = self.commands.spawn(shape).id();
+        if small {
+            self.commands.entity(shape).insert(NotShadowCaster);
+        }
+        self.commands.entity(self.root).add_child(shape);
+        shape
+    }
+
+    /// Shapes that never move, where they stand, joined into one mesh for
+    /// each paint.
+    fn joined(&mut self, fixed: Vec<(Visual, Placed)>) -> Vec<Entity> {
+        let mut by_paint: HashMap<[u32; 3], ([f32; 3], Parts)> = HashMap::new();
+        for (v, (p, q)) in fixed {
+            self.detailed += v.triangles.len();
+            let color = v.color;
+            let (vertices, triangles) = self.lighter(v);
+            let key = color.map(f32::to_bits);
+            let empty = || (color, (Vec::new(), Vec::new()));
+            let (_, (all, joined)) = by_paint.entry(key).or_insert_with(empty);
+            let first = all.len() as u32;
+            let (turn, at) = (Quat::from_array(q), Vec3::from(p));
+            all.extend(vertices.into_iter().map(|c| (turn * Vec3::from(c) + at).to_array()));
+            joined.extend(triangles.into_iter().map(|t| t.map(|i| i + first)));
+        }
+        let mut made = Vec::with_capacity(by_paint.len());
+        for (color, (vertices, triangles)) in by_paint.into_values() {
+            self.triangles += triangles.len();
+            let paint = self.paint(color);
+            let form = Mesh3d(self.meshes.add(mesh(vertices, triangles)));
+            let shape = self.commands.spawn((form, MeshMaterial3d(paint), Transform::default()));
+            let shape = shape.id();
+            self.commands.entity(self.root).add_child(shape);
+            made.push(shape);
+        }
+        made
+    }
+}
+
+/// Where a shape is drawn at `pose`. A sitting robot's box is lower: by
+/// `height`, the share of its height that it has, if given.
+fn placed((p, q): Placed, height: Option<f32>) -> Transform {
+    let mut at = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
+    if let Some(share) = height {
+        at.scale.z = share;
+    }
+    at
+}
+
+/// Whether a part is so small that its shadow could hardly be seen.
+fn is_small(vertices: &[[f32; 3]]) -> bool {
+    let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+    for &v in vertices {
+        low = low.min(v.into());
+        high = high.max(v.into());
+    }
+    (high - low).max_element() < SMALL
+}
+
+/// Where the shapes that stand still are, to tell whether they moved.
+fn poses_print(poses: &[Placed], still: &[bool]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for ((p, q), _) in poses.iter().zip(still).filter(|(_, s)| **s) {
+        p.map(f32::to_bits).hash(&mut hasher);
+        q.map(f32::to_bits).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// What the scene's shapes are: their forms and paints, which of them move,
+/// where the others stand (`poses`, from [`poses_print`]), and how they are
+/// drawn.
+fn scenery_print(
+    visuals: &[Visual],
+    prints: &[Print],
+    poses: u64,
+    still: &[bool],
+    light: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (poses, light, still).hash(&mut hasher);
+    for (v, print) in visuals.iter().zip(prints) {
+        print.hash(&mut hasher);
+        v.color.map(f32::to_bits).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 
 /// The view of the whole scene, or of an arm's reach: where the camera
 /// starts, and where a double-click on the view takes it back.
@@ -326,9 +635,8 @@ pub fn home(session: &Session) -> Orbit {
     }
 }
 
-/// Triangles with flat shading, which suits technical shapes.
 /// The same for meshes with the same corners and triangles.
-fn fingerprint(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> (u64, usize, usize) {
+fn fingerprint(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> Print {
     let mut hasher = DefaultHasher::new();
     for v in vertices {
         v.map(f32::to_bits).hash(&mut hasher);
@@ -337,23 +645,71 @@ fn fingerprint(vertices: &[[f32; 3]], triangles: &[[u32; 3]]) -> (u64, usize, us
     (hasher.finish(), vertices.len(), triangles.len())
 }
 
+/// Triangles with flat shading, which suits technical shapes. Flat shading
+/// needs a vertex of its own for each way that a corner's triangles face:
+/// triangles in one plane share theirs, when that takes less memory than a
+/// vertex for every corner of every triangle.
 pub(crate) fn mesh(vertices: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Mesh {
-    Mesh::new(
+    let mesh = Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::RENDER_WORLD,
-    )
-    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vertices)
-    .with_inserted_indices(Indices::U32(triangles.into_iter().flatten().collect()))
-    .with_duplicated_vertices()
-    .with_computed_flat_normals()
+    );
+    let Some(last) = vertices.len().checked_sub(1) else {
+        return mesh.with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, Vec::<[f32; 3]>::new());
+    };
+    let corner = |i: u32| Vec3::from(vertices[(i as usize).min(last)]);
+    let faces: Vec<Vec3> = (triangles.iter())
+        .map(|t| {
+            let [a, b, c] = t.map(corner);
+            (b - a).cross(c - a).normalize_or_zero()
+        })
+        .collect();
+    // The first vertex made of each corner; for each vertex made, its
+    // corner, the way it faces, and the next one made of the same corner.
+    let mut first = vec![u32::MAX; vertices.len()];
+    let mut made: Vec<(u32, [i32; 3], u32)> = Vec::with_capacity(vertices.len());
+    let mut normals = Vec::with_capacity(vertices.len());
+    let mut indices = Vec::with_capacity(triangles.len() * 3);
+    for (t, face) in triangles.iter().zip(&faces) {
+        let way = (*face * 4096.0).round().as_ivec3().to_array();
+        for &i in t {
+            let i = (i as usize).min(last);
+            let mut at = first[i];
+            while at != u32::MAX && made[at as usize].1 != way {
+                at = made[at as usize].2;
+            }
+            if at == u32::MAX {
+                at = made.len() as u32;
+                made.push((i as u32, way, first[i]));
+                normals.push(face.to_array());
+                first[i] = at;
+            }
+            indices.push(at);
+        }
+    }
+    // A vertex with its normal takes as much memory as six indexes.
+    if made.len() * 6 + indices.len() < indices.len() * 6 {
+        let positions: Vec<[f32; 3]> = made.iter().map(|m| corner(m.0).to_array()).collect();
+        let mesh = mesh.with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        let mesh = mesh.with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        return mesh.with_inserted_indices(Indices::U32(indices));
+    }
+    drop((made, normals, indices, first));
+    let positions: Vec<[f32; 3]> = (triangles.iter().flatten())
+        .map(|&i| corner(i).to_array())
+        .collect();
+    let normals: Vec<[f32; 3]> = faces.iter().flat_map(|f| [f.to_array(); 3]).collect();
+    let mesh = mesh.with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
 }
 
+/// Moves the shapes that move to where they are now: the robots' and the
+/// scene's that are not fixed. Those that stand still are never touched.
 pub fn move_shapes(
     session: Res<Session>,
     shapes: Res<Shapes>,
-    mut query: Query<(&Shape, &mut Transform)>,
-    mut squashed: Local<Vec<(usize, f32)>>,
-    mut placed: Local<Option<(u32, u64)>>,
+    mut query: Query<&mut Transform, With<Shape>>,
+    mut placed_at: Local<Option<(u32, u64)>>,
 ) {
     if shapes.generation != Some(session.generation) {
         return;
@@ -362,32 +718,44 @@ pub fn move_shapes(
     // Nothing moved since the shapes were placed, and they were not made
     // again. A real robot's twin counts a move whenever it follows the robot.
     let now = (session.generation, sim.moves());
-    if *placed == Some(now) && !shapes.is_changed() {
+    if *placed_at == Some(now) && !shapes.is_changed() {
         return;
     }
-    let poses = sim.poses();
-    if poses.len() == shapes.count {
-        *placed = Some(now);
+    let robots = sim.robots();
+    let scenery = sim.robot_shapes_of(0).start;
+    // Made for other shapes than there are now.
+    let Some(last) = robots.checked_sub(1) else {
+        return;
+    };
+    if sim.robot_shapes_of(last).end != shapes.count {
+        return;
     }
-    // A sitting robot's box is lower: for each robot that sits, its box and
-    // the share of its height.
-    squashed.clear();
-    squashed.extend((0..sim.robots()).filter_map(|i| sim.squash_of(i)));
-    for (shape, mut at) in &mut query {
-        let Some((p, q)) = poses
-            .get(shape.0)
-            .copied()
-            .filter(|_| poses.len() == shapes.count)
-        else {
-            continue;
-        };
-        // Things that stand still cost nothing to draw again.
-        let mut new = Transform::from_translation(p.into()).with_rotation(Quat::from_array(q));
-        if let Some((_, share)) = squashed.iter().find(|s| s.0 == shape.0) {
-            new.scale.z = *share;
+    *placed_at = Some(now);
+    // Things that stand still cost nothing to draw again.
+    let mut put = |shape: Entity, at: Transform| {
+        if let Ok(mut was) = query.get_mut(shape) {
+            was.set_if_neq(at);
         }
-        at.set_if_neq(new);
+    };
+    for &(k, shape) in &shapes.scenery.moving {
+        put(shape, placed(pose_of(sim, k), None));
     }
+    for i in 0..robots {
+        let range = sim.robot_shapes_of(i);
+        let own = shapes.robots.get(range.start - scenery..range.end - scenery);
+        // A sitting robot's box is lower.
+        let squash = sim.squash_of(i);
+        let poses = range.zip(sim.poses_of(i));
+        for ((k, pose), &shape) in poses.zip(own.unwrap_or_default()) {
+            let height = squash.filter(|s| s.0 == k).map(|s| s.1);
+            put(shape, placed(pose, height));
+        }
+    }
+}
+
+/// Where the `k`th of the simulation's visuals is now, as `poses` gives it.
+fn pose_of(sim: &Simulation, k: usize) -> Placed {
+    sim.pose_of_visual(k)
 }
 
 /// Moves the camera close to the robot when asked to.
@@ -739,9 +1107,20 @@ pub fn draw_kept(
         drawn.grid = grid;
         changed.push(Kept::Grid);
     }
+    // A growing map is drawn again twice a second at most, as its picture in
+    // the Navigation window. One that was cleared or hidden, or another
+    // robot's, at once.
     if !same(&drawn.map, &map) {
-        drawn.map = map;
-        changed.push(Kept::Map);
+        let cells = |m: &Option<Arc<Vec<[f64; 2]>>>| m.as_ref().map_or(0, |m| m.len());
+        let robot = session.chosen();
+        let gone = map.is_none() || drawn.map.is_none() || cells(&map) < cells(&drawn.map);
+        let due = drawn.map_at.is_none_or(|at| at.elapsed() >= MAP_REDRAW);
+        if gone || due || drawn.map_of != robot {
+            drawn.map = map;
+            drawn.map_at = Some(Instant::now());
+            drawn.map_of = robot;
+            changed.push(Kept::Map);
+        }
     }
     if !(0..2).all(|i| same(&drawn.costmaps[i], &costmaps[i])) {
         drawn.costmaps = costmaps;

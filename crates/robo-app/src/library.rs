@@ -45,6 +45,7 @@ pub struct Settings {
     /// The first-start tips were shown and closed.
     pub welcomed: bool,
     pub graphics: Graphics,
+    #[serde(deserialize_with = "theme_or_dark")]
     pub theme: Theme,
     /// The robots and scenes used last, the newest first.
     pub recent: Vec<(PathBuf, PathBuf)>,
@@ -155,10 +156,8 @@ impl Angles {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
-    /// Also for a style this version does not know, so that settings from a
-    /// newer version still load.
+    /// Also for a style this version does not know: see [`theme_or_dark`].
     #[default]
-    #[serde(other)]
     Dark,
     Light,
     BlueDark,
@@ -166,6 +165,13 @@ pub enum Theme {
     GreenDark,
     WarmLight,
     HighContrast,
+}
+
+/// The style kept in the settings, or Dark for one that this version does
+/// not know, such as one from a newer version, so that the other settings
+/// still load.
+fn theme_or_dark<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Theme, D::Error> {
+    Ok(Theme::deserialize(from).unwrap_or_default())
 }
 
 /// How much the 3D view draws.
