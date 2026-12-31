@@ -1,7 +1,7 @@
 //! Things in a scene that robots work with, for inspection and mobile
 //! manipulation: doors, drawers, valves, gauges, buttons, conveyors and
-//! lifts, and stairs, ramps, trigger zones and lights. Only simulated when a
-//! scene has them.
+//! lifts, and stairs, ramps, trigger zones, charging docks and lights. Only
+//! simulated when a scene has them.
 
 use super::physics::Names;
 use super::{Scene, is_false, is_one, is_zero, list, numbers, one, positive};
@@ -236,6 +236,25 @@ pub struct Trigger {
     pub lift: Option<String>,
 }
 
+/// A charging dock: a pad on the floor with a charger at its far end. A
+/// robot with a battery whose middle stands on the pad charges.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dock {
+    pub name: String,
+    /// The pad's middle: x and y.
+    pub at: [f32; 2],
+    /// The way to the charger, which a robot on it faces, in degrees.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub yaw: f32,
+    /// How fast it charges, in watts.
+    #[serde(default = "dock_power")]
+    pub power: f32,
+    /// The pad's length towards the charger, and its width, in metres.
+    #[serde(default = "dock_size")]
+    pub size: [f32; 2],
+}
+
 /// The sun at a time of day, or a lamp. Without any, it is day indoors.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -339,6 +358,14 @@ fn lamp_range() -> f32 {
     8.0
 }
 
+fn dock_power() -> f32 {
+    150.0
+}
+
+fn dock_size() -> [f32; 2] {
+    [0.8, 0.8]
+}
+
 /// The kinds of things, as scene files, programs and the editor name them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThingKind {
@@ -352,11 +379,12 @@ pub enum ThingKind {
     Stairs,
     Ramp,
     Trigger,
+    Dock,
     Light,
 }
 
 impl ThingKind {
-    pub const ALL: [ThingKind; 11] = [
+    pub const ALL: [ThingKind; 12] = [
         ThingKind::Door,
         ThingKind::Drawer,
         ThingKind::Valve,
@@ -367,6 +395,7 @@ impl ThingKind {
         ThingKind::Stairs,
         ThingKind::Ramp,
         ThingKind::Trigger,
+        ThingKind::Dock,
         ThingKind::Light,
     ];
 
@@ -383,6 +412,7 @@ impl ThingKind {
             ThingKind::Stairs => "stairs",
             ThingKind::Ramp => "ramp",
             ThingKind::Trigger => "trigger",
+            ThingKind::Dock => "dock",
             ThingKind::Light => "light",
         }
     }
@@ -407,10 +437,11 @@ pub struct ThingReading<'a> {
     pub name: &'a str,
     /// A door's or a valve's angle in rad, how far a drawer is out or how
     /// high a lift is in metres, a gauge's value, a conveyor's speed in m/s,
-    /// or how often a button was pressed.
+    /// how often a button was pressed, or the watts that a dock gives.
     pub value: f64,
     /// A door or drawer is open, a valve is turned open, a button is on, a
-    /// conveyor runs, a lift moves, or a robot is in a trigger zone.
+    /// conveyor runs, a lift moves, a robot is in a trigger zone, or a dock
+    /// charges a robot.
     pub on: bool,
 }
 
@@ -439,6 +470,9 @@ const DRIVE: f32 = 0.8;
 const STOP: f32 = 10.0;
 /// How fast a belt gets what is on it to its own speed, in m/s².
 const BELT_GRIP: f32 = 6.0;
+/// A robot whose middle is higher than this above the floor is not on a
+/// dock, in metres.
+const DOCK_REACH: f32 = 1.0;
 
 const WOOD: [f32; 3] = [0.62, 0.45, 0.30];
 const STEEL: [f32; 3] = [0.70, 0.72, 0.75];
@@ -448,6 +482,7 @@ const FACE: [f32; 3] = [0.95, 0.95, 0.92];
 const RED: [f32; 3] = [0.85, 0.12, 0.10];
 const YELLOW: [f32; 3] = [0.88, 0.72, 0.18];
 const CONCRETE: [f32; 3] = [0.58, 0.58, 0.56];
+const PAD: [f32; 3] = [0.22, 0.48, 0.78];
 
 /// What a button or a trigger zone does: by the numbers of the door, the
 /// conveyor and the lift in the scene.
@@ -545,6 +580,17 @@ struct TriggerSim {
     inside: bool,
 }
 
+struct DockSim {
+    name: String,
+    at: [f32; 2],
+    /// Its yaw, in rad.
+    yaw: f32,
+    half: [f32; 2],
+    power: f32,
+    /// What it gives now, in watts: see `Simulation::run_power`.
+    giving: f32,
+}
+
 /// The scene's things in the physics, and how they are now.
 pub(crate) struct Things {
     doors: Vec<DoorSim>,
@@ -555,6 +601,7 @@ pub(crate) struct Things {
     conveyors: Vec<ConveyorSim>,
     lifts: Vec<LiftSim>,
     triggers: Vec<TriggerSim>,
+    docks: Vec<DockSim>,
     lights: Vec<SceneLight>,
     /// How bright cameras see the scene: 1 as by day indoors.
     brightness: f32,
@@ -626,6 +673,7 @@ impl Scene {
             conveyors: Vec::new(),
             lifts: Vec::new(),
             triggers: Vec::new(),
+            docks: Vec::new(),
             lights: self.lights.clone(),
             brightness: brightness(&self.lights),
             any: false,
@@ -669,6 +717,9 @@ impl Scene {
                 deeds: self.deeds([&t.opens, &t.starts, &t.lift]),
                 inside: false,
             });
+        }
+        for d in &self.docks {
+            things.docks.push(dock(d, world, colors, names));
         }
         // Stairs, ramps and lights stand still.
         let acts = |k: &ThingKind| k.named() && self.count_of(*k) > 0;
@@ -962,6 +1013,38 @@ fn lift(l: &Lift, world: &mut PhysicsWorld, colors: &mut Colors, names: &mut Nam
     }
 }
 
+/// A dock: a thin pad whose edges slope, as a lift's platform, and its
+/// charger, a post at the pad's far end, which cameras see by its name.
+fn dock(d: &Dock, world: &mut PhysicsWorld, colors: &mut Colors, names: &mut Names) -> DockSim {
+    let [x, y] = d.at;
+    let body = world.insert_body(RigidBodyBuilder::fixed().pose(placed(x, y, 0.0, d.yaw)));
+    let [hl, hw] = d.size.map(|s| s / 2.0);
+    let (top, bottom, edge) = (0.003, -0.02, 0.04);
+    let (inner_l, inner_w) = ((hl - edge).max(0.01), (hw - edge).max(0.01));
+    let mut corners = Vec::with_capacity(8);
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        corners.push(Vector::new(sx * hl, sy * hw, bottom));
+        corners.push(Vector::new(sx * inner_l, sy * inner_w, top));
+    }
+    let flat = || SharedShape::cuboid(hl, hw, (top - bottom) / 2.0);
+    let shape = SharedShape::convex_hull(&corners).unwrap_or_else(flat);
+    let pad = ColliderBuilder::new(shape).friction(0.8);
+    attach(world, body, pad, PAD, colors);
+    let (deep, wide, high) = (0.08, (0.6 * hw).max(0.05), 0.35);
+    let post = ColliderBuilder::cuboid(deep / 2.0, wide, high / 2.0)
+        .position(at(hl + deep / 2.0, 0.0, high / 2.0));
+    let id = attach(world, body, post, DARK, colors);
+    names.insert(id, d.name.clone());
+    DockSim {
+        name: d.name.clone(),
+        at: d.at,
+        yaw: d.yaw.to_radians(),
+        half: [hl, hw],
+        power: d.power,
+        giving: 0.0,
+    }
+}
+
 fn stairs(s: &Stairs, world: &mut PhysicsWorld, colors: &mut Colors) {
     let [x, y] = s.at;
     let body = world.insert_body(RigidBodyBuilder::fixed().pose(placed(x, y, 0.0, s.yaw)));
@@ -1139,6 +1222,16 @@ impl TriggerSim {
     }
 }
 
+impl DockSim {
+    fn covers(&self, p: &Vector) -> bool {
+        let (sin, cos) = self.yaw.sin_cos();
+        let (dx, dy) = (p.x - self.at[0], p.y - self.at[1]);
+        let along = dx * cos + dy * sin;
+        let across = dy * cos - dx * sin;
+        along.abs() <= self.half[0] && across.abs() <= self.half[1]
+    }
+}
+
 impl LiftSim {
     fn step(&mut self, world: &mut PhysicsWorld, dt: f32) {
         if self.height == self.target {
@@ -1193,6 +1286,36 @@ impl Things {
 
     pub(crate) fn brightness(&self) -> f32 {
         self.brightness
+    }
+
+    /// Whether the scene has charging docks.
+    pub(crate) fn has_docks(&self) -> bool {
+        !self.docks.is_empty()
+    }
+
+    /// Forgets what the docks gave: before the robots charge anew.
+    pub(crate) fn docks_idle(&mut self) {
+        for d in &mut self.docks {
+            d.giving = 0.0;
+        }
+    }
+
+    /// The dock whose pad is under `p`, a robot's middle, by its number, and
+    /// its power in watts. Robots higher than `DOCK_REACH` above the floor,
+    /// such as drones that fly over, are not on it.
+    pub(crate) fn dock_under(&self, p: Vector) -> Option<(usize, f32)> {
+        if p.z > DOCK_REACH {
+            return None;
+        }
+        let k = self.docks.iter().position(|d| d.covers(&p))?;
+        Some((k, self.docks[k].power))
+    }
+
+    /// The `k`th dock gives `watts` now, and its name.
+    pub(crate) fn dock_gives(&mut self, k: usize, watts: f32) -> Option<&str> {
+        let d = self.docks.get_mut(k)?;
+        d.giving += watts;
+        Some(&d.name)
     }
 
     /// Before a physics step: the robots' bodies are `robots`.
@@ -1323,7 +1446,7 @@ fn plural(kind: ThingKind) -> String {
 
 impl Simulation {
     /// How each of the scene's doors, drawers, valves, gauges, buttons,
-    /// conveyors, lifts and trigger zones is now. Empty without them.
+    /// conveyors, lifts, trigger zones and docks is now. Empty without them.
     pub fn thing_readings(&self) -> Vec<ThingReading<'_>> {
         let t = &self.things;
         let mut out = Vec::new();
@@ -1356,6 +1479,9 @@ impl Simulation {
         }
         for z in &t.triggers {
             out.push(reading(ThingKind::Trigger, &z.name, 0.0, z.inside));
+        }
+        for d in &t.docks {
+            out.push(reading(ThingKind::Dock, &d.name, d.giving, d.giving > 0.0));
         }
         out
     }
@@ -1487,7 +1613,11 @@ impl Simulation {
                     _ => bail!("a lift can be called or go to a height, not '{act}'"),
                 }
             }
-            ThingKind::Stairs | ThingKind::Ramp | ThingKind::Trigger | ThingKind::Light => {
+            ThingKind::Stairs
+            | ThingKind::Ramp
+            | ThingKind::Trigger
+            | ThingKind::Dock
+            | ThingKind::Light => {
                 bail!("a {} does nothing that a program asks", kind.name())
             }
         }
@@ -1497,10 +1627,16 @@ impl Simulation {
     /// Whether `words` hold for a thing of the scene, as a test suite
     /// checks: the kind, its name, and how it is, such as "door main open",
     /// "valve v1 at 90" (degrees), "lift platform at 1.2" (metres),
-    /// "gauge p1 at 5", "button call pressed" or "conveyor belt running".
+    /// "gauge p1 at 5", "button call pressed", "conveyor belt running" or
+    /// "dock base charging"; or for the first robot's battery, "battery
+    /// above 20" or "battery below 50" (percent), "battery charging" or
+    /// "battery empty".
     /// Fails when the words make no sense, or the thing is not there.
     pub fn thing_holds(&self, words: &str) -> anyhow::Result<bool> {
         let words = words.trim();
+        if let Some(how) = words.strip_prefix("battery ") {
+            return self.battery_holds(how.trim());
+        }
         let wrong = || format!("'{words}' should be a kind, a name and how it is");
         let (kind, rest) = words.split_once(' ').with_context(wrong)?;
         let unknown = || format!("'{kind}' is not a kind of thing in a scene");
@@ -1521,11 +1657,37 @@ impl Simulation {
         }
         let (name, how) = rest.rsplit_once(' ').with_context(wrong)?;
         let on = match how.to_lowercase().as_str() {
-            "open" | "pressed" | "on" | "running" | "moving" | "occupied" => true,
-            "closed" | "shut" | "released" | "off" | "stopped" | "still" | "empty" => false,
-            _ => bail!("'{how}' should be open, closed, pressed, on, off, running or stopped"),
+            "open" | "pressed" | "on" | "running" | "moving" | "occupied" | "charging" => true,
+            "closed" | "shut" | "released" | "off" | "stopped" | "still" | "empty" | "free" => {
+                false
+            }
+            _ => bail!(
+                "'{how}' should be open, closed, pressed, on, off, running, stopped or charging"
+            ),
         };
         Ok(self.thing_reading(kind, name)?.on == on)
+    }
+
+    /// Whether `how` holds for the first robot's battery: "above 20" or
+    /// "below 50" percent, "charging" or "empty".
+    fn battery_holds(&self, how: &str) -> anyhow::Result<bool> {
+        let b = self.battery_of(0);
+        let b = b.context("the robot has no battery in its file")?;
+        if let Some((side, number)) = how.split_once(' ') {
+            let digits = number.trim().trim_end_matches('%').trim();
+            let not_number = || format!("'{number}' is not a number");
+            let want = digits.parse::<f64>().with_context(not_number)?;
+            return match side {
+                "above" => Ok(b.percent > want),
+                "below" => Ok(b.percent < want),
+                _ => bail!("'battery {how}' should be battery above or below a percent"),
+            };
+        }
+        match how {
+            "charging" => Ok(b.charging),
+            "empty" => Ok(b.empty),
+            _ => bail!("'battery {how}' should be above or below a percent, charging or empty"),
+        }
     }
 
     /// How far a gauge's dial goes, from its least to its most.
@@ -1567,6 +1729,7 @@ impl Scene {
         own_names(ThingKind::Conveyor, &self.conveyors, |c| c.name.as_str())?;
         own_names(ThingKind::Lift, &self.lifts, |l| l.name.as_str())?;
         own_names(ThingKind::Trigger, &self.triggers, |t| t.name.as_str())?;
+        own_names(ThingKind::Dock, &self.docks, |d| d.name.as_str())?;
         for d in &self.doors {
             let what = format!("door '{}'", d.name);
             numbers(&what, "at", &d.at)?;
@@ -1673,6 +1836,17 @@ impl Scene {
             sizes(&what, &t.size)?;
             self.check_deeds(&what, [&t.opens, &t.starts, &t.lift])?;
         }
+        for d in &self.docks {
+            let what = format!("dock '{}'", d.name);
+            numbers(&what, "at", &d.at)?;
+            numbers(&what, "yaw", &[d.yaw])?;
+            sizes(&what, &d.size)?;
+            ensure!(
+                d.power.is_finite() && d.power >= 0.0,
+                "{what}: power must be 0 or more watts, not {}",
+                d.power
+            );
+        }
         self.check_lights()
     }
 
@@ -1762,6 +1936,7 @@ impl Scene {
             ThingKind::Stairs => self.stairs.len(),
             ThingKind::Ramp => self.ramps.len(),
             ThingKind::Trigger => self.triggers.len(),
+            ThingKind::Dock => self.docks.len(),
             ThingKind::Light => self.lights.len(),
         }
     }
@@ -1824,6 +1999,11 @@ impl Scene {
                 let t = self.triggers.get(i)?;
                 ([t.at[0], t.at[1], 0.01], [t.size[0], t.size[1], 0.02], 0.0)
             }
+            ThingKind::Dock => {
+                let d = self.docks.get(i)?;
+                let [length, width] = d.size;
+                ([d.at[0], d.at[1], 0.05], [length, width, 0.1], d.yaw.to_radians())
+            }
             ThingKind::Light => (self.lights.get(i)?.at?, [0.3; 3], 0.0),
         })
     }
@@ -1851,6 +2031,7 @@ impl Scene {
             ThingKind::Stairs => flat(&mut self.stairs[i].at),
             ThingKind::Ramp => flat(&mut self.ramps[i].at),
             ThingKind::Trigger => flat(&mut self.triggers[i].at),
+            ThingKind::Dock => flat(&mut self.docks[i].at),
             ThingKind::Light => {
                 if let Some(at) = &mut self.lights[i].at {
                     high(at);
@@ -1876,6 +2057,7 @@ impl Scene {
             ThingKind::Lift => turn(&mut self.lifts[i].yaw),
             ThingKind::Stairs => turn(&mut self.stairs[i].yaw),
             ThingKind::Ramp => turn(&mut self.ramps[i].yaw),
+            ThingKind::Dock => turn(&mut self.docks[i].yaw),
             ThingKind::Trigger | ThingKind::Light => {}
         }
         // It keeps its place.
@@ -1897,6 +2079,7 @@ impl Scene {
             ThingKind::Stairs => _ = self.stairs.remove(i),
             ThingKind::Ramp => _ = self.ramps.remove(i),
             ThingKind::Trigger => _ = self.triggers.remove(i),
+            ThingKind::Dock => _ = self.docks.remove(i),
             ThingKind::Light => _ = self.lights.remove(i),
         }
         self.forget_names();
@@ -1940,6 +2123,7 @@ impl Scene {
             ThingKind::Conveyor => self.conveyors.iter().map(|c| c.name.as_str()).collect(),
             ThingKind::Lift => self.lifts.iter().map(|l| l.name.as_str()).collect(),
             ThingKind::Trigger => self.triggers.iter().map(|t| t.name.as_str()).collect(),
+            ThingKind::Dock => self.docks.iter().map(|d| d.name.as_str()).collect(),
             ThingKind::Stairs | ThingKind::Ramp | ThingKind::Light => Vec::new(),
         }
     }
@@ -2058,6 +2242,13 @@ impl Scene {
                 starts: None,
                 lift: None,
             }),
+            ThingKind::Dock => self.docks.push(Dock {
+                name,
+                at,
+                yaw: 0.0,
+                power: dock_power(),
+                size: dock_size(),
+            }),
             ThingKind::Light => self.lights.push(SceneLight {
                 sun: None,
                 at: Some([x, y, 2.5]),
@@ -2109,6 +2300,10 @@ impl Scene {
             ThingKind::Trigger => {
                 let zone = self.triggers.get(i)?.clone();
                 self.triggers.push(Trigger { name, ..zone });
+            }
+            ThingKind::Dock => {
+                let dock = self.docks.get(i)?.clone();
+                self.docks.push(Dock { name, ..dock });
             }
             ThingKind::Light => {
                 let lamp = self.lights.get(i)?.clone();

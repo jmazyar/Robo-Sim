@@ -93,7 +93,8 @@ fn slow(brain: &dyn Brain) -> &str {
 /// `never_in = "Aisle"`. The thing is the robot unless it says another: the
 /// name of things in the scene, such as "crate". Zones are the scene's.
 /// Or, with `state = "door main open"`, how one of the scene's doors,
-/// valves, gauges, buttons, conveyors or lifts must be at the end.
+/// valves, gauges, buttons, conveyors, lifts or docks must be at the end,
+/// or with `state = "battery above 20"`, the robot's battery.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
@@ -102,7 +103,8 @@ pub struct Expect {
     pub ends_in: Option<String>,
     pub never_in: Option<String>,
     /// Such as "door main open", "valve v1 at 90" in degrees or "lift
-    /// platform at 1.2" in metres: see `Simulation::thing_holds`.
+    /// platform at 1.2" in metres, or "battery above 20" in percent: see
+    /// `Simulation::thing_holds`.
     pub state: Option<String>,
 }
 

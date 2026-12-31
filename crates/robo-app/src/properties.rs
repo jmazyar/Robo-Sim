@@ -1588,14 +1588,18 @@ fn add_arm(v: &mut Values, source: &Path, robot: &Path) -> anyhow::Result<()> {
 
 /// Where a new arm sits: on the middle of the back of a robot that walks,
 /// as a Unitree Go2 carries its D1, where its weight is between the legs;
-/// at the top of the front of others, where it reaches ahead.
+/// at the top of the front of others, where it reaches ahead. It stands on
+/// the body of the robot's 3D model, where it has one: the height in its
+/// file is of the whole robot.
 pub(crate) fn arm_place(cfg: &RobotConfig) -> [f64; 3] {
     let walks = matches!(cfg.kind, RobotKind::Legged(_));
-    match crate::fit::body(cfg) {
-        Some([_, top, _]) if walks => [0.0, 0.0, round(top)],
-        Some([front, top, _]) => [round(front / 2.0), 0.0, round(top)],
-        None => [0.0; 3],
-    }
+    let [x, top] = match crate::fit::body(cfg) {
+        Some([_, top, _]) if walks => [0.0, top],
+        Some([front, top, _]) => [round(front / 2.0), top],
+        None => return [0.0; 3],
+    };
+    let top = robo_sim::body_top(cfg, [x, 0.0]).unwrap_or(top);
+    [x, 0.0, round(top)]
 }
 
 /// To the centimetre.

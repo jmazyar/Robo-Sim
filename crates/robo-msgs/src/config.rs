@@ -809,6 +809,16 @@ pub struct Mobile {
     /// Microphones, `[[...microphone]]`: how loud it is, and from where.
     #[serde(rename = "microphone", default)]
     pub microphones: Vec<Microphone>,
+    /// Wheel encoders, `[...encoders]`: how far each side's wheels turned.
+    #[serde(default)]
+    pub encoders: Option<Encoders>,
+    /// A battery, `[...battery]`, which runs down and charges on a dock.
+    #[serde(default)]
+    pub battery: Option<Battery>,
+    /// Event cameras, `[[...event_camera]]`: which pixels got brighter or
+    /// darker.
+    #[serde(rename = "event_camera", default)]
+    pub event_cameras: Vec<EventCamera>,
 }
 
 impl Mobile {
@@ -898,6 +908,13 @@ pub struct Drone {
     /// Microphones, `[[...microphone]]`: how loud it is, and from where.
     #[serde(rename = "microphone", default)]
     pub microphones: Vec<Microphone>,
+    /// A battery, `[...battery]`, which runs down and charges on a dock.
+    #[serde(default)]
+    pub battery: Option<Battery>,
+    /// Event cameras, `[[...event_camera]]`: which pixels got brighter or
+    /// darker.
+    #[serde(rename = "event_camera", default)]
+    pub event_cameras: Vec<EventCamera>,
 }
 
 impl Drone {
@@ -989,6 +1006,13 @@ pub struct Legged {
     /// Microphones, `[[...microphone]]`: how loud it is, and from where.
     #[serde(rename = "microphone", default)]
     pub microphones: Vec<Microphone>,
+    /// A battery, `[...battery]`, which runs down and charges on a dock.
+    #[serde(default)]
+    pub battery: Option<Battery>,
+    /// Event cameras, `[[...event_camera]]`: which pixels got brighter or
+    /// darker.
+    #[serde(rename = "event_camera", default)]
+    pub event_cameras: Vec<EventCamera>,
 }
 
 /// How much of its height a walking robot loses when it sits, unless its

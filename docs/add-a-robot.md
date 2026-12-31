@@ -217,6 +217,31 @@ command = true
 real = { topic = "front/percent", message = "std_msgs/Float64", scale = 0.01 }   # 0 to 100 %
 ```
 
+### Wheel encoders, a battery and event cameras
+
+```toml
+[type.mobile.encoders]
+ticks_per_rev = 1024     # ticks in one turn of a wheel
+noise = 0.005            # as a share of each count
+joints = ["left_wheel_joint", "right_wheel_joint"]   # the wheels' joints on the real robot
+
+[type.mobile.battery]    # also [type.legged.battery] and [type.drone.battery]
+capacity = 100.0         # Wh
+idle = 10.0              # W while it stands, a drone's hovering included
+per_speed = 40.0         # W more for each m/s
+start = 100.0            # % at the start
+volts = [21.0, 25.2]     # empty and full
+
+[[type.mobile.event_camera]]
+name = "events"
+position = [0.3, 0.0, 0.3]
+fov = 70.0
+size = [346, 260]        # as a DAVIS346
+threshold = 0.2          # the change in log brightness that counts
+```
+
+Wheel encoders are for wheeled and tracked robots, not boats. They count how far each wheel turned, slipping included. An empty battery stops the robot until it has charged on a dock: a scene's `[[dock]]` with `name`, `at = [x, y]`, `yaw` (the way a robot on it faces the charger), `power` in W (150) and `size = [length, width]` (0.8 by 0.8). An event camera tells which pixels got brighter or darker since it last looked. Bigger sensors are simulated at about 346 by 260 pixels, in their proportions. Each also takes `real`, as below.
+
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 
 `[motors]` says how the real robot's motors answer, so that the simulation answers the same. **Runs and ghost → Match the simulation to this robot** measures it from a run in which you drove the real robot by hand, and writes it here; you can also write it yourself:

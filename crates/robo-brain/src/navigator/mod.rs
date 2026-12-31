@@ -689,6 +689,9 @@ mod tests {
             radars: Vec::new(),
             gas_sensors: Vec::new(),
             microphones: Vec::new(),
+            encoders: None,
+            battery: None,
+            event_cameras: Vec::new(),
         }
     }
 

@@ -18,8 +18,9 @@ use bevy_egui::egui;
 use egui::RichText;
 use robo_link::{Offer, Readings, Traffic};
 use robo_msgs::{
-    Barometer, Compass, GasSensor, Gps, Light, LightKind, Microphone, PanTilt, Radar, RobotConfig,
-    RobotKind, Sensor, SensorInfo, SensorKind, ToolKind, Topics, Touch, Wire, wire_messages,
+    Barometer, Battery, Compass, Drive, Encoders, EventCamera, GasSensor, Gps, Light, LightKind,
+    Microphone, PanTilt, Radar, RobotConfig, RobotKind, Sensor, SensorInfo, SensorKind, ToolKind,
+    Topics, Touch, Wire, wire_messages,
 };
 use std::path::{Path, PathBuf};
 
@@ -139,6 +140,7 @@ const GPS_AT: [f64; 2] = [0.0, 1.0];
 const RADAR_AT: [f64; 2] = [1.0, 0.5];
 const GAS_AT: [f64; 2] = [-0.5, 1.0];
 const MICROPHONE_AT: [f64; 2] = [0.25, 1.0];
+const EVENT_AT: [f64; 2] = [1.0, 0.8];
 
 const LIKE: &str = "A real model, or a usual kind, to take its numbers from. Change any of them \
                     after.";
@@ -149,6 +151,24 @@ const RADAR_ABOUT: &str = "Finds what stands and moves around, how far and how f
                            rain, fog and smoke";
 const GAS_ABOUT: &str = "How much of one gas is in the air, from the scene's gas sources";
 const MICROPHONE_ABOUT: &str = "How loud the scene's sounds are, and from where";
+const ENCODERS_ABOUT: &str = "Count how far the wheels or tracks on each side turned";
+const BATTERY_ABOUT: &str = "Runs down as time passes and the robot moves, and charges on a \
+                             scene's charging dock. Empty, the robot stops.";
+const EVENT_ABOUT: &str = "Tells which pixels got brighter or darker, as neuromorphic (DVS) \
+                           cameras do: edges that move show up";
+const TICKS: &str = "Ticks for one whole turn of a wheel";
+const MISCOUNT: &str = "How far off each count is, as a share of how far the wheel turned";
+const JOINTS: &str = "The left and the right wheel's joints, as the real robot's joint states \
+                      name them";
+const CAPACITY: &str = "How much it holds when full";
+const IDLE: &str = "What the robot draws while it stands still: its computer, its sensors, and \
+                    a drone's hovering";
+const PER_SPEED: &str = "What it draws more for each m/s that it moves";
+const START: &str = "How full it is at the start";
+const VOLTS: &str = "Its voltage when empty, and when full";
+const PIXELS: &str = "Pixels across and down";
+const THRESHOLD: &str = "How much a pixel's brightness must change before it tells, as the \
+                         change of its logarithm: 0.2 is about 20 %";
 const LOOKS: &str = "Which way it looks, in degrees: 0 ahead, 90 to the left";
 const FOV: &str = "How wide it sees";
 const RANGE: &str = "The farthest it sees";
@@ -202,6 +222,18 @@ const GAS_SENSORS: [(&str, &str); 5] = [
     ("MQ-2, LPG and smoke", "lpg"),
 ];
 
+/// Event cameras: pixels across and down, from their makers' data.
+const EVENT_CAMERAS: [(&str, [usize; 2]); 3] = [
+    ("iniVation DAVIS346", [346, 260]),
+    ("iniVation DVXplorer", [640, 480]),
+    ("Prophesee EVK4 HD (Sony IMX636)", [1280, 720]),
+];
+
+/// Batteries: what they hold, in watt-hours, and their voltage when empty
+/// and when full. The first is no model in particular, as a battery of a
+/// robot file without these numbers.
+const BATTERIES: [(&str, f64, [f64; 2]); 1] = [("Generic 24 V, 100 Wh", 100.0, [21.0, 25.2])];
+
 /// The things whose numbers + Add… and the editor take from a model.
 #[derive(Clone, Copy)]
 enum Kit {
@@ -211,6 +243,8 @@ enum Kit {
     Barometer,
     Radar,
     Gas,
+    EventCamera,
+    Battery,
 }
 
 impl Kit {
@@ -223,6 +257,8 @@ impl Kit {
             Self::Barometer => BAROMETERS.get(m).map(|b| b.0),
             Self::Radar => RADARS.get(m).map(|r| r.0),
             Self::Gas => GAS_SENSORS.get(m).map(|g| g.0),
+            Self::EventCamera => EVENT_CAMERAS.get(m).map(|c| c.0),
+            Self::Battery => BATTERIES.get(m).map(|b| b.0),
         }
     }
 
@@ -235,6 +271,8 @@ impl Kit {
             Self::Barometer => ("Barometer", BAROMETER_ABOUT),
             Self::Radar => ("Radar", RADAR_ABOUT),
             Self::Gas => ("Gas sensor", GAS_ABOUT),
+            Self::EventCamera => ("Event camera", EVENT_ABOUT),
+            Self::Battery => ("Battery", BATTERY_ABOUT),
         }
     }
 
@@ -247,6 +285,8 @@ impl Kit {
             Self::Barometer => What::Barometer(m),
             Self::Radar => What::Radar(m),
             Self::Gas => What::Gas(m),
+            Self::EventCamera => What::EventCamera(m),
+            Self::Battery => What::Battery(m),
         }
     }
 }
@@ -323,6 +363,8 @@ struct ArmNode {
     force_live: Live,
     /// The links that things can sit on, the tool point first.
     links: Vec<String>,
+    /// The link that goals are for, at its wrist.
+    tool_link: String,
     /// The links that something sits on, in the order found.
     groups: Vec<String>,
     /// Something sits on it.
@@ -333,6 +375,17 @@ struct ArmNode {
     touches: String,
     /// Where its joints come from on a real robot.
     live: Live,
+}
+
+impl ArmNode {
+    /// The link that + Add… puts things on at first: its wrist, the link
+    /// that goals are for, if it is among its links, or else its tool point.
+    fn first_on(&self) -> &str {
+        match self.links.contains(&self.tool_link) {
+            true => &self.tool_link,
+            false => TOOL,
+        }
+    }
 }
 
 /// The robot's things, as read from its file.
@@ -364,7 +417,10 @@ enum What {
     Barometer(usize),
     Radar(usize),
     Gas(usize),
+    EventCamera(usize),
+    Battery(usize),
     Microphone,
+    Encoders,
     Touch,
 }
 
@@ -402,6 +458,9 @@ enum Device {
     Gas(GasSensor),
     Microphone(Microphone),
     Touch(Touch),
+    Encoders(Encoders),
+    Battery(Battery),
+    EventCamera(EventCamera),
     /// An arm's force-torque sensor: how it talks to a real robot, and the
     /// topic that it uses there when that names none.
     ForceTorque(Wire, String),
@@ -447,6 +506,12 @@ impl Device {
                     _ => format!("loudness_{}", i + 1),
                 };
                 ("microphone", &mut m.real, usual)
+            }
+            Self::Encoders(e) => ("encoders", &mut e.real, t.joint_states.trim().to_owned()),
+            Self::Battery(b) => ("battery", &mut b.real, "battery_state".to_owned()),
+            Self::EventCamera(c) => {
+                let usual = format!("{}/count", c.called());
+                ("event_camera", &mut c.real, usual)
             }
             Self::ForceTorque(w, usual) => ("force_torque", w, usual.clone()),
             Self::Touch(_) => return None,
@@ -515,7 +580,7 @@ impl Rig {
         self.arm_on.resize(tree.arms.len(), String::new());
         for (on, a) in self.arm_on.iter_mut().zip(&tree.arms) {
             if !a.links.contains(on) {
-                *on = TOOL.to_owned();
+                a.first_on().clone_into(on);
             }
         }
         if !tree.skin.contains(&self.skin_on) {
@@ -572,6 +637,7 @@ impl Tree {
                 force_torque: a.force_torque,
                 force_live,
                 links,
+                tool_link: a.tool_link.clone(),
                 groups: Vec::new(),
                 busy: false,
                 first: own,
@@ -608,6 +674,9 @@ impl Tree {
             item.live = match item.key {
                 "imu" => Live::hears(&t.imu),
                 "gps" | "compass" | "barometer" | "radar" | "gas_sensor" | "microphone" => {
+                    Live::hears(&cfg.wire_topic(item.key, item.i))
+                }
+                "encoders" | "battery" | "event_camera" => {
                     Live::hears(&cfg.wire_topic(item.key, item.i))
                 }
                 "light" => match cfg.lights().get(item.i) {
@@ -720,6 +789,30 @@ impl Tree {
             self.items.push(Item {
                 kind: "Microphone",
                 ..microphone
+            });
+        }
+        for (i, c) in cfg.event_cameras().iter().enumerate() {
+            let camera = self.item("event_camera", i, c.called(), c.on.as_deref());
+            self.items.push(Item {
+                kind: "Event camera",
+                ..camera
+            });
+        }
+        if let Some(e) = cfg.encoders() {
+            let encoders = self.item("encoders", 0, "encoders", None);
+            self.items.push(Item {
+                kind: "Wheel encoders",
+                connected: Some(e.connected),
+                moves: false,
+                ..encoders
+            });
+        }
+        if cfg.battery().is_some() {
+            let battery = self.item("battery", 0, "battery", None);
+            self.items.push(Item {
+                kind: "Battery",
+                moves: false,
+                ..battery
             });
         }
     }
@@ -1163,7 +1256,7 @@ fn is_device(key: &str) -> bool {
 }
 
 /// The things that the window changes itself, by their keys.
-const DEVICES: [&str; 9] = [
+const DEVICES: [&str; 12] = [
     "light",
     "pan_tilt",
     "touch",
@@ -1173,6 +1266,9 @@ const DEVICES: [&str; 9] = [
     "radar",
     "gas_sensor",
     "microphone",
+    "encoders",
+    "battery",
+    "event_camera",
 ];
 
 /// What a link is called in the window.
@@ -1251,6 +1347,21 @@ fn arm(ui: &mut egui::Ui, v: &mut View<'_>, k: usize, arm_on: &mut [String]) {
                 }
             }
         });
+        // As on the body, + Add… comes first: a sensor, a light or such for
+        // the link chosen, at first the wrist.
+        if let Some(on) = arm_on.get_mut(k) {
+            ui.horizontal(|ui| {
+                add(ui, v, Some((a.prefix.as_str(), on.as_str())), Spot::Arm);
+                ui.label("on").on_hover_text(ADD_ON);
+                egui::ComboBox::from_id_salt(("rig_on", k))
+                    .selected_text(link_name(on))
+                    .show_ui(ui, |ui| {
+                        for link in &a.links {
+                            ui.selectable_value(on, link.clone(), link_name(link));
+                        }
+                    });
+            });
+        }
         let mut force = a.force_torque;
         let tick = ui.checkbox(&mut force, "Force-torque sensor at the wrist");
         if tick.on_hover_text(FORCE).changed() {
@@ -1303,19 +1414,6 @@ fn arm(ui: &mut egui::Ui, v: &mut View<'_>, k: usize, arm_on: &mut [String]) {
         }
         if !a.touches.is_empty() {
             ui.weak(a.touches.as_str());
-        }
-        if let Some(on) = arm_on.get_mut(k) {
-            ui.horizontal(|ui| {
-                ui.label("Add on").on_hover_text(ADD_ON);
-                egui::ComboBox::from_id_salt(("rig_on", k))
-                    .selected_text(link_name(on))
-                    .show_ui(ui, |ui| {
-                        for link in &a.links {
-                            ui.selectable_value(on, link.clone(), link_name(link));
-                        }
-                    });
-                add(ui, v, Some((a.prefix.as_str(), on.as_str())), Spot::Arm);
-            });
         }
         if ask.is_some() {
             v.ask = ask;
@@ -1469,6 +1567,7 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
             if pick(ui, "Microphone", MICROPHONE_ABOUT) {
                 what = Some(What::Microphone);
             }
+            models(ui, Kit::EventCamera, &mut what);
         }
         if spot == Spot::Body && !tree.arm_robot {
             if cfg.gps().is_none() {
@@ -1479,6 +1578,13 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
             }
             if cfg.barometer().is_none() {
                 models(ui, Kit::Barometer, &mut what);
+            }
+            if cfg.battery().is_none() {
+                models(ui, Kit::Battery, &mut what);
+            }
+            let encoders = can_count_wheels(cfg) && cfg.encoders().is_none();
+            if encoders && pick(ui, "Wheel encoders", ENCODERS_ABOUT) {
+                what = Some(What::Encoders);
             }
         }
         if pick(ui, "Touch sensor", "Tells when this part touches something") {
@@ -1509,6 +1615,12 @@ fn add(ui: &mut egui::Ui, v: &mut View<'_>, on: Option<(&str, &str)>, spot: Spot
         let on = on.map(|(prefix, link)| format!("{prefix}{link}"));
         v.ask = Some(Ask::Add(what, on));
     }
+}
+
+/// Whether the robot has wheels or tracks for encoders to count: it drives,
+/// and is no boat.
+fn can_count_wheels(cfg: &RobotConfig) -> bool {
+    matches!(&cfg.kind, RobotKind::Mobile(m) if m.drive != Drive::Boat)
 }
 
 /// A menu of the models of `kit`, to add one like the model chosen.
@@ -1658,6 +1770,9 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing, cfg: &RobotConfig, seen: &[Offer])
                 number(ui, "Feels within", &mut t.radius, (" m", 0.005), RADIUS);
                 good
             }
+            Device::Encoders(e) => encoder_fields(ui, e),
+            Device::Battery(b) => battery_fields(ui, b),
+            Device::EventCamera(c) => event_fields(ui, c),
             Device::ForceTorque(..) => {
                 ui.weak("The force-torque sensor at the wrist");
                 true
@@ -1742,6 +1857,84 @@ fn radar_fields(ui: &mut egui::Ui, r: &mut Radar) -> bool {
     number(ui, "Sees up to", &mut r.range, (" m", 0.5), RANGE);
     number(ui, "Beams apart", &mut r.resolution, ("°", 0.1), BEAMS);
     good
+}
+
+/// Wheel encoders' fields. Returns whether they can be so.
+fn encoder_fields(ui: &mut egui::Ui, e: &mut Encoders) -> bool {
+    ui.horizontal(|ui| {
+        ui.label("Ticks a turn").on_hover_text(TICKS);
+        let ticks = egui::DragValue::new(&mut e.ticks_per_rev).speed(1.0);
+        ui.add(ticks.range(1..=1_000_000)).on_hover_text(TICKS);
+    });
+    number(ui, "Miscounts", &mut e.noise, ("", 0.001), MISCOUNT);
+    e.noise = e.noise.min(0.5);
+    ui.horizontal(|ui| {
+        ui.label("Wheel joints").on_hover_text(JOINTS);
+        for joint in &mut e.joints {
+            let field = egui::TextEdit::singleline(joint).desired_width(120.0);
+            ui.add(field).on_hover_text(JOINTS);
+        }
+    });
+    let named = e.joints.iter().all(|j| !j.trim().is_empty());
+    if !named {
+        ui.colored_label(ui.visuals().error_fg_color, JOINTS);
+    }
+    named
+}
+
+/// A battery's fields. Returns whether they can be so.
+fn battery_fields(ui: &mut egui::Ui, b: &mut Battery) -> bool {
+    let now = BATTERIES
+        .iter()
+        .position(|m| (m.1, m.2) == (b.capacity, b.volts));
+    if let Some(m) = like(ui, Kit::Battery, now) {
+        (_, b.capacity, b.volts) = BATTERIES[m];
+    }
+    number(ui, "Holds", &mut b.capacity, (" Wh", 1.0), CAPACITY);
+    number(ui, "Draws standing", &mut b.idle, (" W", 0.5), IDLE);
+    number(ui, "More per m/s", &mut b.per_speed, (" W", 0.5), PER_SPEED);
+    number(ui, "Full at start", &mut b.start, (" %", 1.0), START);
+    b.start = b.start.min(100.0);
+    ui.horizontal(|ui| {
+        ui.label("Volts").on_hover_text(VOLTS);
+        for v in &mut b.volts {
+            let drag = egui::DragValue::new(v).speed(0.1).suffix(" V");
+            ui.add(drag.range(0.0..=1000.0)).on_hover_text(VOLTS);
+        }
+    });
+    let [empty, full] = b.volts;
+    b.capacity > 0.0 && empty <= full
+}
+
+/// An event camera's fields. Returns whether they can be so.
+fn event_fields(ui: &mut egui::Ui, c: &mut EventCamera) -> bool {
+    let good = name_field(ui, &mut c.name, true);
+    let now = EVENT_CAMERAS.iter().position(|m| m.1 == c.size);
+    if let Some(m) = like(ui, Kit::EventCamera, now) {
+        c.size = EVENT_CAMERAS[m].1;
+    }
+    metres(ui, "At", &mut c.position);
+    ui.horizontal(|ui| {
+        ui.label("Turned").on_hover_text(LOOKS);
+        let yaw = egui::DragValue::new(&mut c.yaw).suffix("°");
+        ui.add(yaw.range(-180.0..=180.0)).on_hover_text(LOOKS);
+        ui.label("down");
+        let tilt = egui::DragValue::new(&mut c.tilt).suffix("°");
+        ui.add(tilt.range(-90.0..=90.0)).on_hover_text(TILT);
+    });
+    ui.horizontal(|ui| {
+        ui.label("Pixels").on_hover_text(PIXELS);
+        for v in &mut c.size {
+            let drag = egui::DragValue::new(v).speed(1.0);
+            ui.add(drag.range(1..=4096)).on_hover_text(PIXELS);
+        }
+    });
+    number(ui, "Sees across", &mut c.fov, ("°", 1.0), FOV);
+    c.fov = c.fov.clamp(1.0, 179.0);
+    number(ui, "Sees up to", &mut c.range, (" m", 0.5), RANGE);
+    number(ui, "Threshold", &mut c.threshold, ("", 0.01), THRESHOLD);
+    c.threshold = c.threshold.clamp(0.01, 2.0);
+    good && c.range > 0.0
 }
 
 /// How a device talks to a real robot: the topic, the message on it and,
@@ -1893,6 +2086,8 @@ fn numbers(key: &str) -> &'static str {
                          simulation measures it."
         }
         "microphone" => "The robot's number × Scale + Offset: how loud, in dB.",
+        "battery" => "The robot's number × Scale + Offset: how full it is, in percent.",
+        "event_camera" => "The robot's number × Scale + Offset: how many events it counted.",
         "light" => {
             "The brightness, from 0 to 1, − Offset, ÷ Scale: the number sent. A UInt8 \
                     goes from 0 to 255."
@@ -1915,6 +2110,13 @@ fn reading(r: &Readings, item: &Item) -> Option<String> {
         "gas_sensor" => format!("{:.1} mg/m³", (*r.gas.get(i)?)?),
         "radar" => format!("{} points", r.radar.get(i)?.len()),
         "microphone" => format!("{:.0} dB", (*r.loudness.get(i)?)?),
+        "battery" => format!("{:.0} %", r.battery.as_ref()?.percent),
+        "event_camera" => format!("{:.0} events", (*r.events.get(i)?)?),
+        "encoders" => {
+            let wheels = r.wheels.as_ref()?;
+            let [left, right] = wheels.position.map(|a| a / std::f64::consts::TAU);
+            format!("{left:.1} and {right:.1} turns")
+        }
         "pan_tilt" => {
             let [pan, tilt] = r.head(&item.name)?;
             format!("pan {pan:.0}°, tilt {tilt:.0}°")
@@ -2094,6 +2296,9 @@ fn editing(cfg: &RobotConfig, key: &'static str, i: usize) -> Option<Editing> {
         "radar" => Device::Radar(cfg.radars().get(i)?.clone()),
         "gas_sensor" => Device::Gas(cfg.gas_sensors().get(i)?.clone()),
         "microphone" => Device::Microphone(cfg.microphones().get(i)?.clone()),
+        "encoders" => Device::Encoders(cfg.encoders()?.clone()),
+        "battery" => Device::Battery(cfg.battery()?.clone()),
+        "event_camera" => Device::EventCamera(cfg.event_cameras().get(i)?.clone()),
         "force_torque" => {
             let a = cfg.all_arms().nth(i).filter(|a| a.force_torque)?;
             let usual = cfg.usual_topic("force_torque", i, "");
@@ -2265,6 +2470,43 @@ fn added(cfg: &RobotConfig, what: What, on: Option<String>) -> anyhow::Result<Ch
             all.push(microphone);
             Change::new("microphone", Some(list(&all, microphone_text)))
         }
+        What::EventCamera(m) => {
+            let (_, size) = *EVENT_CAMERAS.get(m).context(GONE)?;
+            let names: Vec<&str> = (cfg.event_cameras().iter())
+                .map(EventCamera::called)
+                .collect();
+            let camera = EventCamera {
+                name: unique("event_camera", &names),
+                position: at(EVENT_AT),
+                size,
+                on,
+                ..EventCamera::usual()
+            };
+            let mut all = cfg.event_cameras().to_vec();
+            // With two or more, each needs a name.
+            for c in &mut all {
+                if c.name.trim().is_empty() {
+                    c.name = "event_camera".to_owned();
+                }
+            }
+            all.push(camera);
+            Change::new("event_camera", Some(list(&all, event_text)))
+        }
+        What::Battery(m) => {
+            anyhow::ensure!(cfg.battery().is_none(), HAS_ONE);
+            let (_, capacity, volts) = *BATTERIES.get(m).context(GONE)?;
+            let battery = Battery {
+                capacity,
+                volts,
+                ..Battery::default()
+            };
+            Change::new("battery", Some(battery_text(&battery)))
+        }
+        What::Encoders => {
+            anyhow::ensure!(can_count_wheels(cfg), CANNOT);
+            anyhow::ensure!(cfg.encoders().is_none(), HAS_ONE);
+            Change::new("encoders", Some(encoders_text(&Encoders::default())))
+        }
     };
     Ok(change)
 }
@@ -2287,6 +2529,11 @@ fn connected(cfg: &RobotConfig, key: &'static str, i: usize, on: bool) -> anyhow
             barometer.connected = on;
             barometer_text(&barometer)
         }
+        "encoders" => {
+            let mut encoders = cfg.encoders().context(GONE)?.clone();
+            encoders.connected = on;
+            encoders_text(&encoders)
+        }
         _ => return fit::sensor_change(cfg, key, i, Edit::Connected(on)).context(GONE),
     };
     Ok(Change::new(key, Some(value)))
@@ -2301,7 +2548,8 @@ fn removed(cfg: &RobotConfig, key: &'static str, i: usize) -> anyhow::Result<Cha
         "radar" => without(cfg.radars(), i, radar_text)?,
         "gas_sensor" => without(cfg.gas_sensors(), i, gas_text)?,
         "microphone" => without(cfg.microphones(), i, microphone_text)?,
-        "gps" | "compass" | "barometer" => None,
+        "event_camera" => without(cfg.event_cameras(), i, event_text)?,
+        "gps" | "compass" | "barometer" | "encoders" | "battery" => None,
         _ => return fit::sensor_change(cfg, key, i, Edit::Remove).context(GONE),
     };
     Ok(Change::new(key, value))
@@ -2347,6 +2595,11 @@ fn moved(
             let put = |m: &mut Microphone| (m.position, m.on) = (place, on);
             reworked(cfg.microphones(), i, key, microphone_text, put)
         }
+        "event_camera" => {
+            let place = new_place(cfg, sits, EVENT_AT);
+            let put = |c: &mut EventCamera| (c.position, c.on) = (place, on);
+            reworked(cfg.event_cameras(), i, key, event_text, put)
+        }
         _ => fit::sensor_moved(cfg, key, i, on).context(GONE),
     }
 }
@@ -2365,6 +2618,12 @@ fn saved(cfg: &RobotConfig, robot: Option<&Path>, e: Editing) -> anyhow::Result<
         Device::Gas(new) => reworked(cfg.gas_sensors(), i, key, gas_text, |g| *g = new),
         Device::Microphone(new) => {
             reworked(cfg.microphones(), i, key, microphone_text, |m| *m = new)
+        }
+        Device::Encoders(e) => Ok(Change::new(key, Some(encoders_text(&e)))),
+        Device::Battery(b) => Ok(Change::new(key, Some(battery_text(&b)))),
+        Device::EventCamera(new) => {
+            let put = |c: &mut EventCamera| *c = new;
+            reworked(cfg.event_cameras(), i, key, event_text, put)
         }
         Device::ForceTorque(w, _) => {
             let text = std::fs::read_to_string(robot.context(NO_FILE)?)?;
@@ -2420,6 +2679,9 @@ pub(crate) fn now_text(cfg: &RobotConfig, key: &str) -> Option<String> {
         "radar" => some(cfg.radars(), radar_text),
         "gas_sensor" => some(cfg.gas_sensors(), gas_text),
         "microphone" => some(cfg.microphones(), microphone_text),
+        "event_camera" => some(cfg.event_cameras(), event_text),
+        "encoders" => cfg.encoders().map(encoders_text),
+        "battery" => cfg.battery().map(battery_text),
         _ => None,
     }
 }
@@ -2558,6 +2820,41 @@ fn microphone_text(m: &Microphone) -> String {
     parts.extend(fit::on_text(m.on.as_deref()));
     parts.extend(wire_text("microphone", &m.real));
     format!("{{ {} }}", parts.join(", "))
+}
+
+fn event_text(c: &EventCamera) -> String {
+    let at = trio(c.position);
+    let mut parts = Vec::new();
+    if !c.name.is_empty() {
+        parts.push(format!("name = {:?}", c.name));
+    }
+    let (yaw, tilt, [w, h]) = (c.yaw, c.tilt, c.size);
+    parts.push(format!("position = {at}, yaw = {yaw:?}"));
+    parts.push(format!("tilt = {tilt:?}, size = [{w}, {h}]"));
+    let (fov, range, threshold) = (c.fov, c.range, c.threshold);
+    parts.push(format!("fov = {fov:?}, range = {range:?}"));
+    parts.push(format!("threshold = {threshold:?}"));
+    parts.extend(fit::on_text(c.on.as_deref()));
+    parts.extend(wire_text("event_camera", &c.real));
+    format!("{{ {} }}", parts.join(", "))
+}
+
+fn encoders_text(e: &Encoders) -> String {
+    let (ticks, noise, on) = (e.ticks_per_rev, e.noise, e.connected);
+    let [left, right] = &e.joints;
+    let head = format!("ticks_per_rev = {ticks}, noise = {noise:?}");
+    let real = and_wire("encoders", &e.real);
+    let joints = format!("joints = [{left:?}, {right:?}]");
+    format!("{{ {head}, connected = {on}, {joints}{real} }}")
+}
+
+fn battery_text(b: &Battery) -> String {
+    let (capacity, idle, per_speed) = (b.capacity, b.idle, b.per_speed);
+    let head = format!("capacity = {capacity:?}, idle = {idle:?}");
+    let (start, volts) = (b.start, pair(b.volts));
+    let tail = format!("start = {start:?}, volts = {volts}");
+    let real = and_wire("battery", &b.real);
+    format!("{{ {head}, per_speed = {per_speed:?}, {tail}{real} }}")
 }
 
 /// How device `key` talks to a real robot, as its table in the robot's file
@@ -2958,6 +3255,29 @@ mod tests {
         Ok(())
     }
 
+    /// + Add… on an arm puts a camera on its wrist, the link that goals are
+    /// for, and the tree shows it under that arm.
+    #[test]
+    fn a_camera_added_on_an_arm_sits_at_its_wrist() -> anyhow::Result<()> {
+        let cfg = RobotConfig::parse(DOG)?;
+        let links = vec![TOOL.to_owned(), "Link6".to_owned(), "tool0".to_owned()];
+        let tree = Tree::build(&cfg, Path::new("dog.toml"), links, Vec::new());
+        let a = &tree.arms[0];
+        assert_eq!(a.first_on(), "tool0");
+        let on = format!("{}{}", a.prefix, a.first_on());
+        let text = after(DOG, &added(&cfg, What::Sensor("camera", 0), Some(on))?)?;
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.cameras().len(), 1);
+        assert_eq!(cfg.cameras()[0].on.as_deref(), Some("tool0"));
+        let tree = Tree::build(&cfg, Path::new("dog.toml"), Vec::new(), Vec::new());
+        assert_eq!(tree.arms[0].first_on(), TOOL);
+        let links = vec![TOOL.to_owned(), "tool0".to_owned()];
+        let tree = Tree::build(&cfg, Path::new("dog.toml"), links, Vec::new());
+        assert_eq!(tree.items[0].at, At::Arm(0, "tool0".into()));
+        assert!(tree.arms[0].busy);
+        Ok(())
+    }
+
     #[test]
     fn a_second_arm_goes_into_more_arms_and_comes_off_again() -> anyhow::Result<()> {
         let cfg = RobotConfig::parse(DOG)?;
@@ -3035,6 +3355,8 @@ mod tests {
             Kit::Barometer,
             Kit::Radar,
             Kit::Gas,
+            Kit::EventCamera,
+            Kit::Battery,
         ];
         for kit in kits {
             let mut m = 0;
@@ -3059,6 +3381,52 @@ mod tests {
         let sgp30 = added(&cfg, What::Gas(3), None)?;
         let cfg = RobotConfig::parse(&after(DOG, &sgp30)?)?;
         assert_eq!(cfg.gas_sensors()[0].kind, "voc");
+        Ok(())
+    }
+
+    #[test]
+    fn encoders_batteries_and_event_cameras_go_on_and_come_off() -> anyhow::Result<()> {
+        // The first battery is as one without numbers in the robot file.
+        let usual = Battery::default();
+        assert_eq!((BATTERIES[0].1, BATTERIES[0].2), (usual.capacity, usual.volts));
+        assert_eq!(EVENT_CAMERAS[0].1, EventCamera::usual().size);
+        let mobile = |text: &str, change: &Change| {
+            let table = change.table.unwrap_or("type.mobile");
+            fit::written(text, table, change.key, change.value.as_deref())
+        };
+        let mut text = include_str!("../../../robots/amr.toml").replace("\r\n", "\n");
+        for what in [What::Encoders, What::Battery(0), What::EventCamera(2)] {
+            let cfg = RobotConfig::parse(&text)?;
+            text = mobile(&text, &added(&cfg, what, None)?)?;
+        }
+        let cfg = RobotConfig::parse(&text)?;
+        assert_eq!(cfg.encoders().map(|e| e.ticks_per_rev), Some(1024));
+        assert_eq!(cfg.battery().map(|b| b.capacity), Some(100.0));
+        assert_eq!(cfg.event_cameras()[0].size, [1280, 720]);
+        // One each of encoders and batteries.
+        assert!(added(&cfg, What::Encoders, None).is_err());
+        assert!(added(&cfg, What::Battery(0), None).is_err());
+        let tree = Tree::build(&cfg, Path::new("amr.toml"), Vec::new(), Vec::new());
+        let kinds = ["encoders", "battery", "event_camera"];
+        let shown = tree.items.iter().filter(|i| kinds.contains(&i.key));
+        assert_eq!(shown.count(), 3);
+        // Encoders can be taken off the line, and each comes off.
+        let off = mobile(&text, &connected(&cfg, "encoders", 0, false)?)?;
+        let off = RobotConfig::parse(&off)?;
+        assert_eq!(off.encoders().map(|e| e.connected), Some(false));
+        for key in kinds {
+            let cfg = RobotConfig::parse(&text)?;
+            text = mobile(&text, &removed(&cfg, key, 0)?)?;
+        }
+        let cfg = RobotConfig::parse(&text)?;
+        assert!(cfg.encoders().is_none() && cfg.battery().is_none());
+        assert!(cfg.event_cameras().is_empty());
+        // A walking robot has no wheels to count.
+        let dog = RobotConfig::parse(DOG)?;
+        assert!(added(&dog, What::Encoders, None).is_err());
+        let on_arm = added(&dog, What::EventCamera(0), Some(TOOL.into()))?;
+        let dog = RobotConfig::parse(&after(DOG, &on_arm)?)?;
+        assert_eq!(dog.event_cameras()[0].on.as_deref(), Some(TOOL));
         Ok(())
     }
 

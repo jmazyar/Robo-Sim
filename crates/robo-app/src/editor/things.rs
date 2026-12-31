@@ -9,7 +9,7 @@ use robo_sim::scene::{SceneLight, ThingKind};
 use std::ops::RangeInclusive;
 
 /// The things to add, by their buttons, three to a row.
-pub const READY_MADE: [(&str, ThingKind); 11] = [
+pub const READY_MADE: [(&str, ThingKind); 12] = [
     ("Door", ThingKind::Door),
     ("Drawer", ThingKind::Drawer),
     ("Valve", ThingKind::Valve),
@@ -21,14 +21,17 @@ pub const READY_MADE: [(&str, ThingKind); 11] = [
     ("Solid ramp", ThingKind::Ramp),
     ("Trigger", ThingKind::Trigger),
     ("Lamp", ThingKind::Light),
+    ("Charging dock", ThingKind::Dock),
 ];
 
 /// What the things do.
 pub const THINGS: &str = "A robot opens a door by pushing it, and presses a button by \
                           touching it. A gauge shows how far a valve is turned, a lift goes \
                           to its next stop when a button calls it, and a trigger zone acts \
-                          when a robot goes into it. Programs and test suites use them by \
-                          name. Walking robots climb ramps up to about 20°, but not stairs.";
+                          when a robot goes into it. A charging dock charges, with its power \
+                          in watts, the battery of a robot whose middle is on its pad. \
+                          Programs and test suites use them by name. Walking robots climb \
+                          ramps up to about 20°, but not stairs.";
 
 const SUN: &str = "The sun at this time of day, from 0 to 24 hours: the view and the \
                    cameras are darker in the evening and at night. Without it, it is day \
@@ -237,6 +240,18 @@ pub fn fields(
             let [l, w] = &mut t.size;
             busy |= row(ui, "Size", &mut [l, w], 0.1..=200.0, " m");
             does(ui, [&mut t.opens, &mut t.starts, &mut t.lift], &deeds);
+        }
+        ThingKind::Dock => {
+            let Some(d) = scene.docks.get_mut(i) else {
+                return false;
+            };
+            busy |= text(ui, &mut d.name, &mut renamed);
+            busy |= turn(ui, "Faces", &mut d.yaw, 360.0, angles);
+            let [x, y] = &mut d.at;
+            busy |= row(ui, "Centre", &mut [x, y], PLACE, " m");
+            let [l, w] = &mut d.size;
+            busy |= row(ui, "Length, width", &mut [l, w], 0.2..=10.0, " m");
+            busy |= row(ui, "Power", &mut [&mut d.power], 1.0..=5000.0, " W");
         }
         ThingKind::Light => {
             let Some(l) = scene.lights.get_mut(i) else {

@@ -133,6 +133,15 @@ if __name__ == "__main__":
 
 A robot can have [several sensors of one kind](add-a-robot.md#several-sensors-of-one-kind), such as a front and a rear camera. `robot.sensors` lists them all, each with its `kind` (`camera`, `thermal`, `lidar`, `lidar_3d`, or `range`), its `name`, and whether it is `connected`. Name one to use it: `robot.camera("rear")`, `robot.thermal("front")`, `robot.lidar("back")`, `robot.range("left")`, and `robot.see(camera="rear")`. Without a name, they use the first one of the kind, as on a robot with only one. A picture's `name` says which camera took it.
 
+```python
+left, right = sim.robot.encoders()["ticks"]
+b = sim.robot.battery()   # percent, volts, watts, charging, dock, empty
+ev = sim.robot.events()   # count, brighter, darker, seconds, events [[x, y, ±1], ...]
+sim.dock("base").is_on
+```
+
+`robot.encoders()` counts ticks since the start, + as the wheels roll ahead, and gives each side's speed in m/s. In `robot.battery()`, `watts` is below 0 while it charges, and `empty` says the robot stopped until it charges on a dock. `robot.events()` tells which pixels of the event camera got brighter or darker since it was last asked, at most 1000 of them. A test suite can check `state = "battery above 20"`, `"battery charging"` or `"dock base charging"`.
+
 `robot.go_to("Loading station")` goes to a place of the scene, by its name, and faces the way the place says. `robot.places` lists them: for each name, x, y, z, and the way to face in degrees, or None. [The guide](guide.md#3-make-the-scene) shows how to add places.
 
 ## Finding, speaking, and listening

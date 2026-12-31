@@ -199,7 +199,7 @@ pub fn panel(
     let mut undo = false;
     egui::Panel::bottom("status bar")
         .exact_size(STATUS_HEIGHT)
-        .show(&mut root, |ui| status_bar(ui, &session, files.1.angles));
+        .show(&mut root, |ui| status_bar(ui, &mut session, files.1.angles));
     click_hint(ctx, &show);
     let mut fold = false;
     // Dragging the panel's edge past its narrowest, to the window's left
@@ -241,15 +241,14 @@ pub fn panel(
             ui.separator();
             let can_undo = messages.can_undo();
             let editing = editor.open;
-            undo = controls(ui, &mut session, &mut show, editing, can_undo);
+            undo = controls(ui, &mut session, editing, can_undo);
             if !editor.open {
-                goal(ui, &mut session, &mut options, &mut show);
+                tools(ui, &mut session, &mut options, &mut show);
                 if session.can_move() {
                     voice::panel_ui(ui, &mut voice, &session);
                 }
             }
-            ui.separator();
-            status(ui, &session, files.1.angles);
+            status(ui, &session);
             ui.separator();
             ui.add_enabled_ui(!editor.open, |ui| {
                 real_robot(ui, &mut session, &mut options, &mut real);
@@ -785,8 +784,6 @@ pub const NOT_PAUSED: &str = "Pause first";
 /// The open project in the menu bar.
 const PROJECT: &str = "The project open now: File > Open project… and File > Save. A • means \
                        changes that are not saved yet, in the program or the scene.";
-const START_AGAIN: &str = "Back to the start: the robot where the scene puts it, and the time \
-                           at 0";
 /// For a robot that carries an arm, in the panel.
 const CARRIED_ARM: &str = "The arm on the robot: drag its tip or turn its joints, and use its \
                            tool. The robot stands still while the arm moves.";
@@ -940,10 +937,23 @@ impl Menus<'_, '_> {
             ui.separator();
             ui.weak("Show or hide");
         }
-        for &(action, ..) in palette::ACTIONS {
-            if matches!(action, Action::Window(_)) {
-                self.act(ui, action);
-            }
+        // A tree: a submenu for each group, which tells how many of its
+        // windows are open.
+        for group in palette::Win::GROUPS {
+            let of = |a: Action| matches!(a, Action::Window(w) if w.group() == group);
+            let ours = palette::ACTIONS.iter().filter(|(a, ..)| of(*a));
+            let open = ours.filter(|(a, ..)| palette::state(*a, self) == Some(true));
+            let name = match open.count() {
+                0 => group.to_owned(),
+                n => format!("{group}  ({n} open)"),
+            };
+            ui.menu_button(name, |ui| {
+                for &(action, ..) in palette::ACTIONS {
+                    if of(action) {
+                        self.act(ui, action);
+                    }
+                }
+            });
         }
         ui.separator();
         self.act(ui, Action::ResetLayout);
@@ -1121,7 +1131,7 @@ fn shortcuts(ui: &mut egui::Ui) {
 
 /// One line at the bottom: where it runs, the time, and how the robot is.
 /// The heading shows in the chosen unit.
-fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
+fn status_bar(ui: &mut egui::Ui, session: &mut Session, angles: Angles) {
     ui.horizontal_centered(|ui| {
         let (state, color) = state_text(session);
         ui.label(RichText::new(state).strong().color(color));
@@ -1142,7 +1152,17 @@ fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
                 session.pace
             ),
         };
-        ui.label(place);
+        // In the simulation, a click on its time pauses it or lets it go on.
+        let place = ui.add(egui::Label::new(place).sense(egui::Sense::click()));
+        if session.real_robot().is_none() {
+            let hint = match session.paused {
+                true => "Click to let the time run again. Key: P",
+                false => "Click to stop the time. Key: P",
+            };
+            if place.on_hover_text(hint).clicked() {
+                session.paused = !session.paused;
+            }
+        }
         if let (Some(odom), Some(pose)) = (&session.odom, session.pose()) {
             let [x, y, z] = pose.position.map(|v| tidy(v, 2));
             let [vx, vy, vz] = odom.twist.linear;
@@ -1157,11 +1177,38 @@ fn status_bar(ui: &mut egui::Ui, session: &Session, angles: Angles) {
             let speed = (vx * vx + vy * vy + vz * vz).sqrt();
             ui.label(RichText::new(format!("{speed:.2} m/s")).monospace());
         }
+        if let Some((percent, charging)) = battery(session) {
+            ui.separator();
+            let plug = if charging { ", charging" } else { "" };
+            let text = RichText::new(format!("battery {percent:.0} %{plug}")).monospace();
+            let text = match percent {
+                p if p < 10.0 => text.color(red()),
+                p if p < 25.0 => text.color(orange()),
+                _ => text,
+            };
+            ui.label(text);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let name = format!("{} in {}", session.cfg.name, session.scene_name);
             ui.add(egui::Label::new(RichText::new(name).weak()).truncate());
         });
     });
+}
+
+/// How full the chosen robot's battery is, in percent, and whether it
+/// charges: from the simulation, or from what the real robot said last.
+/// None without one.
+fn battery(session: &Session) -> Option<(f64, bool)> {
+    match session.real_robot() {
+        Some(real) if !session.is_practice() => {
+            let b = real.readings.battery.as_ref()?;
+            Some((b.percent, b.charging.unwrap_or(false)))
+        }
+        _ => {
+            let b = session.sim().battery_of(session.chosen())?;
+            Some((b.percent, b.charging))
+        }
+    }
 }
 
 /// The title of the window that manages the scenes.
@@ -1481,15 +1528,9 @@ pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, l
     restart(session, options);
 }
 
-/// The buttons that stop, pause and start the robot again, and the panel's
-/// error and notice. Returns whether Undo was clicked.
-fn controls(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    show: &mut Show,
-    editing: bool,
-    can_undo: bool,
-) -> bool {
+/// The button that stops the robot, and the panel's error and notice.
+/// Returns whether Undo was clicked.
+fn controls(ui: &mut egui::Ui, session: &mut Session, editing: bool, can_undo: bool) -> bool {
     // With several real robots, it stops them all, as Space does.
     let all = session.stops_all();
     let hint = match all {
@@ -1510,37 +1551,9 @@ fn controls(
     if session.can_land() && ui.button("Land").clicked() {
         session.land();
     }
+    // Pause, Step, Start again and the speed are over the 3D view.
     if editing {
         ui.label("Close the scene editor to let the robot drive.");
-    } else if !session.is_real() {
-        ui.horizontal(|ui| {
-            if ui
-                .button(if session.paused { "Continue" } else { "Pause" })
-                .clicked()
-            {
-                session.paused = !session.paused;
-            }
-            let step = egui::Button::new("Step");
-            let hint = "0.05 seconds. Key: .";
-            if ui
-                .add_enabled(session.paused, step)
-                .on_hover_text(hint)
-                .on_disabled_hover_text(NOT_PAUSED)
-                .clicked()
-            {
-                session.step();
-            }
-            let again = ui.button("Start again…").on_hover_text(START_AGAIN);
-            if again.clicked() {
-                show.restart = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Speed");
-            for pace in [0.5, 1.0, 2.0, 5.0] {
-                ui.selectable_value(&mut session.pace, pace, format!("{pace}x"));
-            }
-        });
     }
     if let Some(error) = session.error.clone() {
         ui.colored_label(red(), error);
@@ -1561,57 +1574,17 @@ fn controls(
     undo
 }
 
-/// Where to send the robot, and the keys and clicks that do.
-fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>, show: &mut Show) {
-    if !session.can_move() {
-        return;
-    }
+/// The tools for this robot: a button for each window that fits it, lit
+/// while it is open. A drone's height for clicks on the floor is here too.
+fn tools(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    options: &mut Mut<'_, Options>,
+    show: &mut Show,
+) {
     if let Some(arm) = session.arm {
-        ui.label(RichText::new("Move the tool to").strong());
-        // The sliders hold the goal in every frame: it counts as changed
-        // only when they moved it.
-        let before = options.tool;
-        let [x, y, z] = &mut options.bypass_change_detection().tool;
-        ui.add(egui::Slider::new(x, -arm.reach..=arm.reach).text("x  m"));
-        ui.add(egui::Slider::new(y, -arm.reach..=arm.reach).text("y  m"));
-        ui.add(egui::Slider::new(z, 0.02..=arm.reach).text("z  m"));
-        if options.tool != before {
-            options.set_changed();
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Go").clicked() {
-                session.go(options.tool);
-            }
-            if ui
-                .button("Then go")
-                .on_hover_text("After what it does now, as the next step of the program")
-                .clicked()
-            {
-                session.go_later(options.tool);
-            }
-            if ui
-                .button("Then straight")
-                .on_hover_text("The next step, with the tool along a straight line")
-                .clicked()
-            {
-                let line = options.tool;
-                session.then(Goal::Line { line, arm: None });
-            }
-        });
-        let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.has_tool());
-        if gripper {
-            ui.horizontal(|ui| {
-                ui.label("Gripper");
-                if ui.button("Close").clicked() {
-                    session.then(Goal::Hand(Hand::Close));
-                }
-                if ui.button("Open").clicked() {
-                    session.then(Goal::Hand(Hand::Open));
-                }
-            })
-            .response
-            .on_hover_text("It takes what is at the tool point. After what it does now.");
-        }
+        // Where clicks send the tool, and how high.
+        tool_goal(ui, session, options, arm.reach);
     } else if matches!(session.cfg.kind, RobotKind::Drone(_)) {
         let before = options.height;
         let height = &mut options.bypass_change_detection().height;
@@ -1620,64 +1593,184 @@ fn goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>
         if options.height != before {
             options.set_changed();
         }
-    } else if session.has_arm() {
-        let text = if show.arm {
-            "Hide the arm"
-        } else {
-            "Move the arm…"
-        };
-        if ui.button(text).on_hover_text(CARRIED_ARM).clicked() {
-            show.arm = !show.arm;
+    }
+    ui.label(RichText::new("Tools for this robot").strong());
+    ui.horizontal_wrapped(|ui| {
+        for tool in Tool::ALL {
+            if !tool.fits(session) {
+                continue;
+            }
+            let why_not = tool.why_not(session);
+            let open = tool.flag(show);
+            let button = egui::Button::selectable(*open, tool.name());
+            let clicked = ui
+                .add_enabled(why_not.is_none(), button)
+                .on_hover_text(tool.hint())
+                .on_disabled_hover_text(why_not.unwrap_or_default())
+                .clicked();
+            if clicked {
+                *open = !*open;
+                if *open {
+                    front(ui, tool.title());
+                }
+            }
         }
+    });
+    let what = match session.is_arm() {
+        true => "moves the tool",
+        false => "sends it",
+    };
+    ui.weak(format!("{SEND} on the floor {what} there. {MORE_KEYS}"));
+}
+
+/// An arm robot's tool goal: where Go sends the tool, and the height that
+/// clicks on the floor send it to.
+fn tool_goal(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>, reach: f64) {
+    ui.label(RichText::new("Move the tool to").strong());
+    // The sliders hold the goal in every frame: it counts as changed only
+    // when they moved it.
+    let before = options.tool;
+    let [x, y, z] = &mut options.bypass_change_detection().tool;
+    ui.add(egui::Slider::new(x, -reach..=reach).text("x  m"));
+    ui.add(egui::Slider::new(y, -reach..=reach).text("y  m"));
+    ui.add(egui::Slider::new(z, 0.02..=reach).text("z  m"));
+    if options.tool != before {
+        options.set_changed();
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Go").clicked() {
+            session.go(options.tool);
+        }
+        let later = ui.button("Then go").on_hover_text(THEN_GO);
+        if later.clicked() {
+            session.go_later(options.tool);
+        }
+        let straight = ui.button("Then straight").on_hover_text(THEN_STRAIGHT);
+        if straight.clicked() {
+            let line = options.tool;
+            session.then(Goal::Line { line, arm: None });
+        }
+    });
+    let gripper = matches!(&session.cfg.kind, RobotKind::Arm(a) if a.has_tool());
+    if gripper {
+        ui.horizontal(|ui| {
+            ui.label("Gripper");
+            if ui.button("Close").clicked() {
+                session.then(Goal::Hand(Hand::Close));
+            }
+            if ui.button("Open").clicked() {
+                session.then(Goal::Hand(Hand::Open));
+            }
+        })
+        .response
+        .on_hover_text("It takes what is at the tool point. After what it does now.");
     }
     ui.add_space(4.0);
-    let limits = crate::pad::limits(&session.cfg.kind);
-    let sideways = limits.is_some_and(|l| l.aside > 0.0);
-    let keys = sending_keys(session.is_arm(), sideways);
-    egui::Grid::new("sending")
-        .num_columns(2)
-        .spacing([12.0, 3.0])
-        .show(ui, |ui| {
-            for (key, what) in keys {
-                ui.label(RichText::new(key).monospace().strong());
-                ui.label(what);
-                ui.end_row();
-            }
-        });
-    ui.weak(MORE_KEYS);
-    let full = egui::vec2(ui.available_width(), 0.0);
-    let button = egui::Button::new("Navigation…").min_size(full);
-    if ui.add(button).on_hover_text(NAVIGATION).clicked() {
-        show.navigation = true;
-        front(ui, "Navigation");
+}
+
+const THEN_GO: &str = "After what it does now, as the next step of the program";
+const THEN_STRAIGHT: &str = "The next step, with the tool along a straight line";
+
+/// A button of the side panel's tools, which shows or hides a window.
+#[derive(Clone, Copy)]
+enum Tool {
+    Pad,
+    Arm,
+    Poses,
+    Navigation,
+    Program,
+    Sensors,
+    Mount,
+}
+
+impl Tool {
+    const ALL: [Tool; 7] = [
+        Tool::Pad,
+        Tool::Arm,
+        Tool::Poses,
+        Tool::Navigation,
+        Tool::Program,
+        Tool::Sensors,
+        Tool::Mount,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Pad => "Drive pad",
+            Tool::Arm => "Move the arm",
+            Tool::Poses => "Poses",
+            Tool::Navigation => "Navigation",
+            Tool::Program => "Program",
+            Tool::Sensors => "Sensors",
+            Tool::Mount => "Mount",
+        }
+    }
+
+    /// The title of its window.
+    fn title(self) -> &'static str {
+        match self {
+            Tool::Poses => crate::body::TITLE,
+            Tool::Mount => crate::rig::TITLE,
+            _ => self.name(),
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Tool::Pad => PAD,
+            Tool::Arm => CARRIED_ARM,
+            Tool::Poses => POSES,
+            Tool::Navigation => NAVIGATION,
+            Tool::Program => PROGRAM,
+            Tool::Sensors => SENSORS,
+            Tool::Mount => MOUNT,
+        }
+    }
+
+    /// Whether the robot has what it is for: an arm drives with Move the
+    /// arm, not the pad.
+    fn fits(self, session: &Session) -> bool {
+        match self {
+            Tool::Pad => !session.is_arm(),
+            Tool::Arm => session.has_arm(),
+            Tool::Poses => crate::body::why_not(&session.cfg).is_none(),
+            _ => true,
+        }
+    }
+
+    /// Why it cannot be used now.
+    fn why_not(self, session: &Session) -> Option<&'static str> {
+        match self {
+            Tool::Pad | Tool::Arm => (!session.can_move()).then_some(WATCHES),
+            Tool::Mount => session.is_real().then_some(NOT_REAL),
+            _ => None,
+        }
+    }
+
+    /// What shows its window.
+    fn flag(self, show: &mut Show) -> &mut bool {
+        match self {
+            Tool::Pad => &mut show.pad,
+            Tool::Arm => &mut show.arm,
+            Tool::Poses => &mut show.body,
+            Tool::Navigation => &mut show.navigation,
+            Tool::Program => &mut show.program,
+            Tool::Sensors => &mut show.sensors,
+            Tool::Mount => &mut show.rig,
+        }
     }
 }
 
-/// The keys and clicks that send and drive the robot, for the panel: what to
-/// press, and what it does. The toolbar over the 3D view has buttons for the
-/// rest, and Help > Keyboard shortcuts lists them all.
-fn sending_keys(arm: bool, sideways: bool) -> Vec<(&'static str, &'static str)> {
-    let mut keys = if arm {
-        vec![
-            (SEND, "Move the tool there, at the height above"),
-            (ADD_STOP, "Add that as the next step"),
-        ]
-    } else {
-        vec![
-            (SEND, "Go there"),
-            (ADD_STOP, "Add a stop"),
-            (AIM, "Go there, facing the way dragged"),
-            ("Arrows, W A S D", "Drive by hand"),
-        ]
-    };
-    if sideways && !arm {
-        keys.push(("Q, E", "Step sideways"));
-    }
-    keys.push(("Space", "Stop"));
-    keys
-}
+const WATCHES: &str = "It only watches the real robot, and does not drive it";
+const PAD: &str = "Arrows on the screen that drive it, and a game controller";
+const POSES: &str = "Poses of its body and its arm, to show and to save";
+const PROGRAM: &str = "A Python program that drives it, or one that the AI writes";
+const SENSORS: &str = "What its cameras, scanners and other sensors measure now";
+const MOUNT: &str = "Everything fitted to it, in one tree: add, move or remove sensors, arms \
+                     and tools";
 
-const MORE_KEYS: &str = "The buttons over the 3D view pause, start again and move the view. \
+/// Where the other keys are, after how to send the robot.
+const MORE_KEYS: &str = "The buttons over the 3D view pause, start again and move the view, and \
                          Help > Keyboard shortcuts lists all keys.";
 
 /// How long the hint on sending the robot stays, after a plain click.
@@ -2025,46 +2118,36 @@ fn state_text(session: &Session) -> (&'static str, Color32) {
     }
 }
 
-/// Joint angles show in the chosen unit, and joints that slide in metres.
-fn status(ui: &mut egui::Ui, session: &Session, angles: Angles) {
-    let (text, color) = state_text(session);
-    ui.label(RichText::new(text).strong().size(17.0).color(color));
-    if let Some(reason) = &session.view.reason {
+/// Why the robot waits or is stuck, and what to try, when there is
+/// something to say: the status bar shows what it does.
+fn status(ui: &mut egui::Ui, session: &Session) {
+    let blocked = session.view.state == State::Blocked;
+    let reason = session.view.reason.as_ref();
+    let heard = session.real_robot().and_then(|r| r.status.as_ref());
+    let tips = crate::why::tips(session);
+    let sim = session.sim();
+    let flat = !session.is_real() && sim.battery_of(session.chosen()).is_some_and(|b| b.empty);
+    if reason.is_none() && !blocked && heard.is_none() && tips.is_empty() && !flat {
+        return;
+    }
+    ui.separator();
+    if flat {
+        ui.colored_label(orange(), robo_sim::BATTERY_EMPTY);
+    }
+    if let Some(reason) = reason {
         ui.colored_label(orange(), reason);
-    } else if session.view.state == State::Blocked {
+    } else if blocked {
         ui.weak("Is the goal too close to something, or a gap too narrow for this robot?");
     }
-    if let Some(status) = session.real_robot().and_then(|r| r.status.as_ref()) {
+    if let Some(status) = heard {
         ui.colored_label(orange(), status);
     }
-    let tips = crate::why::tips(session);
     if !tips.is_empty() {
         ui.label(RichText::new("What to try").strong());
         for tip in tips.iter() {
             ui.label(format!("• {tip}"));
         }
     }
-    if session.joints.is_empty() {
-        return;
-    }
-    egui::Grid::new("joints")
-        .num_columns(2)
-        .spacing([24.0, 4.0])
-        .show(ui, |ui| {
-            for (name, angle) in session.joints.iter().take(8) {
-                ui.label(name);
-                // Joints that slide are in metres.
-                let text = if session.slides(name) {
-                    format!("{angle:7.3} m")
-                } else {
-                    let shown = angles.show(angle.to_degrees());
-                    let decimals = angles.decimals() + 1;
-                    format!("{shown:7.decimals$} {}", angles.name())
-                };
-                ui.label(RichText::new(text).monospace());
-                ui.end_row();
-            }
-        });
 }
 
 /// Shows a share as percent.
@@ -2286,10 +2369,6 @@ fn tidy(v: f64, places: i32) -> f64 {
 mod tests {
     use super::*;
 
-    fn has(keys: &[(&str, &str)], key: &str) -> bool {
-        keys.iter().any(|(k, _)| *k == key)
-    }
-
     #[test]
     fn the_title_shows_unsaved_changes() {
         assert_eq!(project_title(Some("tour"), false), "tour");
@@ -2318,26 +2397,5 @@ mod tests {
         assert!(!messages.can_undo(), "another notice ends Undo");
         messages.note(None);
         assert_eq!(messages.left(), None);
-    }
-
-    #[test]
-    fn the_panel_lists_the_real_keys() {
-        let wheels = sending_keys(false, true);
-        let keys = ["Arrows, W A S D", "Q, E", "Space"];
-        for key in [SEND, ADD_STOP, AIM].into_iter().chain(keys) {
-            assert!(has(&wheels, key), "{key} is missing");
-        }
-        // Pausing and starting again are buttons over the 3D view.
-        for key in ["P", "R"] {
-            assert!(!has(&wheels, key), "{key} is on the toolbar");
-        }
-        let straight = sending_keys(false, false);
-        assert!(!has(&straight, "Q, E"), "it cannot step sideways");
-        // An arm's tool goes where it is sent, and keys do not drive it.
-        let arm = sending_keys(true, true);
-        assert!(has(&arm, SEND) && has(&arm, ADD_STOP));
-        for key in [AIM, "Arrows, W A S D", "Q, E"] {
-            assert!(!has(&arm, key), "{key} is not for arms");
-        }
     }
 }

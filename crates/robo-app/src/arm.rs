@@ -4,6 +4,10 @@
 //! never moves it. The same for an arm that a wheeled or legged robot
 //! carries: the picture is then from the arm's base on the robot. A pose can
 //! be saved with a name in the robot's file, for a route to go back to it.
+//! A camera on the arm shows its picture there too: a click in it moves the
+//! tool to what it shows.
+
+mod camera;
 
 use crate::files::write_atomic;
 use crate::library::Angles;
@@ -122,6 +126,8 @@ pub struct ArmWindow {
     reach: Option<Picture>,
     /// The joint values of the arm's pose "stow", found with `chain`.
     stow: Vec<f64>,
+    /// The picture of a camera on the arm.
+    camera: camera::ArmCamera,
 }
 
 /// What the row of the tool shows.
@@ -245,6 +251,7 @@ pub fn window(
             known.map_or_else(|| home.get(i).copied().unwrap_or(0.0), |(_, q)| *q)
         })
         .collect();
+    state.camera.update(&session, &prefix, &pose(&chain, &now));
     let simulated_only = session.simulated_only(which);
     let moves = session.can_move() && !simulated_only;
     let moveit_first = which > 0 && real && session.cfg.motion() == robo_msgs::Motion::MoveIt;
@@ -371,6 +378,16 @@ impl ArmWindow {
                 }
             }
         });
+        // A click in the camera's picture, as one in the views.
+        if let Some((at, later)) = self.camera.ui(ui, self.hold) {
+            self.angles = None;
+            if self.hold {
+                self.target = Some(at);
+                self.held = true;
+            } else {
+                order = Some(Order::Tool(at, later));
+            }
+        }
         if let Some([x, y, z]) = self.target {
             ui.label(format!("To x {x:.2}  y {y:.2}  z {z:.2} m"));
         }
@@ -585,7 +602,13 @@ impl ArmWindow {
             && let Some(at) = pointer
         {
             let near = |p: [f64; 3]| view.screen(p).distance(at) < 12.0;
-            let joint = (moving.iter()).position(|i| near(current[i + 1]));
+            // The nearest handle, so that one beside another is still found.
+            let spots = handles(&view, &current, &moving);
+            let gaps = spots.iter().map(|h| h.distance(at)).enumerate();
+            let joint = gaps
+                .filter(|(_, d)| *d < 12.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(k, _)| k);
             match joint {
                 Some(k) if !near(tool) => {
                     self.grab = Some(Grab::Joint(k));
@@ -814,12 +837,28 @@ fn draw(
 ) {
     let at: Vec<Pos2> = points.iter().map(|p| view.screen(*p)).collect();
     painter.add(Shape::line(at.clone(), Stroke::new(4.0, colour)));
-    for i in moving {
-        painter.circle_filled(at[i + 1], 5.0, colour);
+    for spot in handles(view, points, moving) {
+        painter.circle_filled(spot, 5.0, colour);
     }
     if let Some(tool) = at.last() {
         painter.circle_stroke(*tool, 7.0, Stroke::new(2.0, colour));
     }
+}
+
+/// Where the handle of each joint in `moving` is, on the screen: at the
+/// joint, but the first one's halfway down to the base, where it is not on
+/// top of the joints above it, as a base that turns has its joint at the
+/// top of its column, beside the shoulder's.
+fn handles(view: &View, points: &[[f64; 3]], moving: &[usize]) -> Vec<Pos2> {
+    let base = view.screen(points[0]);
+    let spot = |(n, i): (usize, &usize)| {
+        let at = view.screen(points[i + 1]);
+        match n {
+            0 => base + (at - base) * 0.5,
+            _ => at,
+        }
+    };
+    moving.iter().enumerate().map(spot).collect()
 }
 
 /// A pose's name as the robot file's key: letters, digits, - and _, with

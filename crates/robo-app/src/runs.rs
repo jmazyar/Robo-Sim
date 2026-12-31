@@ -1752,7 +1752,7 @@ pub fn page(
             if let Some(i) = trying.and_then(|t| session.index_of(&t.robot)) {
                 session.as_robot(i, Session::stop);
             }
-            runs.end_try(data, "The try was stopped.");
+            replay::finish(runs, data, "The try was stopped.");
         }
         Some(Ask::Match(motors)) => {
             // Into the file that the chosen robot is made from: every robot

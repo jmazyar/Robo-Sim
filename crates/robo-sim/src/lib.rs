@@ -3,10 +3,12 @@
 //! faster than real time.
 
 mod devices;
+mod events;
 mod faults;
 pub mod live;
 mod look;
 mod pilot;
+mod power;
 mod robots;
 pub mod scene;
 mod skin;
@@ -14,10 +16,12 @@ pub mod suite;
 mod water;
 
 pub use devices::{Echo, HeadState, Heard, LightState};
+pub use events::{EventMemory, Events};
 pub use faults::Faults;
 pub use live::Live;
 pub use look::{Heat, Label, Labels, Look, ROOM, Thing, kind_colour};
 pub use pilot::{Pilot, Runner};
+pub use power::{BATTERY_EMPTY, BatteryState, Wheels};
 pub use robots::{Stroke, ToolView};
 pub use scene::Scene;
 pub use skin::BodyJoint;
@@ -161,6 +165,9 @@ struct Body {
     /// Its lights, pan-tilt heads, positioning, compass, barometer, touch
     /// sensors and force-torque sensor.
     devices: devices::Devices,
+    /// Its battery and its wheel encoders, if its file has them.
+    charge: Option<power::Charge>,
+    counter: Option<power::Counter>,
     /// For a robot that drives or walks: the cosine of its `max_slope`.
     /// Ground less steep than that is not a wall to its 2D laser scanners.
     gentle: Option<f32>,
@@ -246,6 +253,8 @@ impl Body {
             parts,
             found: None,
             devices,
+            charge: power::Charge::of(cfg),
+            counter: power::Counter::of(cfg, 1),
             gentle: cfg.max_slope().map(|s| s.to_radians().cos() as f32),
         })
     }
@@ -257,6 +266,9 @@ impl Body {
         self.sensors = FaultySensors::new(seed);
         self.sensors.faults = faults;
         self.sensors.imu = imu;
+        if let Some(counter) = &mut self.counter {
+            counter.reseed(seed);
+        }
     }
 
     /// How many of the simulation's `visuals` are its own.
@@ -661,6 +673,11 @@ impl Simulation {
         for body in &mut self.bodies {
             // Commands that arrive while the connection is cut off are lost.
             let lost = body.sensors.cut_off(now);
+            // An empty battery stops the robot.
+            if body.charge.as_ref().is_some_and(power::Charge::flat) {
+                body.sent.clear();
+                body.robot.halt();
+            }
             while body.sent.front().is_some_and(|(due, _)| *due <= now + 1e-9)
                 && let Some((_, cmd)) = body.sent.pop_front()
             {
@@ -690,6 +707,7 @@ impl Simulation {
         }
         self.world.step();
         self.moves += 1;
+        self.run_power(dt);
         for i in 0..self.bodies.len() {
             if self.left_scene(i) {
                 self.go_home(i);
@@ -1852,6 +1870,11 @@ fn check_mounts(
     for (kind, name, on) in devices.mounts() {
         check_place(kind, name, on, arms, others)?;
     }
+    for c in cfg.event_cameras() {
+        if let Some(on) = c.on.as_deref() {
+            check_place("event camera", c.called(), on, arms, others)?;
+        }
+    }
     Ok(())
 }
 
@@ -1897,6 +1920,15 @@ fn check_place(
          sit on. It has {}{tool}.",
         links.join(", ")
     );
+}
+
+/// How high above the floor the top of the body of the robot made from
+/// `cfg` is at `at`, x and y in metres from its centre, as it stands, from
+/// its 3D model: where an arm or a sensor sits on it. None without a model,
+/// or where the model's body is not.
+pub fn body_top(cfg: &RobotConfig, at: [f64; 2]) -> Option<f64> {
+    let skin = Skin::of(cfg).ok().flatten()?;
+    skin.top_at(at.map(|v| v as f32)).map(f64::from)
 }
 
 fn triangulate(

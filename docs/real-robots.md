@@ -283,10 +283,13 @@ Each of these devices may take another topic or message with a `real` table in i
 | Light `front` | `front/brightness` | std_msgs/Float32 or Float64 (0 to 1), Bool (on above 0), UInt8 (0 to 255: `scale = 0.0039216`) |
 | Head `head` | `head/joint_trajectory` | trajectory_msgs/JointTrajectory, std_msgs/Float64MultiArray (pan and tilt in radians), sensor_msgs/JointState |
 | Wrist force-torque sensor (`force_torque = true`) | `force_torque` for the first arm, `<arm name>/force_torque` for the others | geometry_msgs/WrenchStamped or Wrench (newtons and newton metres, in the sensor's frame) |
+| Wheel encoders | `[topics] joint_states`, the joints named in `joints` | sensor_msgs/JointState: ticks are the position / 2π × `ticks_per_rev`, the speed the joint's velocity × the wheel's radius |
+| Battery | `battery_state` | sensor_msgs/BatteryState, or std_msgs/Float32 or Float64 (percent; `scale = 100.0` for one that sends 0 to 1) |
+| Event camera `events` | `events/count` | std_msgs/Int32, Float32 or Float64: how many events, counted by a small node from the driver's events |
 
 A light's `on` and `colour`, and a head's `joint_states`, keep their usual topics. An arm's force-torque sensor takes its choice as `force_torque_real = { topic = "ft/wrench", message = "geometry_msgs/Wrench" }` in the arm's table.
 
-Programs read them the same way as in a simulation: `robot.radar()`, `robot.gas("co2")`, `robot.hear()` and `robot.arm.force()` give what the robot said last, or None before it said. A radar's point cloud tells no speed, so each echo's `closing` is None; a microphone tells only its loudness, as a number, so the bearing and the kind are None.
+Wheel encoders, batteries and event cameras are only read, never commanded; a program gets only an event camera's count. Programs read them the same way as in a simulation: `robot.radar()`, `robot.gas("co2")`, `robot.hear()` and `robot.arm.force()` give what the robot said last, or None before it said. A radar's point cloud tells no speed, so each echo's `closing` is None; a microphone tells only its loudness, as a number, so the bearing and the kind are None.
 
 ## Several robots at once
 

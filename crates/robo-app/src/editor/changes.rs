@@ -569,6 +569,22 @@ mod tests {
     }
 
     #[test]
+    fn a_charging_dock_is_placed_turned_and_copied() {
+        let mut s = scene();
+        let dock = add_thing(&mut s, ThingKind::Dock, Vec2::new(1.0, 1.0));
+        assert_eq!(dock, Item::Thing(ThingKind::Dock, 0));
+        turn(&mut s, dock, 90.0);
+        assert_eq!(s.docks[0].yaw, 90.0);
+        assert!(bounds(&s, dock).is_some());
+        place(&mut s, dock, Vec2::new(-2.0, 0.5));
+        assert_ne!(s.docks[0].at, [1.0, 1.0]);
+        let copy = duplicate(&mut s, dock).unwrap();
+        assert_eq!(copy, Item::Thing(ThingKind::Dock, 1));
+        assert_ne!(s.docks[0].name, s.docks[1].name);
+        s.check().unwrap();
+    }
+
+    #[test]
     fn file_names_are_plain() {
         assert_eq!(file_name("  My warehouse / 2 "), "my_warehouse___2");
         assert_eq!(file_name("../.."), "");

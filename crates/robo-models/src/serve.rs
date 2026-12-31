@@ -248,6 +248,15 @@ enum Request {
     /// What the robot's microphone hears of the scene's sounds, in the
     /// answer's `sound`. Only in a simulation.
     Sound,
+    /// What the robot's wheel encoders count, in the answer's `encoders`.
+    Encoders,
+    /// How full the robot's battery is, in the answer's `battery`.
+    Battery,
+    /// What the event camera called `name`, or the first, saw change since
+    /// it was last asked, in the answer's `events`.
+    Events {
+        name: Option<String>,
+    },
     /// Writes a recorded run, by its name in the Runs tab, or the newest
     /// without one, as a dataset to learn from: into `folder`, or the data
     /// folder's datasets, with a picture every `every` frames. Only in the
@@ -461,6 +470,122 @@ fn real_sensing(
             let sound = json!({"loudness": loudness, "bearing": null, "kind": null});
             ("sound", sound)
         }
+        Sensing::Encoders => ("encoders", real_encoders(robot, readings)?),
+        Sensing::Battery => {
+            ensure!(robot.battery().is_some(), NO_BATTERY);
+            let value = match readings.battery {
+                Some(b) => json!({
+                    "percent": round(b.percent),
+                    "volts": b.volts.map(round),
+                    "watts": null,
+                    "charging": b.charging,
+                    "dock": null,
+                    "empty": b.percent <= 0.0,
+                }),
+                None => json!({
+                    "percent": null,
+                    "volts": null,
+                    "watts": null,
+                    "charging": null,
+                    "dock": null,
+                    "empty": null,
+                }),
+            };
+            ("battery", value)
+        }
+        Sensing::Events(name) => {
+            let cameras = robot.event_cameras();
+            ensure!(!cameras.is_empty(), "the robot has no event camera in its file");
+            let k = match name.as_deref() {
+                None => 0,
+                Some(name) => (cameras.iter().position(|c| c.called() == name))
+                    .with_context(|| no_event_camera(cameras, name))?,
+            };
+            let count = readings.events.get(k).copied().flatten();
+            let events = json!({
+                "name": cameras[k].called(),
+                "count": count,
+                "width": null,
+                "height": null,
+                "brighter": null,
+                "darker": null,
+                "seconds": null,
+                "events": null,
+            });
+            ("events", events)
+        }
+    })
+}
+
+/// Said when a program asks for the battery of a robot without one.
+const NO_BATTERY: &str = "the robot has no battery in its file";
+/// Said when a program asks for the wheel encoders of a robot without them.
+const NO_ENCODERS: &str = "the robot has no wheel encoders in its file";
+/// The most events that an answer lists; it counts them all.
+const MOST_EVENTS: usize = 1000;
+
+/// What a real robot's wheel encoders said last: the ticks that its
+/// wheels' positions make, and how fast each side rolls when it tells.
+/// Null before it said.
+fn real_encoders(robot: &RobotConfig, readings: &robo_link::Readings) -> anyhow::Result<Value> {
+    let encoders = robot.encoders().context(NO_ENCODERS)?;
+    let radius = match &robot.kind {
+        robo_msgs::RobotKind::Mobile(m) => m.wheel_radius,
+        _ => 0.0,
+    };
+    let Some(wheels) = readings.wheels else {
+        let empty = json!({"ticks": null, "speed": null, "ticks_per_rev": encoders.ticks_per_rev});
+        return Ok(empty);
+    };
+    let speed = wheels.speed(radius).map(|s| s.map(round));
+    Ok(json!({
+        "ticks": wheels.ticks(encoders.ticks_per_rev),
+        "speed": speed,
+        "ticks_per_rev": encoders.ticks_per_rev,
+    }))
+}
+
+/// What is said when the robot has no event camera called `name`.
+fn no_event_camera(cameras: &[robo_msgs::EventCamera], name: &str) -> String {
+    let all: Vec<&str> = cameras.iter().map(|c| c.called()).collect();
+    format!("the robot has no event camera called '{name}'; its event cameras: {all:?}")
+}
+
+/// What each event camera of a simulated robot saw last, by its name: kept
+/// between a program's questions, as the camera compares with what it saw
+/// before.
+type EventMemories = Vec<(String, robo_sim::EventMemory)>;
+
+/// What `camera` on the `i`th robot saw change since it was last asked,
+/// for a program: how many pixels got brighter and darker, and the first
+/// of them, each as x, y and 1 for brighter or -1 for darker.
+fn events_value(
+    sim: &robo_sim::Simulation,
+    i: usize,
+    camera: &robo_msgs::EventCamera,
+    memories: &mut EventMemories,
+) -> Value {
+    let name = camera.called();
+    let k = match memories.iter().position(|(n, _)| n == name) {
+        Some(k) => k,
+        None => {
+            memories.push((name.to_owned(), robo_sim::EventMemory::default()));
+            memories.len() - 1
+        }
+    };
+    let events = sim.events_of(i, camera, &mut memories[k].1);
+    let brighter = events.brighter.iter().map(|&[x, y]| json!([x, y, 1]));
+    let darker = events.darker.iter().map(|&[x, y]| json!([x, y, -1]));
+    let listed: Vec<Value> = brighter.chain(darker).take(MOST_EVENTS).collect();
+    json!({
+        "name": name,
+        "count": events.count(),
+        "width": events.width,
+        "height": events.height,
+        "brighter": events.brighter.len(),
+        "darker": events.darker.len(),
+        "seconds": round(events.seconds),
+        "events": listed,
     })
 }
 
@@ -497,12 +622,16 @@ fn real_echoes(points: &[[f32; 3]]) -> Vec<Value> {
         .collect()
 }
 
-/// What `labels`, `radar`, `gas` and `sound` ask for.
+/// What `labels`, `radar`, `gas`, `sound`, `encoders`, `battery` and
+/// `events` ask for.
 enum Sensing {
     Labels(Option<String>),
     Radar(Option<String>),
     Gas(String),
     Sound,
+    Encoders,
+    Battery,
+    Events(Option<String>),
 }
 
 impl Sensing {
@@ -512,18 +641,23 @@ impl Sensing {
             Request::Radar { name } => Self::Radar(name.clone()),
             Request::Gas { kind } => Self::Gas(kind.clone()),
             Request::Sound => Self::Sound,
+            Request::Encoders => Self::Encoders,
+            Request::Battery => Self::Battery,
+            Request::Events { name } => Self::Events(name.clone()),
             _ => return None,
         })
     }
 
     /// The answer's key for it, and what the `i`th robot, made from `robot`,
-    /// measures. A robot without a radar, a gas sensor or a microphone in
-    /// its file gets one in its middle, to try out.
+    /// measures. A robot without a radar, a gas sensor, a microphone or an
+    /// event camera in its file gets one, to try out. `memories`: what its
+    /// event cameras saw last.
     fn value(
         &self,
         sim: &robo_sim::Simulation,
         i: usize,
         robot: &RobotConfig,
+        memories: &mut EventMemories,
     ) -> anyhow::Result<(&'static str, Value)> {
         Ok(match self {
             Self::Labels(name) => ("labels", labels_value(sim, i, robot, name.as_deref())?),
@@ -546,6 +680,37 @@ impl Sensing {
                     "kind": heard.kind,
                 });
                 ("sound", sound)
+            }
+            Self::Encoders => {
+                let wheels = sim.encoders_of(i).context(NO_ENCODERS)?;
+                let encoders = json!({
+                    "ticks": wheels.ticks,
+                    "speed": wheels.speed.map(round),
+                    "ticks_per_rev": wheels.ticks_per_rev,
+                });
+                ("encoders", encoders)
+            }
+            Self::Battery => {
+                let b = sim.battery_of(i).context(NO_BATTERY)?;
+                let battery = json!({
+                    "percent": round(b.percent),
+                    "volts": round(b.volts),
+                    "watts": round(b.watts),
+                    "charging": b.charging,
+                    "dock": b.dock,
+                    "empty": b.empty,
+                });
+                ("battery", battery)
+            }
+            Self::Events(name) => {
+                let cameras = robot.event_cameras();
+                let usual = robo_msgs::EventCamera::usual();
+                let camera = match name.as_deref() {
+                    None => cameras.first().unwrap_or(&usual),
+                    Some(name) => (cameras.iter().find(|c| c.called() == name))
+                        .with_context(|| no_event_camera(cameras, name))?,
+                };
+                ("events", events_value(sim, i, camera, memories))
             }
         })
     }
@@ -684,7 +849,7 @@ fn answer(line: &str, data: &Path, running: &mut Option<Run>) -> anyhow::Result<
             }
         },
     }
-    let run = running.as_ref().context("not started")?;
+    let run = running.as_mut().context("not started")?;
     let mut state = match run {
         Run::Sim(run) => run.state(),
         Run::Real(run) => run.state(),
@@ -1134,7 +1299,7 @@ fn add_things(sim: &robo_sim::Simulation, state: &mut Value) {
 }
 
 /// What a program can use in a scene.
-const THINGS: &str = "door, drawer, valve, gauge, button, conveyor, lift or trigger";
+const THINGS: &str = "door, drawer, valve, gauge, button, conveyor, lift, trigger or dock";
 
 /// A kind of thing in a scene, by its name, such as "door".
 fn thing_kind(word: &str) -> anyhow::Result<robo_sim::scene::ThingKind> {
@@ -1410,9 +1575,9 @@ impl Running {
         self.guest.seats[i].photos(&self.runner, &self.seen[i], names)
     }
 
-    fn sensing(&self, ask: &Sensing) -> anyhow::Result<(&'static str, Value)> {
-        let seat = &self.guest.seats[self.guest.asked];
-        ask.value(&self.runner.sim, seat.index, &seat.robot)
+    fn sensing(&mut self, ask: &Sensing) -> anyhow::Result<(&'static str, Value)> {
+        let seat = &mut self.guest.seats[self.guest.asked];
+        ask.value(&self.runner.sim, seat.index, &seat.robot, &mut seat.events)
     }
 }
 
@@ -1817,6 +1982,8 @@ struct Seat {
     hearing: Option<f64>,
     /// The last goal that the program gave it: see [`Guest::goal_of`].
     goal: Option<(u32, [f64; 3], [f64; 4])>,
+    /// What its event cameras saw last, for a program's `events`.
+    events: EventMemories,
 }
 
 impl Seat {
@@ -1837,6 +2004,7 @@ impl Seat {
             manual: None,
             hearing: None,
             goal: None,
+            events: Vec::new(),
         })
     }
 
@@ -1884,7 +2052,8 @@ impl Seat {
             state["captures"] = json!(captures);
         }
         if let Some(ask) = sensing {
-            let (key, value) = ask.value(&runner.sim, self.index, &self.robot)?;
+            let robot = &self.robot;
+            let (key, value) = ask.value(&runner.sim, self.index, robot, &mut self.events)?;
             state[key] = value;
         }
         // A simulated robot has no speaker and hears nothing.
@@ -2038,7 +2207,7 @@ impl Seat {
             Request::Look { .. } | Request::Feel { .. } | Request::Say { .. } => {}
             Request::Photo { .. } | Request::State => {}
             Request::Labels { .. } | Request::Radar { .. } | Request::Gas { .. } => {}
-            Request::Sound => {}
+            Request::Sound | Request::Encoders | Request::Battery | Request::Events { .. } => {}
             Request::Light {
                 name,
                 on,
@@ -2546,6 +2715,7 @@ impl Seat {
             Request::Labels { .. } => bail!(SIMULATED_SENSING),
             // Answered with the state, from what the robot said last.
             Request::Radar { .. } | Request::Gas { .. } | Request::Sound => {}
+            Request::Encoders | Request::Battery | Request::Events { .. } => {}
             Request::ExportRun(_) => bail!(APP_ONLY),
             // Only those that the robot file lets the app command.
             Request::Light {
@@ -4267,5 +4437,46 @@ name = "crate"
         );
         assert!(ask(Sensing::Labels(None)).is_err());
         assert!(ask(Sensing::Radar(Some("rear".into()))).is_err());
+    }
+
+    /// A real robot's wheel encoders, battery and event camera answer from
+    /// what it said last; a robot without them in its file is told so.
+    #[test]
+    fn a_real_robots_wheels_battery_and_events_are_told() {
+        let amr = include_str!("../../../robots/amr.toml");
+        let more = "\n[type.mobile.encoders]\nticks_per_rev = 1000\n\
+                    \n[type.mobile.battery]\n\
+                    \n[[type.mobile.event_camera]]\nname = \"front\"\nposition = [0.3, 0.0, 0.4]\n";
+        let robot = RobotConfig::parse(&format!("{amr}{more}")).unwrap();
+        let readings = robo_link::Readings {
+            wheels: Some(robo_link::RealWheels {
+                position: [std::f64::consts::PI, -std::f64::consts::TAU],
+                velocity: None,
+            }),
+            battery: Some(robo_link::RealBattery {
+                percent: 42.0,
+                volts: Some(23.5),
+                charging: Some(false),
+            }),
+            events: vec![Some(1200.0)],
+            ..Default::default()
+        };
+        let ask = |s: Sensing| real_sensing(&s, &robot, &readings);
+        let (key, encoders) = ask(Sensing::Encoders).unwrap();
+        assert_eq!(key, "encoders");
+        assert_eq!(encoders["ticks"], json!([500, -1000]));
+        assert!(encoders["speed"].is_null());
+        let (_, battery) = ask(Sensing::Battery).unwrap();
+        assert_eq!(battery["percent"], json!(42.0));
+        assert_eq!(battery["charging"], json!(false));
+        assert_eq!(battery["empty"], json!(false));
+        let (_, events) = ask(Sensing::Events(None)).unwrap();
+        assert_eq!((&events["name"], &events["count"]), (&json!("front"), &json!(1200.0)));
+        assert!(ask(Sensing::Events(Some("rear".into()))).is_err());
+        let plain = RobotConfig::parse(amr).unwrap();
+        let none = robo_link::Readings::default();
+        for s in [Sensing::Encoders, Sensing::Battery, Sensing::Events(None)] {
+            assert!(real_sensing(&s, &plain, &none).is_err());
+        }
     }
 }

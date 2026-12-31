@@ -3,7 +3,7 @@
 //! sensors and more arms. Each sits where its table says, on the robot's body,
 //! on a link of an arm or of the robot's 3D model, or on a pan-tilt head.
 
-use super::{Arm, RobotConfig, RobotKind};
+use super::{Arm, Drive, RobotConfig, RobotKind};
 use serde::Deserialize;
 
 /// A light on the robot: a lamp that lights up the scene, or a small LED that
@@ -700,6 +700,274 @@ impl Microphone {
     }
 }
 
+/// Wheel encoders, `[type.mobile.encoders]`: how far the wheels or tracks
+/// on each side turned, counted in ticks, and how fast each side rolls.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Encoders {
+    /// Ticks for one whole turn of a wheel.
+    pub ticks_per_rev: u32,
+    /// How far off each count is, as a share of how far the wheel turned:
+    /// 0.01 for 1 %. Wheels that slip on the floor count their slip too.
+    pub noise: f64,
+    /// Whether it sends anything.
+    pub connected: bool,
+    /// The joints of the left and the right wheel on a real robot, as its
+    /// sensor_msgs/JointState names them.
+    pub joints: [String; 2],
+    /// Where the wheels' positions, in radians, come from on a real robot.
+    /// Empty: `[topics]` joint_states.
+    pub real: Wire,
+}
+
+impl Default for Encoders {
+    fn default() -> Self {
+        Self {
+            ticks_per_rev: 1024,
+            noise: 0.005,
+            connected: true,
+            joints: ["left_wheel_joint".into(), "right_wheel_joint".into()],
+            real: Wire::default(),
+        }
+    }
+}
+
+/// A battery, `[type.mobile.battery]`: it runs down as time passes and as
+/// the robot moves, and charges while the robot stands on one of the
+/// scene's `[[dock]]`. Empty, the robot stops until it is charged.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Battery {
+    /// How much it holds when full, in watt-hours.
+    pub capacity: f64,
+    /// What the robot draws while it stands still, in watts: its computer,
+    /// its sensors, and a drone's hovering.
+    pub idle: f64,
+    /// What it draws more for each m/s that it moves, in watts.
+    pub per_speed: f64,
+    /// How full it is at the start, in percent.
+    pub start: f64,
+    /// Its voltage when empty and when full, in volts.
+    pub volts: [f64; 2],
+    /// Where its state comes from on a real robot. Empty: "battery_state",
+    /// a sensor_msgs/BatteryState. As a plain number: the percent.
+    pub real: Wire,
+}
+
+impl Default for Battery {
+    /// About a small wheeled robot's: 24 V, 100 Wh.
+    fn default() -> Self {
+        Self {
+            capacity: 100.0,
+            idle: 10.0,
+            per_speed: 40.0,
+            start: 100.0,
+            volts: [21.0, 25.2],
+            real: Wire::default(),
+        }
+    }
+}
+
+/// An event camera, `[[type.mobile.event_camera]]`: instead of whole
+/// pictures, it tells which pixels got brighter or darker since it last
+/// looked, as neuromorphic (DVS) cameras do. Still things show nothing;
+/// edges that move show up.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventCamera {
+    /// To tell several apart, such as "front". One alone may go without: it
+    /// is then called "event_camera".
+    #[serde(default)]
+    pub name: String,
+    /// Where it sits, as for sensors.
+    pub position: [f64; 3],
+    /// Which way it looks, in degrees: 0 ahead, 90 to the left.
+    #[serde(default)]
+    pub yaw: f64,
+    /// How far it looks down, in degrees.
+    #[serde(default)]
+    pub tilt: f64,
+    /// How wide it sees, in degrees.
+    #[serde(default = "EventCamera::default_fov")]
+    pub fov: f64,
+    /// Pixels across and down.
+    #[serde(default = "EventCamera::default_size")]
+    pub size: [usize; 2],
+    /// How much a pixel's brightness must change before it tells, as the
+    /// change of its logarithm: 0.2 is about 20 %.
+    #[serde(default = "EventCamera::default_threshold")]
+    pub threshold: f64,
+    /// The farthest it sees, in metres.
+    #[serde(default = "EventCamera::default_range")]
+    pub range: f64,
+    /// What it sits on, as a sensor's `on`. None: the body.
+    #[serde(default)]
+    pub on: Option<String>,
+    /// Where the number of its events comes from on a real robot. Empty:
+    /// `<name>/count`, a std_msgs/Int32.
+    #[serde(default)]
+    pub real: Wire,
+}
+
+impl EventCamera {
+    fn default_fov() -> f64 {
+        70.0
+    }
+
+    fn default_size() -> [usize; 2] {
+        [346, 260]
+    }
+
+    fn default_threshold() -> f64 {
+        0.2
+    }
+
+    fn default_range() -> f64 {
+        20.0
+    }
+
+    /// Its name: "event_camera" for one alone without a name.
+    pub fn called(&self) -> &str {
+        match self.name.trim() {
+            "" => "event_camera",
+            name => name,
+        }
+    }
+
+    /// One at the front of the robot that looks ahead: what a simulated
+    /// robot without one in its file gets, to try it out.
+    pub fn usual() -> Self {
+        Self {
+            name: "event_camera".into(),
+            position: [0.2, 0.0, 0.4],
+            yaw: 0.0,
+            tilt: 0.0,
+            fov: Self::default_fov(),
+            size: Self::default_size(),
+            threshold: Self::default_threshold(),
+            range: Self::default_range(),
+            on: None,
+            real: Wire::default(),
+        }
+    }
+}
+
+impl RobotConfig {
+    /// The wheel encoders of a robot on wheels or tracks, if it has them.
+    pub fn encoders(&self) -> Option<&Encoders> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.encoders.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The robot's battery, if its file gives it one. An arm has none.
+    pub fn battery(&self) -> Option<&Battery> {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.battery.as_ref(),
+            RobotKind::Drone(d) => d.battery.as_ref(),
+            RobotKind::Legged(l) => l.battery.as_ref(),
+            RobotKind::Arm(_) => None,
+        }
+    }
+
+    /// The robot's event cameras. An arm has none.
+    pub fn event_cameras(&self) -> &[EventCamera] {
+        match &self.kind {
+            RobotKind::Mobile(m) => &m.event_cameras,
+            RobotKind::Drone(d) => &d.event_cameras,
+            RobotKind::Legged(l) => &l.event_cameras,
+            RobotKind::Arm(_) => &[],
+        }
+    }
+
+    /// Checks the wheel encoders, the battery and the event cameras.
+    /// `section`: such as `type.mobile`.
+    fn check_power(&self, section: &str) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        if let Some(e) = self.encoders() {
+            let at = format!("{section}.encoders");
+            let boat = matches!(&self.kind, RobotKind::Mobile(m) if m.drive == Drive::Boat);
+            ensure!(!boat, "{at}: a boat has no wheels to count; leave it out");
+            ensure!(
+                (1..=1_000_000).contains(&e.ticks_per_rev),
+                "{at}.ticks_per_rev is {}; it must be from 1 to 1000000",
+                e.ticks_per_rev
+            );
+            ensure!(
+                e.noise.is_finite() && (0.0..=0.5).contains(&e.noise),
+                "{at}.noise is {}; it must be from 0 to 0.5",
+                e.noise
+            );
+            let named = e.joints.iter().all(|j| !j.trim().is_empty());
+            ensure!(named, "{at}.joints: give the left and the right wheel's joint");
+            check_wire(&at, "encoders", &e.real)?;
+        }
+        if let Some(b) = self.battery() {
+            let at = format!("{section}.battery");
+            ensure!(
+                b.capacity.is_finite() && b.capacity > 0.0,
+                "{at}.capacity is {}; it must be more than 0",
+                b.capacity
+            );
+            let draws = [b.idle, b.per_speed];
+            ensure!(
+                draws.iter().all(|w| w.is_finite() && *w >= 0.0),
+                "{at}: idle and per_speed must not be below 0"
+            );
+            ensure!(
+                (0.0..=100.0).contains(&b.start),
+                "{at}.start is {}; it must be from 0 to 100",
+                b.start
+            );
+            let [empty, full] = b.volts;
+            ensure!(
+                empty.is_finite() && full.is_finite() && 0.0 <= empty && empty <= full,
+                "{at}.volts is {:?}; give the voltage when empty, then when full",
+                b.volts
+            );
+            check_wire(&at, "battery", &b.real)?;
+        }
+        let mount = self.can_mount();
+        let cameras = self.event_cameras();
+        let mut names = Vec::new();
+        for c in cameras {
+            let table = format!("{section}.event_camera");
+            check_name(&table, &c.name, cameras.len() > 1, &names)?;
+            names.push(c.name.as_str());
+            let at = thing_at(&table, cameras.len(), c.called());
+            check_place(&at, c.position, c.on.as_deref(), mount)?;
+            ensure!(
+                c.fov > 0.0 && c.fov < 180.0,
+                "{at}.fov is {}; it must be more than 0 and less than 180",
+                c.fov
+            );
+            let [w, h] = c.size;
+            ensure!(
+                (1..=4096).contains(&w) && (1..=4096).contains(&h),
+                "{at}.size is {:?}; each must be from 1 to 4096 pixels",
+                c.size
+            );
+            ensure!(
+                c.threshold > 0.0 && c.threshold <= 2.0,
+                "{at}.threshold is {}; it must be more than 0 and at most 2",
+                c.threshold
+            );
+            ensure!(
+                c.range.is_finite() && c.range > 0.0,
+                "{at}.range is {}; it must be more than 0",
+                c.range
+            );
+            ensure!(
+                c.yaw.is_finite() && c.tilt.is_finite(),
+                "{at}: yaw and tilt must be plain numbers"
+            );
+            check_wire(&at, "event_camera", &c.real)?;
+        }
+        Ok(())
+    }
+}
+
 impl RobotConfig {
     /// The robot's radars. An arm has none.
     pub fn radars(&self) -> &[Radar] {
@@ -732,8 +1000,8 @@ impl RobotConfig {
         }
     }
 
-    /// Checks the radars, gas sensors and microphones. `section`: such as
-    /// `type.mobile`.
+    /// Checks the radars, gas sensors and microphones, then the encoders,
+    /// battery and event cameras. `section`: such as `type.mobile`.
     fn check_sensing(&self, section: &str) -> anyhow::Result<()> {
         use anyhow::ensure;
         let mount = self.can_mount();
@@ -792,7 +1060,7 @@ impl RobotConfig {
             );
             check_wire(&at, "microphone", &m.real)?;
         }
-        Ok(())
+        self.check_power(section)
     }
 }
 
@@ -859,8 +1127,9 @@ impl Wire {
 
 /// The message types that device `key` can use on a real robot, the usual
 /// one first. Keys are the robot file's: "gps", "compass", "barometer",
-/// "radar", "gas_sensor", "microphone", "light", "pan_tilt", and
-/// "force_torque" for an arm's force-torque sensor.
+/// "radar", "gas_sensor", "microphone", "light", "pan_tilt", "encoders",
+/// "battery", "event_camera", and "force_torque" for an arm's force-torque
+/// sensor.
 pub fn wire_messages(key: &str) -> &'static [&'static str] {
     match key {
         "gps" => &["sensor_msgs/NavSatFix"],
@@ -893,6 +1162,13 @@ pub fn wire_messages(key: &str) -> &'static [&'static str] {
             "sensor_msgs/JointState",
         ],
         "force_torque" => &["geometry_msgs/WrenchStamped", "geometry_msgs/Wrench"],
+        "encoders" => &["sensor_msgs/JointState"],
+        "battery" => &[
+            "sensor_msgs/BatteryState",
+            "std_msgs/Float32",
+            "std_msgs/Float64",
+        ],
+        "event_camera" => &["std_msgs/Int32", "std_msgs/Float32", "std_msgs/Float64"],
         _ => &[],
     }
 }
@@ -906,7 +1182,8 @@ pub fn wire_is_number(message: &str) -> bool {
 impl RobotConfig {
     /// How the device of kind `key` (as `wire_messages` takes it) talks to
     /// a real robot: the `index`th of its kind in the robot file. GPS,
-    /// compass and barometer are one each: their `index` does not count.
+    /// compass, barometer, encoders and battery are one each: their `index`
+    /// does not count.
     /// A force-torque sensor's `index` is its arm's in `all_arms`.
     pub fn wire(&self, key: &str, index: usize) -> Option<&Wire> {
         match key {
@@ -919,6 +1196,9 @@ impl RobotConfig {
             "light" => self.lights().get(index).map(|l| &l.real),
             "pan_tilt" => self.pan_tilts().get(index).map(|h| &h.real),
             "force_torque" => self.all_arms().nth(index).map(|a| &a.force_torque_real),
+            "encoders" => self.encoders().map(|e| &e.real),
+            "battery" => self.battery().map(|b| &b.real),
+            "event_camera" => self.event_cameras().get(index).map(|c| &c.real),
             _ => None,
         }
     }
@@ -931,7 +1211,9 @@ impl RobotConfig {
     /// arm's force-torque sensor and `<arm name>/force_torque` for those of
     /// `more_arms`. A microphone's sound comes on
     /// `[topics]` audio, its loudness as a number on "loudness" (the second
-    /// one's on "loudness_2", and so on). Empty without such a device.
+    /// one's on "loudness_2", and so on). Wheel encoders are on `[topics]`
+    /// joint_states, a battery on "battery_state" and an event camera's
+    /// count on `<name>/count`. Empty without such a device.
     pub fn usual_topic(&self, key: &str, index: usize, message: &str) -> String {
         let topics = &self.topics;
         let sound = message.trim() == "audio_common_msgs/AudioData";
@@ -964,6 +1246,11 @@ impl RobotConfig {
                     .map(|a| format!("{}/force_torque", a.name.trim()))
                     .unwrap_or_default(),
             },
+            "encoders" if self.encoders().is_some() => topics.joint_states.trim().to_owned(),
+            "battery" if self.battery().is_some() => "battery_state".to_owned(),
+            "event_camera" => (self.event_cameras().get(index))
+                .map(|c| format!("{}/count", c.called()))
+                .unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -1094,6 +1381,39 @@ mod tests {
             Err(e) => format!("{e:#}"),
         };
         assert!(error.contains("force_torque_real.message"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn encoders_battery_and_event_cameras_are_read_and_checked() -> anyhow::Result<()> {
+        let amr = include_str!("../../../../robots/amr.toml");
+        let more = "\n[type.mobile.encoders]\nticks_per_rev = 2048\n\
+                    \n[type.mobile.battery]\ncapacity = 50.0\nstart = 80.0\n\
+                    \n[[type.mobile.event_camera]]\nposition = [0.3, 0.0, 0.4]\n";
+        let cfg = RobotConfig::parse(&format!("{amr}{more}"))?;
+        assert_eq!(cfg.encoders().map(|e| e.ticks_per_rev), Some(2048));
+        assert_eq!(cfg.battery().map(|b| b.start), Some(80.0));
+        assert_eq!(cfg.event_cameras()[0].size, [346, 260]);
+        assert_eq!(cfg.event_cameras()[0].called(), "event_camera");
+        assert_eq!(cfg.wire_topic("encoders", 0), "joint_states");
+        assert_eq!(cfg.wire_message("encoders", 0), "sensor_msgs/JointState");
+        assert_eq!(cfg.wire_topic("battery", 0), "battery_state");
+        assert_eq!(cfg.wire_message("battery", 0), "sensor_msgs/BatteryState");
+        assert_eq!(cfg.wire_topic("event_camera", 0), "event_camera/count");
+        assert_eq!(cfg.wire_message("event_camera", 0), "std_msgs/Int32");
+        // Without them, nothing.
+        let plain = RobotConfig::parse(amr)?;
+        assert!(plain.encoders().is_none() && plain.battery().is_none());
+        assert_eq!(plain.wire_topic("battery", 0), "");
+        let wrong = [
+            "\n[type.mobile.encoders]\nticks_per_rev = 0\n",
+            "\n[type.mobile.battery]\nstart = 120.0\n",
+            "\n[type.mobile.battery]\nvolts = [25.0, 20.0]\n",
+            "\n[[type.mobile.event_camera]]\nposition = [0.0, 0.0, 0.3]\nthreshold = 0.0\n",
+        ];
+        for wrong in wrong {
+            assert!(RobotConfig::parse(&format!("{amr}{wrong}")).is_err(), "{wrong}");
+        }
         Ok(())
     }
 }

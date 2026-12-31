@@ -129,6 +129,35 @@ pub enum Win {
 }
 
 impl Win {
+    /// The groups of View > Windows, in their order there.
+    pub const GROUPS: [&str; 5] = ["Robot", "Tasks", "Scene and data", "Tools", "Settings"];
+
+    /// The group of View > Windows that it is in.
+    pub fn group(self) -> &'static str {
+        match self {
+            Win::Rig => "Robot",
+            Win::Fit => "Robot",
+            Win::Properties => "Robot",
+            Win::Sensors => "Robot",
+            Win::Poses => "Robot",
+            Win::Arm => "Robot",
+            Win::Pad => "Robot",
+            Win::Faults => "Robot",
+            Win::Navigation => "Tasks",
+            Win::Program => "Tasks",
+            Win::Missions => "Tasks",
+            Win::Voice => "Tasks",
+            Win::Scenes => "Scene and data",
+            Win::Displays => "Scene and data",
+            Win::Graphs => "Scene and data",
+            Win::Terminal => "Tools",
+            Win::Python => "Tools",
+            Win::Robots => "Tools",
+            Win::Settings => "Settings",
+            Win::Ai => "Settings",
+        }
+    }
+
     /// As the window is titled.
     pub fn title(self) -> &'static str {
         match self {
@@ -501,102 +530,102 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     ),
     (
         A::Window(Win::Program),
-        "View › Windows › Program",
+        "View › Windows › Tasks › Program",
         "Show or hide the Program window",
     ),
     (
         A::Window(Win::Navigation),
-        "View › Windows › Navigation",
+        "View › Windows › Tasks › Navigation",
         "Show or hide the Navigation window: Route, Map and Runs",
     ),
     (
         A::Window(Win::Missions),
-        "View › Windows › AI missions",
+        "View › Windows › Tasks › AI missions",
         "Show or hide the AI missions window",
     ),
     (
         A::Window(Win::Graphs),
-        "View › Windows › Graphs",
+        "View › Windows › Scene and data › Graphs",
         "Show or hide the Graphs window",
     ),
     (
         A::Window(Win::Terminal),
-        "View › Windows › Terminal",
+        "View › Windows › Tools › Terminal",
         "Show or hide the Terminal window",
     ),
     (
         A::Window(Win::Python),
-        "View › Windows › Python setup",
+        "View › Windows › Tools › Python setup",
         "Show or hide the Python setup window",
     ),
     (
         A::Window(Win::Robots),
-        "View › Windows › Get robots",
+        "View › Windows › Tools › Get robots",
         "Show or hide the Get robots window",
     ),
     (
         A::Window(Win::Displays),
-        "View › Windows › Displays",
+        "View › Windows › Scene and data › Displays",
         "Show or hide the Displays window",
     ),
     (
         A::Window(Win::Sensors),
-        "View › Windows › Sensors",
+        "View › Windows › Robot › Sensors",
         "Show or hide the Sensors window",
     ),
     (
         A::Window(Win::Fit),
-        "View › Windows › Choose sensors",
+        "View › Windows › Robot › Choose sensors",
         "Show or hide the Choose sensors window",
     ),
     (
         A::Window(Win::Rig),
-        "View › Windows › Mount",
+        "View › Windows › Robot › Mount",
         "Show or hide the Mount window",
     ),
     (
         A::Window(Win::Properties),
-        "View › Windows › Robot properties",
+        "View › Windows › Robot › Robot properties",
         "Show or hide the Robot properties window",
     ),
     (
         A::Window(Win::Voice),
-        "View › Windows › Voice",
+        "View › Windows › Tasks › Voice",
         "Show or hide the Voice window",
     ),
     (
         A::Window(Win::Faults),
-        "View › Windows › Faults",
+        "View › Windows › Robot › Faults",
         "Show or hide the Faults window",
     ),
     (
         A::Window(Win::Poses),
-        "View › Windows › Poses",
+        "View › Windows › Robot › Poses",
         "Show or hide the Poses window",
     ),
     (
         A::Window(Win::Pad),
-        "View › Windows › Drive pad",
+        "View › Windows › Robot › Drive pad",
         "Show or hide the Drive pad",
     ),
     (
         A::Window(Win::Arm),
-        "View › Windows › Move the arm",
+        "View › Windows › Robot › Move the arm",
         "Show or hide the Move the arm window",
     ),
     (
         A::Window(Win::Scenes),
-        "View › Windows › Scenes",
+        "View › Windows › Scene and data › Scenes",
         "Show or hide the Scenes window",
     ),
     (
         A::Window(Win::Settings),
-        "View › Windows › Settings",
+        "View › Windows › Settings › Settings",
         "Show or hide the Settings window",
     ),
     (
         A::Window(Win::Ai),
-        "View › Windows › AI settings",
+        "View › Windows › Settings › AI settings",
         "Show or hide the AI settings window",
     ),
     (
@@ -1350,6 +1379,19 @@ mod tests {
             let rest = &ACTIONS[i + 1..];
             let twice = rest.iter().any(|(a, p, _)| a == action || p == path);
             assert!(!twice, "{path} is in the table twice");
+        }
+    }
+
+    /// Every window is in one of the groups of View > Windows, and its entry
+    /// says so.
+    #[test]
+    fn windows_are_in_their_groups() {
+        for (action, path, _) in ACTIONS {
+            if let A::Window(w) = action {
+                assert!(Win::GROUPS.contains(&w.group()), "{path}");
+                let group = format!("View › Windows › {} › ", w.group());
+                assert!(path.starts_with(&group), "{path}");
+            }
         }
     }
 

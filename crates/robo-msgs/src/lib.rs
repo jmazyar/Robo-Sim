@@ -559,6 +559,37 @@ pub struct FluidPressure {
     pub variance: f64,
 }
 
+/// `sensor_msgs/BatteryState`: how full a battery is, its voltage, and
+/// whether it charges. Numbers that it does not measure are not a number.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatteryState {
+    pub header: Header,
+    pub voltage: f32,
+    pub temperature: f32,
+    pub current: f32,
+    pub charge: f32,
+    pub capacity: f32,
+    pub design_capacity: f32,
+    /// From 0 to 1.
+    pub percentage: f32,
+    pub power_supply_status: u8,
+    pub power_supply_health: u8,
+    pub power_supply_technology: u8,
+    pub present: bool,
+    pub cell_voltage: Vec<f32>,
+    pub cell_temperature: Vec<f32>,
+    pub location: String,
+    pub serial_number: String,
+}
+
+impl BatteryState {
+    pub const POWER_SUPPLY_STATUS_UNKNOWN: u8 = 0;
+    pub const POWER_SUPPLY_STATUS_CHARGING: u8 = 1;
+    pub const POWER_SUPPLY_STATUS_DISCHARGING: u8 = 2;
+    pub const POWER_SUPPLY_STATUS_NOT_CHARGING: u8 = 3;
+    pub const POWER_SUPPLY_STATUS_FULL: u8 = 4;
+}
+
 /// `std_msgs/Float64`, such as a heading in degrees.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Float64 {
@@ -974,6 +1005,22 @@ mod tests {
         assert_eq!(bytes[12..16], 2u32.to_le_bytes());
         assert_eq!(bytes[4 + 16..4 + 24], 0.25f64.to_le_bytes());
         assert_eq!(decode::<Float64MultiArray>(&bytes).unwrap(), array);
+    }
+
+    #[test]
+    fn a_battery_state_survives_a_round_trip() {
+        let battery = BatteryState {
+            header: Header::new(1.0, "base_link"),
+            voltage: 24.1,
+            percentage: 0.8,
+            power_supply_status: BatteryState::POWER_SUPPLY_STATUS_CHARGING,
+            present: true,
+            cell_voltage: vec![4.0; 6],
+            location: "slot".into(),
+            ..Default::default()
+        };
+        let bytes = encode(&battery).unwrap();
+        assert_eq!(decode::<BatteryState>(&bytes).unwrap(), battery);
     }
 
     #[test]

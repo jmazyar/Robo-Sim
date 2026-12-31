@@ -2,15 +2,19 @@
 //! robot of the run's name, chosen or not, starts where the real one
 //! started, and is told the same as it was, at the same times, while the
 //! real run is its ghost. Only ever in the simulation: a try ends at once
-//! when a real robot is connected, before it tells anything.
+//! when a real robot is connected, before it tells anything. While it runs,
+//! and at its end, it says how far the two were apart, and how long each
+//! took to reach each goal.
 
+use super::diagnose::NEAR;
 use super::told::{Order, Told};
-use super::{Runs, Tape};
+use super::{Frame, Runs, Tape, clock};
 use crate::panel::Files;
 use crate::session::Session;
-use bevy::prelude::*;
+use bevy::prelude::{Res, ResMut};
 use robo_msgs::{Pose, RobotKind, Step, Twist};
 use robo_sim::suite::Goal;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Seconds that a try may go on after the real run's end, for a robot that
@@ -27,6 +31,10 @@ const ENDED_REAL: &str = "The try ended, as a real robot was connected.";
 const ENDED_AGAIN: &str = "The try ended, as the simulation started again.";
 const ENDED_TOLD: &str = "The try ended, as the robot was told something else.";
 const OVER: &str = "The try is over.";
+/// Goals closer than this many metres to each other are the same goal.
+const SAME_GOAL: f32 = 0.01;
+/// How many goals the comparison lists at most.
+const MOST_GOALS: usize = 5;
 
 /// A run of a real robot that is being tried in the simulation.
 pub(super) struct Try {
@@ -44,6 +52,50 @@ pub(super) struct Try {
     /// The robot's count of what it was told, after the try told it
     /// something: another count means that somebody else told it.
     orders: u32,
+    /// How far apart the try and the real run were until now, and how many
+    /// of the try's frames that counts.
+    apart: Apart,
+    compared: usize,
+    /// How far apart they are now and were at most, in centimetres, as
+    /// last said: said again only when it changes.
+    shown: Option<(i32, i32)>,
+}
+
+/// How far apart the try and the real run were, frame by frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Apart {
+    /// The most, in metres, and when, in seconds into the run.
+    worst: f32,
+    worst_at: f64,
+    sum: f64,
+    count: u32,
+}
+
+impl Apart {
+    /// Counts one more moment, `t` seconds in, when they were `off` metres
+    /// apart.
+    fn add(&mut self, t: f64, off: f32) {
+        if self.count == 0 || off > self.worst {
+            self.worst = off;
+            self.worst_at = t;
+        }
+        self.sum += f64::from(off);
+        self.count += 1;
+    }
+
+    /// How far apart they were on average, in metres.
+    fn mean(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum / f64::from(self.count))
+    }
+}
+
+/// A goal of a run: where it was, when the robot was sent there, and how
+/// many seconds it took to get there, if it did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Leg {
+    goal: [f32; 3],
+    set: f64,
+    took: Option<f64>,
 }
 
 /// Why `tape` cannot be tried now, if it cannot.
@@ -109,6 +161,9 @@ pub(super) fn begin(runs: &mut Runs, session: &mut Session, tape: Arc<Tape>, nam
         start: now,
         next: 0,
         orders,
+        apart: Apart::default(),
+        compared: 0,
+        shown: None,
     });
     runs.ghost = true;
     runs.in_step = true;
@@ -134,7 +189,7 @@ pub(super) fn try_again(mut runs: ResMut<Runs>, mut session: ResMut<Session>, fi
         None
     };
     let (Some(i), None) = (i, ended) else {
-        runs.end_try(files.0.folder(), ended.unwrap_or(""));
+        finish(&mut runs, files.0.folder(), ended.unwrap_or(""));
         return;
     };
     let into = session.sim().time() - t.start;
@@ -163,9 +218,167 @@ pub(super) fn try_again(mut runs: ResMut<Runs>, mut session: ResMut<Session>, fi
         t.next = next + due;
         t.orders = orders;
     }
+    compare_new(&mut runs);
     if over {
-        runs.end_try(files.0.folder(), OVER);
+        finish(&mut runs, files.0.folder(), OVER);
     }
+}
+
+/// Ends the try for the reason `why`, and says how it compares with the
+/// real run: its saved run keeps that among its events too.
+pub(super) fn finish(runs: &mut Runs, data: &Path, why: &str) {
+    compare_new(runs);
+    let Some(t) = &runs.trying else {
+        return;
+    };
+    let recorder = runs
+        .robots
+        .get_mut(&t.robot)
+        .and_then(|r| r.recorder.as_mut());
+    let mut lines = Vec::new();
+    if let Some(tape) = recorder.map(|r| &mut r.tape) {
+        lines = summary(&t.apart, &legs(&t.tape), &legs(tape));
+        let end = tape.length();
+        for line in &lines {
+            tape.events.push((end, line.clone()));
+        }
+    }
+    if !why.is_empty() {
+        lines.push(why.to_owned());
+    }
+    runs.end_try(data, &lines.join("\n"));
+}
+
+/// Compares the frames of the try recorded since it last did with the real
+/// run at the same moments, and says how far apart they are now, when that
+/// changed: a few frames at most each time.
+fn compare_new(runs: &mut Runs) {
+    let Some(t) = &mut runs.trying else {
+        return;
+    };
+    let recorder = runs
+        .robots
+        .get(&t.robot)
+        .and_then(|r| r.recorder.as_ref());
+    let Some(tape) = recorder.map(|r| &r.tape) else {
+        return;
+    };
+    let new = tape.frames.get(t.compared..).unwrap_or_default();
+    let mut now = None;
+    for frame in new {
+        now = apart_at(&t.tape, frame);
+        if let Some(off) = now {
+            t.apart.add(frame.t, off);
+        }
+    }
+    t.compared = tape.frames.len();
+    let Some(now) = now else {
+        return;
+    };
+    let centimetres = |m: f32| (m * 100.0).round() as i32;
+    let shown = (centimetres(now), centimetres(t.apart.worst));
+    if t.shown != Some(shown) {
+        t.shown = Some(shown);
+        let worst = t.apart.worst;
+        runs.message = format!(
+            "Trying \"{}\" in the simulation. The ghost is the real run. Now {now:.2} m \
+             apart, at most {worst:.2} m.",
+            t.name
+        );
+    }
+}
+
+/// Where the robot of `tape` was at `t`, between two frames: or an arm's
+/// tool point.
+fn at_time(tape: &Tape, t: f64) -> Option<[f32; 3]> {
+    let (a, b, share) = tape.span(t)?;
+    let (a, b) = (tape.frames[a].at, tape.frames[b].at);
+    Some([0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * share))
+}
+
+/// How far apart, in metres, the try's `frame` is from where the robot of
+/// the real run was at the same moment: on the floor, or in space for an
+/// arm's tool.
+fn apart_at(real: &Tape, frame: &Frame) -> Option<f32> {
+    let then = at_time(real, frame.t)?;
+    Some(distance(then, frame.at, real.arm))
+}
+
+/// How far `a` is from `b`, in metres: on the floor, or in space for an
+/// arm's tool.
+fn distance(a: [f32; 3], b: [f32; 3], arm: bool) -> f32 {
+    let flat = (a[0] - b[0]).hypot(a[1] - b[1]);
+    match arm {
+        true => flat.hypot(a[2] - b[2]),
+        false => flat,
+    }
+}
+
+/// The goals of a run, in order, and how long the robot took to get close
+/// to each one.
+fn legs(tape: &Tape) -> Vec<Leg> {
+    let near = NEAR[usize::from(tape.arm)];
+    let mut out: Vec<Leg> = Vec::new();
+    for frame in &tape.frames {
+        if let Some(goal) = frame.goal {
+            let same = out
+                .last()
+                .is_some_and(|l| distance(l.goal, goal, true) < SAME_GOAL);
+            if !same {
+                out.push(Leg {
+                    goal,
+                    set: frame.t,
+                    took: None,
+                });
+            }
+        }
+        if let Some(leg) = out.last_mut().filter(|l| l.took.is_none())
+            && distance(frame.at, leg.goal, tape.arm) <= near
+        {
+            leg.took = Some(frame.t - leg.set);
+        }
+    }
+    out
+}
+
+/// How the try compared with the real run, in a few short lines: how far
+/// apart they were, and how long each took to reach each goal.
+fn summary(apart: &Apart, real: &[Leg], tried: &[Leg]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(mean) = apart.mean() {
+        let (worst, when) = (apart.worst, clock(apart.worst_at));
+        lines.push(format!(
+            "Compared with the real run: at most {worst:.2} m apart, at {when}, and \
+             {mean:.2} m on average."
+        ));
+    }
+    let took = |leg: Option<&Leg>| match leg.and_then(|l| l.took) {
+        Some(seconds) => format!("{seconds:.1} s"),
+        None => "not reached".to_owned(),
+    };
+    let goals = real.len().max(tried.len());
+    for n in 0..goals.min(MOST_GOALS) {
+        let (a, b) = (real.get(n), tried.get(n));
+        let mut line = format!(
+            "Goal {}: real robot {}, simulation {}",
+            n + 1,
+            took(a),
+            took(b)
+        );
+        if let (Some(a), Some(b)) = (a.and_then(|l| l.took), b.and_then(|l| l.took)) {
+            let by = b - a;
+            if by.abs() >= 0.05 {
+                let which = if by > 0.0 { "slower" } else { "faster" };
+                line.push_str(&format!(" ({:.1} s {which})", by.abs()));
+            }
+        }
+        line.push('.');
+        lines.push(line);
+    }
+    if goals > MOST_GOALS {
+        lines.push(format!("And {} more goals.", goals - MOST_GOALS));
+    }
+    lines
 }
 
 /// Tells the simulated robot `told`, as the real one was told it.
@@ -201,5 +414,108 @@ fn tell(session: &mut Session, told: &Told) {
         }
         Told::Drive(None) => session.manual(None),
         Told::Stop => session.stop(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run of a robot that goes along x at `speed` from 0, ten frames a
+    /// second for `seconds`, with the goal `goal(t)` at each moment.
+    fn going(seconds: f64, speed: f32, goal: impl Fn(f64) -> Option<[f32; 3]>) -> Tape {
+        let mut tape = Tape::new("AMR", "Empty", 1, false);
+        let n = (seconds * 10.0).round() as usize;
+        tape.frames = (0..=n)
+            .map(|i| {
+                let t = i as f64 / 10.0;
+                Frame {
+                    t,
+                    at: [speed * t as f32, 0.0, 0.0],
+                    goal: goal(t),
+                    ..Frame::default()
+                }
+            })
+            .collect();
+        tape
+    }
+
+    fn to_one(_: f64) -> Option<[f32; 3]> {
+        Some([1.0, 0.0, 0.0])
+    }
+
+    #[test]
+    fn each_goal_is_timed_from_when_it_was_set() {
+        let goal = |t: f64| match t < 3.0 {
+            true => Some([1.0, 0.0, 0.0]),
+            false => Some([2.0, 0.0, 0.0]),
+        };
+        let found = legs(&going(5.0, 0.4, goal));
+        assert_eq!(found.len(), 2);
+        // Within 0.3 m of x 1 at x 0.72, at 1.8 s.
+        assert!((found[0].took.unwrap() - 1.8).abs() < 1e-6);
+        // Set at 3 s, within 0.3 m of x 2 at x 1.72, at 4.3 s.
+        assert!((found[1].set - 3.0).abs() < 1e-6);
+        assert!((found[1].took.unwrap() - 1.3).abs() < 1e-6);
+        // A goal that it never got close to.
+        let far = |_: f64| Some([9.0, 0.0, 0.0]);
+        assert_eq!(legs(&going(2.0, 0.4, far))[0].took, None);
+    }
+
+    #[test]
+    fn the_real_run_is_found_between_its_frames() {
+        let mut real = Tape::new("AMR", "Empty", 1, false);
+        real.frames = [(0.0, 0.0), (1.0, 2.0)]
+            .map(|(t, x)| Frame {
+                t,
+                at: [x, 0.0, 0.0],
+                ..Frame::default()
+            })
+            .into();
+        let at = at_time(&real, 0.25).unwrap();
+        assert!((at[0] - 0.5).abs() < 1e-6);
+        // After its end, where it stopped.
+        assert!((at_time(&real, 9.0).unwrap()[0] - 2.0).abs() < 1e-6);
+        // An arm's tool counts up and down too; a robot only on the floor.
+        assert!((distance([0.0; 3], [3.0, 0.0, 4.0], true) - 5.0).abs() < 1e-6);
+        assert!((distance([0.0; 3], [3.0, 0.0, 4.0], false) - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_slower_try_is_compared_with_the_real_run() {
+        let real = going(3.0, 0.4, to_one);
+        let tried = going(3.0, 0.3, to_one);
+        let mut apart = Apart::default();
+        for frame in &tried.frames {
+            apart.add(frame.t, apart_at(&real, frame).unwrap());
+        }
+        // 0.1 m further apart each second.
+        assert!((apart.worst - 0.3).abs() < 1e-5);
+        assert!((apart.worst_at - 3.0).abs() < 1e-6);
+        assert!((apart.mean().unwrap() - 0.15).abs() < 1e-5);
+        let lines = summary(&apart, &legs(&real), &legs(&tried));
+        let first = "Compared with the real run: at most 0.30 m apart, at 0:03, and 0.15 m on \
+                     average.";
+        assert_eq!(lines[0], first);
+        let second = "Goal 1: real robot 1.8 s, simulation 2.4 s (0.6 s slower).";
+        assert_eq!(lines[1], second);
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn goals_not_reached_and_many_goals_are_said_briefly() {
+        let leg = |took| Leg {
+            goal: [0.0; 3],
+            set: 0.0,
+            took,
+        };
+        let real = vec![leg(Some(2.0)); 7];
+        let tried = vec![leg(None)];
+        let lines = summary(&Apart::default(), &real, &tried);
+        // Nothing to say how far apart before a frame was compared.
+        assert_eq!(lines[0], "Goal 1: real robot 2.0 s, simulation not reached.");
+        assert_eq!(lines[1], "Goal 2: real robot 2.0 s, simulation not reached.");
+        assert_eq!(lines.len(), MOST_GOALS + 1);
+        assert_eq!(lines[MOST_GOALS], "And 2 more goals.");
     }
 }

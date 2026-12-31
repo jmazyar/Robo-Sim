@@ -535,7 +535,7 @@ pub fn window(
                     }
                 }
             });
-            egui::CollapsingHeader::new("Doors, valves, lifts and light").show(ui, |ui| {
+            egui::CollapsingHeader::new("Doors, valves, lifts, docks and light").show(ui, |ui| {
                 egui::Grid::new("things").show(ui, |ui| {
                     for (i, (what, kind)) in things::READY_MADE.into_iter().enumerate() {
                         let button = egui::Button::new(what).min_size(egui::vec2(72.0, 0.0));

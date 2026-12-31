@@ -76,13 +76,18 @@ enum View {
     Radar,
     /// What its gas sensors smell and its microphone hears.
     Air,
+    /// Which pixels of an event camera got brighter or darker.
+    Events,
+    /// Its battery and its wheel encoders.
+    Power,
 }
 
 impl View {
-    const ALL: [View; 10] = [
+    const ALL: [View; 12] = [
         Self::Camera,
         Self::Depth,
         Self::Labels,
+        Self::Events,
         Self::Thermal,
         Self::Scan,
         Self::Radar,
@@ -90,6 +95,7 @@ impl View {
         Self::Position,
         Self::Touch,
         Self::Air,
+        Self::Power,
     ];
 
     fn name(self) -> &'static str {
@@ -104,6 +110,8 @@ impl View {
             Self::Labels => "Labels",
             Self::Radar => "Radar",
             Self::Air => "Gas, sound and force",
+            Self::Events => "Events",
+            Self::Power => "Battery and wheels",
         }
     }
 
@@ -115,12 +123,13 @@ impl View {
             Self::Scan => Some(SensorKind::Lidar),
             Self::Cloud => Some(SensorKind::Lidar3d),
             Self::Position | Self::Touch | Self::Radar | Self::Air => None,
+            Self::Events | Self::Power => None,
         }
     }
 
     /// Whether it shows numbers and words, not a picture or points.
     fn reads(self) -> bool {
-        matches!(self, Self::Position | Self::Touch | Self::Air)
+        matches!(self, Self::Position | Self::Touch | Self::Air | Self::Power)
     }
 }
 
@@ -286,6 +295,8 @@ struct Shown {
     /// while it records, the one that it records, also once another robot
     /// is chosen.
     robot: usize,
+    /// What an Events view's camera saw last, to tell what changed since.
+    events: robo_sim::EventMemory,
 }
 
 /// Something that the robot's detection sees in a picture, as `see` and
@@ -566,6 +577,7 @@ fn seeing(cfg: &RobotConfig, tile: &Tile) -> Option<robo_msgs::Camera> {
         View::Thermal => (cfg.thermals(), "thermal camera"),
         View::Scan | View::Cloud | View::Radar | View::Labels => return None,
         View::Position | View::Touch | View::Air => return None,
+        View::Events | View::Power => return None,
     };
     match pick(all, &tile.sensor, kind) {
         Ok(Some(camera)) => Some(camera.clone()),
@@ -668,6 +680,32 @@ fn simulate(session: &Session, robot: usize, tile: &Tile, shown: &mut Shown) -> 
             }));
         }
         View::Radar => radar(session, robot, tile, shown),
+        View::Events => {
+            let Some(camera) = event_camera_for(cfg, tile) else {
+                let problem = format!("It has no event camera called '{}'.", tile.sensor);
+                return none(shown, problem);
+            };
+            let events = session.sim().events_of(robot, &camera, &mut shown.events);
+            shown.readout = vec![
+                ("Brighter".to_owned(), events.brighter.len().to_string()),
+                ("Darker".to_owned(), events.darker.len().to_string()),
+            ];
+            shown.picture = Some(Arc::new(Picture {
+                width: events.width,
+                height: events.height,
+                rgba: events.rgba(),
+                metres: Vec::new(),
+            }));
+        }
+        View::Power => {
+            shown.readout = power(session.sim(), robot);
+            if shown.readout.is_empty() {
+                return none(shown, NO_POWER.to_owned());
+            }
+            if session.sim().battery_of(robot).is_some_and(|b| b.empty) {
+                shown.problem = Some(robo_sim::BATTERY_EMPTY.to_owned());
+            }
+        }
         View::Air => {
             shown.readout = air(session.sim(), robot, cfg);
             if shown.readout.is_empty() {
@@ -728,6 +766,98 @@ fn position(sim: &robo_sim::Simulation, i: usize) -> Vec<(String, String)> {
     out
 }
 
+/// What the `i`th robot's battery and wheel encoders tell now. Empty
+/// without them.
+fn power(sim: &robo_sim::Simulation, i: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(b) = sim.battery_of(i) {
+        let full = format!("{:.0} %, {:.1} V", b.percent, b.volts);
+        out.push(("Battery".to_owned(), full));
+        let now = match &b.dock {
+            Some(dock) if b.charging => format!("charges on {dock}, {:.0} W", -b.watts),
+            _ => format!("draws {:.0} W", b.watts),
+        };
+        out.push(("Power".to_owned(), now));
+    }
+    if let Some(w) = sim.encoders_of(i) {
+        out.extend(wheels(w.ticks, Some(w.speed)));
+    }
+    out
+}
+
+/// The lines for wheel encoders' ticks and speeds, left and right.
+fn wheels(ticks: [i64; 2], speed: Option<[f64; 2]>) -> Vec<(String, String)> {
+    let [left, right] = ticks;
+    let counted = format!("{left} {right}");
+    let mut out = vec![("Wheel ticks, left and right".to_owned(), counted)];
+    if let Some([left, right]) = speed {
+        let speeds = format!("{left:+.2} {right:+.2} m/s");
+        out.push(("Wheel speed, left and right".to_owned(), speeds));
+    }
+    out
+}
+
+/// What a real robot's battery and wheel encoders said last. Empty before
+/// they said something.
+fn real_power(cfg: &RobotConfig, readings: &robo_link::Readings) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Some(b) = &readings.battery {
+        let volts = b.volts.map_or_else(String::new, |v| format!(", {v:.1} V"));
+        let full = format!("{:.0} %{volts}", b.percent);
+        out.push(("Battery".to_owned(), full));
+        if let Some(charging) = b.charging {
+            let yes = if charging { "yes" } else { "no" };
+            out.push(("Charging".to_owned(), yes.to_owned()));
+        }
+    }
+    if let (Some(e), Some(w)) = (cfg.encoders(), &readings.wheels) {
+        let radius = match &cfg.kind {
+            RobotKind::Mobile(m) => m.wheel_radius,
+            _ => 0.0,
+        };
+        out.extend(wheels(w.ticks(e.ticks_per_rev), w.speed(radius)));
+    }
+    out
+}
+
+/// Why a real robot's Battery and wheels view shows nothing yet: the
+/// topics that it waits on.
+fn waiting_for_power(cfg: &RobotConfig) -> String {
+    let topics: Vec<String> = ["battery", "encoders"]
+        .into_iter()
+        .map(|key| cfg.wire_topic(key, 0))
+        .filter(|topic| !topic.is_empty())
+        .collect();
+    format!(
+        "Waiting for '{}'. Mount > Edit > On the real robot chooses their topics.",
+        topics.join("', '")
+    )
+}
+
+/// What a real robot's event camera that `tile` is for counted last.
+fn real_events(cfg: &RobotConfig, heard: &robo_link::Readings, tile: &Tile, shown: &mut Shown) {
+    let all = cfg.event_cameras();
+    let k = match tile.sensor.as_str() {
+        "" => 0,
+        name => {
+            let at = all.iter().position(|c| c.called() == name);
+            at.unwrap_or(all.len())
+        }
+    };
+    let Some(camera) = all.get(k) else {
+        let problem = format!("It has no event camera called '{}'.", tile.sensor);
+        shown.problem = Some(problem);
+        return;
+    };
+    match heard.events.get(k).copied().flatten() {
+        Some(count) => shown.readout = vec![("Events".to_owned(), format!("{count:.0}"))],
+        None => {
+            let name = camera.called();
+            shown.problem = Some(format!("Waiting for the event camera '{name}' to count."));
+        }
+    }
+}
+
 /// What a real robot's satellite positioning, compass and barometer said
 /// last. Empty before any of them said something.
 fn real_position(readings: &robo_link::Readings) -> Vec<(String, String)> {
@@ -784,6 +914,9 @@ fn own_tiles(cfg: &RobotConfig, view: View) -> Option<Vec<Tile>> {
         View::Radar => (cfg.radars().iter())
             .map(|r| r.called().to_owned())
             .collect(),
+        View::Events => (cfg.event_cameras().iter())
+            .map(|c| c.called().to_owned())
+            .collect(),
         _ => return None,
     };
     let names = if names.is_empty() {
@@ -805,6 +938,22 @@ fn gives_labels(cfg: &RobotConfig) -> bool {
 /// Whether the robot has gas sensors or a microphone.
 fn has_air(cfg: &RobotConfig) -> bool {
     !cfg.gas_sensors().is_empty() || !cfg.microphones().is_empty()
+}
+
+/// Whether the robot has a battery or connected wheel encoders.
+fn has_power(cfg: &RobotConfig) -> bool {
+    cfg.battery().is_some() || cfg.encoders().is_some_and(|e| e.connected)
+}
+
+/// The event camera that `tile` is for: the robot's of its name, or its
+/// first, or the one that the simulation makes up for a robot without one.
+fn event_camera_for(cfg: &RobotConfig, tile: &Tile) -> Option<robo_msgs::EventCamera> {
+    let all = cfg.event_cameras();
+    if tile.sensor.is_empty() {
+        let first = all.first().cloned();
+        return Some(first.unwrap_or_else(robo_msgs::EventCamera::usual));
+    }
+    all.iter().find(|c| c.called() == tile.sensor).cloned()
 }
 
 /// Whether one of its arms has a force-torque sensor, which a real robot
@@ -1158,6 +1307,20 @@ fn from_robot(
         }
         return;
     }
+    if tile.view == View::Power {
+        shown.readout = real_power(cfg, &robot.readings);
+        if shown.readout.is_empty() {
+            shown.problem = Some(waiting_for_power(cfg));
+        }
+        return;
+    }
+    if tile.view == View::Events {
+        if due {
+            shown.readout.clear();
+            real_events(cfg, &robot.readings, tile, shown);
+        }
+        return;
+    }
     // Its gas sensors, microphones and radars: worked out only when due.
     if matches!(tile.view, View::Radar | View::Air) {
         if due {
@@ -1198,6 +1361,7 @@ fn from_robot(
         (View::Cloud | View::Scan, None) => cfg.topics.cloud.clone(),
         (View::Position | View::Touch, None) => String::new(),
         (View::Labels | View::Radar | View::Air, None) => String::new(),
+        (View::Events | View::Power, None) => String::new(),
     };
     if topic.trim().is_empty() {
         shown.problem = Some(NO_TOPIC.to_owned());
@@ -1496,6 +1660,8 @@ fn choices(cfg: &RobotConfig, sensors: &[SensorInfo], real: bool) -> Vec<Tile> {
             // A real robot's radars and gas sensors send what they measure.
             View::Radar => arm || (real && cfg.radars().is_empty()),
             View::Air => !has_air(cfg) && !(real && has_force(cfg)),
+            View::Events => arm || (real && cfg.event_cameras().is_empty()),
+            View::Power => !has_power(cfg),
             _ => false,
         };
         if skip {
@@ -1629,8 +1795,8 @@ fn view(
         let fit = match tile.view {
             View::Scan | View::Cloud | View::Radar => shown.orbit == Orbit::BEHIND,
             View::Camera | View::Depth | View::Thermal => shown.lens == Lens::default(),
-            View::Labels => shown.lens == Lens::default(),
-            View::Position | View::Touch | View::Air => true,
+            View::Labels | View::Events => shown.lens == Lens::default(),
+            View::Position | View::Touch | View::Air | View::Power => true,
         };
         if !fit && ui.small_button("Fit").on_hover_text(FIT).clicked() {
             shown.orbit = Orbit::BEHIND;
@@ -1692,8 +1858,19 @@ fn view(
                 show_picture(ui, shown, &picture, sight, None, None);
             }
         }
+        View::Events => {
+            readout(ui, i, shown);
+            let camera = event_camera_for(cfg, tile);
+            if let (Some(picture), Some(camera)) = (shown.picture.clone(), camera) {
+                let sight = Sight {
+                    fov: camera.fov,
+                    fisheye: false,
+                };
+                show_picture(ui, shown, &picture, sight, None, None);
+            }
+        }
         View::Cloud => cloud(ui, shown, true),
-        View::Position | View::Touch | View::Air => readout(ui, i, shown),
+        View::Position | View::Touch | View::Air | View::Power => readout(ui, i, shown),
         View::Camera | View::Depth | View::Thermal => {
             if let Some(picture) = shown.picture.clone() {
                 let (sight, depth) = camera_lens(cfg, &tile.sensor);
@@ -1738,6 +1915,14 @@ const NO_AIR: &str = "The robot's file has no gas sensors or microphone.";
 const REAL_RADAR: &str = "From above: up is ahead. The points that the real radar sent last.";
 const REAL_AIR_WAITS: &str = "Nothing came from the robot's gas sensors or microphones yet. \
                               Mount > Edit > On the real robot chooses their topics.";
+const EVENTS: &str = "Grey where nothing changed, white where a pixel got brighter and black \
+    where it got darker since the last look. Still things show nothing; edges that move do.";
+const MADE_UP_EVENTS: &str = "The robot's file has no event camera, so this is what one at its \
+    front would see: white got brighter, black got darker.";
+const REAL_EVENTS: &str = "How many events the real event camera counted last.";
+const POWER: &str = "How full its battery is and what it draws, and how far its wheels turned, \
+    in ticks of their encoders. A charging dock in the scene charges a robot on it.";
+const NO_POWER: &str = "The robot's file has no battery or wheel encoders.";
 const SIMULATED_VIEW: &str = "Simulated only: Robo-Sim makes this up in the simulation, and does \
     not read it from a real robot.";
 /// Things at most in a list beside a labelled picture or radar view.
@@ -1796,6 +1981,10 @@ fn about(cfg: &RobotConfig, view: View, real: bool) -> Option<&'static str> {
         View::Radar if cfg.radars().is_empty() => Some(MADE_UP_RADAR),
         View::Radar => Some(RADAR),
         View::Air => Some(AIR),
+        View::Events if real => Some(REAL_EVENTS),
+        View::Events if cfg.event_cameras().is_empty() => Some(MADE_UP_EVENTS),
+        View::Events => Some(EVENTS),
+        View::Power => Some(POWER),
         View::Camera | View::Thermal | View::Cloud => None,
     }
 }
@@ -2373,14 +2562,14 @@ impl Frame {
     fn of(view: View, shown: &Shown) -> Option<Self> {
         let picture = |depth| shown.picture.clone().map(|p| Self::Picture(p, depth));
         match view {
-            View::Camera | View::Thermal | View::Labels => picture(false),
+            View::Camera | View::Thermal | View::Labels | View::Events => picture(false),
             View::Depth => picture(true),
             View::Scan | View::Radar if !shown.dots.is_empty() => {
                 Some(Self::Scan(shown.dots.clone()))
             }
             View::Cloud if !shown.points.is_empty() => Some(Self::Points(shown.points.clone())),
             View::Scan | View::Cloud | View::Radar => None,
-            View::Position | View::Touch | View::Air => None,
+            View::Position | View::Touch | View::Air | View::Power => None,
         }
     }
 
@@ -2580,7 +2769,8 @@ fn capture_buttons(ui: &mut egui::Ui, data: &Path, tile: &Tile, shown: &mut Show
         View::Scan | View::Radar => SAVE_SCAN,
         View::Cloud => SAVE_POINTS,
         View::Camera | View::Depth | View::Thermal | View::Labels => SAVE_PICTURE,
-        View::Position | View::Touch | View::Air => "A readout is not saved.",
+        View::Events => SAVE_PICTURE,
+        View::Position | View::Touch | View::Air | View::Power => "A readout is not saved.",
     };
     let frame = Frame::of(tile.view, shown);
     let save = egui::Button::new("📷 Save").small();
@@ -2651,7 +2841,7 @@ fn start_recording(data: &Path, tile: &Tile) -> Recording {
     });
     let pictures = matches!(
         tile.view,
-        View::Camera | View::Depth | View::Thermal | View::Labels
+        View::Camera | View::Depth | View::Thermal | View::Labels | View::Events
     );
     Recording {
         folder,
@@ -3077,6 +3267,37 @@ mod tests {
             depth && sight.fov > 0.0,
             "the made-up camera measures depth"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn event_cameras_and_batteries_have_views_of_their_own() -> anyhow::Result<()> {
+        let amr = include_str!("../../../robots/amr.toml");
+        let views = |cfg: &RobotConfig, real: bool, view: View| -> Vec<Tile> {
+            let all = choices(cfg, &cfg.sensors(), real);
+            all.into_iter().filter(|t| t.view == view).collect()
+        };
+        // Without them, the simulation makes an event camera up, but a real
+        // robot shows none, and nothing tells of a battery.
+        let plain = RobotConfig::parse(amr)?;
+        assert_eq!(views(&plain, false, View::Events).len(), 1);
+        assert!(views(&plain, true, View::Events).is_empty());
+        assert!(views(&plain, false, View::Power).is_empty());
+        let more = "\n[type.mobile.battery]\ncapacity = 50.0\n\
+                    \n[[type.mobile.event_camera]]\nname = \"front\"\nposition = [0.3, 0.0, 0.4]\n\
+                    \n[[type.mobile.event_camera]]\nname = \"rear\"\nposition = [-0.3, 0.0, 0.4]\n";
+        let cfg = RobotConfig::parse(&format!("{amr}{more}"))?;
+        let names: Vec<String> = (views(&cfg, true, View::Events).into_iter())
+            .map(|t| t.sensor)
+            .collect();
+        assert_eq!(names, ["front", "rear"]);
+        assert_eq!(views(&cfg, false, View::Power).len(), 1);
+        let rear = Tile {
+            view: View::Events,
+            sensor: "rear".into(),
+        };
+        let found = event_camera_for(&cfg, &rear).map(|c| c.position);
+        assert_eq!(found, Some([-0.3, 0.0, 0.4]));
         Ok(())
     }
 

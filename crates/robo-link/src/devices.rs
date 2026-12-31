@@ -1,6 +1,7 @@
 //! What else a real robot has besides its sensors and its arms, over ROS 2:
 //! satellite positioning, a compass, a barometer, radars, gas sensors,
-//! microphones and the arms' force-torque sensors, which the app reads, and
+//! microphones, the arms' force-torque sensors, wheel encoders, a battery and
+//! event cameras, which the app reads, and
 //! the lights and pan-tilt heads that
 //! its robot file lets the app command, with `command = true`. Nothing else
 //! is ever sent to them. A light is switched on `<name>/on` (std_msgs/Bool),
@@ -10,10 +11,11 @@
 
 use crate::ros::{Latest, Link};
 use robo_msgs::{
-    Bool, ColorRgba, Float32, Float64, Float64MultiArray, FluidPressure, Imu, Int32, JointState,
-    JointTrajectory, JointTrajectoryPoint, MagneticField, NavSatFix, NavSatStatus, PanTilt,
-    PointCloud2, RobotConfig, Time, UInt8, Wire, Wrench, WrenchStamped, encode,
+    BatteryState, Bool, ColorRgba, Float32, Float64, Float64MultiArray, FluidPressure, Imu, Int32,
+    JointState, JointTrajectory, JointTrajectoryPoint, MagneticField, NavSatFix, NavSatStatus,
+    PanTilt, PointCloud2, RobotConfig, Time, UInt8, Wire, Wrench, WrenchStamped, encode,
 };
+use std::f64::consts::TAU;
 use serde::de::DeserializeOwned;
 
 /// The air's pressure at the sea in the standard atmosphere, in pascals.
@@ -36,8 +38,8 @@ const JOINT_STATE: &str = "sensor_msgs/JointState";
 const WRENCH: &str = "geometry_msgs/Wrench";
 
 /// What a real robot's satellite positioning, compass, barometer, radars,
-/// gas sensors and microphones said last, and where its pan-tilt heads that
-/// the app turns are.
+/// gas sensors, microphones, wheel encoders, battery and event cameras said
+/// last, and where its pan-tilt heads that the app turns are.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Readings {
     /// Latitude and longitude in degrees, and the height in metres, which is
@@ -63,6 +65,47 @@ pub struct Readings {
     /// ty, tz in newton metres, in the sensor's frame. None for an arm
     /// without one.
     pub force: Vec<Option<[f64; 6]>>,
+    /// Where its left and right wheels are turned, once known.
+    pub wheels: Option<RealWheels>,
+    /// How full its battery is, once known.
+    pub battery: Option<RealBattery>,
+    /// Each event camera's last count of events, in order, once known.
+    pub events: Vec<Option<f64>>,
+}
+
+/// Where a real robot's left and right wheels are turned, as its joint
+/// states tell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RealWheels {
+    /// Left and right, in radians: + as the wheel rolls ahead.
+    pub position: [f64; 2],
+    /// How fast each turns, in rad/s, when the robot tells it.
+    pub velocity: Option<[f64; 2]>,
+}
+
+impl RealWheels {
+    /// The positions as an encoder of `ticks_per_rev` counts them.
+    pub fn ticks(&self, ticks_per_rev: u32) -> [i64; 2] {
+        let per = f64::from(ticks_per_rev) / TAU;
+        self.position.map(|q| (q * per).round() as i64)
+    }
+
+    /// How fast each side rolls, in m/s, on wheels of `wheel_radius`
+    /// metres: None when the robot does not tell how fast they turn.
+    pub fn speed(&self, wheel_radius: f64) -> Option<[f64; 2]> {
+        self.velocity.map(|v| v.map(|w| w * wheel_radius))
+    }
+}
+
+/// How full a real robot's battery is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RealBattery {
+    /// From 0 to 100.
+    pub percent: f64,
+    /// Its voltage, when it tells.
+    pub volts: Option<f64>,
+    /// Whether it charges, when it tells.
+    pub charging: Option<bool>,
 }
 
 impl Readings {
@@ -113,6 +156,47 @@ pub fn heading_of_imu(msg: &Imu) -> Option<f64> {
 pub fn force_of(msg: &Wrench) -> Option<[f64; 6]> {
     let values = msg.values();
     values.iter().all(|v| v.is_finite()).then_some(values)
+}
+
+/// Where the wheels called `joints`, left then right, are turned, and how
+/// fast, when the message has both. None without them.
+pub fn wheels_of(msg: &JointState, joints: &[String; 2]) -> Option<RealWheels> {
+    let index = |name: &String| msg.name.iter().position(|n| n == name.trim());
+    let [left, right] = [index(&joints[0])?, index(&joints[1])?];
+    let position = [*msg.position.get(left)?, *msg.position.get(right)?];
+    let known = position.iter().all(|q| q.is_finite());
+    let velocity = match (msg.velocity.get(left), msg.velocity.get(right)) {
+        (Some(&l), Some(&r)) if l.is_finite() && r.is_finite() => Some([l, r]),
+        _ => None,
+    };
+    known.then_some(RealWheels { position, velocity })
+}
+
+/// How full a battery is, from its state. None when it does not tell its
+/// percentage.
+pub fn battery_of(msg: &BatteryState) -> Option<RealBattery> {
+    let share = f64::from(msg.percentage);
+    let known = share.is_finite() && (0.0..=1.0).contains(&share);
+    let volts = f64::from(msg.voltage);
+    let charging = match msg.power_supply_status {
+        BatteryState::POWER_SUPPLY_STATUS_UNKNOWN => None,
+        status => Some(status == BatteryState::POWER_SUPPLY_STATUS_CHARGING),
+    };
+    known.then(|| RealBattery {
+        percent: 100.0 * share,
+        volts: volts.is_finite().then_some(volts),
+        charging,
+    })
+}
+
+/// A battery's percent sent as a plain number, as `wire` turns it.
+fn battery_in_percent(wire: &Wire, raw: f64) -> Option<RealBattery> {
+    let percent = number_of(wire, raw)?;
+    Some(RealBattery {
+        percent: percent.clamp(0.0, 100.0),
+        volts: None,
+        charging: None,
+    })
 }
 
 /// What a plain number `raw` from the robot means, as `wire` turns it. None
@@ -312,6 +396,9 @@ pub(crate) struct Devices {
     loudness: Vec<Option<Latest<Option<f64>>>>,
     /// In the order of `RobotConfig::all_arms`.
     force: Vec<Option<Latest<Option<[f64; 6]>>>>,
+    wheels: Option<Latest<Option<RealWheels>>>,
+    battery: Option<Latest<Option<RealBattery>>>,
+    events: Vec<Option<Latest<Option<f64>>>>,
     /// The lights that the app may switch.
     lights: Vec<Lamp>,
     heads: Vec<Head>,
@@ -322,8 +409,10 @@ pub(crate) struct Devices {
 impl Devices {
     /// Listens to the robot's positioning, compass and barometer, as far as
     /// its file has them and they are connected, to its radars, gas sensors
-    /// and microphones that send numbers, and to its heads that the app may
-    /// turn. Each on the topic and in the message that its `real` chooses.
+    /// and microphones that send numbers, to its wheel encoders, battery and
+    /// event cameras, and to its heads that the app may turn. Each on the
+    /// topic and in the message that its `real` chooses. Nothing is sent to
+    /// them.
     pub fn listen(link: &Link, cfg: &RobotConfig) -> anyhow::Result<Self> {
         let gps = match cfg.gps().filter(|g| g.connected) {
             Some(_) => {
@@ -387,6 +476,34 @@ impl Devices {
                 }
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let wheels = match cfg.encoders().filter(|e| e.connected) {
+            Some(e) => {
+                let topic = cfg.wire_topic("encoders", 0);
+                let joints = e.joints.clone();
+                listen(link, &topic, move |m: JointState| wheels_of(&m, &joints))?
+            }
+            None => None,
+        };
+        let battery = match cfg.battery() {
+            Some(b) => {
+                let topic = cfg.wire_topic("battery", 0);
+                let wire = b.real.clone();
+                let turn = move |raw: f64| battery_in_percent(&wire, raw);
+                match cfg.wire_message("battery", 0) {
+                    FLOAT32 => listen(link, &topic, move |m: Float32| turn(f64::from(m.data)))?,
+                    FLOAT64 => listen(link, &topic, move |m: Float64| turn(m.data))?,
+                    _ => listen(link, &topic, |m: BatteryState| battery_of(&m))?,
+                }
+            }
+            None => None,
+        };
+        let events = (cfg.event_cameras().iter().enumerate())
+            .map(|(k, c)| {
+                let topic = cfg.wire_topic("event_camera", k);
+                let message = cfg.wire_message("event_camera", k);
+                numbers(link, &topic, message, &c.real)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let lights = (cfg.lights().iter().enumerate())
             .filter(|(_, l)| l.command)
             .map(|(k, l)| Lamp {
@@ -405,6 +522,7 @@ impl Devices {
             radar: vec![Vec::new(); radar.len()],
             loudness: vec![None; loudness.len()],
             force: vec![None; force.len()],
+            events: vec![None; events.len()],
             ..Readings::default()
         };
         Ok(Self {
@@ -415,6 +533,9 @@ impl Devices {
             radar,
             loudness,
             force,
+            wheels,
+            battery,
+            events,
             lights,
             heads,
             now,
@@ -450,6 +571,17 @@ impl Devices {
         }
         for (was, force) in self.now.force.iter_mut().zip(&self.force) {
             if let Some(value) = force.as_ref().and_then(Latest::take) {
+                (*was, new) = (value, true);
+            }
+        }
+        if let Some(wheels) = self.wheels.as_ref().and_then(Latest::take) {
+            (self.now.wheels, new) = (wheels, true);
+        }
+        if let Some(battery) = self.battery.as_ref().and_then(Latest::take) {
+            (self.now.battery, new) = (battery, true);
+        }
+        for (was, count) in self.now.events.iter_mut().zip(&self.events) {
+            if let Some(value) = count.as_ref().and_then(Latest::take) {
                 (*was, new) = (value, true);
             }
         }
@@ -677,6 +809,56 @@ mod tests {
         // Usual: as it comes.
         assert_eq!(number_of(&Wire::default(), 12.25), Some(12.25));
         assert_eq!(number_of(&wire, f64::NAN), None);
+    }
+
+    #[test]
+    fn wheels_come_from_their_joints() {
+        let joints = ["left_wheel_joint".to_owned(), "right_wheel_joint".to_owned()];
+        let state = JointState {
+            name: vec!["arm".into(), "right_wheel_joint".into(), "left_wheel_joint".into()],
+            position: vec![0.5, TAU, -TAU / 2.0],
+            velocity: vec![0.0, 2.0, 1.0],
+            ..Default::default()
+        };
+        let back: JointState = decode(&encode(&state).unwrap()).unwrap();
+        let wheels = wheels_of(&back, &joints).unwrap();
+        assert_eq!(wheels.position, [-TAU / 2.0, TAU]);
+        assert_eq!(wheels.ticks(1000), [-500, 1000]);
+        assert_eq!(wheels.speed(0.1), Some([0.1, 0.2]));
+        // Without speeds, or without a wheel, it tells less or nothing.
+        let still = JointState {
+            velocity: Vec::new(),
+            ..back.clone()
+        };
+        assert_eq!(wheels_of(&still, &joints).unwrap().speed(0.1), None);
+        let other = ["left".to_owned(), "right".to_owned()];
+        assert_eq!(wheels_of(&back, &other), None);
+    }
+
+    #[test]
+    fn a_battery_tells_how_full_it_is() {
+        let state = BatteryState {
+            voltage: 24.5,
+            percentage: 0.75,
+            power_supply_status: BatteryState::POWER_SUPPLY_STATUS_CHARGING,
+            ..Default::default()
+        };
+        let back: BatteryState = decode(&encode(&state).unwrap()).unwrap();
+        let battery = battery_of(&back).unwrap();
+        assert_eq!(battery.percent, 75.0);
+        assert_eq!(battery.volts, Some(24.5));
+        assert_eq!(battery.charging, Some(true));
+        let unknown = BatteryState {
+            percentage: f32::NAN,
+            ..state
+        };
+        assert_eq!(battery_of(&unknown), None);
+        // Or the percent as a number, as its wire turns it.
+        let wire = Wire {
+            scale: 100.0,
+            ..Wire::default()
+        };
+        assert_eq!(battery_in_percent(&wire, 0.5).map(|b| b.percent), Some(50.0));
     }
 
     #[test]

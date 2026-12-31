@@ -162,7 +162,8 @@ const AI_BY_HAND: &str = "A robot that the AI moved was stopped or taken over, s
                           tick the switch again to let it.";
 const LEFT: &str = "The program closed its connection to the app, so the robots stopped.";
 const CHECK_SETUP: &str = "Says what this computer has for programs: Python, the AI, and \
-                           listening and speaking. Nothing is installed.";
+                           listening and speaking, below under What Python printed. Nothing is \
+                           installed.";
 /// The Python that checks the setup. It prints what is missing, and how to
 /// get it.
 const CHECK: &str = r#"import importlib.util, os, platform, shutil, subprocess
@@ -256,6 +257,9 @@ pub struct Programs {
     mission_ended: Option<bool>,
     /// The program as it was last saved by itself, every few minutes.
     autosaved: String,
+    /// What Python prints is to be scrolled into sight, as after Check
+    /// setup, whose answer shows there.
+    to_printed: bool,
 }
 
 /// See `Programs::coloured`.
@@ -431,6 +435,7 @@ impl Programs {
             let check = ui.small_button("Check setup").on_hover_text(CHECK_SETUP);
             if check.clicked() {
                 todo = Some(Todo::Check);
+                self.to_printed = true;
             }
         });
         let (robot, scene) = (&now.robot, &now.scene);
@@ -698,6 +703,9 @@ impl Programs {
                         });
                     }
                 });
+            if std::mem::take(&mut self.to_printed) {
+                ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+            }
         }
         todo
     }

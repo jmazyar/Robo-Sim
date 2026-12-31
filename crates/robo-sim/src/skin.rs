@@ -63,6 +63,10 @@ struct Hinge {
     limits: Option<[f64; 2]>,
 }
 
+/// How far around a point the top of a robot's body is looked for, in
+/// metres.
+const AROUND: f32 = 0.08;
+
 /// How many times the legs are bent closer to where the feet should be.
 const BEND_ROUNDS: usize = 12;
 /// How far a joint is turned to see how the foot moves, in rad.
@@ -390,6 +394,34 @@ impl Skin {
         self.crouch(angles, f64::from(sunk))
     }
 
+    /// How high above the floor the top of the robot's body is around `at`,
+    /// x and y in metres from the robot's centre, as it stands: the highest
+    /// point there of the model's root link and of the links fixed to it,
+    /// not of its legs or wheels. None where none of them is.
+    pub fn top_at(&self, at: [f32; 2]) -> Option<f32> {
+        let links = self.links(&Pose::IDENTITY, 0.0, &self.angles(0.0));
+        let children: Vec<usize> = self.skeleton.joints().map(|(_, c, _)| c).collect();
+        let mut body: Vec<bool> = (0..links.len()).map(|k| !children.contains(&k)).collect();
+        // A joint comes after the one that places its parent.
+        for (parent, child, moves) in self.skeleton.joints() {
+            if !moves && body[parent] {
+                body[child] = true;
+            }
+        }
+        let near = |p: Vector| (p.x - at[0]).abs() < AROUND && (p.y - at[1]).abs() < AROUND;
+        let mut top: Option<f32> = None;
+        for part in self.parts.iter().filter(|p| body[p.link]) {
+            let pose = links[part.link] * part.at;
+            for v in &part.vertices {
+                let p = pose * Vector::from(*v);
+                if near(p) {
+                    top = Some(top.map_or(p.z, |t| t.max(p.z)));
+                }
+            }
+        }
+        top
+    }
+
     /// The names of the model's links, in the URDF's order.
     pub fn link_names(&self) -> impl Iterator<Item = &str> {
         self.link_names.iter().map(String::as_str)
@@ -628,6 +660,38 @@ mod tests {
         <joint name=\"knee_r\" type=\"revolute\"><parent link=\"thigh_r\"/><child link=\"foot_r\"/>\
         <origin xyz=\"0 0 -0.2\"/><axis xyz=\"0 1 0\"/>\
         <limit lower=\"-2\" upper=\"2\" effort=\"1\" velocity=\"1\"/></joint></robot>";
+
+    /// A body 0.1 m thick, a head fixed on its front that stands 0.1 m
+    /// higher, and a leg that hangs from a hinge.
+    const BODY: &str = "<robot name=\"body\"><link name=\"body\"><visual>\
+        <geometry><box size=\"0.6 0.3 0.1\"/></geometry></visual></link>\
+        <link name=\"head\"><visual><origin xyz=\"0 0 0.1\"/>\
+        <geometry><box size=\"0.1 0.1 0.1\"/></geometry></visual></link>\
+        <link name=\"leg\"><visual><origin xyz=\"0 0 -0.1\"/>\
+        <geometry><box size=\"0.05 0.05 0.5\"/></geometry></visual></link>\
+        <joint name=\"neck\" type=\"fixed\"><parent link=\"body\"/>\
+        <child link=\"head\"/><origin xyz=\"0.25 0 0\"/></joint>\
+        <joint name=\"hip\" type=\"revolute\"><parent link=\"body\"/>\
+        <child link=\"leg\"/><origin xyz=\"0 0 0\"/><axis xyz=\"0 1 0\"/>\
+        <limit lower=\"-2\" upper=\"2\" effort=\"1\" velocity=\"1\"/></joint></robot>";
+
+    /// The top of the body is that of the model's body and what is fixed on
+    /// it, not of a leg that moves, and it stands as high as the model's
+    /// origin lifts it.
+    #[test]
+    fn the_top_of_the_body_is_found_where_it_is() {
+        let robot = urdf_rs::read_from_string(BODY).unwrap();
+        let mut skin = Skin::from_robot(&robot, Path::new(".")).unwrap();
+        skin.origin = Vector::new(0.0, 0.0, 0.3);
+        let near = |at: [f32; 2], top: f32| {
+            let found = skin.top_at(at);
+            assert!(found.is_some_and(|t| (t - top).abs() < 1e-4), "{found:?}");
+        };
+        // The leg's top, 0.15 m up, is not the body's.
+        near([0.0, 0.0], 0.35);
+        near([0.25, 0.0], 0.45);
+        assert_eq!(skin.top_at([1.0, 0.0]), None);
+    }
 
     /// A foot found along its leg alone is exactly where the whole skeleton
     /// puts it, and the legs bend the same with it, without it, and from

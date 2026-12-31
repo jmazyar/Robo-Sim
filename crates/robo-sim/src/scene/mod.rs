@@ -13,8 +13,8 @@ pub use sensing::{GasSource, Randomize, SoundSource};
 pub use terrain::{STEEP, Terrain};
 pub(crate) use things::Things;
 pub use things::{
-    Button, Conveyor, Door, Drawer, Gauge, Lift, Ramp, SceneLight, Stairs, ThingKind, ThingReading,
-    Trigger, Valve, daylight, sun_direction,
+    Button, Conveyor, Dock, Door, Drawer, Gauge, Lift, Ramp, SceneLight, Stairs, ThingKind,
+    ThingReading, Trigger, Valve, daylight, sun_direction,
 };
 
 pub use crate::water::{Water, Wind};
@@ -89,6 +89,9 @@ pub struct Scene {
     /// Areas that do something when a robot goes into them.
     #[serde(default, rename = "trigger", skip_serializing_if = "Vec::is_empty")]
     pub triggers: Vec<Trigger>,
+    /// Charging docks, where robots with a battery charge.
+    #[serde(default, rename = "dock", skip_serializing_if = "Vec::is_empty")]
+    pub docks: Vec<Dock>,
     /// The sun at a time of day, and lamps.
     #[serde(default, rename = "light", skip_serializing_if = "Vec::is_empty")]
     pub lights: Vec<SceneLight>,

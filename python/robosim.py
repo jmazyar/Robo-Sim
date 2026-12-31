@@ -868,6 +868,39 @@ class Robot:
         sound = _value(self._ask("sound"), "sound")
         return sound["loudness"], sound["bearing"], sound["kind"]
 
+    # Wheel encoders, battery and event cameras.
+
+    def encoders(self):
+        """What its wheel encoders count now, as a dict: "ticks", the ticks
+        of the left and the right wheels since the start, + as they roll
+        ahead; "speed", how fast each side rolls in m/s; and
+        "ticks_per_rev". The robot file needs [type.mobile.encoders]. A
+        real robot's come from its wheels' joint states: "speed" is None
+        when it does not send how fast they turn, and "ticks" before it
+        said anything."""
+        return _value(self._ask("encoders"), "encoders")
+
+    def battery(self):
+        """How its battery is now, as a dict: "percent" full, "volts",
+        "watts" that it draws (below 0 while it charges), whether it is
+        "charging", the "dock" that it charges on, and whether it is
+        "empty": then the robot stops until it charges. The robot file
+        needs [type.mobile.battery] (or drone, legged); the scene's [[dock]]
+        charge it. A real robot tells the percent, and the volts and
+        charging when its battery state has them; the rest is None."""
+        return _value(self._ask("battery"), "battery")
+
+    def events(self, name=None):
+        """What the event camera called `name`, or the first one, saw change
+        since it was last asked, as a dict: "count" of the pixels that got
+        brighter or darker, "brighter" and "darker" each, "width" and
+        "height" of its picture, "seconds" since it last looked, and
+        "events", the first 1000 as [x, y, 1] for brighter or [x, y, -1]
+        for darker, from the top left. Still things show nothing; edges
+        that move do. A robot without an event camera in its file gets one
+        to try out. A real robot's tells only its "count", as it said last."""
+        return _value(self._ask("events", **_with_name(name)), "events")
+
     @property
     def sensors(self):
         """Its cameras, thermal cameras, 2D and 3D lidars and range sensors:
@@ -1766,8 +1799,8 @@ def _takes_one(handler):
 
 
 class SceneThing:
-    """A door, drawer, valve, gauge, button, conveyor, lift or trigger zone
-    of the scene, which `sim.door("main")` and the like give. Only in a
+    """A door, drawer, valve, gauge, button, conveyor, lift, trigger zone or
+    charging dock of the scene, which `sim.door("main")` and the like give. Only in a
     simulation: a real robot's surroundings are not switched from here.
 
         sim.door("main").open()
@@ -1803,13 +1836,15 @@ class SceneThing:
     def value(self):
         """A door's or valve's angle in radians, how far a drawer is out or
         how high a lift is in metres, a gauge's value, a conveyor's speed
-        in m/s, or how often a button was pressed."""
+        in m/s, how often a button was pressed, or the watts that a dock
+        gives."""
         return float(self._reading()["value"])
 
     @property
     def is_on(self):
         """A door or drawer is open, a valve turned open, a button on, a
-        conveyor running, a lift moving, or a robot in a trigger zone."""
+        conveyor running, a lift moving, a robot in a trigger zone, or a
+        dock charging a robot."""
         return bool(self._reading()["on"])
 
     def angle(self):
@@ -1998,6 +2033,11 @@ class _Program:
     def zone(self, name):
         """A trigger zone of the scene: `.is_on` while a robot is in it."""
         return SceneThing(self, "trigger", name)
+
+    def dock(self, name):
+        """A charging dock of the scene: `.is_on` while it charges a robot,
+        `.value()` the watts that it gives."""
+        return SceneThing(self, "dock", name)
 
     def step(self, seconds=0.05):
         """Lets this much time pass. Returns False once the time limit is over."""

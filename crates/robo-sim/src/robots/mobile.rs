@@ -316,6 +316,29 @@ impl MobileSim {
         body.add_torque(upright - slowed, true);
     }
 
+    /// How fast its left and right wheels turn now, in rad/s, + as they
+    /// roll ahead: its two driven wheels or tracks, which slip as they do,
+    /// or else wheels `track` apart under its middle, as it moves.
+    pub(crate) fn wheel_spins(&self, world: &PhysicsWorld) -> [f32; 2] {
+        let body = &world.bodies[self.body];
+        let axle = *body.rotation() * Vector::Y;
+        let spin = |w: ImpulseJointHandle| {
+            let joint = world.impulse_joints.get(w)?;
+            let wheel = world.bodies.get(joint.body2())?;
+            Some((wheel.angvel() - body.angvel()).dot(axle))
+        };
+        if let [left, right] = self.wheels[..]
+            && let (Some(left), Some(right)) = (spin(left), spin(right))
+        {
+            return [left, right];
+        }
+        let r = self.cfg.wheel_radius as f32;
+        let ahead = body.linvel().dot(*body.rotation() * Vector::X);
+        let turn = body.angvel().dot(*body.rotation() * Vector::Z);
+        let half = self.cfg.track as f32 / 2.0;
+        [(ahead - turn * half) / r, (ahead + turn * half) / r]
+    }
+
     /// Forgets its command and how fast it was told to go.
     pub(super) fn halt(&mut self) {
         self.cmd = (Twist::default(), f64::NEG_INFINITY);

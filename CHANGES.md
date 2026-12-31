@@ -5,6 +5,19 @@ version.
 
 ## Unreleased
 
+- **An arm stands on the robot's body.** A new arm on a robot with a 3D model, such as a Go2, sits on the top of its body, not at the height of the whole robot, where it floated. An arm added before keeps its `mount`: change it in its **Edit**, or take the arm off and add it again.
+- **Things on an arm.** In **Mount…**, each arm's **+ Add… on** comes first in its part of the tree, and puts a sensor, a camera or a light on the arm's wrist at first.
+- **Turning an arm's base.** In **Move the arm**, the handle that turns the base sits halfway down it, away from the shoulder's, and a click takes the nearest handle.
+- **View → Windows as a tree.** The windows are in groups, **Robot**, **Tasks**, **Scene and data**, **Tools** and **Settings**, each a submenu that tells how many of its windows are open.
+- **Check setup shows its answer.** In the Program window, **Check setup** scrolls down to **What Python printed**, where it says what the computer has for programs.
+- **A clearer side panel.** It keeps the robot and the scene, **STOP**, why the robot waits and what to try, and **Tools for this robot**: a button for each window that fits it, such as **Drive pad**, **Move the arm**, **Poses**, **Navigation**, **Program**, **Sensors** and **Mount**. Pause, Step, Start again and the speed are only over the 3D view now, the joints' angles in **Move the arm**, and the keys in **Help → Keyboard shortcuts**.
+- **The status bar.** The robot's state shows there, not twice, and a click on the simulation's time pauses it or lets it go on.
+- **See from the arm.** In **Move the arm**, a camera on the arm shows its picture, and a click in it sends the tool to what it sees there: at the distance a depth camera measured, or on the floor. On a real arm the click waits for **Move**.
+- **Real and simulated runs compared.** **Try it in the simulation** on a real robot's run now says how far apart the two are while it runs, and at the end how far apart at worst and on average and how long each goal took each of them.
+- **Wheel encoders, a battery and charging docks, and event cameras.** Robot files take `[type.mobile.encoders]`, `[type.<kind>.battery]` and `[[type.<kind>.event_camera]]`, and scenes `[[dock]]`, which charges a robot standing on it; an empty battery stops the robot. The Sensors window shows **Events** and **Battery and wheels**, and the status bar the battery. **Mount…** adds them, with the DAVIS346, DVXplorer and Prophesee EVK4 event cameras. Programs use `robot.encoders()`, `robot.battery()`, `robot.events()` and `sim.dock(name)`, and test suites can check `state = "battery above 20"`. On real robots they are read from JointState, BatteryState and a count.
+
+## v0.0.7
+
 - **Start fresh.** **Settings → Reset** has a new last step, **Start fresh**: it moves all your data (scenes, robots, maps, runs, programs and settings) into a backup folder beside it, such as *Robo-Sim Data backup 2026-12-30 14-05*, and starts the app again as on its first day. Nothing is deleted. Python can stay installed. It asks you to type RESET first, and waits while a real robot is connected, a program runs, a run is being recorded or the scene has unsaved changes.
 - **An arm on a walking robot moves as you ask.** Joint moves and **Home** go joint by joint now, so they work for an arm carried by a robot dog too. The arm may reach below its base, beside the robot, down to the floor, and it keeps clear of its robot's body. When the arm can't go somewhere, the reason shows in red.
 - **A camera on the arm.** A camera or sensor can be added straight onto an arm's link, such as the wrist, from **Add** in the sensors window. Its picture and its 3D points move with the arm. A new preset is there for an Orbbec Gemini depth camera; check its numbers against your camera's data sheet.

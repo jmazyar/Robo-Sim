@@ -21,7 +21,7 @@ mod ur;
 
 pub use audio::Audio;
 pub use camera::{Cloud, Picture};
-pub use devices::Readings;
+pub use devices::{Readings, RealBattery, RealWheels};
 pub use driver::{Costmap, Driver, Frame, Report, Terms};
 pub use feed::{Feed, FeedControl, Kind as FeedKind, Playing, Source, offer, withdraw};
 pub use frames::Frames;

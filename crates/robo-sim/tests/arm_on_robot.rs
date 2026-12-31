@@ -297,6 +297,66 @@ fn a_carried_arm_leans_back_and_comes_home() {
     }
 }
 
+/// The angle of `name` of the robot's 3D model now.
+fn model_joint(run: &Runner, name: &str) -> f64 {
+    let joints = run.sim.body_joints_of(0);
+    let found = joints.iter().find(|j| j.name == name);
+    found.expect("a joint of the model").angle
+}
+
+/// A walking robot with a 3D model and an arm on its back, as a Go2 with an
+/// arm mounted on it, takes the arm's saved poses by name: as a step for the
+/// arm, and as a body pose. One name that the model and the arm both have
+/// moves both; one that only the arm has moves the arm, and the model keeps
+/// its pose.
+#[test]
+fn a_walking_robot_with_a_model_takes_its_arms_poses() {
+    let (_, scene) = load();
+    let mut cfg = dog_with_arm();
+    cfg.navigation.localization = Localization::Perfect;
+    let home = cfg.carried_arm().expect("an arm").home.clone();
+    let (mut up, mut wave) = (home.clone(), home.clone());
+    (up[0], wave[0]) = (0.3, -0.3);
+    let arm = cfg.arm_mut().expect("an arm");
+    arm.poses.insert("up".into(), up.clone());
+    arm.poses.insert("wave".into(), wave.clone());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let skin = cfg.skin_mut().expect("a model");
+    skin.model = Some(format!("{root}/robots/arm6.urdf").into());
+    let bend = [("joint_4".to_owned(), 0.6)].into_iter().collect();
+    skin.poses.insert("wave".into(), bend);
+    let mut run = Runner::new(&cfg, &scene).unwrap();
+    let words = |name: &str| Words::new(name).unwrap();
+    let at = |q: &[f64], pose: &[f64]| q.iter().zip(pose).all(|(a, b)| (a - b).abs() < 0.03);
+
+    run.lead.goals = vec![Step::Pose(words("up"))].into();
+    finish(&mut run, 20.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    let q = arm_joints(&mut run);
+    assert!(at(&q, &up), "the joints are {q:?}, not {up:?}");
+
+    run.lead.goals = vec![Step::Body(words("wave"))].into();
+    finish(&mut run, 20.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let state = run.lead.brain.state();
+    assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
+    let bent = model_joint(&run, "joint_4");
+    assert!((bent - 0.6).abs() < 1e-9, "the model's joint_4 is at {bent}");
+    let q = arm_joints(&mut run);
+    assert!(at(&q, &wave), "the joints are {q:?}, not {wave:?}");
+
+    // Only the arm has "home".
+    run.lead.goals = vec![Step::Body(words(HOME_POSE))].into();
+    finish(&mut run, 20.0);
+    assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
+    let bent = model_joint(&run, "joint_4");
+    assert!((bent - 0.6).abs() < 1e-9, "the model's joint_4 is at {bent}");
+    let q = arm_joints(&mut run);
+    assert!(at(&q, &home), "the joints are {q:?}, not {home:?}");
+}
+
 /// A depth camera can sit on a link of the arm that a walking robot
 /// carries, as an Orbbec Gemini at the wrist of a D1 on a Go2.
 #[test]
