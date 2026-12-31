@@ -157,7 +157,7 @@ fn an_event_camera_sees_only_what_changes() {
     assert!((turned.seconds - 0.3).abs() < 0.01, "{}", turned.seconds);
     let rgba = turned.rgba();
     assert_eq!(rgba.len(), 120 * 90 * 4);
-    assert!(rgba.chunks_exact(4).any(|p| p[0] != 128));
+    assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[0] != 128));
     // A large sensor is seen coarser, in its proportions.
     let big = robo_msgs::EventCamera {
         size: [1280, 720],
