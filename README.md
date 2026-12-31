@@ -9,6 +9,7 @@ A light robot simulator for Windows, Linux, and macOS, made to take a mission fr
 [![Built with egui](https://img.shields.io/badge/built%20with-egui-4B6EAF)](https://www.egui.rs/)
 [![Built with Rapier](https://img.shields.io/badge/built%20with-Rapier-2F855A)](https://rapier.rs/)
 [![Built with Zenoh](https://img.shields.io/badge/built%20with-Zenoh-0A5BAA)](https://zenoh.io/)
+[![Programs in Python](https://img.shields.io/badge/programs%20in-Python%203.8%2B-3776AB?logo=python&logoColor=white)](docs/python.md)
 
 <p align="center">
   <a href="#download"><img src="https://img.shields.io/badge/Download-Windows%20%C2%B7%20Linux%20%C2%B7%20macOS-2563EB?style=for-the-badge&logo=github&logoColor=white&labelColor=EE7F1F" alt="Download for Windows, Linux, and macOS" height="52"></a>
