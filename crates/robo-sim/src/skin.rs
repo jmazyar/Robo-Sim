@@ -653,7 +653,7 @@ fn over(t: [Vector; 3], at: [f32; 2]) -> Option<f32> {
     let v = ((c.y - a.y) * x + (a.x - c.x) * y) / d;
     let w = 1.0 - u - v;
     let inside = [u, v, w].iter().all(|k| *k >= -1e-5);
-    inside.then(|| u * a.z + v * b.z + w * c.z)
+    inside.then_some(u * a.z + v * b.z + w * c.z)
 }
 
 #[cfg(test)]
