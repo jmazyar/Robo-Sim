@@ -3255,8 +3255,8 @@ mod tests {
         Ok(())
     }
 
-    /// + Add… on an arm puts a camera on its wrist, the link that goals are
-    /// for, and the tree shows it under that arm.
+    /// A camera added with "+ Add…" on an arm sits on its wrist, the link
+    /// that goals are for, and the tree shows it under that arm.
     #[test]
     fn a_camera_added_on_an_arm_sits_at_its_wrist() -> anyhow::Result<()> {
         let cfg = RobotConfig::parse(DOG)?;
