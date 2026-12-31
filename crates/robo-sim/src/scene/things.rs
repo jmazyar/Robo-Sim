@@ -1031,8 +1031,11 @@ fn dock(d: &Dock, world: &mut PhysicsWorld, colors: &mut Colors, names: &mut Nam
     let pad = ColliderBuilder::new(shape).friction(0.8);
     attach(world, body, pad, PAD, colors);
     let (deep, wide, high) = (0.08, (0.6 * hw).max(0.05), 0.35);
-    let post = ColliderBuilder::cuboid(deep / 2.0, wide, high / 2.0)
-        .position(at(hl + deep / 2.0, 0.0, high / 2.0));
+    let post = ColliderBuilder::cuboid(deep / 2.0, wide, high / 2.0).position(at(
+        hl + deep / 2.0,
+        0.0,
+        high / 2.0,
+    ));
     let id = attach(world, body, post, DARK, colors);
     names.insert(id, d.name.clone());
     DockSim {
@@ -2002,7 +2005,11 @@ impl Scene {
             ThingKind::Dock => {
                 let d = self.docks.get(i)?;
                 let [length, width] = d.size;
-                ([d.at[0], d.at[1], 0.05], [length, width, 0.1], d.yaw.to_radians())
+                (
+                    [d.at[0], d.at[1], 0.05],
+                    [length, width, 0.1],
+                    d.yaw.to_radians(),
+                )
             }
             ThingKind::Light => (self.lights.get(i)?.at?, [0.3; 3], 0.0),
         })

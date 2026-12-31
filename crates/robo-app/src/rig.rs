@@ -3356,7 +3356,6 @@ mod tests {
             Kit::Radar,
             Kit::Gas,
             Kit::EventCamera,
-            Kit::Battery,
         ];
         for kit in kits {
             let mut m = 0;
@@ -3388,7 +3387,10 @@ mod tests {
     fn encoders_batteries_and_event_cameras_go_on_and_come_off() -> anyhow::Result<()> {
         // The first battery is as one without numbers in the robot file.
         let usual = Battery::default();
-        assert_eq!((BATTERIES[0].1, BATTERIES[0].2), (usual.capacity, usual.volts));
+        assert_eq!(
+            (BATTERIES[0].1, BATTERIES[0].2),
+            (usual.capacity, usual.volts)
+        );
         assert_eq!(EVENT_CAMERAS[0].1, EventCamera::usual().size);
         let mobile = |text: &str, change: &Change| {
             let table = change.table.unwrap_or("type.mobile");

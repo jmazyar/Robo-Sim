@@ -70,8 +70,8 @@ fn traced([w, h]: [usize; 2]) -> [usize; 2] {
 
 /// How bright a pixel is, as the logarithm of its light, as an event
 /// camera's pixels measure it.
-fn level(rgba: &[u8]) -> f32 {
-    let [r, g, b] = [rgba[0], rgba[1], rgba[2]].map(f32::from);
+fn level(&[r, g, b, _]: &[u8; 4]) -> f32 {
+    let [r, g, b] = [r, g, b].map(f32::from);
     ((0.299 * r + 0.587 * g + 0.114 * b) / 255.0 + 0.02).ln()
 }
 
@@ -97,7 +97,7 @@ impl Simulation {
         let look = self.look_of(i, &seeing);
         let (width, height) = (look.width, look.height);
         let now = self.time();
-        let levels = look.rgba.chunks_exact(4).map(level);
+        let levels = look.rgba.as_chunks::<4>().0.iter().map(level);
         let mut events = Events {
             width,
             height,

@@ -343,7 +343,10 @@ fn a_walking_robot_with_a_model_takes_its_arms_poses() {
     let state = run.lead.brain.state();
     assert_eq!(state, State::Reached, "{:?}", run.lead.brain.reason());
     let bent = model_joint(&run, "joint_4");
-    assert!((bent - 0.6).abs() < 1e-9, "the model's joint_4 is at {bent}");
+    assert!(
+        (bent - 0.6).abs() < 1e-9,
+        "the model's joint_4 is at {bent}"
+    );
     let q = arm_joints(&mut run);
     assert!(at(&q, &wave), "the joints are {q:?}, not {wave:?}");
 
@@ -352,7 +355,10 @@ fn a_walking_robot_with_a_model_takes_its_arms_poses() {
     finish(&mut run, 20.0);
     assert!(run.lead.failed.is_none(), "{:?}", run.lead.failed);
     let bent = model_joint(&run, "joint_4");
-    assert!((bent - 0.6).abs() < 1e-9, "the model's joint_4 is at {bent}");
+    assert!(
+        (bent - 0.6).abs() < 1e-9,
+        "the model's joint_4 is at {bent}"
+    );
     let q = arm_joints(&mut run);
     assert!(at(&q, &home), "the joints are {q:?}, not {home:?}");
 }

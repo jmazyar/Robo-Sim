@@ -52,12 +52,18 @@ fn encoders_count_how_far_the_wheels_rolled() {
         let off = (ticks as f64 - rolled).abs() / rolled;
         assert!(off < 0.1, "{ticks} ticks for {rolled:.0}");
     }
-    assert!(wheels.speed.iter().all(|s| (s - 0.5).abs() < 0.1), "{wheels:?}");
+    assert!(
+        wheels.speed.iter().all(|s| (s - 0.5).abs() < 0.1),
+        "{wheels:?}"
+    );
     // Turning on the spot, the sides roll opposite ways.
     let before = wheels.ticks;
     drive(&mut sim, 0.0, 1.0, 1.0);
     let after = sim.encoders_of(0).unwrap().ticks;
-    assert!(after[0] < before[0] && after[1] > before[1], "{before:?} {after:?}");
+    assert!(
+        after[0] < before[0] && after[1] > before[1],
+        "{before:?} {after:?}"
+    );
     // A robot without them has none.
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let plain = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
@@ -88,7 +94,10 @@ fn an_empty_battery_stops_the_robot() {
     let from = sim.pose_of(0).position;
     drive(&mut sim, 0.8, 0.0, 2.0);
     let to = sim.pose_of(0).position;
-    assert!((to[0] - from[0]).hypot(to[1] - from[1]) < 0.05, "{from:?} {to:?}");
+    assert!(
+        (to[0] - from[0]).hypot(to[1] - from[1]) < 0.05,
+        "{from:?} {to:?}"
+    );
     // A new battery, and it drives again.
     sim.set_battery_of(0, 100.0);
     drive(&mut sim, 0.8, 0.0, 1.0);
@@ -155,6 +164,11 @@ fn an_event_camera_sees_only_what_changes() {
         ..camera
     };
     let seen = sim.events_of(0, &big, &mut EventMemory::default());
-    assert!(seen.width * seen.height <= 346 * 260, "{}x{}", seen.width, seen.height);
+    assert!(
+        seen.width * seen.height <= 346 * 260,
+        "{}x{}",
+        seen.width,
+        seen.height
+    );
     assert!(seen.width > seen.height);
 }

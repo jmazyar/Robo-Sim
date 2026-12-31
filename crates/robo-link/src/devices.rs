@@ -15,8 +15,8 @@ use robo_msgs::{
     JointState, JointTrajectory, JointTrajectoryPoint, MagneticField, NavSatFix, NavSatStatus,
     PanTilt, PointCloud2, RobotConfig, Time, UInt8, Wire, Wrench, WrenchStamped, encode,
 };
-use std::f64::consts::TAU;
 use serde::de::DeserializeOwned;
+use std::f64::consts::TAU;
 
 /// The air's pressure at the sea in the standard atmosphere, in pascals.
 const SEA_LEVEL: f64 = 101_325.0;
@@ -813,9 +813,16 @@ mod tests {
 
     #[test]
     fn wheels_come_from_their_joints() {
-        let joints = ["left_wheel_joint".to_owned(), "right_wheel_joint".to_owned()];
+        let joints = [
+            "left_wheel_joint".to_owned(),
+            "right_wheel_joint".to_owned(),
+        ];
         let state = JointState {
-            name: vec!["arm".into(), "right_wheel_joint".into(), "left_wheel_joint".into()],
+            name: vec![
+                "arm".into(),
+                "right_wheel_joint".into(),
+                "left_wheel_joint".into(),
+            ],
             position: vec![0.5, TAU, -TAU / 2.0],
             velocity: vec![0.0, 2.0, 1.0],
             ..Default::default()
@@ -858,7 +865,10 @@ mod tests {
             scale: 100.0,
             ..Wire::default()
         };
-        assert_eq!(battery_in_percent(&wire, 0.5).map(|b| b.percent), Some(50.0));
+        assert_eq!(
+            battery_in_percent(&wire, 0.5).map(|b| b.percent),
+            Some(50.0)
+        );
     }
 
     #[test]

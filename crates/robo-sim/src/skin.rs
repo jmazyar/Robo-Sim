@@ -410,12 +410,18 @@ impl Skin {
         }
         let near = |p: Vector| (p.x - at[0]).abs() < AROUND && (p.y - at[1]).abs() < AROUND;
         let mut top: Option<f32> = None;
+        let mut higher = |z: f32| top = Some(top.map_or(z, |t| t.max(z)));
         for part in self.parts.iter().filter(|p| body[p.link]) {
             let pose = links[part.link] * part.at;
-            for v in &part.vertices {
-                let p = pose * Vector::from(*v);
-                if near(p) {
-                    top = Some(top.map_or(p.z, |t| t.max(p.z)));
+            let place = |v: &[f32; 3]| pose * Vector::from(*v);
+            let placed: Vec<Vector> = part.vertices.iter().map(place).collect();
+            for p in placed.iter().filter(|p| near(**p)) {
+                higher(p.z);
+            }
+            // A wide face has no corner near the middle of it.
+            for t in &part.triangles {
+                if let Some(z) = over(t.map(|i| placed[i as usize]), at) {
+                    higher(z);
                 }
             }
         }
@@ -633,6 +639,21 @@ fn mesh(geometry: &Geometry, folder: &Path) -> anyhow::Result<Mesh> {
     };
     triangulate(&*shape, at, &mut vertices, &mut triangles);
     Ok((vertices, triangles))
+}
+
+/// How high the triangle `t` is straight above or below `at`, if it is.
+fn over(t: [Vector; 3], at: [f32; 2]) -> Option<f32> {
+    let [a, b, c] = t;
+    let d = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+    if d.abs() < 1e-9 {
+        return None;
+    }
+    let (x, y) = (at[0] - c.x, at[1] - c.y);
+    let u = ((b.y - c.y) * x + (c.x - b.x) * y) / d;
+    let v = ((c.y - a.y) * x + (a.x - c.x) * y) / d;
+    let w = 1.0 - u - v;
+    let inside = [u, v, w].iter().all(|k| *k >= -1e-5);
+    inside.then(|| u * a.z + v * b.z + w * c.z)
 }
 
 #[cfg(test)]

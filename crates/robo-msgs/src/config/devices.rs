@@ -900,7 +900,10 @@ impl RobotConfig {
                 e.noise
             );
             let named = e.joints.iter().all(|j| !j.trim().is_empty());
-            ensure!(named, "{at}.joints: give the left and the right wheel's joint");
+            ensure!(
+                named,
+                "{at}.joints: give the left and the right wheel's joint"
+            );
             check_wire(&at, "encoders", &e.real)?;
         }
         if let Some(b) = self.battery() {
@@ -1412,7 +1415,10 @@ mod tests {
             "\n[[type.mobile.event_camera]]\nposition = [0.0, 0.0, 0.3]\nthreshold = 0.0\n",
         ];
         for wrong in wrong {
-            assert!(RobotConfig::parse(&format!("{amr}{wrong}")).is_err(), "{wrong}");
+            assert!(
+                RobotConfig::parse(&format!("{amr}{wrong}")).is_err(),
+                "{wrong}"
+            );
         }
         Ok(())
     }

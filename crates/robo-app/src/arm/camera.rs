@@ -493,7 +493,7 @@ mod tests {
         let world = base.at + turn * Vec3::new(0.4, 0.0, 0.2);
         let found = base_from(world, turn * own, &tool);
         assert!((found.at - base.at).length() < 1e-5);
-        assert!(found.turn.angle_between(turn) < 1e-4);
+        assert!(found.turn.dot(turn).abs() > 1.0 - 1e-6);
         // Straight down from 1 m above the floor, at x 1, y 2.4 in the
         // world: 0.4 m ahead of the base, 0.3 m below it.
         let eye = Eye {

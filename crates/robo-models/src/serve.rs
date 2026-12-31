@@ -495,7 +495,10 @@ fn real_sensing(
         }
         Sensing::Events(name) => {
             let cameras = robot.event_cameras();
-            ensure!(!cameras.is_empty(), "the robot has no event camera in its file");
+            ensure!(
+                !cameras.is_empty(),
+                "the robot has no event camera in its file"
+            );
             let k = match name.as_deref() {
                 None => 0,
                 Some(name) => (cameras.iter().position(|c| c.called() == name))
@@ -4471,7 +4474,10 @@ name = "crate"
         assert_eq!(battery["charging"], json!(false));
         assert_eq!(battery["empty"], json!(false));
         let (_, events) = ask(Sensing::Events(None)).unwrap();
-        assert_eq!((&events["name"], &events["count"]), (&json!("front"), &json!(1200.0)));
+        assert_eq!(
+            (&events["name"], &events["count"]),
+            (&json!("front"), &json!(1200.0))
+        );
         assert!(ask(Sensing::Events(Some("rear".into()))).is_err());
         let plain = RobotConfig::parse(amr).unwrap();
         let none = robo_link::Readings::default();

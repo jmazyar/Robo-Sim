@@ -256,10 +256,7 @@ fn compare_new(runs: &mut Runs) {
     let Some(t) = &mut runs.trying else {
         return;
     };
-    let recorder = runs
-        .robots
-        .get(&t.robot)
-        .and_then(|r| r.recorder.as_ref());
+    let recorder = runs.robots.get(&t.robot).and_then(|r| r.recorder.as_ref());
     let Some(tape) = recorder.map(|r| &r.tape) else {
         return;
     };
@@ -513,8 +510,14 @@ mod tests {
         let tried = vec![leg(None)];
         let lines = summary(&Apart::default(), &real, &tried);
         // Nothing to say how far apart before a frame was compared.
-        assert_eq!(lines[0], "Goal 1: real robot 2.0 s, simulation not reached.");
-        assert_eq!(lines[1], "Goal 2: real robot 2.0 s, simulation not reached.");
+        assert_eq!(
+            lines[0],
+            "Goal 1: real robot 2.0 s, simulation not reached."
+        );
+        assert_eq!(
+            lines[1],
+            "Goal 2: real robot 2.0 s, simulation not reached."
+        );
         assert_eq!(lines.len(), MOST_GOALS + 1);
         assert_eq!(lines[MOST_GOALS], "And 2 more goals.");
     }
