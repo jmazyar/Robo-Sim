@@ -744,6 +744,11 @@ pub struct Mobile {
     /// walls.
     #[serde(default = "default_max_slope")]
     pub max_slope: f64,
+    /// How far it keeps from what the lidar on its body sees ahead and
+    /// behind, in metres: it slows down from twice this and goes no closer.
+    /// 0, the default: it does not.
+    #[serde(default)]
+    pub keep_clear: f64,
     /// Laser scanners. Without one, only obstacles from the scene file are
     /// avoided. Each sensor kind takes one table, or a list of them with a
     /// `name` each, such as `[[type.mobile.lidar]]`.
@@ -951,6 +956,11 @@ pub struct Legged {
     /// robots.
     #[serde(default = "default_max_slope")]
     pub max_slope: f64,
+    /// How far it keeps from what the lidar on its body sees ahead and
+    /// behind, in metres: it slows down from twice this and goes no closer.
+    /// 0, the default: it does not.
+    #[serde(default)]
+    pub keep_clear: f64,
     /// As for wheeled robots.
     #[serde(rename = "lidar", default, deserialize_with = "one_or_many")]
     pub lidars: Vec<Lidar>,
@@ -1952,6 +1962,17 @@ impl RobotConfig {
         self.all_arms().position(|a| a.called() == name)
     }
 
+    /// How far a wheeled or walking robot keeps from what the lidar on its
+    /// body sees ahead and behind, in metres: its `keep_clear`. 0, as for
+    /// drones and arms: it does not.
+    pub fn keep_clear(&self) -> f64 {
+        match &self.kind {
+            RobotKind::Mobile(m) => m.keep_clear,
+            RobotKind::Legged(l) => l.keep_clear,
+            RobotKind::Drone(_) | RobotKind::Arm(_) => 0.0,
+        }
+    }
+
     /// The steepest ground that a wheeled or walking robot goes on, in
     /// degrees: its `max_slope`. None for drones and arms.
     pub fn max_slope(&self) -> Option<f64> {
@@ -2302,6 +2323,13 @@ impl RobotConfig {
             );
             Ok(())
         };
+        let keep_clear = |v: f64| {
+            ensure!(
+                v.is_finite() && (0.0..=5.0).contains(&v),
+                "{section}.keep_clear is {v}; it must be from 0 to 5 m"
+            );
+            Ok(())
+        };
         let m = &self.motors;
         for (key, v, range) in [
             ("response_delay", m.response_delay, 0.0..=5.0),
@@ -2566,6 +2594,7 @@ impl RobotConfig {
                     "{section}.max_slope is {}; it must be more than 0 and less than 90",
                     m.max_slope
                 );
+                keep_clear(m.keep_clear)?;
                 cameras("camera", &m.cameras)?;
                 cameras("thermal", &m.thermals)?;
                 ranges(&m.ranges)?;
@@ -2621,6 +2650,7 @@ impl RobotConfig {
                     "{section}.max_slope is {}; it must be more than 0 and less than 90",
                     l.max_slope
                 );
+                keep_clear(l.keep_clear)?;
                 cameras("camera", &l.cameras)?;
                 cameras("thermal", &l.thermals)?;
                 ranges(&l.ranges)?;

@@ -4,6 +4,7 @@
 //! after and is encoded as CDR, the ROS 2 wire format. A robot that runs ROS 2
 //! can therefore be driven through the standard Zenoh bridge, with no adapter.
 
+pub mod clear;
 mod config;
 pub mod limits;
 pub mod moveit;

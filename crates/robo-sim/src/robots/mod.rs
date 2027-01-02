@@ -124,13 +124,21 @@ impl Robot {
 
     /// Applies the motors. Runs before every physics step. `speed_up` is
     /// how fast a robot that drives, walks or flies speeds up, in m/s per
-    /// second: 0 for the usual of its kind. Arms do not use it.
-    pub fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
+    /// second: 0 for the usual of its kind. Arms do not use it. `clear`:
+    /// for a robot on the ground that keeps clear, the room ahead and behind
+    /// and how far to keep clear, in metres: see `kept_clear`.
+    pub fn actuate(
+        &mut self,
+        world: &mut PhysicsWorld,
+        now: f64,
+        speed_up: f64,
+        clear: Option<([f64; 2], f64)>,
+    ) {
         match self {
-            Robot::Mobile(r) => r.actuate(world, now, speed_up),
+            Robot::Mobile(r) => r.actuate(world, now, speed_up, clear),
             Robot::Drone(r) => r.actuate(world, now, speed_up),
             Robot::Arm(r) => r.actuate(world, now),
-            Robot::Legged(r) => r.actuate(world, now, speed_up),
+            Robot::Legged(r) => r.actuate(world, now, speed_up, clear),
         }
         if !matches!(self, Robot::Arm(_))
             && let Some(arm) = self.arm_mut()
@@ -317,6 +325,17 @@ fn fresh(cmd: &(Twist, f64), now: f64) -> Twist {
         cmd.0
     } else {
         Twist::default()
+    }
+}
+
+/// `twist` slowed down, as the robot's driver slows it, for the room ahead
+/// and behind in `clear`, with how far to keep clear, in metres. As it is
+/// without `clear`. Applied in every step, so that a robot that drives
+/// towards a wall slows down as it comes nearer.
+fn kept_clear(twist: Twist, clear: Option<([f64; 2], f64)>) -> Twist {
+    match clear {
+        Some((room, keep)) => robo_msgs::clear::slowed(twist, room, keep).0,
+        None => twist,
     }
 }
 

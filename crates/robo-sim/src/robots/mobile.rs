@@ -165,8 +165,15 @@ impl MobileSim {
     /// how fast it starts to turn; else as fast as its grip allows, about
     /// 4 m/s per second. An omni robot's body speeds up so, but its turning
     /// does not change.
-    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
-        let cmd = fresh(&self.cmd, now);
+    /// `clear`: see `Robot::actuate`.
+    pub(super) fn actuate(
+        &mut self,
+        world: &mut PhysicsWorld,
+        now: f64,
+        speed_up: f64,
+        clear: Option<([f64; 2], f64)>,
+    ) {
+        let cmd = super::kept_clear(fresh(&self.cmd, now), clear);
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
         let turn = cmd.angular[2] as f32;
         match self.cfg.drive {

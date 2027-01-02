@@ -657,6 +657,7 @@ mod tests {
             max_steer: 30.0,
             track_slip: 0.2,
             max_slope: 20.0,
+            keep_clear: 0.0,
             skin: Default::default(),
             bumper: false,
             cameras: Vec::new(),

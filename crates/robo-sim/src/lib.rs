@@ -32,7 +32,7 @@ use rapier3d::prelude::*;
 use robo_brain::Brain;
 use robo_msgs::{
     Command, Header, Imu, LaserScan, Lidar, Motors, Odometry, RangeSensor, RobotConfig, RobotKind,
-    Sensor, Sensors, Twist,
+    Sensor, Sensors, Twist, clear::Outline,
 };
 use robots::{ArmSim, DroneSim, FENCE, GROUND, HELD, LeggedSim, MobileSim, ROBOT, Robot, TOOL};
 use scene::{CEILING, FLOOR_GRIP, Names, Surface};
@@ -175,6 +175,34 @@ struct Body {
     /// For a robot that drives or walks: the cosine of its `max_slope`.
     /// Ground less steep than that is not a wall to its 2D laser scanners.
     gentle: Option<f32>,
+    /// How it keeps clear of what is close ahead and behind, as its driver
+    /// does, if its `keep_clear` is on and its first laser scanner is on its
+    /// body.
+    clear: Option<Clear>,
+}
+
+/// How a robot whose `keep_clear` is on slows down for what its first laser
+/// scanner on its body sees close ahead and behind, as its driver slows the
+/// real one down.
+struct Clear {
+    /// How far to keep clear, in metres.
+    keep: f64,
+    outline: Outline,
+    /// How much room its last scan left ahead and behind, in metres: as the
+    /// driver, it knows no more than its scans tell, as often as they come.
+    room: [f64; 2],
+}
+
+impl Clear {
+    fn of(cfg: &RobotConfig) -> Option<Self> {
+        let keep = cfg.keep_clear();
+        let outline = Outline::of(cfg).filter(|_| keep > 0.0)?;
+        Some(Self {
+            keep,
+            outline,
+            room: [f64::INFINITY; 2],
+        })
+    }
 }
 
 impl Body {
@@ -260,6 +288,7 @@ impl Body {
             charge: power::Charge::of(cfg),
             counter: power::Counter::of(cfg, 1),
             gentle: cfg.max_slope().map(|s| s.to_radians().cos() as f32),
+            clear: Clear::of(cfg),
         })
     }
 
@@ -707,8 +736,9 @@ impl Simulation {
                     let _ = body.robot.command(&cmd, now);
                 }
             }
+            let clear = body.clear.as_ref().map(|c| (c.room, c.keep));
             body.robot
-                .actuate(&mut self.world, now, body.motors.speed_up);
+                .actuate(&mut self.world, now, body.motors.speed_up, clear);
         }
         // Water and wind, after the motors, which clear the forces of before.
         let robots = self.bodies.iter_mut().map(|b| &mut b.robot);
@@ -789,7 +819,15 @@ impl Simulation {
             }
             out.ranges = self.ranges(i);
         }
-        Some(self.bodies[i].sensors.deliver(out, now))
+        let out = self.bodies[i].sensors.deliver(out, now);
+        // What the driver of a robot that keeps clear goes by: the scans
+        // that arrive.
+        if let Some(clear) = &mut self.bodies[i].clear
+            && let Some(scan) = &out.scan
+        {
+            clear.room = clear.outline.room(scan);
+        }
+        Some(out)
     }
 
     /// What the `i`th robot's laser scanners measured in their last turn,

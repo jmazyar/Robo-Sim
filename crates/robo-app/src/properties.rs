@@ -157,6 +157,18 @@ const MAX_SLOPE: Field = Field {
             is kept out of, and its laser scanners take gentler ground for no wall.",
 };
 
+const KEEP_CLEAR: Field = Field {
+    key: "keep_clear",
+    name: "Keep clear",
+    unit: " m",
+    min: 0.0,
+    max: 5.0,
+    about: "How far it keeps from what is ahead and behind, in metres, whoever drives it: it \
+            slows down from twice this and goes no closer, so a goal nearer to a wall stops \
+            short. 0: off. It needs a laser scanner on its body, and works the same in the \
+            simulation and on the real robot.",
+};
+
 const TRACK_SLIP: Field = Field {
     key: "track_slip",
     name: "Track slip",
@@ -1013,6 +1025,7 @@ fn fields(
                 form.number(ui, &MAX_ACCEL, &mut m.max_accel);
                 form.number(ui, &MAX_TURN, &mut m.max_turn);
                 form.number(ui, &MAX_SLOPE, &mut m.max_slope);
+                form.number(ui, &KEEP_CLEAR, &mut m.keep_clear);
             });
             sensors(
                 ui,
@@ -1062,6 +1075,7 @@ fn fields(
                 form.number(ui, &MAX_SIDEWAYS, &mut l.max_sideways);
                 form.flag(ui, &PLAN_SIDEWAYS, &mut l.plan_sideways);
                 form.number(ui, &MAX_SLOPE, &mut l.max_slope);
+                form.number(ui, &KEEP_CLEAR, &mut l.keep_clear);
             });
             sensors(
                 ui,
@@ -1267,6 +1281,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_accel", num(m.max_accel));
             all.put(t, "max_turn", num(m.max_turn));
             all.put(t, "max_slope", num(m.max_slope));
+            all.put(t, "keep_clear", num(m.keep_clear));
             all.sensors(t, &m.lidars, &m.cameras, &m.lidars_3d, &m.thermals);
             if let Some(a) = &m.arm {
                 all.carried("type.mobile.arm", a);
@@ -1295,6 +1310,7 @@ fn entries(cfg: &RobotConfig) -> Vec<Entry> {
             all.put(t, "max_sideways", num(l.max_sideways));
             all.put(t, "plan_sideways", l.plan_sideways.to_string());
             all.put(t, "max_slope", num(l.max_slope));
+            all.put(t, "keep_clear", num(l.keep_clear));
             all.sensors(t, &l.lidars, &l.cameras, &l.lidars_3d, &l.thermals);
             if let Some(a) = &l.arm {
                 all.carried("type.legged.arm", a);

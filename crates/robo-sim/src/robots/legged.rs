@@ -154,7 +154,14 @@ impl LeggedSim {
     /// `speed_up`: how fast its body speeds up, in m/s per second, or 0 for
     /// as fast as its grip allows, about 4 m/s per second. Its turning does
     /// not change.
-    pub(super) fn actuate(&mut self, world: &mut PhysicsWorld, now: f64, speed_up: f64) {
+    /// `clear`: see `Robot::actuate`.
+    pub(super) fn actuate(
+        &mut self,
+        world: &mut PhysicsWorld,
+        now: f64,
+        speed_up: f64,
+        clear: Option<([f64; 2], f64)>,
+    ) {
         if !self.settled() {
             self.bend(world);
         }
@@ -162,7 +169,7 @@ impl LeggedSim {
         let cmd = if self.sit || !self.settled() {
             Twist::default()
         } else {
-            fresh(&self.cmd, now)
+            super::kept_clear(fresh(&self.cmd, now), clear)
         };
         let [vx, vy, _] = cmd.linear.map(|v| v as f32);
         let [vx, vy] = ramp(&mut self.going, [vx, vy], speed_up);
@@ -297,7 +304,7 @@ mod tests {
         for sit in [true, false] {
             dog.sit(sit);
             for _ in 0..2 * STEPS_PER_SECOND {
-                dog.actuate(&mut world, 0.0, 0.0);
+                dog.actuate(&mut world, 0.0, 0.0, None);
             }
             assert!(dog.settled());
             // Exactly there.
