@@ -1,19 +1,10 @@
 # What's new
 
-Written by hand for each release. The release page shows the section of its
-version.
+Written by hand under **Unreleased**. Publishing a release renames that
+section to its version, starts a new empty one, and the release page shows it.
 
 ## Unreleased
 
-- **An arm stands on the robot's body.** A new arm on a robot with a 3D model, such as a Go2, sits on the top of its body, not at the height of the whole robot, where it floated. An arm added before keeps its `mount`: change it in its **Edit**, or take the arm off and add it again.
-- **Things on an arm.** In **Mount…**, each arm's **+ Add… on** comes first in its part of the tree, and puts a sensor, a camera or a light on the arm's wrist at first.
-- **Turning an arm's base.** In **Move the arm**, the handle that turns the base sits halfway down it, away from the shoulder's, and a click takes the nearest handle.
-- **View → Windows as a tree.** The windows are in groups, **Robot**, **Tasks**, **Scene and data**, **Tools** and **Settings**, each a submenu that tells how many of its windows are open.
-- **Check setup shows its answer.** In the Program window, **Check setup** scrolls down to **What Python printed**, where it says what the computer has for programs.
-- **A clearer side panel.** It keeps the robot and the scene, **STOP**, why the robot waits and what to try, and **Tools for this robot**: a button for each window that fits it, such as **Drive pad**, **Move the arm**, **Poses**, **Navigation**, **Program**, **Sensors** and **Mount**. Pause, Step, Start again and the speed are only over the 3D view now, the joints' angles in **Move the arm**, and the keys in **Help → Keyboard shortcuts**.
-- **The status bar.** The robot's state shows there, not twice, and a click on the simulation's time pauses it or lets it go on.
-- **See from the arm.** In **Move the arm**, a camera on the arm shows its picture, and a click in it sends the tool to what it sees there: at the distance a depth camera measured, or on the floor. On a real arm the click waits for **Move**.
-- **Real and simulated runs compared.** **Try it in the simulation** on a real robot's run now says how far apart the two are while it runs, and at the end how far apart at worst and on average and how long each goal took each of them.
 - **Safer with real robots.** A robot given an address is talked to alone, so two robots on one network no longer hear each other's commands, and a robot that is not up yet is waited for. Every speed sent keeps to the robot's limits, and one that is not a number is sent as a stop. **Max. speed** reaches Nav2 too. Driving by hand, from the pad, the keys or a program, slows down near what is in front of the robot and does not drive into it. "robot1" and "/robot1" are the same robot, and the same one is not connected twice.
 - **Chat apps need the app's secret.** The port that chat apps use now asks for a secret that the app writes for you alone each time the switch is turned on, and turns away anything else, such as a web page.
 - **Programs and real robots.** A program that uses a pose, a pan-tilt head, **look_at** or a light counts as moving the robot. A program that finds a robot on the network without an address says which one it found and only senses, unless it is given `confirm=True` or `--confirm`. The "speed was limited" note tells the limit that was used.
@@ -26,6 +17,22 @@ version.
 - **Click to send sends the robot, not Ctrl+click.** A click on the floor sends the robot only while **⌖ Click to send** in the toolbar is on, and **G** now turns it on and off. With it on, a drag sets the way the robot faces there in the simulation, while with a real robot a drag only turns the view, and connecting a robot turns Click to send off, and **Shift**+click adds another stop. **Ctrl**+drag (**Cmd**+drag on a Mac) zooms the view instead.
 - **Shortcuts reviewed.** **Help → Keyboard shortcuts** lists every key and click, also those of Mount's handles, **Move the arm**, the Sensors pictures, the Program window and the Terminal, and a Mac shows **Cmd** where it is meant, in the menus and the right-click menu of text boxes too. **Ctrl** and **+**, **-** or **0** change the text size of **Settings → Look**, which is kept, and no longer make it smaller than it can be set. **Esc** ends one thing at a time, and not while you type in a box.
 - **A right-click menu in every text box.** Cut, copy, paste, undo, redo and select all now work with the mouse in the last text boxes that lacked them, such as the searches of the robot shop and of **Find an action**, and the names in **Mount…**.
+- **The seed of a randomized run.** A scene that changes at every start shows this start's seed in the panel, under **Scene**. **Copy** copies it, **Replay this seed** starts again changed exactly the same way and keeps it so, and **New seeds** goes back to a new change each time.
+- **A badge while Click to send is on.** A badge in the corner of the 3D view says so, red when the robot is real. A click on it, **Esc** or **G** turns it off.
+- **Asked before a real robot first moves.** The first time a program, the AI, a mission, a chat app or a route would move a real robot, the command waits and a small window shows which robot, what wants to move it, what it is to do and its speed limit. **Allow** lasts until the robot disconnects or that program, chat or route stops. **Don't allow** (or **Esc**) keeps the robot still: programs and chat apps get an error, and a route stops with a message. Driving by hand, Click to send and the simulation never ask.
+- **One last safety check for real robots.** Every speed the app sends to a moving robot, by hand, from a program, a chat app or a mission, or on the app's own way to a goal or along a route, keeps to the robot's limits, slows down near what is ahead, and behind when the laser scanner also sees backwards, and speeds up gently: at most 1 m/s² and 2 rad/s², or the robot file's lower `max_accel`. Slowing down and stopping always happen at once. With Nav2, Nav2 still sends its own speeds and gets **Max. speed** as before.
+
+## v0.0.8
+
+- **An arm stands on the robot's body.** A new arm on a robot with a 3D model, such as a Go2, sits on the top of its body, not at the height of the whole robot, where it floated. An arm added before keeps its `mount`: change it in its **Edit**, or take the arm off and add it again.
+- **Things on an arm.** In **Mount…**, each arm's **+ Add… on** comes first in its part of the tree, and puts a sensor, a camera or a light on the arm's wrist at first.
+- **Turning an arm's base.** In **Move the arm**, the handle that turns the base sits halfway down it, away from the shoulder's, and a click takes the nearest handle.
+- **View → Windows as a tree.** The windows are in groups, **Robot**, **Tasks**, **Scene and data**, **Tools** and **Settings**, each a submenu that tells how many of its windows are open.
+- **Check setup shows its answer.** In the Program window, **Check setup** scrolls down to **What Python printed**, where it says what the computer has for programs.
+- **A clearer side panel.** It keeps the robot and the scene, **STOP**, why the robot waits and what to try, and **Tools for this robot**: a button for each window that fits it, such as **Drive pad**, **Move the arm**, **Poses**, **Navigation**, **Program**, **Sensors** and **Mount**. Pause, Step, Start again and the speed are only over the 3D view now, the joints' angles in **Move the arm**, and the keys in **Help → Keyboard shortcuts**.
+- **The status bar.** The robot's state shows there, not twice, and a click on the simulation's time pauses it or lets it go on.
+- **See from the arm.** In **Move the arm**, a camera on the arm shows its picture, and a click in it sends the tool to what it sees there: at the distance a depth camera measured, or on the floor. On a real arm the click waits for **Move**.
+- **Real and simulated runs compared.** **Try it in the simulation** on a real robot's run now says how far apart the two are while it runs, and at the end how far apart at worst and on average and how long each goal took each of them.
 - **Wheel encoders, a battery and charging docks, and event cameras.** Robot files take `[type.mobile.encoders]`, `[type.<kind>.battery]` and `[[type.<kind>.event_camera]]`, and scenes `[[dock]]`, which charges a robot standing on it; an empty battery stops the robot. The Sensors window shows **Events** and **Battery and wheels**, and the status bar the battery. **Mount…** adds them, with the DAVIS346, DVXplorer and Prophesee EVK4 event cameras. Programs use `robot.encoders()`, `robot.battery()`, `robot.events()` and `sim.dock(name)`, and test suites can check `state = "battery above 20"`. On real robots they are read from JointState, BatteryState and a count.
 
 ## v0.0.7

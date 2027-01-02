@@ -15,6 +15,7 @@ use crate::ai::{Ai, Choice, RealLeave};
 use crate::browse::{self, Browser};
 use crate::code;
 use crate::files::{locked, write_atomic};
+use crate::first_move::FirstMove;
 use crate::panel::Files;
 use crate::pyenv::NO_PYTHON;
 use crate::session::Session;
@@ -986,7 +987,8 @@ impl Programs {
         // see to that.
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
-        let link = Link::new(guest, session)?;
+        let mut link = Link::new(guest, session)?;
+        link.who = who(args, pilot, mission);
         let app = (link.port()?, link.token());
         let child = self.start(folder, args, Some(app), mission)?;
         session.paused = false;
@@ -1295,7 +1297,12 @@ pub fn autosave(
     }
 }
 
-pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut ai: ResMut<Ai>) {
+pub fn serve(
+    mut programs: ResMut<Programs>,
+    mut session: ResMut<Session>,
+    mut ai: ResMut<Ai>,
+    mut first: ResMut<FirstMove>,
+) {
     let programs = &mut *programs;
     let Some(job) = &mut programs.job else {
         return;
@@ -1351,7 +1358,7 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut a
         }
         // A mission is held while the simulation is paused.
         let held = job.mission && session.paused;
-        link.serve(&mut session, held);
+        link.serve(&mut session, held, &mut first);
         link.plot(&mut session);
     }
     let Ok(Some(status)) = job.child.try_wait() else {
@@ -1398,6 +1405,20 @@ pub fn serve(mut programs: ResMut<Programs>, mut session: ResMut<Session>, mut a
         }
     };
     say(&programs.output, said.to_owned());
+}
+
+/// What the question before the first move of a real robot calls Python
+/// started with `args`: the AI if `pilot`, an AI mission, or the program.
+fn who(args: &[&str], pilot: bool, mission: bool) -> String {
+    if pilot {
+        return "The AI, driving live".to_owned();
+    }
+    if mission {
+        return "An AI mission".to_owned();
+    }
+    let file = args.first().map(Path::new).and_then(Path::file_name);
+    let name = file.map(|f| f.to_string_lossy()).unwrap_or_default();
+    format!("The program {name}")
 }
 
 /// The file of the chosen robot, which a program, the AI and a mission
@@ -1753,5 +1774,17 @@ mod tests {
             "find_the_red_crate.py"
         );
         assert_eq!(file_name("!!"), "program.py");
+    }
+
+    #[test]
+    fn the_question_names_what_drives() {
+        let file = Path::new("programs").join("patrol.py");
+        let path = file.display().to_string();
+        let program = who(&[path.as_str()], false, false);
+        assert_eq!(program, "The program patrol.py");
+        let pilot = who(&["-m", "robosim_ai"], true, false);
+        assert_eq!(pilot, "The AI, driving live");
+        let mission = who(&["-m", "robosim_missions"], false, true);
+        assert_eq!(mission, "An AI mission");
     }
 }

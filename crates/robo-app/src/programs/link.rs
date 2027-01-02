@@ -6,6 +6,7 @@ use super::python::install;
 use crate::Options;
 use crate::ai::RealLeave;
 use crate::files::locked;
+use crate::first_move::{self, FirstMove, Gate, Leave};
 use crate::runs;
 use crate::session::Session;
 use anyhow::bail;
@@ -60,6 +61,8 @@ const MOST_WAITING_BYTES: usize = 16_000_000;
 const TOKEN_WAIT: Duration = Duration::from_secs(10);
 /// Asks for the state of the robot that a request without a name is for.
 const STATE: &str = "{\"do\": \"state\"}";
+/// What the question before the first move calls a chat app.
+const CHAT_WHO: &str = "The AI chat app";
 
 /// Where a dataset that a program asked for was written, or why not.
 type Exported = Result<PathBuf, String>;
@@ -110,6 +113,12 @@ pub(super) struct Link {
     /// is being written on another thread: its answer waits until then.
     /// Behind a lock only so that the app's resources stay shareable.
     exporting: Option<Mutex<mpsc::Receiver<Exported>>>,
+    /// What the question before its first move of a real robot calls it:
+    /// "The program patrol.py".
+    pub(super) who: String,
+    /// What the user said to that question, for each real robot by its
+    /// number. A new program, or a chat that connects again, is asked again.
+    leave: Vec<Leave>,
 }
 
 impl Link {
@@ -142,6 +151,8 @@ impl Link {
             driving: Vec::new(),
             lead: session.chosen(),
             exporting: None,
+            who: "A program".into(),
+            leave: Vec::new(),
         };
         link.skip_failures(session);
         Ok(link)
@@ -304,8 +315,9 @@ impl Link {
     }
 
     /// Answers what the program asked, as far as the simulation has come.
-    /// While `held`, its requests wait for their answers.
-    pub(super) fn serve(&mut self, session: &mut Session, held: bool) {
+    /// While `held`, its requests wait for their answers. The first move of
+    /// each real robot waits for the user's answer to `first`'s question.
+    pub(super) fn serve(&mut self, session: &mut Session, held: bool, first: &mut FirstMove) {
         self.hear_failures(session);
         self.check_driving(session);
         if self.stream.is_none() {
@@ -315,7 +327,7 @@ impl Link {
             return;
         }
         if session.is_real() {
-            self.serve_real(session);
+            self.serve_real(session, first);
             return;
         }
         let lead = self.lead;
@@ -389,7 +401,9 @@ impl Link {
 impl Link {
     /// The same for real robots: each line goes to the robot that it names,
     /// as long as that one is heard, and a step waits as long in real time.
-    fn serve_real(&mut self, session: &Session) {
+    /// A line that first moves a real robot waits, with the lines after it,
+    /// until the user allows it: see [`first_move`].
+    fn serve_real(&mut self, session: &Session, first: &mut FirstMove) {
         self.drive_by_hand(session);
         let lead = self.lead;
         let state = |guest: &mut Guest| guest.answer_real(session.body_of(lead).as_ref(), STATE);
@@ -424,6 +438,21 @@ impl Link {
                     continue;
                 }
             };
+            if moves(&line) {
+                let what = || first_move::motion(&line);
+                let leave = &mut self.leave;
+                match first_move::ask_once(first, leave, session, robot, &self.who, what) {
+                    Gate::Go => {}
+                    Gate::Wait => {
+                        locked(&self.lines).push_front(line);
+                        return;
+                    }
+                    Gate::No => {
+                        let _ = writeln!(stream, "{}", first_move::refused(session, robot));
+                        continue;
+                    }
+                }
+            }
             // Which robots it moves, with what each was given to do then.
             if let Some(then) = self.moved.get_mut(robot)
                 && then.is_none()
@@ -784,13 +813,14 @@ impl Chats {
     ) -> anyhow::Result<()> {
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
-        let Ok(link) = Link::at(guest, CHAT_PORT, session) else {
+        let Ok(mut link) = Link::at(guest, CHAT_PORT, session) else {
             bail!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
         };
         let file = folder.join(CHAT_TOKEN);
         if let Err(e) = write_secret(&file, link.token()) {
             bail!("Could not write {}: {e}", file.display());
         }
+        CHAT_WHO.clone_into(&mut link.who);
         self.link = Some(link);
         self.folder = folder.to_path_buf();
         self.said.clear();
@@ -828,6 +858,7 @@ pub fn serve_chats(
     programs: Res<Programs>,
     mut session: ResMut<Session>,
     options: Res<Options>,
+    mut first: ResMut<FirstMove>,
 ) {
     let chats = &mut *chats;
     let Some(link) = &mut chats.link else {
@@ -893,6 +924,8 @@ pub fn serve_chats(
         }
         chats.moved.clear();
         chats.heard = None;
+        // It is asked again before it first moves a real robot.
+        link.leave.clear();
         session.paused = false;
     }
     while let Ok((mut other, _)) = link.listener.accept() {
@@ -936,7 +969,7 @@ pub fn serve_chats(
             return;
         }
     }
-    link.serve(&mut session, false);
+    link.serve(&mut session, false, &mut first);
     link.plot(&mut session);
 }
 
@@ -972,7 +1005,9 @@ fn watch_real(
     }
     let lines = locked(&link.lines);
     for line in lines.iter().filter(|line| moves(line)) {
+        // What the user did not allow moves nothing.
         if let Ok(i) = link.guest.robot_for(line)
+            && link.leave.get(i) != Some(&Leave::Refused)
             && let Some(then) = moved.get_mut(i)
             && then.is_none()
         {
@@ -1057,7 +1092,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(40), "{line}");
             std::thread::sleep(Duration::from_millis(20));
             session.advance(0.02);
-            link.serve(session, false);
+            link.serve(session, false, &mut FirstMove::default());
             if let Ok(answer) = program.answers.try_recv() {
                 return serde_json::from_str(&answer).unwrap();
             }
@@ -1225,7 +1260,7 @@ mod tests {
         assert!(twist.linear[0] > 0.0, "{twist:?}");
         // Somebody stopped it: the program no longer drives it.
         session.stop();
-        link.serve(&mut session, false);
+        link.serve(&mut session, false, &mut FirstMove::default());
         assert_eq!(link.driven(0), None);
         Ok(())
     }

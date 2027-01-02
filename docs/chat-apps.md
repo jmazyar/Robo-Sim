@@ -102,7 +102,9 @@ Add `--json` to `--setup` to get only the settings, on one line, ready to copy.
 1. In the **Real robot** window, choose **Let it drive** for each robot the chat may move. The others only listen.
 2. In **Program → AI settings…**, under **Chat apps**, turn on **Let chat apps drive the real robots**. It shows only while real robots are connected, and it is off again each time real robots connect.
 
-While it is off, the app answers the chat that it may not use the real robots, and nothing moves. While it is on, keep in mind that any program on this computer could use the chat port, not only your chat app. Keep the emergency stop at hand.
+While it is off, the app answers the chat that it may not use the real robots, and nothing moves. While it is on, any program on this computer that can read your `chat-token` file could use the chat port, not only your chat app. Keep the emergency stop at hand.
+
+The first time the chat would move each real robot, the app also asks, in a small window, with the robot, what the chat wants it to do and its speed limit, and the chat's command waits for your answer. **Allow** lets the chat move that robot until the robot disconnects or the chat connects again. **Don't allow** keeps the robot still, and the chat gets an error that says so.
 
 - Each robot keeps the safe speed chosen for it in the app.
 - **STOP**, **Space** and **STOP ALL** stop the robots at once. When a robot that the chat moved is stopped, or you take it over, the switch turns itself off: turn it on again to let the chat drive.

@@ -4,7 +4,7 @@ The [Build/Release workflow](../.github/workflows/release.yml) builds the downlo
 
 ## Make a release
 
-1. Push the commit you want to release. The release renders the README screenshots from it while the platforms build, and saves those that changed as a commit of their own on the branch: run `git pull --rebase` afterwards. (The [Check](../.github/workflows/check.yml) workflow can still render them by hand, to see them before a release.)
+1. Push the commit you want to release. The release renders the README screenshots from it while the platforms build, and once the release is out saves those that changed, with CHANGES.md named for the version, as a commit of their own on the branch: run `git pull --rebase` afterwards. (The [Check](../.github/workflows/check.yml) workflow can still render them by hand, to see them before a release.)
 2. On GitHub, open **Actions → Build/Release → Run workflow**.
 3. Fill in the form:
 
@@ -26,7 +26,7 @@ If a build fails, nothing is tagged or released. The Build/Release workflow does
 
 A tag whose release is already published is refused, and so is an existing tag on a different commit, so choose a new tag. So are version numbers that Cargo refuses, such as `v1.02`. These are checked before anything is built.
 
-The release page text comes from [release-notes.sh](../.github/scripts/release-notes.sh): a short introduction, what's new, a downloads table with sizes, and getting-started steps. What's new is written by hand in [CHANGES.md](../CHANGES.md), never taken from commit messages: the page shows the section named like the tag, such as `## v0.0.1`, or else `## Unreleased`. After a release, rename its **Unreleased** section to the version, and start a new one for the next. GitHub's generated "What's Changed" list and "Full Changelog" link are left out. Edit that script to change the wording. To preview it, run it with a tag, the repository, and a folder of files: `.github/scripts/release-notes.sh v1.0.0 jmazyar/Robo-Sim dist`.
+The release page text comes from [release-notes.sh](../.github/scripts/release-notes.sh): a short introduction, what's new, a downloads table with sizes, and getting-started steps. What's new is written by hand in [CHANGES.md](../CHANGES.md), never taken from commit messages: the page shows the section named like the tag, such as `## v0.0.1`, or else `## Unreleased`. Once a release is published, the workflow renames the **Unreleased** section to the release's version and starts a new, empty one ([changes-version.sh](../.github/scripts/changes-version.sh)), in the same commit as the new screenshots; a pre-release, such as `v1.1.0-beta.1`, leaves it as it is. GitHub's generated "What's Changed" list and "Full Changelog" link are left out. Edit release-notes.sh to change the wording. To preview it, run it with a tag, the repository, and a folder of files: `.github/scripts/release-notes.sh v1.0.0 jmazyar/Robo-Sim dist`.
 
 ## Platform downloads
 

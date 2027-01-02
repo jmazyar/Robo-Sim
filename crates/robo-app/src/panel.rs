@@ -201,6 +201,9 @@ pub fn panel(
         .exact_size(STATUS_HEIGHT)
         .show(&mut root, |ui| status_bar(ui, &mut session, files.1.angles));
     click_hint(ctx, &show);
+    if show.click_to_send {
+        send_badge(ctx, &mut show, session.is_real());
+    }
     let mut fold = false;
     // Dragging the panel's edge past its narrowest, to the window's left
     // edge, folds it into the strip, and dragging the strip's edge, or a
@@ -1512,6 +1515,10 @@ fn what(
     if let Some((suite, seed)) = &options.replay {
         ui.weak(format!("Run {seed} of '{}'", suite.name));
     }
+    let seed = session.sim().randomize_seed();
+    if let Some(seed) = seed.filter(|_| options.replay.is_none() && !session.is_real()) {
+        seed_row(ui, session, options, seed);
+    }
     if let Some(robot) = robot {
         use_robot(robot, session, options, &files.0);
         remember(files, options);
@@ -1523,6 +1530,41 @@ fn what(
         }
     }
 }
+
+/// The seed that the scene's `[randomize]` changed it with at this start,
+/// with buttons to copy it and to start this way again every time, or a new
+/// way each time again.
+fn seed_row(ui: &mut egui::Ui, session: &mut Session, options: &mut Mut<'_, Options>, seed: u64) {
+    let chosen = options.fixed_seed.as_ref();
+    let fixed = chosen.is_some_and(|(file, _)| *file == options.scene);
+    let mut toggle = false;
+    ui.horizontal_wrapped(|ui| {
+        let text = RichText::new(format!("Seed {seed}")).monospace();
+        ui.label(text).on_hover_text(SEED);
+        if ui.small_button("Copy").on_hover_text(COPY_SEED).clicked() {
+            ui.ctx().copy_text(seed.to_string());
+        }
+        let (button, tip) = match fixed {
+            true => ("New seeds", NEW_SEEDS),
+            false => ("Replay this seed", REPLAY_SEED),
+        };
+        toggle = ui.small_button(button).on_hover_text(tip).clicked();
+    });
+    if toggle {
+        options.fixed_seed = match fixed {
+            true => None,
+            false => Some((options.scene.clone(), seed)),
+        };
+        restart(session, options);
+    }
+}
+
+const SEED: &str = "The scene changes a little at every start, as its file says. The same \
+                    seed changes it the same way.";
+const COPY_SEED: &str = "Copy the seed";
+const REPLAY_SEED: &str = "Start again now, changed the same way as this time, and keep it so \
+                           at every start";
+const NEW_SEEDS: &str = "Start again now with a new seed, and a new one at every start";
 
 /// Simulates another robot, in a scene that suits it.
 pub fn use_robot(robot: PathBuf, session: &mut Session, options: &mut Options, library: &Library) {
@@ -1833,6 +1875,41 @@ fn click_hint(ctx: &egui::Context, show: &Show) {
         });
     ctx.request_repaint_after(HINT_TIME.saturating_sub(at.elapsed()));
 }
+
+/// While Click to send is on: a badge in the corner of the 3D view, red for
+/// a real robot, so that it is clear that a click on the floor moves it. A
+/// click on the badge turns Click to send off.
+fn send_badge(ctx: &egui::Context, show: &mut Show, real: bool) {
+    let Some(view) = crate::dock::view_rect(ctx) else {
+        return;
+    };
+    let (text, tip, fill) = match real {
+        true => (SEND_REAL_BADGE, SEND_REAL_TIP, REAL_FILL),
+        false => (SEND_BADGE, SEND_TIP, SEND_FILL),
+    };
+    let text = RichText::new(text).strong().color(Color32::WHITE);
+    let badge = egui::Button::new(text).fill(fill);
+    let mut off = false;
+    egui::Area::new("send badge".into())
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(view.left_bottom() + egui::vec2(12.0, -12.0))
+        .show(ctx, |ui| {
+            off = ui.add(badge).on_hover_text(tip).clicked();
+        });
+    if off {
+        show.click_to_send = false;
+    }
+}
+
+const SEND_BADGE: &str = "⌖ Click to send is on";
+const SEND_REAL_BADGE: &str = "⌖ Click to send is on: the real robot moves";
+const SEND_TIP: &str = "A click on the floor sends the robot, or an arm's tool, there. Esc or \
+                        G turns it off, and so does a click here.";
+const SEND_REAL_TIP: &str = "A click on the floor sends the real robot there, and it really \
+                             moves. Esc or G turns it off, and so does a click here.";
+/// The badge's colours: the STOP button's red for a real robot.
+const SEND_FILL: Color32 = rgb(30, 95, 195);
+const REAL_FILL: Color32 = rgb(190, 40, 40);
 
 /// Closes an open menu, or any other popup, as soon as the 3D view is
 /// pressed. egui closes them only on a click, a press and release that

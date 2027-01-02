@@ -6,6 +6,7 @@
 
 use crate::Options;
 use crate::editor::Editor;
+use crate::first_move::{self, FirstMove, Gate, Leave};
 use crate::library::Angles;
 use crate::navigation::Walls;
 use crate::panel::Files;
@@ -60,6 +61,11 @@ const TAKEN_OVER: &str = "The route stopped, as the robot was stopped or given s
 const FAILED: &str = "The route stopped, as a step could not be done.";
 const RESTARTED: &str = "The route stopped, as the simulation started again.";
 const NOT_SENT: &str = "The robot did not take the route's steps.";
+const NOT_ALLOWED: &str = "The route did not start: you chose Don't allow.";
+/// What the question before the first move of a real robot calls a route.
+const ROUTE_WHO: &str = "The route";
+/// What a route does while that question waits.
+const WAITING: &str = "Waiting for you to allow the real robot to move";
 const CLOSED: &str = "The route stopped, as a project was opened.";
 const RUNS: &str = "Stop the route first.";
 const OUTSIDE: &str = "That is outside the scene.";
@@ -1104,10 +1110,14 @@ impl Route {
             photos: 0,
             folder: data.join(CAPTURES).join(format!("Route {stamp}")),
             board,
+            sent: false,
+            leave: Vec::new(),
         };
         self.photos.saved = None;
         self.photos.problem = None;
-        if run.send(session) {
+        // A real robot's first round waits for the user's leave: see
+        // [`Run::follow`].
+        if first_move::asks(session, run.robot) || run.send(session) {
             self.told.push(Told::Started(run.robot));
             self.run = Some(run);
             self.ended = None;
@@ -1166,6 +1176,11 @@ struct Run {
     folder: PathBuf,
     /// How far the steps of this round are, as the Route tab lists them.
     board: Board,
+    /// Its first round was sent: a real robot's waits for the user's leave.
+    sent: bool,
+    /// What the user said when asked whether it may move the real robot,
+    /// by the robot's number. Each run is asked anew.
+    leave: Vec<Leave>,
 }
 
 impl Run {
@@ -1181,6 +1196,7 @@ impl Run {
         self.moved = false;
         self.still = 0.0;
         self.photos = 0;
+        self.sent = true;
         true
     }
 
@@ -1196,13 +1212,28 @@ impl Run {
     }
 
     /// Follows the robot for `dt` seconds, and sends the next round when one
-    /// is done. Returns why the route ended, if it did.
-    fn follow(&mut self, session: &mut Session, dt: f64) -> Option<String> {
+    /// is done. Returns why the route ended, if it did. The first round of
+    /// a real robot waits for the user's answer to `first`'s question.
+    fn follow(&mut self, session: &mut Session, dt: f64, first: &mut FirstMove) -> Option<String> {
         if session.generation != self.generation {
             self.board.fail("the simulation started again");
             // What it found was in the simulation before.
             self.board.found = None;
             return Some(RESTARTED.into());
+        }
+        // Its first round on a real robot waits for the user's leave.
+        if !self.sent {
+            let what = || first_move::route_text(&self.names, self.rounds);
+            let leave = &mut self.leave;
+            match first_move::ask_once(first, leave, session, self.robot, ROUTE_WHO, what) {
+                Gate::Wait => return None,
+                Gate::No => {
+                    self.board.fail("you did not allow it to move");
+                    return Some(NOT_ALLOWED.into());
+                }
+                Gate::Go if !self.send(session) => return Some(NOT_SENT.into()),
+                Gate::Go => {}
+            }
         }
         if session.failures_of(self.robot) != self.failures {
             self.board.fail(session.failure_of(self.robot));
@@ -1294,6 +1325,9 @@ impl Run {
     /// Which round it is in, and what the robot does: "Round 2 of 3: going
     /// to Spot 2".
     fn status(&self, session: &Session) -> String {
+        if !self.sent {
+            return WAITING.to_owned();
+        }
         let Some((stop, step)) = self.steps.get(self.now(session)) else {
             return String::new();
         };
@@ -1566,10 +1600,11 @@ pub fn follow(
     mut editor: ResMut<Editor>,
     mut options: ResMut<Options>,
     mut show: ResMut<crate::Show>,
-    mut runs: ResMut<Runs>,
+    (mut runs, mut first): (ResMut<Runs>, ResMut<FirstMove>),
 ) {
     let route = &mut *route;
     let session = &mut *session;
+    let first = &mut *first;
     for told in route.told.drain(..) {
         tell(told, session, &mut runs);
     }
@@ -1591,7 +1626,7 @@ pub fn follow(
         dt *= session.pace;
     }
     if let Some(run) = &mut route.run {
-        let ended = run.follow(session, dt);
+        let ended = run.follow(session, dt, first);
         tell_steps(run, session, &mut runs);
         if let Some(why) = ended {
             tell(Told::Ended(Some(run.robot), &why), session, &mut runs);
@@ -1604,7 +1639,7 @@ pub fn follow(
         let Some(run) = &mut own.run else {
             continue;
         };
-        let ended = run.follow(session, dt);
+        let ended = run.follow(session, dt, first);
         tell_steps(run, session, &mut runs);
         if let Some(why) = ended {
             tell(Told::Ended(Some(run.robot), &why), session, &mut runs);

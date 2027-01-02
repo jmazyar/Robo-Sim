@@ -114,6 +114,17 @@ cat > "$scratch/junit.xml" << 'EOF'
 EOF
 printf '  FAIL [ 0.1s] robo-sim::arm reaches\r\n' > "$scratch/tests.log"
 notes "nextest" "Failed%3A robo-sim%3A%3Aarm reaches" nextest "$scratch/tests.log" "$scratch/junit.xml"
+
+# The release's version goes into CHANGES.md once, above what was Unreleased.
+printf '# What is new\n\n## Unreleased\n\n- New\n\n## v1.0.0\n\n- Old\n' > "$scratch/CHANGES.md"
+want=$'# What is new\n\n## Unreleased\n\n## v1.1.0\n\n- New\n\n## v1.0.0\n\n- Old'
+bash .github/scripts/changes-version.sh v1.1.0 "$scratch/CHANGES.md" > /dev/null
+bash .github/scripts/changes-version.sh v1.1.0 "$scratch/CHANGES.md" > /dev/null
+if [[ "$(cat "$scratch/CHANGES.md")" != "$want" ]]; then
+  echo "CHANGES.md after v1.1.0 is not as expected:"
+  cat "$scratch/CHANGES.md"
+  failed=1
+fi
 rm -rf "$scratch"
 
 if (( failed )); then

@@ -27,6 +27,7 @@ mod dock;
 mod editor;
 mod feeds;
 mod files;
+mod first_move;
 mod fit;
 mod floorplan;
 mod gamepad;
@@ -177,6 +178,9 @@ pub struct Options {
     edits: u64,
     /// Show this run of a test suite instead of the robot and scene.
     replay: Option<(Suite, u64)>,
+    /// The seed that every start of this scene file changes it with, as its
+    /// `[randomize]` says, from Replay this seed: a new one each time without.
+    fixed_seed: Option<(PathBuf, u64)>,
     /// What the simulated sensors do wrong.
     faults: Faults,
     /// Flight height for clicked goals.
@@ -251,7 +255,13 @@ impl Options {
         if let Some((suite, seed)) = &self.replay {
             return Session::replay(suite, *seed);
         }
-        let scene = self.scene()?;
+        let mut scene = self.scene()?;
+        if let Some((file, seed)) = &self.fixed_seed
+            && *file == self.scene
+            && let Some(randomize) = &mut scene.randomize
+        {
+            randomize.seed = Some(*seed);
+        }
         let mut session = Session::simulate(&self.robot, &scene)?;
         // The first robot runs even when another one cannot.
         if let Err(e) = session.add_crew(&scene, &self.robots) {
@@ -415,6 +425,7 @@ fn main() -> anyhow::Result<()> {
         edited: None,
         edits: 0,
         replay: None,
+        fixed_seed: None,
         faults: Faults::default(),
         height: 1.2,
         tool: [0.5, 0.2, 0.3],
@@ -578,6 +589,7 @@ fn main() -> anyhow::Result<()> {
         .init_resource::<pyenv::PythonSetup>()
         .init_resource::<navigation::Navigation>()
         .init_resource::<route::Route>()
+        .init_resource::<first_move::FirstMove>()
         .insert_resource(page)
         .init_resource::<palette::Palette>()
         .init_resource::<projects::Projects>()
@@ -667,7 +679,8 @@ fn main() -> anyhow::Result<()> {
                 // The lidar and recording windows.
                 feeds::window,
                 editor::window,
-                projects::window,
+                // The question before something first moves a real robot.
+                (projects::window, first_move::window),
                 // Last, to see a quit asked anywhere in this frame.
                 ask,
             )

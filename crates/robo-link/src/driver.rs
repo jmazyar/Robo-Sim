@@ -41,13 +41,26 @@ const SLAM_ANSWER: Duration = Duration::from_secs(30);
 const NO_SPEAKER: &str = "This robot has no speaker: its topic is speech in [topics].";
 /// A direct command counts for this long. Hold the button to keep moving.
 const MANUAL: f64 = 0.3;
-/// How close, in metres, something may come ahead of the robot's front
-/// before a direct command no longer drives it forward. It slows down over
-/// as far again before that.
+/// How close, in metres, something may come ahead of the robot's front, or
+/// behind its back, before it no longer drives that way, whoever drives it.
+/// It slows down over as far again before that.
 const CLEAR_AHEAD: f64 = 0.35;
 /// Said then.
 const BLOCKED: &str = "Something is close ahead, so the robot does not drive forward: turn or \
                        back away.";
+const BLOCKED_BEHIND: &str = "Something is close behind, so the robot does not back up: turn or \
+                              drive forward.";
+/// How fast a real robot may speed up, at most, in m/s² and rad/s², each
+/// way on its own. Its robot file's `max_accel` counts instead of the first
+/// if it is lower. Slowing down and stopping are never held back.
+const MAX_ACCEL: f64 = 1.0;
+const MAX_TURN_ACCEL: f64 = 2.0;
+/// After this long without a velocity sent, in seconds, the robot is taken
+/// to stand still: it speeds up from there.
+const RAMP_GAP: f64 = 0.5;
+/// How often the brain thinks, in seconds: one step of speeding up after
+/// such a gap.
+const THINK_EVERY: f64 = 0.05;
 /// How often Nav2 is told its speed limit again while it drives, in
 /// seconds: so that it hears it also when it starts after the app.
 const LIMIT_EVERY: f64 = 1.0;
@@ -328,8 +341,10 @@ impl Driver {
             share: 1.0,
             limited_at: f64::NEG_INFINITY,
             outline: None,
-            room: f64::INFINITY,
+            room: [f64::INFINITY; 2],
             blocked: false,
+            accel: accel_of(&cfg.kind),
+            sent: (Twist::default(), f64::NEG_INFINITY),
             moving: false,
             heard_at: None,
             holds: false,
@@ -539,13 +554,17 @@ struct Work {
     share: f64,
     limited_at: f64,
     /// The robot's outline around its first lidar, to check the way of a
-    /// direct command. None: it has no lidar on its body, or does not drive.
+    /// velocity. None: it has no lidar on its body, or does not drive.
     outline: Option<Outline>,
-    /// How much room there was ahead of the robot's front at the newest
-    /// scan, in metres, and whether a direct command was kept from driving
-    /// forward then.
-    room: f64,
+    /// How much room there was ahead of the robot's front and behind its
+    /// back at the newest scan, in metres, and whether a velocity was kept
+    /// from going that way then.
+    room: [f64; 2],
     blocked: bool,
+    /// How fast it may speed up, as `smoothed` takes it.
+    accel: [f64; 2],
+    /// The last velocity sent, and when, on the clock of `start`.
+    sent: (Twist, f64),
     /// Whether the last velocity was not zero.
     moving: bool,
     /// When anything was last heard from the robot, on the clock of
@@ -698,7 +717,7 @@ impl Work {
                 }
                 if let Some((twist, at)) = self.manual {
                     if now - at < MANUAL && self.brain.state() != State::NoSensors {
-                        command = Some(Command::Velocity(self.guarded(twist)));
+                        command = Some(Command::Velocity(twist));
                     } else {
                         (self.manual, self.blocked) = (None, false);
                     }
@@ -716,8 +735,8 @@ impl Work {
                     Next::End => return self.halt(hold),
                 }
                 command = self.posture_first(command, now, &mut error);
-                // Whoever thought of it, a velocity keeps to the limits.
-                if let Some(command) = command.map(|c| kept(c, self.limits)) {
+                // Whoever thought of it, a velocity goes through `safe` last.
+                if let Some(command) = command.map(|c| self.safe(c, now)) {
                     if let Command::Velocity(t) = &command {
                         self.moving = *t != Twist::default();
                     }
@@ -809,7 +828,8 @@ impl Work {
                             self.share = share_of(self.limits, self.full);
                             self.limited_at = f64::NEG_INFINITY;
                             self.outline = Outline::of(&cfg);
-                            (self.room, self.blocked) = (f64::INFINITY, false);
+                            (self.room, self.blocked) = ([f64::INFINITY; 2], false);
+                            self.accel = accel_of(&cfg.kind);
                             self.brain = brain;
                             // The new brain needs the robot's map again.
                             if let Some((_, used)) = &mut self.robot_map {
@@ -1298,16 +1318,22 @@ impl Work {
             .collect();
     }
 
-    /// `twist`, a direct command, with its forward part slowed down as
-    /// something comes close ahead, by the newest scan. Says so once when it
-    /// keeps the robot from driving forward.
-    fn guarded(&mut self, twist: Twist) -> Twist {
-        let (twist, blocked) = ahead(twist, self.room);
-        if blocked && !self.blocked {
-            crate::lock(&self.shared).report.notice = Some(BLOCKED.into());
+    /// `command` as it goes to the robot, whoever thought of it: the hand,
+    /// the app's own navigation, a program, the chat or a mission. See
+    /// `filtered`. Says so once when it keeps the robot from going forward
+    /// or backward. Nav2 sends its own velocities: it is told the speed
+    /// limit instead.
+    fn safe(&mut self, command: Command, now: f64) -> Command {
+        let (command, blocked) =
+            filtered(command, self.limits, self.room, self.sent, now, self.accel);
+        if let Command::Velocity(twist) = &command {
+            if let Some(why) = blocked.filter(|_| !self.blocked) {
+                crate::lock(&self.shared).report.notice = Some(why.into());
+            }
+            self.blocked = blocked.is_some();
+            self.sent = (*twist, now);
         }
-        self.blocked = blocked;
-        twist
+        command
     }
 
     /// Whether nothing was heard from the robot for a while, or ever.
@@ -1634,32 +1660,106 @@ impl Outline {
         })
     }
 
-    /// How much room `scan` leaves ahead of the front, within the robot's
-    /// width. Infinite if nothing is in the way. What it sees within the
-    /// outline, such as a part of the robot, does not count.
-    fn room(&self, scan: &robo_msgs::LaserScan) -> f64 {
+    /// How much room `scan` leaves ahead of the front and behind the back,
+    /// within the robot's width. Infinite if nothing is in the way, or if
+    /// the scan does not look that way. What it sees within the outline,
+    /// such as a part of the robot, does not count.
+    fn room(&self, scan: &robo_msgs::LaserScan) -> [f64; 2] {
         let [x0, y0] = self.lidar;
-        let mut room = f64::INFINITY;
+        let mut room = [f64::INFINITY; 2];
         for [x, y] in scan.hits() {
             let [x, y] = [x + x0, y + y0];
-            if x > self.front && y.abs() <= self.side {
-                room = room.min(x - self.front);
+            if y.abs() > self.side {
+                continue;
+            }
+            if x > self.front {
+                room[0] = room[0].min(x - self.front);
+            } else if x < -self.front {
+                room[1] = room[1].min(-self.front - x);
             }
         }
         room
     }
 }
 
-/// `twist` with its forward part slowed down for `room` ahead of the
-/// robot's front, in metres: to nothing within `CLEAR_AHEAD`, and not at
-/// all from twice that. True if that kept it from driving forward.
-fn ahead(mut twist: Twist, room: f64) -> (Twist, bool) {
-    let share = ((room - CLEAR_AHEAD) / CLEAR_AHEAD).clamp(0.0, 1.0);
+/// `command` as it may go to the robot, and why, if something close kept it
+/// from going forward or backward. A velocity, in this order: keeps to the
+/// limits `most`, or stands still if a part of it is not a number
+/// (`kept`); slows down for `room` ahead and behind (`ahead`); and speeds
+/// up gently after `sent`, the velocity sent before and when (`smoothed`).
+/// Each only slows it down. Other commands go as they are.
+fn filtered(
+    command: Command,
+    most: Option<limits::Limits>,
+    room: [f64; 2],
+    sent: (Twist, f64),
+    now: f64,
+    accel: [f64; 2],
+) -> (Command, Option<&'static str>) {
+    let command = kept(command, most);
+    let Command::Velocity(twist) = command else {
+        return (command, None);
+    };
+    let (twist, blocked) = ahead(twist, room);
+    let twist = smoothed(twist, sent, now, accel);
+    (Command::Velocity(twist), blocked)
+}
+
+/// `twist` with its part forward slowed down for the room ahead of the
+/// robot's front, in metres, and its part backward for the room behind its
+/// back: to nothing within `CLEAR_AHEAD`, and not at all from twice that.
+/// Why, if that kept it from going that way.
+fn ahead(mut twist: Twist, [front, back]: [f64; 2]) -> (Twist, Option<&'static str>) {
     let forward = twist.linear[0] > 0.0;
-    if forward {
-        twist.linear[0] *= share;
+    let room = if forward { front } else { back };
+    let share = ((room - CLEAR_AHEAD) / CLEAR_AHEAD).clamp(0.0, 1.0);
+    let stopped = twist.linear[0] != 0.0 && share <= 0.0;
+    twist.linear[0] *= share;
+    let why = if forward { BLOCKED } else { BLOCKED_BEHIND };
+    (twist, stopped.then_some(why))
+}
+
+/// `twist` as it may go after `sent`, the velocity sent before and when, at
+/// `now`: each of its speeds grows by at most `accel` per second, in m/s²
+/// for going and rad/s² for turning. Slowing down and stopping go at once.
+/// After a gap longer than `RAMP_GAP`, it starts again from standing still.
+fn smoothed(twist: Twist, (last, at): (Twist, f64), now: f64, accel: [f64; 2]) -> Twist {
+    let (from, dt) = match now - at {
+        gap if (0.0..=RAMP_GAP).contains(&gap) => (last, gap),
+        _ => (Twist::default(), THINK_EVERY),
+    };
+    let [linear, turn] = accel.map(|a| a * dt);
+    let mut out = twist;
+    for (v, was) in out.linear.iter_mut().zip(from.linear) {
+        *v = towards(was, *v, linear);
     }
-    (twist, forward && share <= 0.0)
+    for (v, was) in out.angular.iter_mut().zip(from.angular) {
+        *v = towards(was, *v, turn);
+    }
+    out
+}
+
+/// `wanted` after `was`, growing by at most `step`. Less goes at once, and
+/// so does a change of direction, which stops first.
+fn towards(was: f64, wanted: f64, step: f64) -> f64 {
+    let from = if was * wanted > 0.0 { was } else { 0.0 };
+    let step = step.max(0.0);
+    if wanted.abs() <= from.abs() {
+        wanted
+    } else {
+        wanted.clamp(from - step, from + step)
+    }
+}
+
+/// How fast a robot of `kind` may speed up, as `smoothed` takes it.
+fn accel_of(kind: &RobotKind) -> [f64; 2] {
+    let file = match kind {
+        RobotKind::Mobile(m) => m.max_accel,
+        RobotKind::Legged(l) => l.max_accel,
+        RobotKind::Drone(d) => d.max_accel,
+        RobotKind::Arm(_) => MAX_ACCEL,
+    };
+    [file.min(MAX_ACCEL), MAX_TURN_ACCEL]
 }
 
 /// `command` as it may go to the robot: a velocity within `most`, each way,
@@ -1821,41 +1921,118 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_command_does_not_drive_into_what_is_ahead() {
+    fn a_velocity_does_not_drive_into_what_is_ahead_or_behind() {
         let outline = Outline {
             front: 0.35,
             side: 0.25,
             lidar: [0.1, 0.0],
         };
-        // A ray straight ahead, and one to the left, from the lidar.
-        let scan = |range: f32| robo_msgs::LaserScan {
+        // A ray straight ahead, one to the left, and one straight back, from
+        // the lidar.
+        let scan = |to_front: f32, to_back: f32| robo_msgs::LaserScan {
             angle_increment: std::f32::consts::FRAC_PI_2,
-            angle_max: std::f32::consts::FRAC_PI_2,
+            angle_max: std::f32::consts::PI,
             range_min: 0.05,
             range_max: 10.0,
-            ranges: vec![range, 0.1],
+            ranges: vec![to_front, 0.1, to_back],
             ..Default::default()
         };
         // What is beside the robot, within its outline, does not count.
-        assert!((outline.room(&scan(1.0)) - 0.75).abs() < 1e-6);
-        assert_eq!(outline.room(&scan(f32::INFINITY)), f64::INFINITY);
+        let [front, back] = outline.room(&scan(1.0, 1.0));
+        assert!((front - 0.75).abs() < 1e-6 && (back - 0.55).abs() < 1e-6);
+        let open = outline.room(&scan(f32::INFINITY, f32::INFINITY));
+        assert_eq!(open, [f64::INFINITY; 2]);
         let forward = Twist {
             linear: [0.5, 0.0, 0.0],
             angular: [0.0, 0.0, 0.4],
         };
-        assert_eq!(ahead(forward, 0.75), (forward, false));
-        let (slower, blocked) = ahead(forward, 0.525);
-        assert!((slower.linear[0] - 0.25).abs() < 1e-9 && !blocked);
-        let (stopped, blocked) = ahead(forward, 0.2);
+        let far = f64::INFINITY;
+        assert_eq!(ahead(forward, [0.75, 0.0]), (forward, None));
+        let (slower, blocked) = ahead(forward, [0.525, far]);
+        assert!((slower.linear[0] - 0.25).abs() < 1e-9 && blocked.is_none());
+        let (stopped, blocked) = ahead(forward, [0.2, far]);
         assert_eq!(stopped.linear[0], 0.0);
         assert_eq!(stopped.angular[2], 0.4);
-        assert!(blocked);
-        // It may always back away.
+        assert_eq!(blocked, Some(BLOCKED));
+        // It may back away, unless something is close behind too.
         let back = Twist {
             linear: [-0.5, 0.0, 0.0],
             ..forward
         };
-        assert_eq!(ahead(back, 0.0), (back, false));
+        assert_eq!(ahead(back, [0.0, far]), (back, None));
+        let (stopped, blocked) = ahead(back, [far, 0.2]);
+        assert_eq!((stopped.linear[0], blocked), (0.0, Some(BLOCKED_BEHIND)));
+        // Turning on the spot always works.
+        let turn = Twist {
+            linear: [0.0; 3],
+            ..forward
+        };
+        assert_eq!(ahead(turn, [0.0; 2]), (turn, None));
+    }
+
+    #[test]
+    fn a_velocity_speeds_up_gently_and_stops_at_once() {
+        let accel = [1.0, 2.0];
+        let twist = |x: f64, turn: f64| Twist {
+            linear: [x, 0.0, 0.0],
+            angular: [0.0, 0.0, turn],
+        };
+        let full = twist(1.0, 1.0);
+        // From standing still to full speed: a quarter of a second later, a
+        // quarter of a metre per second faster, and twice that turning.
+        let first = smoothed(full, (Twist::default(), 0.0), 0.25, accel);
+        assert_eq!(first, twist(0.25, 0.5));
+        assert_eq!(smoothed(full, (first, 0.25), 0.5, accel), twist(0.5, 1.0));
+        // Stopping and slowing down go at once.
+        let stop = Twist::default();
+        assert_eq!(smoothed(stop, (full, 0.0), 0.05, accel), stop);
+        let slow = twist(0.2, 0.0);
+        assert_eq!(smoothed(slow, (full, 0.0), 0.05, accel), slow);
+        // Going the other way stops first, then speeds up again.
+        let back = twist(-1.0, -1.0);
+        let turned = smoothed(back, (full, 0.0), 0.25, accel);
+        assert_eq!(turned, twist(-0.25, -0.5));
+        // After a long gap, it starts again from standing still.
+        let later = smoothed(full, (full, 0.0), 2.0, accel);
+        let step = accel.map(|a| a * THINK_EVERY);
+        assert_eq!(later, twist(step[0], step[1]));
+        // The robot file may only make it speed up more slowly.
+        let text = include_str!("../../../robots/amr.toml");
+        let amr = RobotConfig::parse(text).unwrap();
+        assert_eq!(accel_of(&amr.kind), [0.8, MAX_TURN_ACCEL]);
+    }
+
+    #[test]
+    fn every_velocity_goes_through_the_filter_in_order() {
+        let most = limits::Limits {
+            ahead: 1.0,
+            turn: 1.0,
+            aside: 0.0,
+            climb: 0.0,
+        };
+        let forward = |x: f64| Twist {
+            linear: [x, 0.0, 0.0],
+            angular: [0.0; 3],
+        };
+        let (velocity, far, accel) = (Command::Velocity, [f64::INFINITY; 2], [1.0, 2.0]);
+        // Driving at 0.5 m/s a quarter of a second ago.
+        let sent = (forward(0.5), 0.0);
+        // Too fast: kept to the limit, then sped up gently towards it.
+        let fast = velocity(forward(3.0));
+        let (out, why) = filtered(fast.clone(), Some(most), far, sent, 0.25, accel);
+        assert_eq!((out, why), (velocity(forward(0.75)), None));
+        // What is not a number stops at once.
+        let broken = velocity(forward(f64::NAN));
+        let (out, why) = filtered(broken, Some(most), far, sent, 0.25, accel);
+        assert_eq!((out, why), (velocity(Twist::default()), None));
+        // Something close ahead stops it at once, and says why.
+        let close = [0.2, f64::INFINITY];
+        let (out, why) = filtered(fast, Some(most), close, sent, 0.25, accel);
+        assert_eq!((out, why), (velocity(Twist::default()), Some(BLOCKED)));
+        // Other commands go as they are.
+        let grip = Command::Gripper(true);
+        let (out, why) = filtered(grip.clone(), None, close, sent, 0.25, accel);
+        assert_eq!((out, why), (grip, None));
     }
 
     #[test]
