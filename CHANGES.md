@@ -5,6 +5,8 @@ section to its version, starts a new empty one, and the release page shows it.
 
 ## Unreleased
 
+## v0.0.9
+
 - **Safer with real robots.** A robot given an address is talked to alone, so two robots on one network no longer hear each other's commands, and a robot that is not up yet is waited for. Every speed sent keeps to the robot's limits, and one that is not a number is sent as a stop. **Max. speed** reaches Nav2 too. "robot1" and "/robot1" are the same robot, and the same one is not connected twice.
 - **Chat apps need the app's secret.** The port that chat apps use now asks for a secret that the app writes for you alone each time the switch is turned on, and turns away anything else, such as a web page.
 - **Programs and real robots.** A program that uses a pose, a pan-tilt head, **look_at** or a light counts as moving the robot. A program that finds a robot on the network without an address says which one it found and only senses, unless it is given `confirm=True` or `--confirm`. The "speed was limited" note tells the limit that was used.
