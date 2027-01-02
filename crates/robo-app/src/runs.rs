@@ -64,6 +64,8 @@ const BOX: f32 = 0.08;
 
 const RECORD: &str = "Keeps what the robot does from now on, ten times a second, to play it \
                       back and to compare other runs with it";
+const IN_STEP_NOW: &str = "It keeps in step with the live robot: untick that first.";
+const USED: &str = "The simulation uses these already.";
 const EVERY_RUN: &str = "Starts recording by itself when the robot is sent somewhere or a \
                          program starts, and stops a few seconds after the robot rests. Also \
                          in File > Settings > Recording";
@@ -1851,6 +1853,7 @@ fn saved(ui: &mut egui::Ui, runs: &mut Runs) {
                 ui.horizontal(|ui| match editing {
                     Some((_, Edit::Rename(new))) => {
                         let field = ui.text_edit_singleline(new);
+                        crate::text_menu::menu(&field, true);
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let ok = ui.small_button("OK").clicked();
                         if ok || (field.lost_focus() && enter) {
@@ -1909,7 +1912,8 @@ fn timeline(ui: &mut egui::Ui, runs: &mut Runs, session: &Session) -> Option<Ask
     ui.horizontal(|ui| {
         play_button(ui, runs, length);
         let start = egui::Button::new("⏮ From the start");
-        if ui.add_enabled(!runs.in_step, start).clicked() {
+        let start = ui.add_enabled(!runs.in_step, start);
+        if start.on_disabled_hover_text(IN_STEP_NOW).clicked() {
             runs.time = 0.0;
         }
         speeds(ui, runs);
@@ -1970,6 +1974,7 @@ fn play_button(ui: &mut egui::Ui, runs: &mut Runs, length: f64) {
         "▶ Play"
     };
     let play = ui.add_enabled(!runs.in_step, egui::Button::new(text));
+    let play = play.on_disabled_hover_text(IN_STEP_NOW);
     if play.clicked() {
         // At the end, it plays from the start again.
         if !runs.playing && runs.time >= length {
@@ -2206,6 +2211,7 @@ fn matching(
             let new = found.apply(now);
             let button = egui::Button::new("Use these in the simulation");
             let used = ui.add_enabled(new != now, button).on_hover_text(USE);
+            let used = used.on_disabled_hover_text(USED);
             if used.clicked() {
                 ask = Some(Ask::Match(new));
             }

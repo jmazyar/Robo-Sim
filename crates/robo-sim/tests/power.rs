@@ -7,11 +7,16 @@ use robo_sim::{BATTERY_EMPTY, EventMemory, STEPS_PER_SECOND, Scene, Simulation};
 
 /// The AMR with wheel encoders, a battery and an event camera.
 fn rover(battery: &str) -> RobotConfig {
+    rover_with(battery, 0.0)
+}
+
+/// The same, with encoders off by `noise` of the distance.
+fn rover_with(battery: &str, noise: f64) -> RobotConfig {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let amr = std::fs::read_to_string(format!("{root}/robots/amr.toml")).unwrap();
     let amr = amr.replace("\r\n", "\n");
     let more = format!(
-        "\n[type.mobile.encoders]\nticks_per_rev = 1000\nnoise = 0.0\n\
+        "\n[type.mobile.encoders]\nticks_per_rev = 1000\nnoise = {noise:?}\n\
          \n[type.mobile.battery]\n{battery}\
          \n[[type.mobile.event_camera]]\nposition = [0.3, 0.0, 0.3]\nsize = [120, 90]\n"
     );
@@ -69,6 +74,22 @@ fn encoders_count_how_far_the_wheels_rolled() {
     let plain = RobotConfig::load(format!("{root}/robots/amr.toml")).unwrap();
     let plain = Simulation::new(&plain, &scene("")).unwrap();
     assert!(plain.encoders_of(0).is_none() && plain.battery_of(0).is_none());
+}
+
+#[test]
+fn encoder_noise_is_one_error_per_wheel_for_the_run() {
+    let mut clean = Simulation::new(&rover(""), &scene("")).unwrap();
+    let mut noisy = Simulation::new(&rover_with("", 0.05), &scene("")).unwrap();
+    // The noise does not move the robot, so both runs drive the same.
+    drive(&mut clean, 0.5, 0.0, 2.0);
+    drive(&mut noisy, 0.5, 0.0, 2.0);
+    let a = clean.encoders_of(0).unwrap().ticks;
+    let b = noisy.encoders_of(0).unwrap().ticks;
+    let off = [0, 1].map(|k| b[k] as f64 / a[k] as f64 - 1.0);
+    // Each wheel is off by its own share, which stays as it drives on: an
+    // error drawn afresh each step would average out to nearly nothing.
+    assert!(off.iter().any(|s| s.abs() > 0.002), "{off:?}");
+    assert!(off.iter().all(|s| s.abs() < 0.3), "{off:?}");
 }
 
 #[test]
@@ -158,6 +179,10 @@ fn an_event_camera_sees_only_what_changes() {
     let rgba = turned.rgba();
     assert_eq!(rgba.len(), 120 * 90 * 4);
     assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[0] != 128));
+    // After a restart, facing the crate again, the first look only
+    // remembers: it does not compare with the turned view.
+    let again = Simulation::new(&cfg, &scene(crate_ahead)).unwrap();
+    assert_eq!(again.events_of(0, &camera, &mut memory).count(), 0);
     // A large sensor is seen coarser, in its proportions.
     let big = robo_msgs::EventCamera {
         size: [1280, 720],

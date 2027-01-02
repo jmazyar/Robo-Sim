@@ -134,6 +134,10 @@ const OTHER_ROBOT: &str = "It is made for another kind of robot than this one, b
 
 /// How many lines of what Python printed go to the AI, to fix a program.
 const MOST_SENT: usize = 40;
+/// Why no program is written yet.
+const NO_TASK_YET: &str = "Say in the box what the robot is to do, and wait for what runs now.";
+/// Why no program is made of a recording yet.
+const NOTHING_RECORDED: &str = "Drive or move the robot first: nothing is recorded yet.";
 /// The text boxes with a right-click menu.
 const CODE_BOX: &str = "program code";
 
@@ -466,6 +470,7 @@ impl Programs {
         ui.horizontal(|ui| {
             let can = !busy && !self.task.trim().is_empty();
             let write = ui.add_enabled(can, egui::Button::new("Write the program"));
+            let write = write.on_disabled_hover_text(NO_TASK_YET);
             if write.on_hover_text(&ai).clicked() {
                 todo = Some(Todo::Write);
             }
@@ -497,7 +502,9 @@ impl Programs {
                 Some(steps) => {
                     ui.label(format!("Recording: {steps} steps"));
                     let make = egui::Button::new("Make a program of it");
-                    if ui.add_enabled(steps > 0, make).clicked() {
+                    let make = ui.add_enabled(steps > 0, make);
+                    let make = make.on_disabled_hover_text(NOTHING_RECORDED);
+                    if make.clicked() {
                         todo = Some(Todo::Recorded);
                     }
                     if ui.small_button("Cancel").clicked() {
@@ -513,7 +520,7 @@ impl Programs {
             let field = egui::TextEdit::singleline(&mut self.file)
                 .hint_text("programs/name.py")
                 .desired_width(180.0);
-            ui.add(field).on_hover_text(FILE);
+            text_menu::menu(&ui.add(field).on_hover_text(FILE), true);
             if ui.button("Open…").on_hover_text(OPEN).clicked() {
                 browse = Some(false);
             }
@@ -655,6 +662,7 @@ impl Programs {
             } else {
                 let can = !self.code.trim().is_empty();
                 let run = ui.add_enabled(can, egui::Button::new("Run"));
+                let run = run.on_disabled_hover_text("Write or open a program first.");
                 let hover = if real { REAL_RUN } else { RUN };
                 if run.on_hover_text(hover).clicked() {
                     todo = Some(Todo::Run);
@@ -979,7 +987,7 @@ impl Programs {
         install(folder)?;
         let guest = new_guest(session, options, folder)?;
         let link = Link::new(guest, session)?;
-        let app = (link.port()?, link.token().unwrap_or_default());
+        let app = (link.port()?, link.token());
         let child = self.start(folder, args, Some(app), mission)?;
         session.paused = false;
         session.from_program = Default::default();

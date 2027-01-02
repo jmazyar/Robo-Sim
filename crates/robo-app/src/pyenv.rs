@@ -28,6 +28,12 @@ const UV_VERSION: &str = "0.14.0";
 const UV: &str = if cfg!(windows) { "uv.exe" } else { "uv" };
 /// The Python that the environment gets.
 const PYTHON_VERSION: &str = "3.12";
+const WORKING: &str = "Wait until the work on Robo-Sim's Python is done.";
+const SET_UP_FIRST: &str = "Set up Robo-Sim's Python first, and wait while it is busy.";
+const INSTALL_WHY: &str = "Tick extras that are not installed yet. Robo-Sim's Python must be set \
+                           up, and not busy.";
+const UPDATE_WHY: &str = "No extra is installed yet, or Robo-Sim's Python is busy.";
+const REMOVE_WHY: &str = "Robo-Sim's Python is not set up, or it is busy.";
 /// The extras that the Python package offers, in its pyproject.toml.
 const PYPROJECT: &str = include_str!("../../../python/pyproject.toml");
 /// How many lines of what the setup printed are kept.
@@ -648,6 +654,7 @@ fn body(ui: &mut egui::Ui, setup: &mut PythonSetup, files: &mut Files, show: &mu
         ui.weak(format!("Set up in {}.", home(&data).display()));
     } else {
         let button = ui.add_enabled(!busy, egui::Button::new("Set up Robo-Sim's Python"));
+        let button = button.on_disabled_hover_text(WORKING);
         if button.on_hover_text(SET_UP).clicked() {
             todo = Some(Work::SetUp);
         }
@@ -663,6 +670,7 @@ fn body(ui: &mut egui::Ui, setup: &mut PythonSetup, files: &mut Files, show: &mu
             let hover = format!("{} Packages: {}.", extra.about, extra.packages.join(", "));
             let check = egui::Checkbox::new(&mut ticked, extra.label);
             let check = ui.add_enabled(ready && !busy, check);
+            let check = check.on_disabled_hover_text(SET_UP_FIRST);
             if check.on_hover_text(hover).changed() {
                 if ticked {
                     setup.ticked.insert(extra.name.clone());
@@ -686,15 +694,18 @@ fn body(ui: &mut egui::Ui, setup: &mut PythonSetup, files: &mut Files, show: &mu
     ui.horizontal(|ui| {
         let can = ready && !busy;
         let install = ui.add_enabled(can && !wanted.is_empty(), egui::Button::new("Install"));
+        let install = install.on_disabled_hover_text(INSTALL_WHY);
         if install.on_hover_text(INSTALL).clicked() {
             todo = Some(Work::Install(wanted));
         }
         let update = ui.add_enabled(can && !present.is_empty(), egui::Button::new("Update"));
+        let update = update.on_disabled_hover_text(UPDATE_WHY);
         if update.on_hover_text(UPDATE).clicked() {
             todo = Some(Work::Update(present));
         }
         let there = home(&data).exists();
         let remove = ui.add_enabled(there && !busy, egui::Button::new("Remove"));
+        let remove = remove.on_disabled_hover_text(REMOVE_WHY);
         if remove.on_hover_text(REMOVE).clicked() {
             setup.removing = true;
         }

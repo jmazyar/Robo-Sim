@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 const PAGES: [&str; 3] = ["Choose the file", "Check it", "Place it"];
 
 const CHOOSE: &str = "Choose the model's file: STL, OBJ or DAE";
+const CHOOSE_FIRST: &str = "Choose a file first.";
+const NOT_READ: &str = "The file could not be read: see above.";
 const Z_UP: &str = "As in STL files and most CAD programs";
 const Y_UP: &str = "As in many OBJ and DAE files, and some CAD programs, such as SolidWorks";
 const UP: &str = "Which way is up in the file. If it lies on its side, choose the other.";
@@ -144,6 +146,7 @@ pub fn show(
                 ui.colored_label(red(), error);
             }
             ui.horizontal(|ui| {
+                // No reason needed: the first page has none before it.
                 let back = ui.add_enabled(w.page > 0, egui::Button::new("Back"));
                 if back.clicked() {
                     w.page -= 1;
@@ -155,6 +158,7 @@ pub fn show(
                             .map(Path::to_owned);
                         let next = egui::Button::new("Next: Check it");
                         let next = ui.add_enabled(chosen.is_some(), next);
+                        let next = next.on_disabled_hover_text(CHOOSE_FIRST);
                         if next.clicked()
                             && let Some(file) = chosen
                         {
@@ -163,7 +167,8 @@ pub fn show(
                     }
                     1 => {
                         let next = egui::Button::new("Next: Place it");
-                        if ui.add_enabled(ready, next).clicked() {
+                        let next = ui.add_enabled(ready, next);
+                        if next.on_disabled_hover_text(NOT_READ).clicked() {
                             if !w.elsewhere {
                                 w.at = [at.x, at.y];
                             }

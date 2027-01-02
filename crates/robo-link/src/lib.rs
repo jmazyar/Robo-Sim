@@ -203,6 +203,11 @@ pub trait RobotLink: Send + Sync {
     /// Tells the robot's own navigation or motion planning to give up its
     /// goal. Never waits.
     fn cancel_navigation(&mut self) {}
+    /// Tells the robot's own navigation, such as Nav2, to drive at most at
+    /// `share` of its own speed limits, from 0 to 1. Never waits long.
+    fn limit_speed(&mut self, _share: f64) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// A goal sent by another program, such as RViz.
     fn goal(&mut self) -> Option<PoseStamped> {
         None

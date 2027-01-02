@@ -23,6 +23,7 @@ use fields::{fields, number};
 pub(crate) use models::is_model;
 use models::models;
 use robo_sim::Scene;
+use robo_sim::scene::MOST_FLOOR;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use wizard::Wizard;
@@ -256,6 +257,9 @@ fn is_sample(id: &str) -> bool {
 }
 
 const SAMPLE: &str = "Sample scenes are kept as they are, so save it under another name.";
+const SAVE_WHY: &str = "Give the scene a name first. A sample scene is saved under another name.";
+const NO_UNDO: &str = "Nothing to undo yet.";
+const NO_CHANGES: &str = "The scene has no changes.";
 
 /// The ready-made things to add, three to a row.
 const READY_MADE: [&str; 9] = [
@@ -343,6 +347,15 @@ pub fn mouse(
         editor.apply(&scene, &mut session, &mut options.reborrow());
     }
 }
+
+/// The editor's keys, under how to start.
+const EDITOR_KEYS: &str = concat!(
+    "R turns, ",
+    ctrl!("D"),
+    " copies, Delete removes, ",
+    ctrl!("Z"),
+    " undoes."
+);
 
 pub fn keys(
     mut editor: ResMut<Editor>,
@@ -574,7 +587,7 @@ pub fn window(
                 }
                 None => {
                     ui.label("Click on something to change it, and drag it to move it.");
-                    ui.weak("R turns, Ctrl+D copies, Delete removes, Ctrl+Z undoes.");
+                    ui.weak(EDITOR_KEYS);
                     if scene.places.is_empty() {
                         ui.add_space(4.0);
                         ui.weak(HOW_TO_START);
@@ -586,9 +599,9 @@ pub fn window(
                 ui.label("Floor").on_hover_text(FLOOR);
                 let [length, width] = &mut scene.floor;
                 ui.label("length");
-                busy |= number(ui, length, 1.0..=200.0, " m");
+                busy |= number(ui, length, 1.0..=MOST_FLOOR, " m");
                 ui.label("width");
-                busy |= number(ui, width, 1.0..=200.0, " m");
+                busy |= number(ui, width, 1.0..=MOST_FLOOR, " m");
             });
             ui.horizontal(|ui| {
                 busy |= fields::water(ui, &mut scene);
@@ -629,7 +642,8 @@ pub fn window(
             ui.horizontal(|ui| {
                 let text = if other { "Replace…" } else { "Save" };
                 let can = !id.is_empty() && !busy && !sample;
-                if ui.add_enabled(can, egui::Button::new(text)).clicked() {
+                let button = ui.add_enabled(can, egui::Button::new(text));
+                if button.on_disabled_hover_text(SAVE_WHY).clicked() {
                     if other {
                         editor.replace = Some(file.clone());
                     } else {
@@ -637,7 +651,8 @@ pub fn window(
                     }
                 }
                 let undo = egui::Button::new("Undo");
-                if ui.add_enabled(!editor.undo.is_empty(), undo).clicked() {
+                let undo = ui.add_enabled(!editor.undo.is_empty(), undo);
+                if undo.on_disabled_hover_text(NO_UNDO).clicked() {
                     editor.undo(&mut session, &mut options.reborrow());
                     if let Some(shown) = &editor.shown {
                         scene = shown.clone();
@@ -645,6 +660,7 @@ pub fn window(
                 }
                 let discard = egui::Button::new("Discard changes");
                 let discard = ui.add_enabled(options.edited.is_some(), discard);
+                let discard = discard.on_disabled_hover_text(NO_CHANGES);
                 if discard.on_hover_text("Undo brings them back").clicked() {
                     answer = Some(Answer::Drop);
                 }
@@ -680,6 +696,7 @@ pub fn window(
             if let Some((free, free_file)) = free {
                 ui.colored_label(orange(), SAMPLE);
                 let button = egui::Button::new(format!("Save as '{free}'"));
+                // No reason needed: only while a value is dragged.
                 if ui.add_enabled(!busy, button).clicked() {
                     editor.name = free;
                     save_to = Some(free_file);

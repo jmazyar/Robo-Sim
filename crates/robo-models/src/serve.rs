@@ -1047,6 +1047,14 @@ fn addressed(line: &str) -> anyhow::Result<(Request, Option<String>)> {
     Ok((request, name))
 }
 
+/// Whether a program's `line` gives a real robot something to do: moves it,
+/// its arms, its head or its tool, or switches its lights, as robo-serve
+/// lets a robot move first for it. What is no valid request does nothing.
+/// The app watches which robots a chat app moved with it.
+pub fn gives_work(line: &str) -> bool {
+    addressed(line).is_ok_and(|(request, _)| moves(&request))
+}
+
 /// The number of the robot called `name` among `names`, the first one first:
 /// `lead` without a name.
 fn robot_index(names: &[String], name: Option<&str>, lead: usize) -> anyhow::Result<usize> {
@@ -1206,14 +1214,15 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// What a program's `drive` asks for, within the robot's speed limits, and a
-/// note for the answer if it asked for more.
+/// The speed that a `drive` asking for `linear` and `turn` is given, within
+/// `limits`, and a note if that is less than asked. No limits: an arm, which
+/// cannot drive.
 fn drive(
-    robot: &RobotConfig,
+    limits: Option<Limits>,
     linear: [f64; 3],
     turn: f64,
 ) -> anyhow::Result<(Twist, Option<String>)> {
-    let limits = limits::of(&robot.kind).context("arms cannot drive")?;
+    let limits = limits.context("arms cannot drive")?;
     ensure!(
         linear.iter().chain([&turn]).all(|v| v.is_finite()),
         "the speed is not a number"
@@ -1226,12 +1235,13 @@ fn drive(
     Ok((given, (given != asked).then(|| limited(&limits))))
 }
 
-/// Tells the robot's speed limits, for a `drive` that asked for more.
+/// Tells the speed limits kept to, for a `drive` that asked for more: on a
+/// real robot, as slowed for it.
 fn limited(l: &Limits) -> String {
     let [ahead, aside, climb, turn] = [l.ahead, l.aside, l.climb, l.turn].map(round);
     format!(
-        "the speed was limited to the robot's: up to {ahead} m/s ahead, {aside} m/s sideways, \
-         {climb} m/s up and down, and {turn} rad/s turning"
+        "the speed was limited to what the robot may go now: up to {ahead} m/s ahead, {aside} \
+         m/s sideways, {climb} m/s up and down, and {turn} rad/s turning"
     )
 }
 
@@ -1665,6 +1675,9 @@ pub struct Body<'a> {
     /// What its satellite positioning, compass and barometer said last,
     /// and where its heads that the app turns are.
     pub readings: &'a robo_link::Readings,
+    /// The speed limits that its driver keeps to, slowed as chosen when it
+    /// was let drive. None if not known: then the robot file's.
+    pub limits: Option<Limits>,
 }
 
 /// A camera's newest picture, or why it cannot be shown, as the driver
@@ -2111,7 +2124,7 @@ impl Seat {
             }
             Request::Drive { linear, turn } => {
                 // As a real robot is limited.
-                let (twist, note) = drive(&self.robot, linear, turn)?;
+                let (twist, note) = drive(limits::of(&self.robot.kind), linear, turn)?;
                 let pilot = runner.pilot_mut(self.index);
                 pilot.brain.cancel();
                 pilot.manual = Some(twist);
@@ -2616,8 +2629,10 @@ impl Seat {
                 self.sent(&goal);
             }
             Request::Drive { linear, turn } => {
-                // The driver keeps to the speed that the app chose.
-                let (twist, note) = drive(&self.robot, linear, turn)?;
+                // The driver keeps to the speed that the app chose: so does
+                // the twist, and the note tells that speed.
+                let kept = body.limits.or_else(|| limits::of(&self.robot.kind));
+                let (twist, note) = drive(kept, linear, turn)?;
                 allowed(body, name)?;
                 driver.manual(twist);
                 self.manual = Some(twist);
@@ -3143,7 +3158,7 @@ impl Real {
             Request::Start { .. } | Request::Connect { .. } => unreachable!("handled before"),
             Request::Drive { linear, turn } => {
                 // The driver keeps to the same limits.
-                let (twist, note) = drive(&self.slow, linear, turn)?;
+                let (twist, note) = drive(limits::of(&self.slow.kind), linear, turn)?;
                 self.allow_moving();
                 self.seat.manual = Some(twist);
                 self.seat.note = note;
@@ -3174,7 +3189,8 @@ impl Real {
                     self.allow_moving();
                 }
                 let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
-                let body = real_body(driver, seen, report, self.driving, self.start);
+                let kept = limits::of(&self.slow.kind);
+                let body = real_body(driver, seen, report, self.driving, self.start, kept);
                 let wait = self.seat.act_real(&body, request, MAIN)?;
                 if let Some(seconds) = wait {
                     self.wait(seconds);
@@ -3191,7 +3207,8 @@ impl Real {
     /// What its seat needs to know of it.
     fn body(&self) -> Body<'_> {
         let (driver, seen, report) = (&self.driver, &self.seen, &self.report);
-        real_body(driver, seen, report, self.driving, self.start)
+        let kept = limits::of(&self.slow.kind);
+        real_body(driver, seen, report, self.driving, self.start, kept)
     }
 
     /// As for a program in the app, with what went wrong last.
@@ -3203,13 +3220,15 @@ impl Real {
 }
 
 /// What a [`Seat`] needs to know of a real robot that robo-serve drives
-/// itself, as the app tells it of its own.
+/// itself, as the app tells it of its own, with the speed limits `kept`
+/// that its driver keeps to.
 fn real_body<'a>(
     driver: &'a Driver,
     seen: &'a Sensors,
     report: &'a Report,
     driving: bool,
     start: Instant,
+    kept: Option<Limits>,
 ) -> Body<'a> {
     Body {
         driver,
@@ -3232,6 +3251,7 @@ fn real_body<'a>(
         // `hear` keeps its own.
         sound: None,
         readings: &report.readings,
+        limits: kept,
     }
 }
 
@@ -3250,6 +3270,7 @@ fn moves(request: &Request) -> bool {
             | Request::Stand
             | Request::Pose { .. }
             | Request::OtherArm { .. }
+            | Request::Body { .. }
             | Request::Light { .. }
             | Request::PanTilt { .. }
             | Request::LookAt { .. }
@@ -4483,6 +4504,37 @@ name = "crate"
         let none = robo_link::Readings::default();
         for s in [Sensing::Encoders, Sensing::Battery, Sensing::Events(None)] {
             assert!(real_sensing(&s, &plain, &none).is_err());
+        }
+    }
+
+    #[test]
+    fn what_gives_a_real_robot_work_is_known() {
+        let work = [
+            r#"{"do": "drive", "linear": [0.1, 0, 0], "turn": 0}"#,
+            r#"{"do": "go", "to": [1, 1, 0], "robot": "amr"}"#,
+            r#"{"do": "tool_on"}"#,
+            r#"{"do": "sit"}"#,
+            r#"{"do": "body", "name": "wave"}"#,
+            r#"{"do": "pan_tilt", "pan": 10, "tilt": 0}"#,
+            r#"{"do": "look_at", "at": [1, 0, 0]}"#,
+            r#"{"do": "light", "on": true}"#,
+            r#"{"do": "other_arm", "arm": "left", "pose": "home"}"#,
+        ];
+        for line in work {
+            assert!(gives_work(line), "{line}");
+        }
+        let none = [
+            r#"{"do": "state"}"#,
+            r#"{"do": "stop"}"#,
+            r#"{"do": "step", "seconds": 1}"#,
+            r#"{"do": "say", "text": "hi"}"#,
+            // Not a valid request: it does nothing.
+            r#"{"do": "body"}"#,
+            "POST / HTTP/1.1",
+            "not json",
+        ];
+        for line in none {
+            assert!(!gives_work(line), "{line}");
         }
     }
 }

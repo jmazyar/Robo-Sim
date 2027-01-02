@@ -37,9 +37,9 @@ const LET_IT_DRIVE: &str = "First let the robot move: on the Drive page of the r
                             set a low Max. speed, tick that the area is clear, and press Let it \
                             drive. Until then the app only listens.";
 const DRIVE: &str = "Then drive the robot slowly through every room and corridor. Hold the \
-                     arrows of the Drive pad, or the arrow keys, or Ctrl+click on the floor \
-                     (Cmd+click on a Mac) to send it there. Its own remote control works too. \
-                     The red STOP button, or Space, stops it.";
+                     arrows of the Drive pad, or the arrow keys, or turn on Click to send \
+                     (G) and click on the floor to send it there. Its own remote control works \
+                     too. The red STOP button, or Space, stops it.";
 const NOT_YET: &str = "Nothing moves yet: press Let it drive first.";
 const PAD_LATER: &str = "After Let it drive, on the Drive page of the real robot window.";
 const DRIVE_WHY: &str = "The map grows from what the laser sees. Slowly gives a sharp map. Come \

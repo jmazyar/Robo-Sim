@@ -958,6 +958,7 @@ fn name<T: Sensor>(
         .desired_width(110.0)
         .char_limit(40);
     let field = ui.add(field).on_hover_text(NAMING);
+    crate::text_menu::menu(&field, true);
     if naming.focus {
         field.request_focus();
         naming.focus = false;

@@ -9,7 +9,7 @@ use crate::panel::Files;
 use crate::reach::Reach;
 use crate::route::Route;
 use crate::session::Session;
-use crate::view::{Orbit, SEND};
+use crate::view::Orbit;
 use crate::{Options, Picture, Show};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -51,6 +51,10 @@ const PLACE: &str = "Put the robot somewhere: click where it is to stand, and dr
 const PAD: &str = "Arrows on the screen that drive it. Keys: arrows or W A S D, Q and E \
                    sideways.";
 const ARM: &str = "Drag the arm's tip, or turn its joints, by hand";
+const SEND: &str = "While on, a click on the floor sends the robot there, and in the \
+                    simulation a drag from there sets the way it faces. Shift+click adds \
+                    another stop. The right button still turns the view. Key: G, and Esc \
+                    stops.";
 const MARK: &str = "While on, a click on the floor adds a spot to the route, in the Route tab \
                     of the Navigation window. Drag from it to set the way the robot faces \
                     there. Esc stops.";
@@ -381,12 +385,7 @@ fn buttons(ui: &mut egui::Ui, now: &Now, folded: &mut bool) -> Option<Ask> {
         ui.separator();
         let send = toggle(now.send, "⌖ Click to send");
         let send = ui.add_enabled(now.send_not.is_none(), send);
-        let send = send.on_hover_ui(|ui| {
-            ui.label(format!(
-                "While on, a click on the floor sends the robot there, as {SEND} does. A drag \
-                 still turns the view. Esc stops."
-            ));
-        });
+        let send = send.on_hover_text(SEND);
         let why = now.send_not.unwrap_or_default();
         if send.on_disabled_hover_text(why).clicked() {
             asked = Some(Ask::Send);

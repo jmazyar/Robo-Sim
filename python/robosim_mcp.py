@@ -55,6 +55,15 @@ NAME = "robo-sim"
 VERSION = "0.0.1"
 #: Where the app listens when "Let AI chats use Robo-Sim" is on.
 DEFAULT_APP = "127.0.0.1:47447"
+#: The file in the app's data folder that holds the secret that the app asks
+#: chat apps for first: written anew each time "Let AI chats use Robo-Sim" is
+#: turned on, readable only by the user.
+CHAT_TOKEN = "chat-token"
+NO_TOKEN = (
+    "the app's chat token was not found: start this file from the app's data "
+    "folder (programs/modules), as the settings that the app copies do, or set "
+    "ROBO_SIM_DATA to the app's data folder"
+)
 
 #: Protocol versions with per-request metadata, newest first.
 MODERN_VERSIONS = ["2026-07-28"]
@@ -529,11 +538,20 @@ class Server:
     app      where the app listens, HOST:PORT
     real     the real robot's address, as for robosim.Connection ("" to look
              on the local network), to drive it straight instead of through
-             the app; with `robot`, `scene`, `speed` and `program` as there
+             the app; with `robot`, `scene`, `speed`, `program` and `confirm`
+             as there
     """
 
     def __init__(
-        self, connect=None, app=None, real=None, robot=None, scene="", speed=0.2, program=None
+        self,
+        connect=None,
+        app=None,
+        real=None,
+        robot=None,
+        scene="",
+        speed=0.2,
+        program=None,
+        confirm=False,
     ):
         self.app = app or os.environ.get("ROBO_SIM_APP") or DEFAULT_APP
         self.real = real
@@ -541,6 +559,7 @@ class Server:
         self.scene = scene or ""
         self.speed = speed
         self.program = program
+        self.confirm = confirm
         if real is not None and not robot:
             raise ValueError("a real robot needs --robot: its name or robot file")
         if connect is None:
@@ -563,16 +582,24 @@ class Server:
 
     def _connect_to_app(self):
         # With ROBO_SIM_APP, Simulation talks to the app's robot, whatever its
-        # name; the app keeps the robot and scene that it shows.
-        before = os.environ.get("ROBO_SIM_APP")
+        # name; the app keeps the robot and scene that it shows. It shows the
+        # app's chat token first, as ROBO_SIM_TOKEN: the app answers nothing
+        # else. Read anew each time, as the app writes a new one.
+        token = chat_token()
+        if token is None:
+            # `connection` says where it could not reach, and what to check.
+            raise RuntimeError(NO_TOKEN)
+        before = {k: os.environ.get(k) for k in ("ROBO_SIM_APP", "ROBO_SIM_TOKEN")}
         os.environ["ROBO_SIM_APP"] = self.app
+        os.environ["ROBO_SIM_TOKEN"] = token
         try:
             sim = robosim.Simulation(answer_timeout=60)
         finally:
-            if before is None:
-                del os.environ["ROBO_SIM_APP"]
-            else:
-                os.environ["ROBO_SIM_APP"] = before
+            for key, value in before.items():
+                if value is None:
+                    del os.environ[key]
+                else:
+                    os.environ[key] = value
         if sim.robot.real:
             _only_simulated(sim)
         return sim
@@ -589,6 +616,7 @@ class Server:
                 scene=self.scene,
                 answer_timeout=60,
                 program=self.program,
+                confirm=self.confirm,
             )
         finally:
             if before is not None:
@@ -1222,6 +1250,30 @@ class Server:
         )
 
 
+def data_folder(here=HERE, environ=None):
+    """The app's data folder: ROBO_SIM_DATA, or the folder that this file is
+    in, when that is the app's (programs/modules). None if not known."""
+    environ = os.environ if environ is None else environ
+    if environ.get("ROBO_SIM_DATA"):
+        return Path(environ["ROBO_SIM_DATA"])
+    if here.name == "modules" and here.parent.name == "programs":
+        return here.parent.parent
+    return None
+
+
+def chat_token(here=HERE, environ=None):
+    """The secret that the app asks chat apps for, from the file that it
+    writes in its data folder; None if it is not there."""
+    data = data_folder(here, environ)
+    if data is None:
+        return None
+    try:
+        token = (data / CHAT_TOKEN).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
 def ai_choice(here=HERE, environ=None):
     """The AI that write_program uses, as options of robosim_ai.write_program,
     and the keys saved in the app, by the names of their environment
@@ -1465,6 +1517,8 @@ def _server_arguments(args):
             arguments += ["--speed", f"{args.speed:g}"]
         if args.program:
             arguments += ["--program", args.program]
+        if args.confirm:
+            arguments += ["--confirm"]
     return arguments
 
 
@@ -1499,6 +1553,11 @@ def main(argv=None):
         "--speed", type=float, default=0.2, help="with --real: the part of its speed limits"
     )
     parser.add_argument("--program", help="with --real: robo-serve or the Robo-Sim app")
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="with --real and no address: let the robot found on the network move",
+    )
     args = parser.parse_args(argv)
     if args.real is not None and not args.robot:
         parser.error("--real needs --robot: the robot's name or robot file")
@@ -1525,6 +1584,7 @@ def main(argv=None):
         scene=args.scene,
         speed=args.speed,
         program=args.program,
+        confirm=args.confirm,
     )
     if args.check:
         return check(server)

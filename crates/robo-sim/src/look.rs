@@ -126,8 +126,9 @@ impl Simulation {
         let turn = aim(rotation, camera);
         let optics = Optics::of(camera, width, height);
         let light = Vector::from(LIGHT).normalize();
-        // Darker at night: the scene's sun and lamps.
-        let dim = self.things.brightness();
+        // Darker at night: the scene's sun and lamps, and as `[randomize]`
+        // light says.
+        let dim = self.things.brightness() * self.light;
         let range = camera.range as f32;
         let measures = camera.depth;
         let rows = |rows: Range<usize>| {

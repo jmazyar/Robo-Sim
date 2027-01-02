@@ -139,6 +139,72 @@ fn the_view_draws_the_randomized_scene() {
     assert_eq!(sim.sound_sources()[0].at, [-1.0, 1.0, 1.0]);
 }
 
+/// The AMR with an ultrasonic sensor ahead that measures from 0.5 m.
+fn sonar() -> RobotConfig {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let amr = std::fs::read_to_string(format!("{root}/robots/amr.toml")).unwrap();
+    let sonar = "\n[[type.mobile.ranges]]\nkind = \"ultrasonic\"\n\
+                 position = [0.3, 0.0, 0.1]\nmin_range = 0.5\nrange = 4.0\n";
+    RobotConfig::parse(&(amr + sonar)).unwrap()
+}
+
+/// What the first range sensor measures with a wall `ahead` metres in front
+/// of the robot's middle.
+fn sonar_reads(ahead: f32) -> robo_msgs::Range {
+    let x = ahead + 0.1;
+    let wall = format!("[[box]]\npos = [{x}, 0.0, 0.5]\nsize = [0.2, 2.0, 1.0]\n");
+    let mut sim = Simulation::new(&sonar(), &scene(&wall)).unwrap();
+    for _ in 0..3 * STEPS_PER_SECOND {
+        let ranges = sim.step().map(|s| s.ranges).unwrap_or_default();
+        if let Some(r) = ranges.into_iter().next() {
+            return r;
+        }
+    }
+    panic!("no range reading");
+}
+
+/// Something nearer than a range sensor's minimum reads as that minimum:
+/// too close, which is in the way, not "nothing there".
+#[test]
+fn a_range_sensor_reads_its_minimum_when_something_is_too_close() {
+    let close = sonar_reads(0.55);
+    assert_eq!(close.range, close.min_range);
+    assert_eq!(close.min_range, 0.5);
+    // Farther, it measures: the sensor sits 0.3 m ahead of the middle.
+    let far = sonar_reads(2.0);
+    assert!((far.range - 1.7).abs() < 0.2, "{}", far.range);
+}
+
+/// `[randomize]` light makes everything that cameras see brighter or
+/// darker, the floor too, and the seed of the start is kept.
+#[test]
+fn randomized_light_dims_the_whole_picture() {
+    let cfg = rover();
+    let eye = cfg.cameras()[0].clone();
+    let plain = Simulation::new(&cfg, &scene("")).unwrap();
+    assert_eq!(plain.randomize_seed(), None);
+    assert_eq!(plain.randomized_light(), 1.0);
+    let probe = scene("[randomize]\nlight = 1.0\n");
+    let seed = (0..100)
+        .find(|&k| (probe.brightness_for(k) - 1.0).abs() > 0.3)
+        .unwrap();
+    let text = format!("[randomize]\nlight = 1.0\nseed = {seed}\n");
+    let lit = Simulation::new(&cfg, &scene(&text)).unwrap();
+    assert_eq!(lit.randomize_seed(), Some(seed));
+    let bright = lit.randomized_light();
+    assert_eq!(bright, probe.brightness_for(seed));
+    let sum = |sim: &Simulation| -> u64 {
+        let rgba = sim.look_of(0, &eye).rgba;
+        rgba.iter().map(|&c| u64::from(c)).sum()
+    };
+    let (before, after) = (sum(&plain), sum(&lit));
+    assert_eq!(after < before, bright < 1.0, "{before} {after} at {bright}");
+    assert_ne!(after, before);
+    // Without a seed, one is made and kept.
+    let unseeded = Simulation::new(&cfg, &probe).unwrap();
+    assert!(unseeded.randomize_seed().is_some());
+}
+
 /// A recorded run's people are put where they were then, for its pictures.
 #[test]
 fn people_are_put_where_a_run_had_them() {

@@ -49,6 +49,10 @@ const WAITS: &str = "Not sent yet. Check the shadow arm, then press Move.";
 const MOVE_HELP: &str = "At the Max. speed set on the Drive page of the real robot window. \
                          Space stops it.";
 const ASK_HOME: &str = "Move the arm home? It moves at once.";
+const CANNOT_MOVE: &str = "The app only watches the robot now, or the home pose does not fit the \
+                           arm.";
+const HOME_UNFIT: &str = "The home pose in the robot's file needs an angle for each joint.";
+const STOW_UNFIT: &str = "The robot's file has no stow pose with an angle for each joint.";
 const STOW: &str = "Folds the arm in, small, as to drive with: its pose \"stow\". A real arm \
                     waits for Move.";
 const SAVE_POSE: &str = "Keep the joint angles set now under a name, in the robot's file. A \
@@ -439,6 +443,7 @@ impl ArmWindow {
             ui.colored_label(orange(), ASK_HOME);
             ui.horizontal(|ui| {
                 let go = ui.add_enabled(moves && fits, egui::Button::new("Move"));
+                let go = go.on_disabled_hover_text(CANNOT_MOVE);
                 if go.on_hover_text(MOVE_HELP).clicked() {
                     self.forget();
                     self.ask_home = false;
@@ -451,6 +456,7 @@ impl ArmWindow {
         } else if ui
             .add_enabled(fits, egui::Button::new("Home"))
             .on_hover_text("Back to the pose the arm starts in")
+            .on_disabled_hover_text(HOME_UNFIT)
             .clicked()
         {
             if self.hold {
@@ -463,6 +469,7 @@ impl ArmWindow {
         if ui
             .add_enabled(folds, egui::Button::new("Stow"))
             .on_hover_text(STOW)
+            .on_disabled_hover_text(STOW_UNFIT)
             .clicked()
         {
             // As a pose set by hand: a real arm waits for Move.

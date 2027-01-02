@@ -78,8 +78,8 @@ fn level(&[r, g, b, _]: &[u8; 4]) -> f32 {
 impl Simulation {
     /// Which pixels of `camera` on the `i`th robot got brighter or darker
     /// than `memory` saw them, by more than its threshold. Still things show
-    /// nothing; edges that move do. The first look, or one after the camera
-    /// changed its size, only fills `memory`.
+    /// nothing; edges that move do. The first look, one after the camera
+    /// changed its size, or one after a restart, only fills `memory`.
     pub fn events_of(&self, i: usize, camera: &EventCamera, memory: &mut EventMemory) -> Events {
         if i >= self.bodies.len() {
             return Events::default();
@@ -103,7 +103,9 @@ impl Simulation {
             height,
             ..Events::default()
         };
-        if memory.size != [width, height] || memory.levels.len() != width * height {
+        // After a restart, time went back: what it saw was another scene.
+        let resized = memory.size != [width, height] || memory.levels.len() != width * height;
+        if resized || now < memory.time {
             *memory = EventMemory {
                 size: [width, height],
                 levels: levels.collect(),

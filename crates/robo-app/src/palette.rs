@@ -334,8 +334,9 @@ pub const ACTIONS: &[(Action, &str, &str)] = &[
     (
         A::Send,
         "Navigate › Click to send",
-        "While on, a click on the floor sends the robot there, as Ctrl+click (Cmd+click on a \
-         Mac) does. A drag still turns the view. Esc stops.",
+        "While on, a click on the floor sends the robot there, and in the simulation a drag \
+         from there sets the way it faces. Shift+click adds another stop. The right button \
+         still turns the view. G or Esc stops.",
     ),
     (
         A::MapScene,
@@ -766,15 +767,16 @@ pub fn hover(action: Action) -> &'static str {
 /// The key that does the same, as the menus show it.
 pub fn key(action: Action) -> &'static str {
     match action {
-        A::OpenProject => "Ctrl+O",
-        A::Save => "Ctrl+S",
-        A::Settings => "Ctrl+,",
+        A::OpenProject => ctrl!("O"),
+        A::Save => ctrl!("S"),
+        A::Settings => ctrl!(","),
         A::Pause => "P",
         A::Step => ".",
         A::StartAgain => "R, F5",
         A::Stop => "Space",
         A::Follow => "F",
-        A::Find => "Ctrl+K",
+        A::Send => "G",
+        A::Find => ctrl!("K"),
         A::Guide => "F1",
         _ => "",
     }
@@ -1268,6 +1270,7 @@ pub fn window(ctx: &egui::Context, palette: &mut Palette, m: &Menus<'_, '_>) -> 
                 .hint_text(HINT)
                 .desired_width(f32::INFINITY);
             let field = ui.add(field);
+            crate::text_menu::menu(&field, true);
             field.request_focus();
             if field.changed() {
                 palette.find(m);

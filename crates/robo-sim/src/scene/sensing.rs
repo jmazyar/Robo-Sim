@@ -262,7 +262,15 @@ impl crate::Simulation {
             let Some((at, q)) = *pose else {
                 continue;
             };
-            let turn = Rotation::from_xyzw(q[0], q[1], q[2], q[3]).normalize();
+            if !at.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            // A broken recording's turn, such as all zeros, turns nothing.
+            let raw = Rotation::from_xyzw(q[0], q[1], q[2], q[3]);
+            let turn = match raw.length_squared() > 0.5 {
+                true => raw.normalize(),
+                false => Rotation::IDENTITY,
+            };
             let pose = Pose::from_parts(Vector::from(at), turn);
             let body = &mut self.world.bodies[b];
             body.set_position(pose, true);
@@ -314,15 +322,30 @@ fn fresh_seed() -> u64 {
 
 impl Scene {
     /// The scene as a new start of the simulation has it: changed as its
-    /// `[randomize]` says. None without `[randomize]`: it stays as it is.
-    pub(crate) fn varied(&self) -> Option<Scene> {
+    /// `[randomize]` says, with the seed used. None without `[randomize]`:
+    /// it stays as it is.
+    pub(crate) fn varied(&self) -> Option<(Scene, u64)> {
         let r = self.randomize?;
-        Some(self.randomized(r.seed.unwrap_or_else(fresh_seed)))
+        let seed = r.seed.unwrap_or_else(fresh_seed);
+        Some((self.randomized(seed), seed))
+    }
+
+    /// How much brighter than usual cameras see the scene as its
+    /// `[randomize]` light says, the same for the same `seed`: 1 as usual,
+    /// 0 black, 2 twice as bright. 1 without `[randomize]`.
+    pub fn brightness_for(&self, seed: u64) -> f32 {
+        let Some(r) = self.randomize else {
+            return 1.0;
+        };
+        let mut random = Noise::new(seed ^ 0x5EED_5CE7_E000_0002);
+        let light = r.light.clamp(0.0, 1.0);
+        (1.0 + light * (2.0 * random.uniform() - 1.0)).max(0.0)
     }
 
     /// The scene changed as its `[randomize]` says, the same way for the same
-    /// `seed`: loose boxes and cylinders moved a little, other colours, and
-    /// brighter or darker. Without `[randomize]`, the same scene.
+    /// `seed`: loose boxes and cylinders moved a little, and other colours.
+    /// How bright it looks is `brightness_for`, which cameras apply to
+    /// everything they see. Without `[randomize]`, the same scene.
     pub fn randomized(&self, seed: u64) -> Scene {
         let mut scene = self.clone();
         let Some(r) = self.randomize else {
@@ -349,16 +372,8 @@ impl Scene {
             Surface::Plain => Some(colour.unwrap_or(surface.color())),
             _ => None,
         };
-        let light = r.light.clamp(0.0, 1.0);
-        let bright = (1.0 + spread(light)).max(0.0);
-        let mut recolour = |colour: [f32; 3]| {
-            let shifted = match r.colours {
-                true => colour.map(|c| (c + spread(0.3)).clamp(0.05, 0.95)),
-                false => colour,
-            };
-            shifted.map(|c| (c * bright).min(1.0))
-        };
-        if r.colours || light > 0.0 {
+        let mut recolour = |colour: [f32; 3]| colour.map(|c| (c + spread(0.3)).clamp(0.05, 0.95));
+        if r.colours {
             for b in &mut scene.boxes {
                 b.color = paints(b.color, b.surface).map(&mut recolour).or(b.color);
             }
@@ -370,9 +385,6 @@ impl Scene {
                 let own = m.color.filter(|_| m.surface == Surface::Plain);
                 m.color = own.map(&mut recolour).or(m.color);
             }
-        }
-        for l in &mut scene.lights {
-            l.power *= bright;
         }
         scene
     }

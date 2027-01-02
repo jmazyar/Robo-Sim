@@ -253,6 +253,8 @@ pub(crate) fn import_map(
 }
 
 const MODEL_REAL: &str = "Disconnect the real robot first, to add a 3D model to the scene.";
+const NOT_FREE: &str = "Not while other work runs, or while a real robot is connected.";
+const IMPORT_FIRST: &str = "Enter a file first, and wait until other work is done.";
 
 /// A 3D model that is dropped on the window opens the wizard that adds it to
 /// the scene, and a Python program opens in the Program window. A robot or
@@ -397,11 +399,10 @@ pub fn tab(
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("Search");
-        ui.add(
-            egui::TextEdit::singleline(&mut shop.search)
-                .hint_text("maker, name, arm, walking, wheels or drone")
-                .desired_width(f32::INFINITY),
-        );
+        let field = egui::TextEdit::singleline(&mut shop.search)
+            .hint_text("maker, name, arm, walking, wheels or drone")
+            .desired_width(f32::INFINITY);
+        text_menu::menu(&ui.add(field), true);
     });
     let options = &mut options.reborrow();
     list(ui, &mut shop, &files, &mut session, options);
@@ -452,7 +453,8 @@ fn list(
                     let free = shop.work.is_none() && !session.is_real();
                     let button = egui::Button::new(if have.is_some() { "Use" } else { "Get" })
                         .min_size(egui::vec2(52.0, 0.0));
-                    if ui.add_enabled(free, button).clicked() {
+                    let button = ui.add_enabled(free, button);
+                    if button.on_disabled_hover_text(NOT_FREE).clicked() {
                         match have {
                             Some(file) => choose = Some(file.clone()),
                             None => get = Some(entry.id),
@@ -461,6 +463,7 @@ fn list(
                     let changed = shop.changed.as_ref().is_some_and(|c| c.contains(&entry.id));
                     if let Some(file) = have.filter(|_| changed) {
                         let button = ui.add_enabled(free, egui::Button::new("Update"));
+                        let button = button.on_disabled_hover_text(NOT_FREE);
                         if button.on_hover_text(UPDATE).clicked() {
                             update = Some((entry.id, file.clone()));
                         }
@@ -493,7 +496,8 @@ fn list(
                     ui.colored_label(orange(), text);
                     ui.horizontal(|ui| {
                         let free = shop.work.is_none() && !session.is_real();
-                        sure = ui.add_enabled(free, egui::Button::new("Update")).clicked();
+                        let button = ui.add_enabled(free, egui::Button::new("Update"));
+                        sure = button.on_disabled_hover_text(NOT_FREE).clicked();
                         cancel = ui.button("Cancel").clicked();
                     });
                 }
@@ -619,7 +623,8 @@ fn import(ui: &mut egui::Ui, shop: &mut Shop, files: &mut Files, importer: &mut 
                     });
                 let file = shop.file.trim().trim_matches('"').to_owned();
                 let ready = !file.is_empty() && shop.work.is_none();
-                if ui.add_enabled(ready, egui::Button::new("Import")).clicked() {
+                let button = ui.add_enabled(ready, egui::Button::new("Import"));
+                if button.on_disabled_hover_text(IMPORT_FIRST).clicked() {
                     let (kind, folder) = (shop.kind, files.0.folder().to_owned());
                     shop.start("Importing", move |_| {
                         let file = Path::new(&file);

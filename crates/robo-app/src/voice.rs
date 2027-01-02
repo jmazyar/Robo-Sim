@@ -25,6 +25,10 @@ use std::time::Instant;
 const FIND: &str = "The robot turns around and looks for it, and goes to the places of the \
                     scene to look there too. Then it stops in front of it. This runs as a \
                     small program, which the Program window shows.";
+const NAME_FIRST: &str = "Type the name of a thing first.";
+const REAL_FIND: &str = "Finding runs in the simulation. A real robot needs a detector: see the \
+                         docs.";
+const BUSY: &str = "Wait until the work now is done.";
 const SPEAK: &str = "Listens to the computer's microphone for a few seconds, then does what \
                      it heard: \"go to the kitchen\", \"find the crate\", \"stop\", or any \
                      task for the AI. It works offline; the Voice window says what to \
@@ -308,13 +312,12 @@ pub fn panel_ui(ui: &mut egui::Ui, voice: &mut Voice, session: &Session) {
             .on_hover_text("The things of this scene, by name");
         }
         let can = !real && !voice.find.trim().is_empty();
-        let find = ui.add_enabled(can, egui::Button::new("Find"));
-        let hover = if real {
-            "Finding runs in the simulation. A real robot needs a detector: see the docs."
-        } else {
-            FIND
+        let why_not = match real {
+            true => REAL_FIND,
+            false => NAME_FIRST,
         };
-        let find = find.on_hover_text(hover).on_disabled_hover_text(hover);
+        let find = ui.add_enabled(can, egui::Button::new("Find"));
+        let find = find.on_hover_text(FIND).on_disabled_hover_text(why_not);
         if find.clicked() {
             voice.todo = Some(Todo::Find(voice.find.trim().to_owned()));
         }
@@ -467,6 +470,7 @@ fn voice_ui(ui: &mut egui::Ui, voice: &mut Voice) {
     ui.horizontal(|ui| {
         let busy = voice.job.is_some();
         let check = ui.add_enabled(!busy, egui::Button::new("Check what works"));
+        let check = check.on_disabled_hover_text(BUSY);
         let hover = "Looks for the microphone's and the voice's Python packages. It installs \
                      nothing.";
         if check.on_hover_text(hover).clicked() {

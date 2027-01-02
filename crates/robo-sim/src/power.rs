@@ -62,7 +62,8 @@ pub(crate) struct Counter {
     /// How fast the wheels turn now, in rad/s.
     spin: [f64; 2],
     radius: f64,
-    noise: Noise,
+    /// How far off each side counts for this run: 1 is exact.
+    scale: [f64; 2],
 }
 
 impl Charge {
@@ -98,13 +99,13 @@ impl Counter {
             counted: [0.0; 2],
             spin: [0.0; 2],
             radius: m.wheel_radius,
-            noise: Noise::new(seed ^ 0xE4C0),
+            scale: scale_of(e.noise, seed),
         })
     }
 
     /// Its noise from now on comes from `seed`.
     pub fn reseed(&mut self, seed: u64) {
-        self.noise = Noise::new(seed ^ 0xE4C0);
+        self.scale = scale_of(self.cfg.noise, seed);
     }
 
     /// The wheels turned at `spin` rad/s, left and right, for `dt` seconds.
@@ -112,8 +113,7 @@ impl Counter {
         let per_rad = f64::from(self.cfg.ticks_per_rev) / TAU;
         for (k, s) in spin.into_iter().enumerate() {
             let turned = f64::from(s) * dt;
-            let off = 1.0 + self.cfg.noise * f64::from(self.noise.gauss());
-            self.counted[k] += turned * per_rad * off;
+            self.counted[k] += turned * per_rad * self.scale[k];
             self.spin[k] = f64::from(s);
         }
     }
@@ -203,6 +203,14 @@ impl Simulation {
         c.stored = c.cfg.capacity * share;
         c.flat = c.stored <= 0.0;
     }
+}
+
+/// How far off each side's count is for a whole run: one error per wheel,
+/// `noise` of the distance on average, from `seed`. An error drawn afresh
+/// each step would average out.
+fn scale_of(noise: f64, seed: u64) -> [f64; 2] {
+    let mut draw = Noise::new(seed ^ 0xE4C0);
+    [(); 2].map(|_| 1.0 + noise * f64::from(draw.gauss()))
 }
 
 /// How fast `robot`'s left and right wheels turn now, in rad/s, + as they

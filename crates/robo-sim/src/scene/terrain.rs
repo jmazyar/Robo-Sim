@@ -15,6 +15,9 @@ pub const STEEP: f64 = robo_msgs::DEFAULT_MAX_SLOPE;
 /// The most heights along each side.
 const MOST_HEIGHTS: usize = 1000;
 
+/// The highest ground above the floor, in metres.
+pub const HIGHEST: f32 = 25.0;
+
 /// The most heights along each side that a picture gives without `cells`:
 /// a larger picture is made smaller, to keep the ground light.
 const MOST_FROM_PICTURE: usize = 256;
@@ -81,8 +84,8 @@ impl Terrain {
             "terrain: size must be more than 0"
         );
         ensure!(
-            self.height.is_finite() && self.height >= 0.0,
-            "terrain: height must not be below 0, not {}",
+            self.height.is_finite() && (0.0..=HIGHEST).contains(&self.height),
+            "terrain: height must be from 0 to {HIGHEST} m, not {}",
             self.height
         );
         if self.image.is_some() && self.heights.is_empty() {
@@ -102,6 +105,10 @@ impl Terrain {
         ensure!(
             self.heights.iter().all(|h| h.is_finite()),
             "terrain: each height must be a plain number"
+        );
+        ensure!(
+            self.heights.iter().all(|h| (0.0..=HIGHEST).contains(h)),
+            "terrain: each height must be from 0 to {HIGHEST} m above the floor"
         );
         Ok(())
     }
@@ -362,6 +369,26 @@ mod tests {
         };
         let why = wrong.check().unwrap_err().to_string();
         assert!(why.contains("needs 6"), "{why}");
+    }
+
+    #[test]
+    fn heights_stay_between_the_floor_and_25_m() {
+        let sunk = Terrain {
+            heights: vec![0.0, -1.0, 0.0, 0.0, 1.0, 0.0],
+            ..hill()
+        };
+        let why = sunk.check().unwrap_err().to_string();
+        assert!(why.contains("from 0 to 25"), "{why}");
+        let towering = Terrain {
+            heights: vec![0.0, 30.0, 0.0, 0.0, 1.0, 0.0],
+            ..hill()
+        };
+        assert!(towering.check().is_err());
+        let white = Terrain {
+            height: 100.0,
+            ..hill()
+        };
+        assert!(white.check().is_err());
     }
 
     /// A folder of its own for a test's files, empty.

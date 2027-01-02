@@ -9,7 +9,7 @@ This works with the **Model Context Protocol** (MCP), a standard way for chat ap
 1. Start Robo-Sim and open the robot and scene you want.
 2. Choose **Program → AI settings…** and turn on **Let AI chats use Robo-Sim**, under **Chat apps**.
 
-The app then waits for chats on your own computer only, at `127.0.0.1:47447`. Nothing on the network can reach it. It serves one chat at a time; **Disconnect** ends that chat's connection and stops the robot. The switch is off each time the app starts.
+The app then waits for chats on your own computer only, at `127.0.0.1:47447`. Nothing on the network can reach it. It serves one chat at a time; **Disconnect** ends that chat's connection and stops the robot. The switch is off each time the app starts. Each time you turn it on, the app writes a new secret to `chat-token` in its data folder, readable only by you. The server shows it first, and the app turns away anything else, such as a web page. Start the server from the path that the app copies, or set `ROBO_SIM_DATA` to the app's data folder.
 
 While a program runs in the Program window, the program drives and the chat waits. Real robots connected in the app need a switch of their own: see [A real robot](#a-real-robot).
 
@@ -117,7 +117,7 @@ While it is off, the app answers the chat that it may not use the real robots, a
 python3 robosim_mcp.py --setup cursor --real tcp/192.168.1.20:7447 --robot unitree_go2
 ```
 
-The settings it prints start the server for that robot. `--real` without an address looks for the robot on the local network. The robot moves at 0.2 of its speed limits, unless you add `--speed` (up to 1). `--scene` gives it the places and zones of a scene, at their positions on the robot's map. If it cannot find Robo-Sim, add `--program` with the path of the Robo-Sim app. Try it first with `--check`:
+The settings it prints start the server for that robot. `--real` without an address looks for the robot on the local network, says which one answered, and then only senses: add `--confirm` to let that robot move. The robot moves at 0.2 of its speed limits, unless you add `--speed` (up to 1). `--scene` gives it the places and zones of a scene, at their positions on the robot's map. If it cannot find Robo-Sim, add `--program` with the path of the Robo-Sim app. Try it first with `--check`:
 
 ```sh
 python3 robosim_mcp.py --check --real tcp/192.168.1.20:7447 --robot unitree_go2

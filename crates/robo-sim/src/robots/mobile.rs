@@ -355,12 +355,12 @@ const SPIN_DRAG: f32 = 1.0;
 /// wind's force per m² is this times the square of its speed.
 const AIR: f32 = 0.6;
 
-/// Torque per rad/s of speed error that brings the whole robot up to speed with
-/// a time constant of 10 ms, if the torque limit allows.
 /// How fast the wheels may speed up, in m/s per second: below what their
 /// grip allows.
 const WHEEL_ACCEL: f32 = 3.0;
 
+/// Torque per rad/s of speed error that brings the whole robot up to speed with
+/// a time constant of 10 ms, if the torque limit allows.
 fn motor_gain(cfg: &Mobile) -> f32 {
     (cfg.mass / 2.0 * cfg.wheel_radius.powi(2) / 0.01) as f32
 }

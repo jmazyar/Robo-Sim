@@ -88,6 +88,8 @@ pub(super) fn choose_another(
     }
 }
 
+/// Why nothing connects yet.
+const ADDRESS_FIRST: &str = "Enter the robot's address first.";
 /// The Zenoh bridge for ROS 2, to start on the robot.
 const BRIDGE: &str = "docker run --rm --net host -e ROS_DISTRO=jazzy -e ROS_DOMAIN_ID=0 eclipse/zenoh-bridge-ros2dds:latest -l tcp/0.0.0.0:7447";
 
@@ -314,6 +316,7 @@ pub(super) fn connect(
         if !adding && !options.others.is_empty() {
             let text = format!("Connect all {}", options.others.len() + 1);
             let button = ui.add_enabled(simple, egui::Button::new(text));
+            let button = button.on_disabled_hover_text(ADDRESS_FIRST);
             all = button.on_hover_text(CONNECT_ALL).clicked();
         }
         if one || all {

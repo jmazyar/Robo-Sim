@@ -96,6 +96,20 @@ class RoboSimError(Exception):
     """The simulator could not do what was asked."""
 
 
+#: The requests that give a real robot something to do: move it, its arms,
+#: its head or its tool, or switch its lights. The same as robo-serve's
+#: `gives_work`, with `joints`, which a real robot refuses anyway.
+_MOVING = frozenset(
+    "go drive joints grip tool_on tool_off use_tool sit stand pose other_arm body light "
+    "pan_tilt look_at".split()
+)
+_NOT_CONFIRMED = (
+    "this real robot was found by looking on the local network, so it may not be the one "
+    "you mean, and it does not move: give its address, or let it move with "
+    "Connection(..., confirm=True), or --confirm on the command line"
+)
+
+
 class Scan:
     """One turn of the laser scanner."""
 
@@ -1932,6 +1946,8 @@ class _Program:
         # The app's simulation ran before the program: its time counts from
         # the program's start.
         self._zero = 0.0
+        # A real robot found by looking on the network, which may not move.
+        self._unconfirmed = False
         app = os.environ.get("ROBO_SIM_APP")
         if app and program is None:
             # Started from the app: it runs the robot that it shows.
@@ -2131,6 +2147,8 @@ class _Program:
     def _ask(self, what, **values):
         if self._input is None:
             raise RoboSimError("the connection is closed")
+        if self._unconfirmed and what in _MOVING:
+            raise RoboSimError(_NOT_CONFIRMED)
         try:
             self._input.write(json.dumps({"do": what, **values}) + "\n")
             self._input.flush()
@@ -2251,6 +2269,10 @@ class Connection(_Program):
     speed      the part of the robot's speed limits to use, up to 1. Start low.
     scene      optional, as for Simulation: its places to go to, and its zones
                to keep out of, at their positions on the robot's map
+    confirm    without an address: let the robot that was found move. It is
+               the first one that answered, which need not be the one you
+               mean, so without this it only senses, and what would move it
+               raises RoboSimError.
     time_limit, answer_timeout, data, program  as for Simulation
 
     `step` waits until the time has really passed. The robot moves only when
@@ -2272,6 +2294,7 @@ class Connection(_Program):
         answer_timeout=None,
         data=None,
         program=None,
+        confirm=False,
     ):
         super().__init__(time_limit, data, program, answer_timeout)
         self._begin(
@@ -2282,6 +2305,24 @@ class Connection(_Program):
             speed=speed,
             scene=str(scene),
         )
+        if not str(address).strip():
+            self._found(str(namespace).strip(), confirm)
+
+    def _found(self, namespace, confirm):
+        """Says which robot was found by looking on the local network, before
+        it moves, and keeps it still without `confirm`. To standard error, as
+        standard output may be another program's, such as a chat app's."""
+        name = self._state.get("robot") or "a robot"
+        where = f"namespace '{namespace}'" if namespace else "no namespace"
+        print(
+            f"Found {name} by looking on the local network, with {where}: the first "
+            "robot that answered, at an address that is not known.",
+            file=sys.stderr,
+            flush=True,
+        )
+        self._unconfirmed = not confirm
+        if self._unconfirmed:
+            print(f"It does not move: {_NOT_CONFIRMED}.", file=sys.stderr, flush=True)
 
     @property
     def silence(self):
@@ -2304,8 +2345,11 @@ def main(task, robot="amr", scene="warehouse", **options):
         python fetch.py --real                         one on the local network
 
     Also --speed for the real robot (0.2 of its limits unless given), --seed,
-    and --time-limit. `options` go to Simulation or Connection.
+    and --time-limit. `options` go to Simulation or Connection. A real robot
+    found on the local network, without an address, moves only with
+    --confirm, or `confirm=True` in `options`.
     """
+    confirm = options.pop("confirm", False)
     parser = argparse.ArgumentParser(description=(task.__doc__ or "").strip() or None)
     parser.add_argument("--robot", default=robot, help="the robot file or name")
     parser.add_argument(
@@ -2315,6 +2359,11 @@ def main(task, robot="amr", scene="warehouse", **options):
         "--real", metavar="ADDRESS", nargs="?", const="", help="drive the real robot"
     )
     parser.add_argument("--speed", type=float, default=0.2, help="of the real robot's limits")
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="with --real and no address: let the robot found on the network move",
+    )
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--time-limit", type=float, help="in seconds")
     args = parser.parse_args()
@@ -2330,6 +2379,7 @@ def main(task, robot="amr", scene="warehouse", **options):
             speed=args.speed,
             scene=args.scene or "",
             time_limit=args.time_limit,
+            confirm=confirm or args.confirm,
             **options,
         )
     with sim:

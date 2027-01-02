@@ -62,5 +62,5 @@ cat <<EOF
 
 1. Put the file in a folder you can write to. On Linux, extract the archive. On macOS, unzip it and move the app out of Downloads.
 2. Open it. Windows may show a SmartScreen warning because the file is new and unsigned: choose **More info**, then **Run anyway**. On macOS, Control-click the app and choose **Open** the first time.
-3. **Ctrl**+click on the floor (**Cmd**+click on a Mac) to send the robot there.
+3. Turn on **⌖ Click to send** over the 3D view, or press **G**, and click on the floor to send the robot there.
 EOF

@@ -75,6 +75,18 @@ Three more goals work for every robot. `{ wait = 2.0 }` stands still for that ma
 goals = [[2.0, 1.0, 0.0], { find = "crate" }, { say = "I see the crate" }, { wait = 2.0 }]
 ```
 
+`{ approach = "crate", distance = 1.5 }` goes to 1.5 m in front of a thing with that name that the camera sees, facing it; without `distance`, 1 m:
+
+```toml
+goals = [{ find = "crate" }, { approach = "crate", distance = 1.5 }]
+```
+
+`{ body = "wave" }` lets the robot's 3D model take its body pose with that name, such as a humanoid waving:
+
+```toml
+goals = [[2.0, 1.0, 0.0], { body = "wave" }, { wait = 2.0 }]
+```
+
 ## What changes in every run
 
 Under `[vary]`. All are off unless given.
@@ -116,6 +128,12 @@ ends_in = "Zone B"
 
 [[expect]]
 never_in = "Aisle"
+
+[[expect]]
+state = "door main open"
+
+[[expect]]
+state = "battery above 20"
 ```
 
 `thing` is `"robot"` unless given, or the name of things in the scene, such as `"crate"`. Each entry has exactly one of these:
@@ -124,6 +142,7 @@ never_in = "Aisle"
 | --- | --- |
 | `ends_in` | The thing is in this zone when the mission is over, after things have settled for a second. With several things of that name, one is enough. |
 | `never_in` | The thing never enters this zone, checked all the time |
+| `state` | How one of the scene's things, or the robot's battery, is when the mission is over: the kind, the name and how it is. Such as `"door main open"`, `"valve v1 at 90"` (degrees), `"lift goods at 1.2"` (metres), `"gauge p1 at 5"`, `"button call pressed"`, `"conveyor belt running"` or `"dock base charging"`; for the first robot's battery, `"battery above 20"` or `"battery below 50"` (percent), `"battery charging"` or `"battery empty"`. `thing` is not used. |
 
 A run that breaks one fails with a reason such as "the crate did not end in Zone B" or "the robot went into Aisle".
 

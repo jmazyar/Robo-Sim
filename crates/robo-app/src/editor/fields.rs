@@ -5,7 +5,7 @@ use crate::library::Angles;
 use crate::text_menu;
 use bevy_egui::egui;
 use robo_sim::Scene;
-use robo_sim::scene::{Surface, Terrain, Water, Wind};
+use robo_sim::scene::{HIGHEST, Surface, Terrain, Water, Wind};
 use std::path::{Path, PathBuf};
 
 /// A number to drag or type. Returns whether it is still changing.
@@ -360,13 +360,14 @@ pub fn terrain(ui: &mut egui::Ui, scene: &mut Scene, data: &Path) -> bool {
         scene.terrain = on.then(|| gentle_hill(floor));
         return false;
     }
+    let [fx, fy] = scene.floor;
     let Some(t) = &mut scene.terrain else {
         return false;
     };
     ui.label("size");
     let [x, y] = &mut t.size;
-    let mut busy = number(ui, x, 1.0..=400.0, " m");
-    busy |= number(ui, y, 1.0..=400.0, " m");
+    let mut busy = number(ui, x, 1.0..=fx.max(1.0), " m");
+    busy |= number(ui, y, 1.0..=fy.max(1.0), " m");
     ui.label("heights");
     let mut cells = t.cells;
     for n in &mut cells {
@@ -415,7 +416,7 @@ fn picture(ui: &mut egui::Ui, t: &mut Terrain, data: &Path) -> bool {
         ui.label("white")
             .on_hover_text("How high white is in the picture.");
         let before = t.height;
-        busy |= number(ui, &mut t.height, 0.0..=100.0, " m");
+        busy |= number(ui, &mut t.height, 0.0..=HIGHEST, " m");
         if t.height != before && before > 0.0 {
             let more = t.height / before;
             t.heights.iter_mut().for_each(|h| *h *= more);

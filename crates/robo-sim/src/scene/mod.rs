@@ -10,7 +10,7 @@ pub(crate) use people::Walker;
 pub(crate) use physics::{CEILING, FLOOR_GRIP, Names, fence, upright_cylinder};
 pub(crate) use sensing::Air;
 pub use sensing::{GasSource, Randomize, SoundSource};
-pub use terrain::{STEEP, Terrain};
+pub use terrain::{HIGHEST, STEEP, Terrain};
 pub(crate) use things::Things;
 pub use things::{
     Button, Conveyor, Dock, Door, Drawer, Gauge, Lift, Ramp, SceneLight, Stairs, ThingKind,
@@ -109,8 +109,15 @@ pub struct Scene {
     pub randomize: Option<Randomize>,
 }
 
+/// A circle on the floor: its middle, x and y, and its radius, in metres.
+pub(crate) type Circle = ([f32; 2], f32);
+
 /// What the app and programs call a scene's first robot.
 pub const MAIN: &str = "main";
+
+/// The longest side of a floor, in metres: 196, so that a known map of
+/// it, with 2 m of room around, fits the most a map covers.
+pub const MOST_FLOOR: f32 = (robo_brain::MOST_CELLS as f64 * robo_brain::CELL - 4.0) as f32;
 
 /// Where a scene is on the Earth: `[geo]` in a scene file. Its middle, x = 0
 /// and y = 0 on the floor, is at `lat`, `lon` and `height`.
@@ -604,6 +611,11 @@ impl Scene {
             list(&self.floor)
         );
         ensure!(
+            fx <= MOST_FLOOR && fy <= MOST_FLOOR,
+            "floor is {}; it can be at most {MOST_FLOOR} m a side, the most a map covers",
+            list(&self.floor)
+        );
+        ensure!(
             self.start.iter().all(|v| v.is_finite()),
             "start is {}; it must not hold inf or nan",
             list(&self.start)
@@ -662,6 +674,12 @@ impl Scene {
         crate::water::check(self.water.as_ref(), self.wind.as_ref())?;
         if let Some(t) = &self.terrain {
             t.check()?;
+            ensure!(
+                t.size[0] <= fx && t.size[1] <= fy,
+                "terrain: size {} must not be larger than the floor, {}",
+                list(&t.size),
+                list(&self.floor)
+            );
         }
         self.check_sensing()?;
         self.check_things()?;
@@ -784,8 +802,9 @@ impl Scene {
         Ok(out)
     }
 
-    /// How far a point is from the nearest object, and from the way of every
-    /// walking one. Leaves out 3D models.
+    /// How far a point is from the nearest box or cylinder, and from the way
+    /// of every walking one. Leaves out 3D models, things such as docks and
+    /// lifts, which robots go onto, and hills: see `clearance_among`.
     pub fn clearance(&self, p: [f32; 2]) -> f32 {
         let boxes = self.boxes.iter().map(|b| {
             let (sin, cos) = b.yaw.to_radians().sin_cos();
@@ -803,6 +822,75 @@ impl Scene {
         boxes.chain(cylinders).fold(f32::INFINITY, f32::min)
     }
 
+    /// Circles around the 3D models and the things, such as doors, lifts
+    /// and stairs, that cover each whatever its place means: its middle or
+    /// an end. For `clearance_among`, to work out once.
+    pub(crate) fn footprints(&self) -> Vec<Circle> {
+        let mut out = Vec::new();
+        for m in &self.meshes {
+            // A model that cannot be read is not built either.
+            let Ok((low, high)) = m.bounds() else {
+                continue;
+            };
+            let middle = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0];
+            let (sin, cos) = m.yaw.to_radians().sin_cos();
+            let x = m.pos[0] + middle[0] * cos - middle[1] * sin;
+            let y = m.pos[1] + middle[0] * sin + middle[1] * cos;
+            let radius = (high[0] - low[0]).hypot(high[1] - low[1]) / 2.0;
+            out.push(([x, y], radius));
+        }
+        let flat = |at: [f32; 3]| [at[0], at[1]];
+        let room = |size: [f32; 2]| size[0].hypot(size[1]);
+        for d in &self.doors {
+            out.push((d.at, d.width));
+        }
+        for d in &self.drawers {
+            let size = room([d.size[0], d.size[1]]);
+            out.push((flat(d.at), size + d.travel));
+        }
+        for v in &self.valves {
+            out.push((flat(v.at), v.radius));
+        }
+        for g in &self.gauges {
+            out.push((flat(g.at), g.radius));
+        }
+        for b in &self.buttons {
+            out.push((flat(b.at), 0.1));
+        }
+        for c in &self.conveyors {
+            out.push((c.at, room([c.size[0], c.size[1]])));
+        }
+        for l in &self.lifts {
+            out.push((l.at, room(l.size)));
+        }
+        for s in &self.stairs {
+            out.push((s.at, room([s.steps as f32 * s.run, s.width])));
+        }
+        for r in &self.ramps {
+            out.push((r.at, room([r.length, r.width])));
+        }
+        for d in &self.docks {
+            out.push((d.at, room(d.size)));
+        }
+        out
+    }
+
+    /// `clearance`, also from the `footprints` worked out before, and 0 on
+    /// raised ground: for putting new things where nothing else is.
+    pub(crate) fn clearance_among(&self, p: [f32; 2], footprints: &[Circle]) -> f32 {
+        // Ground higher than this buries what is put on the floor.
+        const RAISED: f32 = 0.05;
+        let ground = self.terrain.as_ref().and_then(|t| t.height_at(p));
+        if ground.is_some_and(|h| h > RAISED) {
+            return 0.0;
+        }
+        let others = footprints.iter().map(|(at, r)| {
+            let (x, y) = (p[0] - at[0], p[1] - at[1]);
+            x.hypot(y) - r
+        });
+        others.fold(self.clearance(p), f32::min)
+    }
+
     /// A place between half and all of `far` metres from `from`, with room for
     /// something `size` metres around it, or `from` itself if there is none.
     pub(crate) fn nearby(
@@ -814,12 +902,13 @@ impl Scene {
         random: &mut Noise,
     ) -> [f32; 2] {
         let half = self.floor.map(|f| f / 2.0 - size);
+        let footprints = self.footprints();
         for _ in 0..50 {
             let (sin, cos) = (std::f32::consts::TAU * random.uniform()).sin_cos();
             let length = far * (0.5 + 0.5 * random.uniform());
             let to = [from[0] + length * cos, from[1] + length * sin];
             let inside = to[0].abs() < half[0] && to[1].abs() < half[1];
-            if inside && free(to) && self.clearance(to) > size + 0.05 {
+            if inside && free(to) && self.clearance_among(to, &footprints) > size + 0.05 {
                 return to;
             }
         }
@@ -1118,6 +1207,33 @@ Kd 0.0 0.0 1.0
         assert!(why.contains("not on the floor"), "{why}");
         scene.robots = vec![robot("helper", 1.0), robot("other", 2.0)];
         scene.check().unwrap();
+    }
+
+    #[test]
+    fn a_floor_or_ground_too_large_is_refused() {
+        let huge = Scene::parse("name = \"Huge\"\nfloor = [500.0, 10.0]\n");
+        let why = huge.unwrap_err().to_string();
+        assert!(why.contains("at most 196"), "{why}");
+        let ground = "name = \"Hill\"\nfloor = [10.0, 10.0]\n[terrain]\nsize = [20.0, 4.0]\n\
+                      cells = [2, 2]\nheights = [0.0, 0.0, 0.0, 0.0]\n";
+        let why = Scene::parse(ground).unwrap_err().to_string();
+        assert!(why.contains("larger than the floor"), "{why}");
+        Scene::parse(&ground.replace("20.0, 4.0", "10.0, 4.0")).unwrap();
+    }
+
+    #[test]
+    fn clearance_keeps_away_from_doors_and_hills() {
+        let text = "name = \"Yard\"\nfloor = [20.0, 20.0]\n\
+                    [[door]]\nname = \"front\"\nat = [3.0, 0.0]\nwidth = 1.0\n\
+                    [terrain]\nsize = [4.0, 4.0]\ncells = [2, 2]\n\
+                    heights = [0.0, 0.0, 1.0, 1.0]\n";
+        let scene = Scene::parse(text).unwrap();
+        // Where the door swings.
+        let around = scene.footprints();
+        assert!(scene.clearance_among([3.5, 0.5], &around) < 0.0);
+        assert!(scene.clearance_among([6.0, 0.0], &around) > 1.5);
+        // On the hill, 0.5 m high there.
+        assert_eq!(scene.clearance_among([0.0, 0.0], &around), 0.0);
     }
 
     #[test]

@@ -709,17 +709,19 @@ impl Suite {
             .fold(SIZE, f32::max)
             + SIZE;
         let mut left = self.vary.boxes;
+        let footprints = scene.footprints();
         for _ in 0..self.vary.boxes.saturating_mul(200) {
             if left == 0 {
                 break;
             }
             let at = scene.floor.map(|f| (random.uniform() - 0.5) * (f - SIZE));
             let far = |p: &[f32; 2]| (p[0] - at[0]).hypot(p[1] - at[1]) > gap + 0.5;
-            if keep.iter().all(far) && scene.clearance(at) > gap + SIZE * 0.7 {
+            let clearance = scene.clearance_among(at, &footprints);
+            if keep.iter().all(far) && clearance > gap + SIZE * 0.7 {
                 scene.boxes.push(BoxItem {
                     pos: [at[0], at[1], height / 2.0],
                     size: [SIZE, SIZE, height],
-                    yaw: random.uniform().to_degrees(),
+                    yaw: random.uniform() * 90.0,
                     pitch: 0.0,
                     surface: Surface::Plain,
                     mass: None,

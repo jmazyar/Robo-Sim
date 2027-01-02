@@ -104,6 +104,9 @@ impl Importer {
 }
 
 const PAGES: [&str; 4] = ["Where from", "Find it", "Check", "Done"];
+const CHOOSE_FIRST: &str = "Choose a file first.";
+const SHOP_BUSY: &str = "Wait until the work in the background is done.";
+const NOT_READY: &str = "It needs the robot's model, and the work in the background done.";
 
 #[allow(clippy::too_many_arguments)] // one for each thing an import changes
 pub fn window(
@@ -277,7 +280,8 @@ fn find(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, files: &mut Fil
         ui.colored_label(orange(), text);
     }
     let next = egui::Button::new("Next: Check");
-    let next = ui.add_enabled(chosen.is_some(), next).clicked();
+    let next = ui.add_enabled(chosen.is_some(), next);
+    let next = next.on_disabled_hover_text(CHOOSE_FIRST).clicked();
     if (next || picked.is_some())
         && let Some(folder) = chosen.as_deref().and_then(Path::parent)
     {
@@ -384,7 +388,8 @@ fn listen(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop) {
         ui.end_row();
     });
     let button = egui::Button::new("Listen to it");
-    if ui.add_enabled(!shop.busy(), button).clicked() {
+    let button = ui.add_enabled(!shop.busy(), button);
+    if button.on_disabled_hover_text(SHOP_BUSY).clicked() {
         let address = this.address.trim().to_owned();
         let address = Address {
             connect: (!address.is_empty()).then_some(address),
@@ -454,7 +459,8 @@ fn check(
             ui.label(format!("The robot in {name}"));
             kinds(ui, &mut this.kind);
             let button = egui::Button::new("Import it");
-            if ui.add_enabled(!shop.busy(), button).clicked() {
+            let button = ui.add_enabled(!shop.busy(), button);
+            if button.on_disabled_hover_text(SHOP_BUSY).clicked() {
                 let kind = this.kind;
                 shop.start("Importing", move |_| {
                     let robots = folder.join("robots");
@@ -467,7 +473,8 @@ fn check(
         Source::Scene => {
             ui.label(format!("The place in {name} becomes a scene."));
             let button = egui::Button::new("Import it");
-            if ui.add_enabled(!shop.busy(), button).clicked() {
+            let button = ui.add_enabled(!shop.busy(), button);
+            if button.on_disabled_hover_text(SHOP_BUSY).clicked() {
                 shop.start("Importing", move |_| {
                     let (scene, warnings) = world::import(&file, &folder.join("scenes"))?;
                     Ok((Made::Scene(scene), warnings))
@@ -546,7 +553,8 @@ fn told(ui: &mut egui::Ui, this: &mut Importer, shop: &mut Shop, folder: &Path) 
     kinds(ui, &mut this.kind);
     let ready = urdf.is_some() && !shop.busy();
     let button = egui::Button::new("Make the robot");
-    if ui.add_enabled(ready, button).clicked()
+    let button = ui.add_enabled(ready, button);
+    if button.on_disabled_hover_text(NOT_READY).clicked()
         && let Some(urdf) = urdf
     {
         let (offers, kind) = (told.offers.clone(), this.kind);

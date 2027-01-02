@@ -133,7 +133,7 @@ ranges = [
 | `ultrasonic` | HC-SR04, sonar | 30° | 0.02 to 4 m | yes | yes |
 | `time_of_flight` | VL53L1X | 27° | 0.04 to 4 m | no | no |
 
-`yaw` is where it looks, in degrees: 0 ahead, 90 left. `fov`, `min_range`, and `range` change the cone and the reach from those of the usual sensor. A sensor that looks straight ahead ignores the floor, as real ones are mounted to; one with a `tilt` down sees it. The brain slows down and stops for what range sensors measure, so a robot without a laser scanner still stops before it bumps into things. Such a robot also draws a map with them, though a coarse one: a sonar knows how far the nearest thing in its cone is, but not where in the cone it is.
+`yaw` is where it looks, in degrees: 0 ahead, 90 left. `fov`, `min_range`, and `range` change the cone and the reach from those of the usual sensor. A sensor that looks straight ahead ignores the floor, as real ones are mounted to; one with a `tilt` down sees it. Something closer than `min_range` reads as `min_range`, too close, not as nothing there. The brain slows down and stops for what range sensors measure, so a robot without a laser scanner still stops before it bumps into things. Such a robot also draws a map with them, though a coarse one: a sonar knows how far the nearest thing in its cone is, but not where in the cone it is.
 
 A thermal camera, `thermal = { position = [0.35, 0.0, 0.3], fov = 56.0, size = [160, 120] }`, has the same settings as a camera. People are warm in it, and everything else is as warm as the room. Glass stops warmth, as for real thermal cameras, though light goes through it.
 
@@ -240,7 +240,7 @@ size = [346, 260]        # as a DAVIS346
 threshold = 0.2          # the change in log brightness that counts
 ```
 
-Wheel encoders are for wheeled and tracked robots, not boats. They count how far each wheel turned, slipping included. An empty battery stops the robot until it has charged on a dock: a scene's `[[dock]]` with `name`, `at = [x, y]`, `yaw` (the way a robot on it faces the charger), `power` in W (150) and `size = [length, width]` (0.8 by 0.8). An event camera tells which pixels got brighter or darker since it last looked. Bigger sensors are simulated at about 346 by 260 pixels, in their proportions. Each also takes `real`, as below.
+Wheel encoders are for wheeled and tracked robots, not boats. They count how far each wheel turned, slipping included. Their `noise` is one error in scale for each wheel, the same for the whole run, as a wheel a little bigger or smaller than it should be. An empty battery stops the robot until it has charged on a dock: a scene's `[[dock]]` with `name`, `at = [x, y]`, `yaw` (the way a robot on it faces the charger), `power` in W (150) and `size = [length, width]` (0.8 by 0.8). An event camera tells which pixels got brighter or darker since it last looked. Bigger sensors are simulated at about 346 by 260 pixels, in their proportions. Each also takes `real`, as below.
 
 Take sizes, weights, and speeds from the maker's data sheet. If you had to estimate one, say so in `notes`.
 

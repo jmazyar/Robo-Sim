@@ -12,6 +12,7 @@ use robo_link::{
     Traffic,
 };
 use robo_models::serve::Body;
+use robo_msgs::limits::{self, Limits};
 use robo_msgs::{
     Arm, Camera, Cameras, HAND_POSE, HOME_POSE, Imu, LaserScan, Lidar3d, Odometry, Pose,
     RobotConfig, RobotKind, Sensors, Step, ToolName, Twist, Words,
@@ -89,6 +90,9 @@ struct Link {
     photos: Vec<Cameras>,
     /// Nothing was heard from it for a while, which was said.
     lost: bool,
+    /// The speed limits that its driver keeps to, slowed as the user chose
+    /// when it was let drive. None before that.
+    limits: Option<Limits>,
 }
 
 impl Link {
@@ -102,6 +106,7 @@ impl Link {
             spot,
             photos: Vec::new(),
             lost: false,
+            limits: None,
         }
     }
 }
@@ -508,8 +513,7 @@ impl Session {
         let Mode::Real { links, .. } = &self.mode else {
             return false;
         };
-        let same = |a: &Address| a.connect == address.connect && a.namespace == address.namespace;
-        links.iter().any(|link| same(&link.address))
+        links.iter().any(|link| same_robot(&link.address, address))
     }
 
     /// The chosen real robot. None in the simulation.
@@ -599,6 +603,7 @@ impl Session {
             microphone: about.microphone,
             sound: about.sound.as_ref(),
             readings: &about.readings,
+            limits: link.limits,
         })
     }
 
@@ -633,10 +638,11 @@ impl Session {
         let Mode::Real { links, twin, .. } = &mut self.mode else {
             return Ok(());
         };
-        let Some(link) = links.get(chosen) else {
+        let Some(link) = links.get_mut(chosen) else {
             return Ok(());
         };
         **twin = new_twin;
+        link.limits = limits::of(&cfg.kind);
         let at_start = at_start && !find;
         let stands = match link.spot {
             Some(spot) => standing(&cfg, spot, at_start),
@@ -2509,9 +2515,38 @@ fn hear(all: Vec<Option<Sensors>>, seen: &mut Sensors, crew: &mut [Member], chos
     }
 }
 
+/// Whether two addresses reach the same robot: the same place, and the same
+/// namespace, with or without slashes and spaces around them, as "robot1"
+/// and "/robot1" are the same.
+fn same_robot(a: &Address, b: &Address) -> bool {
+    let place = |a: &Address| a.connect.as_deref().unwrap_or_default().trim().to_owned();
+    let space = |a: &Address| a.namespace.trim().trim_matches('/').trim().to_owned();
+    place(a) == place(b) && space(a) == space(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespaces_are_the_same_with_or_without_slashes() {
+        let at = |connect: &str, namespace: &str| Address {
+            connect: Some(connect.to_owned()),
+            namespace: namespace.to_owned(),
+            ..Address::default()
+        };
+        let first = at("tcp/10.0.0.2:7447", "robot1");
+        assert!(same_robot(&first, &at("tcp/10.0.0.2:7447", "/robot1")));
+        assert!(same_robot(&first, &at(" tcp/10.0.0.2:7447 ", " /robot1/ ")));
+        assert!(!same_robot(&first, &at("tcp/10.0.0.2:7447", "robot2")));
+        assert!(!same_robot(&first, &at("tcp/10.0.0.3:7447", "robot1")));
+        // Looked for on the network, both.
+        let found = Address {
+            namespace: "/".to_owned(),
+            ..Address::default()
+        };
+        assert!(same_robot(&found, &at("", "")));
+    }
 
     /// The simulated AMR in the empty scene.
     fn session() -> Session {

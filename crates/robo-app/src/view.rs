@@ -317,6 +317,8 @@ pub fn scene_lights(
     for mut other in &mut fill {
         other.illuminance = FILL * share;
     }
+    // As bright as the scene's `[randomize]` light makes the cameras see it.
+    let bright = session.sim().randomized_light();
     for lamp in lights {
         let Some(at) = lamp.at else {
             continue;
@@ -324,7 +326,7 @@ pub fn scene_lights(
         let [r, g, b] = lamp.color.unwrap_or([1.0; 3]);
         let point = PointLight {
             color: Color::srgb(r, g, b),
-            intensity: LAMP * lamp.power,
+            intensity: LAMP * lamp.power * bright,
             range: lamp.range,
             shadow_maps_enabled: false,
             ..default()
@@ -989,25 +991,15 @@ const DRAG: f32 = 5.0;
 /// Two clicks closer in time than this are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-/// The click that sends the robot somewhere, and the one that adds a stop.
-#[cfg(target_os = "macos")]
-pub const SEND: &str = "Cmd+click";
-#[cfg(not(target_os = "macos"))]
-pub const SEND: &str = "Ctrl+click";
-#[cfg(target_os = "macos")]
-pub const AIM: &str = "Cmd+drag";
-#[cfg(not(target_os = "macos"))]
-pub const AIM: &str = "Ctrl+drag";
-#[cfg(target_os = "macos")]
-pub const ADD_STOP: &str = "Cmd+Shift+click";
-#[cfg(not(target_os = "macos"))]
-pub const ADD_STOP: &str = "Ctrl+Shift+click";
+/// The drag with the left button that zooms the view.
+pub const ZOOM_DRAG: &str = ctrl!("left drag");
 
 /// Right button turns, middle button moves, wheel zooms. A drag with the left
-/// button turns too, and moves with Shift: easier on a touchpad. A click
-/// without a drag is left to [`click_goal`]; a double-click shows the whole
-/// scene again, as at the start. How fast, and which way, is set in
-/// File > Settings > Camera.
+/// button turns too, moves with Shift and zooms with Ctrl (Cmd on a Mac):
+/// easier on a touchpad. While Click to send is on, the left button is for
+/// the goals, in [`click_goal`]. A click without a drag is left to
+/// [`click_goal`]; a double-click shows the whole scene again, as at the
+/// start. How fast, and which way, is set in File > Settings > Camera.
 #[allow(clippy::too_many_arguments)]
 pub fn move_camera(
     camera: Single<(&mut Orbit, &mut Transform, &Camera), With<Camera3d>>,
@@ -1033,15 +1025,13 @@ pub fn move_camera(
     // Where the left button went down, and whether it was dragged since.
     // Not while a sensor's handle is dragged, in [`crate::mount::drag`].
     let busy = mount.busy();
-    let free = !editor.open && !options.place_robot && !route.marking && !busy;
-    // A drag with Ctrl (Cmd on a Mac) is for the goal, in [`click_goal`].
-    let command = keys.any_pressed(COMMAND);
+    let sending = left_for_goals(show.click_to_send, session.is_real(), route.marking);
+    let free = !editor.open && !options.place_robot && !sending && !busy;
     // A click without a drag, as the button comes up: two of them close
     // together, at about the same place, show the whole scene again.
     // Not while a click sends the robot, or adds a spot, from the toolbar:
     // two quick goals.
-    let clicks = show.click_to_send || route.marking;
-    let click = buttons.just_released(MouseButton::Left) && over && !clicks;
+    let click = buttons.just_released(MouseButton::Left) && over && !sending;
     if click && let Some((from, false)) = *pressed {
         let again = clicked.is_some_and(|(when, at)| {
             when.elapsed() < DOUBLE_CLICK && at.distance(from) < DRAG * 2.0
@@ -1055,7 +1045,7 @@ pub fn move_camera(
     }
     if !free || !buttons.pressed(MouseButton::Left) {
         *pressed = None;
-    } else if buttons.just_pressed(MouseButton::Left) && over && !command {
+    } else if buttons.just_pressed(MouseButton::Left) && over {
         *pressed = window.cursor_position().map(|p| (p, false));
     }
     if let Some((from, dragged)) = &mut *pressed
@@ -1064,8 +1054,11 @@ pub fn move_camera(
         *dragged |= now.distance(*from) > DRAG;
     }
     if over && !busy {
-        let left = matches!(*pressed, Some((_, true)));
+        let dragged = matches!(*pressed, Some((_, true)));
         let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let command = keys.any_pressed(COMMAND);
+        let zooms = dragged && command;
+        let left = dragged && !command;
         // As chosen in the settings.
         let chosen = &files.1;
         let speed = |factor: f32| factor.clamp(0.25, 3.0);
@@ -1084,6 +1077,11 @@ pub fn move_camera(
         let lines = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta.y,
             MouseScrollUnit::Pixel => scroll.delta.y / 50.0,
+        };
+        // Dragged up, it comes closer, as the wheel turned away.
+        let lines = match zooms {
+            true => lines - motion.delta.y / 40.0,
+            false => lines,
         };
         let mut zoom = -0.12 * speed(chosen.zoom_speed);
         if chosen.invert_zoom {
@@ -1107,9 +1105,11 @@ pub fn over_view(camera: &Camera, window: &Window, egui: &EguiWantsInput) -> boo
     inside && camera.is_active && !egui.wants_any_pointer_input()
 }
 
-/// A left click on the floor with Ctrl (Cmd on a Mac) sends a wheeled robot or
-/// drone there, and an arm's tool. A plain click only tells so, so that a
-/// careless click never moves the robot. A drag turns the view instead, in
+/// While Click to send is on, from the toolbar or G, a left click on the
+/// floor sends a wheeled robot or drone there, and an arm's tool. A drag
+/// from there sets the way it is to face, and with Shift it goes there after
+/// its other stops. Otherwise a click only tells how, so that a careless
+/// click never moves the robot, and a drag turns the view, in
 /// [`move_camera`].
 #[allow(clippy::too_many_arguments)]
 pub fn click_goal(
@@ -1175,7 +1175,8 @@ pub fn click_goal(
     // From the toolbar's Mark spots: a click adds a spot to the route, and a
     // drag from it the way to face there. Esc ends it.
     if route.marking {
-        let done = keys.just_pressed(KeyCode::Escape) || editor.open || session.is_arm();
+        // Esc ends it too, in the app's shortcuts.
+        let done = editor.open || session.is_arm();
         if done {
             route.marking = false;
             *pressed = None;
@@ -1214,9 +1215,11 @@ pub fn click_goal(
         *click = window.cursor_position();
         *pressed = under_mouse(level);
     }
-    // While it is dragged: the way it is to face.
-    if keys.any_pressed(COMMAND)
-        && !session.is_arm()
+    // While it is dragged: the way it is to face. Not a real robot's, which
+    // a drag never sends, nor an arm's tool.
+    let aims = aims(session.is_arm(), session.is_real());
+    if show.click_to_send
+        && aims
         && click.is_some()
         && let Some(from) = *pressed
         && let Some(to) = under_mouse(level)
@@ -1228,14 +1231,13 @@ pub fn click_goal(
         return;
     };
     let dragged = (window.cursor_position()).is_none_or(|now| now.distance(from) > DRAG);
-    // From the toolbar, a plain click sends it too. A drag still turns the view.
-    let send = keys.any_pressed(COMMAND) || (show.click_to_send && !dragged);
-    if !send {
-        // A plain drag turned the view.
-        if !dragged {
+    match released(show.click_to_send, dragged, aims) {
+        Released::Send => {}
+        Released::Hint => {
             show.click_hint = Some(Instant::now());
+            return;
         }
-        return;
+        Released::Nothing => return,
     }
     let Some(p) = pressed.take() else {
         return;
@@ -1248,7 +1250,7 @@ pub fn click_goal(
     }
     // Dragged on: the way it is to face there.
     let way = under_mouse(level).map(|to| to - p);
-    let goal = match way.filter(|w| dragged && w.length() > 0.1 && !session.is_arm()) {
+    let goal = match way.filter(|w| dragged && w.length() > 0.1 && aims) {
         Some(w) => Goal::Facing {
             at: goal,
             heading: f64::from(w.y.atan2(w.x)).to_degrees(),
@@ -1262,7 +1264,43 @@ pub fn click_goal(
     }
 }
 
-/// Ctrl, or Cmd on a Mac: with a click, it sends the robot.
+/// Whether the left button is for goals and spots, not for turning the
+/// view: while Click to send is on, but not for a real robot, whose view a
+/// drag always turns, and while spots are marked.
+fn left_for_goals(click_to_send: bool, real: bool, marking: bool) -> bool {
+    (click_to_send && !real) || marking
+}
+
+/// Whether a drag from a goal sets the way to face there: not for an arm's
+/// tool, and not for a real robot, which a drag never sends.
+fn aims(arm: bool, real: bool) -> bool {
+    !arm && !real
+}
+
+/// What a left click or drag on the floor does, as the button comes up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Released {
+    /// It goes there, facing the way dragged if it aims.
+    Send,
+    /// Nothing moves; a corner hint tells how to send the robot.
+    Hint,
+    /// Nothing: the drag turned the view.
+    Nothing,
+}
+
+/// What the button coming up does, with Click to send on or off, after a
+/// drag or a plain click, for a robot that `aims` with a drag.
+fn released(click_to_send: bool, dragged: bool, aims: bool) -> Released {
+    match (click_to_send, dragged) {
+        (false, false) => Released::Hint,
+        (false, true) => Released::Nothing,
+        (true, true) if !aims => Released::Nothing,
+        (true, _) => Released::Send,
+    }
+}
+
+/// Ctrl, or Cmd on a Mac: with a drag, it zooms the view, and grabs no
+/// handle.
 pub const COMMAND: [KeyCode; 4] = [
     KeyCode::ControlLeft,
     KeyCode::ControlRight,
@@ -1723,5 +1761,36 @@ fn draw_frames(session: &Session, gizmos: &mut Gizmos) {
             let end = origin + turn * axis * 0.1;
             gizmos.line(to_bevy() * origin, to_bevy() * end, color);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_sends_only_with_click_to_send_on() {
+        assert_eq!(released(false, false, true), Released::Hint);
+        assert_eq!(released(false, true, true), Released::Nothing);
+        assert_eq!(released(true, false, true), Released::Send);
+        assert_eq!(released(true, false, false), Released::Send);
+    }
+
+    #[test]
+    fn a_drag_sends_only_a_simulated_robot_that_aims() {
+        assert_eq!(released(true, true, aims(false, false)), Released::Send);
+        // A real robot: the drag turned the view.
+        assert_eq!(released(true, true, aims(false, true)), Released::Nothing);
+        // An arm's tool has no way to face.
+        assert_eq!(released(true, true, aims(true, false)), Released::Nothing);
+    }
+
+    #[test]
+    fn the_left_button_turns_a_real_robots_view() {
+        assert!(left_for_goals(true, false, false));
+        assert!(!left_for_goals(true, true, false));
+        assert!(!left_for_goals(false, false, false));
+        // Marking spots takes it, as Mark spots is for the route.
+        assert!(left_for_goals(false, true, true));
     }
 }

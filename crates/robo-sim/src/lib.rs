@@ -108,6 +108,10 @@ pub struct Simulation {
     geo: scene::Geo,
     /// The scene's water and wind.
     weather: water::Weather,
+    /// The seed that the scene's `[randomize]` changed it with.
+    randomized: Option<u64>,
+    /// How much brighter than usual cameras see, as `[randomize]` says.
+    light: f32,
     /// The scene's gases and sounds, for gas sensors and microphones.
     air: scene::Air,
     /// The scene's uneven ground, which robots added later start on too.
@@ -304,7 +308,9 @@ impl Simulation {
     pub fn new(cfg: &RobotConfig, scene: &Scene) -> anyhow::Result<Self> {
         // A scene with [randomize] is a little different in every start.
         let varied = scene.varied();
-        let scene = varied.as_ref().unwrap_or(scene);
+        let scene = varied.as_ref().map_or(scene, |(s, _)| s);
+        let randomized = varied.as_ref().map(|(_, seed)| *seed);
+        let light = randomized.map_or(1.0, |seed| scene.brightness_for(seed));
         let mut world = PhysicsWorld::new();
         world.gravity = Vector::new(0.0, 0.0, -9.81);
         world.integration_parameters.dt = 1.0 / STEPS_PER_SECOND as f32;
@@ -347,6 +353,8 @@ impl Simulation {
             weather: water::Weather::new(scene.water, scene.wind),
             air: scene::Air::of(scene),
             terrain: scene.terrain.clone(),
+            randomized,
+            light,
         };
         sim.find_moving();
         Ok(sim)
@@ -412,6 +420,18 @@ impl Simulation {
         self.world.step();
         self.moves += 1;
         Ok(i)
+    }
+
+    /// The seed that the scene's `[randomize]` changed it with at this
+    /// start, to make the same start again. None without `[randomize]`.
+    pub fn randomize_seed(&self) -> Option<u64> {
+        self.randomized
+    }
+
+    /// How much brighter than usual the robots' cameras see the scene, as
+    /// its `[randomize]` light says: 1 as usual.
+    pub fn randomized_light(&self) -> f32 {
+        self.light
     }
 
     /// How many robots there are: 1, and more with `add_robot`.
@@ -905,6 +925,8 @@ impl Simulation {
             .bodies
             .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
         body.sensors.carried(moved);
+        // Set down still, so the IMU feels no jolt.
+        body.velocity = Vector::ZERO;
         // As after a rescue: it sets off slowly, on new commands only.
         body.sent.clear();
         body.robot.halt();
@@ -1145,6 +1167,11 @@ impl Simulation {
     pub fn true_map(&mut self, low: f32, high: f32) -> anyhow::Result<robo_brain::GridMap> {
         let cell = robo_brain::CELL as f32;
         let size = self.floor().map(|f| (f / cell).ceil() as usize);
+        // A floor too large for a map would take too much memory.
+        anyhow::ensure!(
+            size.iter().all(|&n| n <= robo_brain::MOST_CELLS),
+            "The floor is too large for a known map"
+        );
         let corner = size.map(|n| -(n as f32) * cell / 2.0);
         let band = [low.to_bits(), high.to_bits()];
         let known = self.truths.iter().position(|(b, _)| *b == band);
@@ -1279,8 +1306,10 @@ impl Simulation {
         // A turn that began before the start lacks its first rays.
         ranges.resize(lidar.rays, f32::INFINITY);
         let noise = &mut self.bodies[i].noise;
+        // A noisy reading stays within what the scanner can measure.
+        let (low, high) = (lidar.min_range as f32, lidar.range as f32);
         for r in ranges.iter_mut().filter(|r| r.is_finite()) {
-            *r = (*r + noise.gauss() * lidar.noise as f32).max(0.0);
+            *r = (*r + noise.gauss() * lidar.noise as f32).max(low).min(high);
         }
         let mut header = Header::new(stamp, "");
         header.frame_id = match which {
@@ -1348,10 +1377,13 @@ impl Simulation {
                     let (h, d) = query.cast_ray(&ray, far as f32, true)?;
                     (!light || self.reflects(h)).then_some(d)
                 })
-                .filter(|d| *d >= near as f32)
                 .fold(f32::INFINITY, f32::min);
             let spread = if light { 0.02 } else { 0.01 };
-            let range = if nearest.is_finite() {
+            // Something nearer than the sensor's minimum reads as the
+            // minimum: too close, not nothing there.
+            let range = if nearest < near as f32 {
+                near as f32
+            } else if nearest.is_finite() {
                 let wobble = noise.gauss();
                 (nearest * (1.0 + spread * wobble)).max(near as f32)
             } else {

@@ -7,6 +7,7 @@ use crate::files::write_atomic;
 use crate::fit::on_text;
 use crate::library::Angles;
 use crate::panel::Files;
+use crate::projects::Projects;
 use crate::session::Session;
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
@@ -24,6 +25,8 @@ const BAD: &str = "Values in red cannot be so. Change them, or press Undo change
 const SAVE: &str = "Writes the changes into the robot's file and starts the robot again.";
 const UNDO: &str = "Puts back the values that the robot's file has.";
 const REDO: &str = "Brings back the changes that Undo changes took away.";
+const NO_CHANGES: &str = "Nothing is changed yet.";
+const FIX_FIRST: &str = "Change the values in red first.";
 const STALE: &str = "The changes made here earlier were left out: the robot's file changed since.";
 const SENSORS: &str = "To add or take away sensors, use Robots > Choose sensors… instead.";
 const OPEN_MOUNT: &str = "Everything on the robot in one tree: sensors, lights, pan-tilt heads, more \
@@ -605,7 +608,7 @@ pub fn tab(
     InMut(ui): InMut<egui::Ui>,
     mut session: ResMut<Session>,
     options: Res<Options>,
-    files: Res<Files>,
+    (files, mut projects): (Res<Files>, ResMut<Projects>),
     mut state: Local<Working>,
     mut shown: Local<u64>,
     mut show: ResMut<Show>,
@@ -618,7 +621,13 @@ pub fn tab(
     }
     *shown = pass;
     let (robots, angles) = (&files.0.robots, files.1.angles);
-    if contents(ui, &mut session, &options, &mut state, angles, robots) {
+    let open_mount = contents(ui, &mut session, &options, &mut state, angles, robots);
+    // Quitting, or opening another project, asks first while changes wait.
+    let edited = state.values.as_ref().is_some_and(|v| v.edited) || !state.kept.is_empty();
+    if projects.edits.properties != edited {
+        projects.edits.properties = edited;
+    }
+    if open_mount {
         show.rig = true;
         crate::dock::bring_to_front(ui.ctx(), crate::rig::TITLE);
     }
@@ -682,12 +691,18 @@ fn contents(
     ui.horizontal(|ui| {
         let good = edited && v.wrong.is_empty();
         let button = ui.add_enabled(good, egui::Button::new("Save"));
+        let why_not = match edited {
+            true => FIX_FIRST,
+            false => NO_CHANGES,
+        };
+        let button = button.on_disabled_hover_text(why_not);
         save = button.on_hover_text(SAVE).clicked();
         if !edited && v.undone.is_some() {
             let button = ui.button("Bring the changes back");
             redo = button.on_hover_text(REDO).clicked();
         } else {
             let button = ui.add_enabled(edited, egui::Button::new("Undo changes"));
+            let button = button.on_disabled_hover_text(NO_CHANGES);
             undo = button.on_hover_text(UNDO).clicked();
         }
     });

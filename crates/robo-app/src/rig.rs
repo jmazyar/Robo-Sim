@@ -8,6 +8,7 @@
 
 use crate::fit::{self, Change, Edit, Kept};
 use crate::panel::Files;
+use crate::projects::Projects;
 use crate::properties::{self, Arms, ChosenFile, path_text, relative};
 use crate::session::{RealRobot, Session};
 use crate::theme::orange;
@@ -31,6 +32,8 @@ const ABOUT: &str = "Everything fitted to the robot, in one tree. + Add… puts 
                      part it is under: a sensor, a light, a pan-tilt head, an arm or a tool. The \
                      app writes the robot's file and starts the robot again.";
 const UNDO: &str = "Takes back the last change, here or in Choose sensors";
+const DROPPED: &str = "Your unsaved Mount edit was dropped: the robot changed.";
+const FIX_FIRST: &str = "Fix what is wrong above first.";
 const ADD: &str = "Puts something on this part of the robot";
 const ADD_TOOL: &str = "A ready-made tool or end-effector that the arm can change to";
 const CONNECTED: &str = "Not connected, it stays on the robot but sends nothing: the robot is \
@@ -554,6 +557,9 @@ pub struct Rig {
     arm_on: Vec<String>,
     skin_on: String,
     editing: Option<Editing>,
+    /// A device being changed was closed, as its robot changed: the window
+    /// says so.
+    dropped: bool,
     problem: Option<String>,
     /// The topics of the real robot that was connected last, to choose
     /// from in a device's On the real robot.
@@ -568,6 +574,8 @@ impl Rig {
         if self.of == Some(of) && self.robot == robot {
             return;
         }
+        // Started again with the same robot, as after ticking a sensor.
+        let same = self.of.is_some_and(|was| was.1 == of.1) && self.robot == robot;
         self.of = Some(of);
         self.robot = robot.to_path_buf();
         let sim = session.sim();
@@ -586,7 +594,12 @@ impl Rig {
         if !tree.skin.contains(&self.skin_on) {
             self.skin_on = tree.skin.first().cloned().unwrap_or_default();
         }
-        self.editing = None;
+        // A device being changed stays open while its robot has it.
+        let there = |e: &Editing| editing(&session.cfg, e.key, e.i).is_some();
+        let stays = same && self.editing.as_ref().is_some_and(there);
+        if !stays && self.editing.take().is_some() {
+            self.dropped = true;
+        }
     }
 }
 
@@ -979,13 +992,22 @@ pub fn tab(
     mut session: ResMut<Session>,
     options: Res<Options>,
     mut kept: ResMut<Kept>,
-    files: Res<Files>,
+    (files, mut projects): (Res<Files>, ResMut<Projects>),
     mut show: ResMut<Show>,
     mut rig: Local<Rig>,
 ) {
-    // Nothing is written, nor marked as changed, until something is asked.
     let robots = &files.0.robots;
-    let Some(ask) = contents(ui, &session, &options, &kept, robots, &mut rig) else {
+    let asked = contents(ui, &session, &options, &kept, robots, &mut rig);
+    // Quitting, or opening another project, asks first while one is open.
+    let editing = rig.editing.is_some();
+    if projects.edits.mount != editing {
+        projects.edits.mount = editing;
+    }
+    if std::mem::take(&mut rig.dropped) {
+        session.notice = Some(DROPPED.into());
+    }
+    // Nothing is written, nor marked as changed, until something is asked.
+    let Some(ask) = asked else {
         return;
     };
     let ctx = ui.ctx().clone();
@@ -1060,6 +1082,8 @@ fn contents(
         ui.colored_label(ui.visuals().error_fg_color, problem.as_str());
     }
     ui.separator();
+    // While a real robot is connected, a device being changed waits.
+    let mut waits: Option<Editing> = None;
     let Rig {
         tree,
         editing,
@@ -1069,6 +1093,10 @@ fn contents(
         offers,
         ..
     } = rig;
+    let editing = match real {
+        Some(_) => &mut waits,
+        None => editing,
+    };
     let mut v = View {
         tree,
         cfg: &session.cfg,
@@ -1079,9 +1107,6 @@ fn contents(
         real,
         offers: offers.as_slice(),
     };
-    if real.is_some() {
-        *v.editing = None;
-    }
     egui::ScrollArea::vertical()
         .id_salt("rig_tree")
         .auto_shrink([false, true])
@@ -1785,6 +1810,7 @@ fn editor(ui: &mut egui::Ui, e: &mut Editing, cfg: &RobotConfig, seen: &[Offer])
         let good = good && wired;
         ui.horizontal(|ui| {
             let save = ui.add_enabled(good, egui::Button::new("Save"));
+            let save = save.on_disabled_hover_text(FIX_FIRST);
             if save.on_hover_text(SAVE).clicked() {
                 done = Some(true);
             }
@@ -1872,7 +1898,7 @@ fn encoder_fields(ui: &mut egui::Ui, e: &mut Encoders) -> bool {
         ui.label("Wheel joints").on_hover_text(JOINTS);
         for joint in &mut e.joints {
             let field = egui::TextEdit::singleline(joint).desired_width(120.0);
-            ui.add(field).on_hover_text(JOINTS);
+            crate::text_menu::menu(&ui.add(field).on_hover_text(JOINTS), true);
         }
     });
     let named = e.joints.iter().all(|j| !j.trim().is_empty());
@@ -1995,7 +2021,7 @@ fn wire_fields(
             let field = egui::TextEdit::singleline(&mut w.topic)
                 .hint_text(usual)
                 .desired_width(220.0);
-            ui.add(field).on_hover_text(TYPED);
+            crate::text_menu::menu(&ui.add(field).on_hover_text(TYPED), true);
         });
         let topic = w.topic.trim().trim_matches('/');
         let offered = |o: &Offer| o.topic.trim_matches('/') == topic;
@@ -2146,7 +2172,7 @@ fn word_field(
         let field = egui::TextEdit::singleline(name)
             .desired_width(120.0)
             .char_limit(40);
-        ui.add(field).on_hover_text(help);
+        crate::text_menu::menu(&ui.add(field).on_hover_text(help), true);
         if !good {
             ui.colored_label(ui.visuals().error_fg_color, BAD_NAME);
         }

@@ -440,6 +440,7 @@ fn map(
     if !session.is_real() {
         ui.horizontal_wrapped(|ui| {
             let clear = ui.add_enabled(drawn, egui::Button::new("Clear the map"));
+            let clear = clear.on_disabled_hover_text(NO_MAP);
             if clear.on_hover_text(CLEAR).clicked() {
                 session.clear_map();
             }

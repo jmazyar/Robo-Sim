@@ -84,6 +84,10 @@ const SAVE_HINT: &str = "Saves the map in the maps folder of the data folder";
 const MAKE_HINT: &str = "Stops the lidar, and makes a scene with every wall of the map, to try \
                          missions in this room";
 const SAVE_FIRST: &str = "Save the map first.";
+const INSTALLING: &str = "Wait: Python packages are being installed.";
+const LOOKING: &str = "It is looking for them now.";
+const NO_MAP: &str = "No map is drawn yet.";
+const ENDED: &str = "The recording came to its end.";
 const REPLAY_INTRO: &str = "Plays a ROS 2 recording, a bag, as if its robot were connected now: \
                             the map, the Sensors window, the graphs and finding itself on a map \
                             all work on it. Nothing is sent to any robot.";
@@ -419,6 +423,7 @@ fn packages(ui: &mut egui::Ui, needed: &[&str], data: &Path) -> bool {
     ui.colored_label(orange(), text);
     let busy = helper::busy();
     let button = ui.add_enabled(!busy, egui::Button::new(format!("Install {list}")));
+    let button = button.on_disabled_hover_text(INSTALLING);
     if button.clicked() {
         helper::install(needed, data);
     }
@@ -490,6 +495,7 @@ fn lidar(
             }
             let busy = this.listing.is_some();
             let again = ui.add_enabled(!busy, egui::Button::new("Look again"));
+            let again = again.on_disabled_hover_text(LOOKING);
             let again = again.on_hover_text("Lists the serial ports again");
             if again.clicked() {
                 this.list_ports(&data);
@@ -558,6 +564,7 @@ fn carrying(
             show_map(ui, show);
         }
         let save = ui.add_enabled(drawn, egui::Button::new("Save the map"));
+        let save = save.on_disabled_hover_text(NO_MAP);
         if save.on_hover_text(SAVE_HINT).clicked() {
             session.save_map(file.clone());
             this.saved = true;
@@ -688,11 +695,12 @@ fn playing(
     let text = format!("{} of {}", clock(now.at), clock(now.length));
     ui.add(egui::ProgressBar::new(share as f32).text(text));
     if now.ended {
-        ui.colored_label(green(), "The recording came to its end.");
+        ui.colored_label(green(), ENDED);
     }
     ui.horizontal(|ui| {
         let pause = if now.paused { "Play" } else { "Pause" };
         let button = ui.add_enabled(!now.ended, egui::Button::new(pause));
+        let button = button.on_disabled_hover_text(ENDED);
         if button.clicked() {
             control.tell(json!({"pause": !now.paused}));
         }

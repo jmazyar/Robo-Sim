@@ -423,7 +423,37 @@ impl Updater {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{asset_name, is_newer};
+
+    /// The release workflow makes the download that the updater looks for
+    /// on this computer.
+    #[test]
+    fn release_makes_this_download() {
+        if let Some(name) = asset_name() {
+            release_makes(name);
+        }
+    }
+
+    fn release_makes(name: &str) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = root.join("../../.github/workflows/release.yml");
+        let workflow = std::fs::read_to_string(file)
+            .expect("release.yml")
+            .replace("\r\n", "\n");
+        let (platform, extension) = name
+            .strip_prefix("robo-sim-")
+            .and_then(|rest| rest.split_once('.'))
+            .expect("robo-sim-<platform>.<extension>");
+        assert!(
+            workflow.contains(&format!("\"name\":\"{platform}\"")),
+            "release.yml builds nothing for {platform}"
+        );
+        let packaged = format!("robo-sim-${{{{ matrix.name }}}}.{extension}");
+        assert!(
+            workflow.contains(name) || workflow.contains(&packaged),
+            "release.yml makes no {name}"
+        );
+    }
 
     #[test]
     fn compares_versions() {

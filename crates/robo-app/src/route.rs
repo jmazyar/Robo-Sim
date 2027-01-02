@@ -48,6 +48,8 @@ const KEEP: &str = "Give this spot a name, as a place of the scene. The scene ed
 const START: &str = "The robot goes from stop to stop, and does what is listed at each";
 const STOP: &str = "Stops the robot and the route";
 const NOTHING: &str = "Add stops first.";
+const NAME_FIRST: &str = "Give it a name first.";
+const ROUNDS_FIRST: &str = "Choose rounds first.";
 const LISTENS: &str = "The app only listens to the robot now. Let it drive, in the real robot \
                        window, to run a route.";
 const FOREVER: &str = "Round after round, until you press Stop";
@@ -869,6 +871,9 @@ pub struct Route {
     labels: Vec<(String, [f32; 3])>,
     /// The route's version and the session that they were made for.
     refreshed: Option<(u64, u32)>,
+    /// Every robot's route that has stops, by robot, as the project was
+    /// saved or opened last: to tell whether they changed since.
+    saved: BTreeMap<String, RoutePlan>,
 }
 
 impl Route {
@@ -894,6 +899,24 @@ impl Route {
         self.last = None;
         self.naming = None;
         self.changed();
+        self.mark_saved();
+    }
+
+    /// The routes are as the project keeps them now, as after saving it.
+    pub fn mark_saved(&mut self) {
+        self.saved = self.all_plans();
+    }
+
+    /// Whether a robot's route changed since the project was saved or
+    /// opened: without a project, whether one has stops. It only compares,
+    /// so it is cheap enough for every frame.
+    pub fn unsaved(&self) -> bool {
+        let others = self.others.iter();
+        let now = others.map(|(name, own)| (name.as_str(), &own.plan));
+        let now = now.chain([(self.robot(), &self.plan)]);
+        let mut now = now.filter(|(_, plan)| !plan.is_empty());
+        let counted = now.clone().count();
+        counted != self.saved.len() || now.any(|(name, plan)| self.saved.get(name) != Some(plan))
     }
 
     /// The route of the robot called `name`.
@@ -907,11 +930,17 @@ impl Route {
     /// The routes of the robots other than the first, by their names, that
     /// have stops: to save.
     pub fn other_plans(&self) -> BTreeMap<String, RoutePlan> {
+        let mut plans = self.all_plans();
+        plans.remove(MAIN);
+        plans
+    }
+
+    /// Every robot's route that has stops, by its robot's name.
+    fn all_plans(&self) -> BTreeMap<String, RoutePlan> {
         let mut plans: BTreeMap<String, RoutePlan> = (self.others.iter())
             .map(|(name, own)| (name.clone(), own.plan.clone()))
             .collect();
         plans.insert(self.robot().to_owned(), self.plan.clone());
-        plans.remove(MAIN);
         plans.retain(|_, plan| !plan.is_empty());
         plans
     }
@@ -2073,6 +2102,7 @@ fn stop_frame(ui: &mut egui::Ui, list: &mut List, i: usize, stop: &mut Stop) -> 
             if list.running {
                 ui.disable();
             }
+            // No reason needed: the first stop cannot go earlier.
             let up = ui.add_enabled(i > 0, egui::Button::new("⏶").small());
             if up.on_hover_text("Earlier in the route").clicked() {
                 change = Some(Change::Earlier(i));
@@ -2138,7 +2168,8 @@ fn naming_row(
         let response = ui.add(field);
         crate::text_menu::menu(&response, true);
         let named = !name.trim().is_empty();
-        keep = ui.add_enabled(named, egui::Button::new("Keep")).clicked();
+        let button = ui.add_enabled(named, egui::Button::new("Keep"));
+        keep = button.on_disabled_hover_text(NAME_FIRST).clicked();
         cancel = ui.button("Cancel").clicked();
     });
     if keep && let Some((i, name)) = naming.take() {
@@ -2217,6 +2248,7 @@ fn actions(ui: &mut egui::Ui, list: &mut List, i: usize, actions: &mut Vec<Actio
         ui.push_id(k, |ui| {
             line_row(ui, line, list.scroll, list.running, |ui| {
                 action_editor(ui, action, list.choices);
+                // No reason needed: the first thing cannot go earlier.
                 let up = ui.add_enabled(k > 0, egui::Button::new("⏶").small());
                 if up.on_hover_text("Do it earlier").clicked() {
                     earlier = Some(k);
@@ -2527,7 +2559,8 @@ fn how_often(ui: &mut egui::Ui, plan: &mut RoutePlan) {
         ui.radio_value(&mut how, How::Once, "once");
         ui.radio_value(&mut how, How::Rounds, "rounds:");
         let field = egui::DragValue::new(&mut rounds).range(2..=1000);
-        ui.add_enabled(how == How::Rounds, field);
+        let field = ui.add_enabled(how == How::Rounds, field);
+        field.on_disabled_hover_text(ROUNDS_FIRST);
         let forever = ui.radio_value(&mut how, How::Forever, "keep going");
         forever.on_hover_text(FOREVER);
     });
@@ -2897,6 +2930,14 @@ mod tests {
         assert_eq!(route.plan_of("helper"), Some(&mine));
         assert_eq!(route.other_plans().len(), 1);
         assert!(route.plan_of(MAIN).is_some_and(RoutePlan::is_empty));
+        // As opened: nothing to save. A new stop is, until it is saved.
+        assert!(!route.unsaved());
+        route.add(Stop::place("Kitchen"));
+        assert!(route.unsaved());
+        route.mark_saved();
+        assert!(!route.unsaved());
+        route.plan.stops.clear();
+        assert!(route.unsaved());
     }
 
     #[test]

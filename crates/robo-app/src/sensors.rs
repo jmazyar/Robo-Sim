@@ -27,6 +27,13 @@ use std::time::{Duration, Instant};
 const EVERY: Duration = Duration::from_millis(250);
 /// More points than this are not drawn.
 const MOST_DRAWN: usize = 20_000;
+/// Why no more views can be added.
+const FULL_VIEWS: &str = "As many views as fit are shown: close one first.";
+/// Why a real robot's head does not move from here.
+const HEAD_STILL: &str = "The app only watches this head. It moves when the robot file says \
+                          command = true for it and Let it drive is chosen.";
+/// Why nothing more installs.
+const BUSY_INSTALLING: &str = "Wait: Python packages are being installed.";
 /// The most views side by side.
 const MOST_TILES: usize = 4;
 /// A window that was not drawn for this long is closed or behind another,
@@ -1546,6 +1553,7 @@ fn contents(
     ui.horizontal_wrapped(|ui| {
         let room = seen.tiles.len() < MOST_TILES;
         let add = ui.add_enabled(room, egui::Button::new("+ Add a view"));
+        let add = add.on_disabled_hover_text(FULL_VIEWS);
         if add.on_hover_text(ADD).clicked() {
             let next = (choices.iter())
                 .find(|c| !seen.tiles.contains(c))
@@ -2036,8 +2044,10 @@ fn head_sliders(
             let tilts = egui::Slider::new(&mut tilt, up..=down)
                 .suffix("°")
                 .text("tilt");
-            let panned = ui.add_enabled(moves, pans).changed();
-            let tilted = ui.add_enabled(moves, tilts).changed();
+            let pans = ui.add_enabled(moves, pans);
+            let tilts = ui.add_enabled(moves, tilts);
+            let panned = pans.on_disabled_hover_text(HEAD_STILL).changed();
+            let tilted = tilts.on_disabled_hover_text(HEAD_STILL).changed();
             if panned || tilted {
                 match real {
                     None => asked = Some((head.name.clone(), pan, tilt)),
@@ -2056,6 +2066,7 @@ fn head_sliders(
         ui.horizontal(|ui| {
             ui.colored_label(orange(), HEAD_WAITS);
             let go = ui.add_enabled(moves, egui::Button::new(RichText::new("Move").strong()));
+            let go = go.on_disabled_hover_text(HEAD_STILL);
             if go.on_hover_text(HEAD_MOVE).clicked() {
                 asked = Some((head.name.clone(), pan, tilt));
                 *held = None;
@@ -3066,6 +3077,7 @@ fn video_notes(ui: &mut egui::Ui, data: &Path, recorded: &mut Recorded) -> Optio
             ui.horizontal_wrapped(|ui| {
                 let button = egui::Button::new("Install OpenCV").small();
                 let install = ui.add_enabled(!busy, button);
+                let install = install.on_disabled_hover_text(BUSY_INSTALLING);
                 if install.clicked() {
                     crate::helper::install(&["opencv-python"], data);
                 }

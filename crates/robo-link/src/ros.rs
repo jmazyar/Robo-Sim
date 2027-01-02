@@ -60,18 +60,18 @@ impl<T> Latest<T> {
 }
 
 impl Link {
+    /// With an address, it talks only to that robot, or to whoever connects
+    /// where it listens: it does not look for others on the local network,
+    /// so that with several robots, or another Zenoh router in the lab, one
+    /// robot's commands and measurements cannot reach another. Without an
+    /// address, it finds robots on the local network, and talks to every
+    /// one it finds: then only the namespace tells them apart.
     pub fn open(address: &Address) -> anyhow::Result<Self> {
         let mut config = zenoh::Config::default();
-        let mut set = |key: &str, value: String| {
+        for (key, value) in settings(address) {
             config
                 .insert_json5(key, &value)
-                .map_err(|e| anyhow!("invalid address: {e}"))
-        };
-        if let Some(to) = &address.connect {
-            set("connect/endpoints", format!("[{to:?}]"))?;
-        }
-        if let Some(on) = &address.listen {
-            set("listen/endpoints", format!("[{on:?}]"))?;
+                .map_err(|e| anyhow!("invalid address: {e}"))?;
         }
         let session = zenoh::open(config)
             .wait()
@@ -264,6 +264,50 @@ impl Link {
             .wait()
             .map_err(|e| anyhow!("cannot ask for '{topic}': {e}"))?;
         Ok(())
+    }
+}
+
+/// Zenoh's settings for `address`, as keys and JSON5 values. Connecting only,
+/// it is a client of the robot's bridge or router, and hears only what that
+/// passes on. Listening, it stays a peer, as a client cannot listen. Either
+/// way it does not look for others on the local network. Without an
+/// address, it keeps Zenoh's own settings, which do.
+fn settings(address: &Address) -> Vec<(&'static str, String)> {
+    let mut settings = Vec::new();
+    if let Some(to) = &address.connect {
+        settings.push(("connect/endpoints", format!("[{to:?}]")));
+    }
+    if let Some(on) = &address.listen {
+        settings.push(("listen/endpoints", format!("[{on:?}]")));
+    }
+    if address.connect.is_some() && address.listen.is_none() {
+        settings.push(("mode", "\"client\"".to_owned()));
+        // A robot that is not up yet is waited for, as a peer does.
+        settings.push(("connect/exit_on_failure", "false".to_owned()));
+    }
+    if address.connect.is_some() || address.listen.is_some() {
+        settings.push(("scouting/multicast/enabled", "false".to_owned()));
+    }
+    settings
+}
+
+/// `nav2_msgs/msg/SpeedLimit`: how fast Nav2 may drive, in m/s, or in
+/// percent of its own limits.
+#[derive(Serialize)]
+struct SpeedLimit {
+    header: Header,
+    percentage: bool,
+    speed_limit: f64,
+}
+
+/// Nav2's speed limit for `share` of its own limits, from 0 to 1, in
+/// percent. At least 1 %, as 0 means no limit to Nav2.
+fn speed_limit(share: f64) -> SpeedLimit {
+    let share = if share.is_finite() { share } else { 0.0 };
+    SpeedLimit {
+        header: Header::new(now(), ""),
+        percentage: true,
+        speed_limit: (share * 100.0).clamp(1.0, 100.0),
     }
 }
 
@@ -1048,6 +1092,10 @@ impl RobotLink for ToRobot {
         Some(state)
     }
 
+    fn limit_speed(&mut self, share: f64) -> anyhow::Result<()> {
+        self.link.publish("speed_limit", &speed_limit(share), true)
+    }
+
     fn cancel_navigation(&mut self) {
         let Some(goal) = crate::lock(&self.action).take() else {
             return;
@@ -1446,6 +1494,40 @@ fn part_of<'a>(m: &'a JointState, keep: impl Fn(&'a str) -> Option<&'a str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_keeps_to_its_robot() {
+        let connect = Address {
+            connect: Some("tcp/10.0.0.5:7447".into()),
+            ..Default::default()
+        };
+        let found = settings(&connect);
+        assert!(found.contains(&("mode", "\"client\"".into())));
+        assert!(found.contains(&("connect/exit_on_failure", "false".into())));
+        assert!(found.contains(&("scouting/multicast/enabled", "false".into())));
+        let listen = Address {
+            listen: Some("tcp/0.0.0.0:7447".into()),
+            ..Default::default()
+        };
+        let found = settings(&listen);
+        assert!(found.iter().all(|(key, _)| *key != "mode"));
+        assert!(found.contains(&("scouting/multicast/enabled", "false".into())));
+        // Without an address, it looks for robots.
+        assert!(settings(&Address::default()).is_empty());
+    }
+
+    #[test]
+    fn a_speed_limit_is_a_share_in_percent() {
+        let bytes = encode(&speed_limit(0.25)).unwrap();
+        // After the header and a bool, the limit is on an 8 byte boundary,
+        // at the end.
+        let limit = &bytes[bytes.len() - 8..];
+        assert_eq!(f64::from_le_bytes(limit.try_into().unwrap()), 25.0);
+        assert_eq!(speed_limit(0.0).speed_limit, 1.0);
+        assert_eq!(speed_limit(f64::NAN).speed_limit, 1.0);
+        assert_eq!(speed_limit(3.0).speed_limit, 100.0);
+        assert!(speed_limit(0.5).percentage);
+    }
 
     #[test]
     fn reads_what_the_bridge_announces() {

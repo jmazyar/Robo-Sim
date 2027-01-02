@@ -42,6 +42,8 @@ const PDF_PACKAGE: &str = "pypdfium2";
 const NEEDS_PDF: &str = "To read a PDF, Robo-Sim's Python needs the package pypdfium2. It is \
                          installed once, into Robo-Sim's own Python.";
 const READING: &str = "Reading the PDF…";
+const INSTALLING: &str = "Wait: Python packages are being installed.";
+const MAKE_FIRST: &str = "Give the scene a name, and fix what is wrong above.";
 /// How long making a picture of a PDF's page may take.
 const PDF_WAIT: Duration = Duration::from_secs(120);
 /// Counts the pictures made of PDFs' pages, for their file names.
@@ -606,7 +608,8 @@ fn can_read_pdf(ui: &mut egui::Ui, data: &Path) -> bool {
     ui.colored_label(orange(), NEEDS_PDF);
     let busy = helper::busy();
     let button = egui::Button::new("Install pypdfium2");
-    if ui.add_enabled(!busy, button).clicked() {
+    let button = ui.add_enabled(!busy, button);
+    if button.on_disabled_hover_text(INSTALLING).clicked() {
         helper::install(&[PDF_PACKAGE], data);
     }
     if let Some(said) = helper::installing() {
@@ -734,7 +737,8 @@ fn start(
     }
     ui.horizontal(|ui| {
         ui.label("Name");
-        ui.text_edit_singleline(&mut fp.name);
+        let field = ui.text_edit_singleline(&mut fp.name);
+        crate::text_menu::menu(&field, true);
     });
     let name = fp.name.trim();
     let map = match &walls.map {
@@ -746,7 +750,8 @@ fn start(
     };
     let button = egui::Button::new("Make the scene");
     let can = map.is_some() && !name.is_empty();
-    if ui.add_enabled(can, button).clicked()
+    let button = ui.add_enabled(can, button);
+    if button.on_disabled_hover_text(MAKE_FIRST).clicked()
         && let Some(map) = map
     {
         let at = clicked.map(|p| in_metres(p, walls.w, walls.h));

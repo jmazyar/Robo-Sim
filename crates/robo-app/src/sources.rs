@@ -41,6 +41,7 @@ const LISTEN: Duration = Duration::from_secs(3);
 const ABOUT: &str = "Where its measurements come from. The robot still drives in the 3D \
                      scene; only what this sensor measures is real.";
 const NEEDS_OPENCV: &str = "Robo-Sim's Python needs OpenCV for this.";
+const ENTER_NEW: &str = "Enter a new one first.";
 const NETWORK_HINT: &str = "The address of its MJPEG stream or snapshot picture. Phone apps \
                             show it: IP Webcam (Android): http://PHONE:8080/video, DroidCam: \
                             http://PHONE:4747/video.";
@@ -1128,9 +1129,11 @@ fn typed(
             .hint_text(hint)
             .desired_width(260.0);
         let field = ui.add(field);
+        crate::text_menu::menu(&field, true);
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let ready = !text.trim().is_empty() && text.trim() != now;
-        let used = ui.add_enabled(ready, egui::Button::new("Use")).clicked();
+        let button = ui.add_enabled(ready, egui::Button::new("Use"));
+        let used = button.on_disabled_hover_text(ENTER_NEW).clicked();
         if ready && (entered || used) {
             given = Some(text.trim().to_owned());
         }

@@ -29,8 +29,12 @@ const STYLE_HINT: &str = "Click a style to use it at once. Light styles suit bri
                           contrast is the easiest to read.";
 const GRAPHICS: &str = "How much the 3D view draws. Light uses the least power and suits slow \
                         computers and laptops on battery.";
-const TEXT_SIZE: &str = "The size of the text, buttons and panels. Bigger is easier to read on \
-                         a large or far screen.";
+const TEXT_SIZE: &str = concat!(
+    "The size of the text, buttons and panels. Bigger is easier to read on a large or far \
+     screen. Keys: ",
+    ctrl!("+, -, 0"),
+    "."
+);
 const BATTERY: &str = "Draws fewer frames a second, for laptops on battery. The view still \
                        answers the mouse at once.";
 const BACKGROUND: &str = "While another window is in front, the app draws at most five frames \
@@ -216,6 +220,30 @@ impl Default for Reset {
     }
 }
 
+/// Why the speeds cannot be made normal.
+const NORMAL_ALREADY: &str = "The speeds are normal already.";
+/// Why starting fresh waits.
+const RESET_FIRST: &str = "Type RESET first. If a note above says what runs, that ends first.";
+
+/// The text sizes to choose from.
+const SIZES: [f32; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
+
+/// The text size that Ctrl and +, - or 0 (Cmd on a Mac) asks for, if one of
+/// them was pressed and it is another size than `now`.
+fn keyed_scale(ctx: &egui::Context, now: f32) -> Option<f32> {
+    let key = |k| ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
+    let bigger = key(egui::Key::Plus) | key(egui::Key::Equals);
+    let smaller = key(egui::Key::Minus);
+    let usual = key(egui::Key::Num0);
+    let other = |s: &f32| (s - now).abs() > 0.01;
+    match (usual, bigger, smaller) {
+        (true, _, _) => Some(SIZES[0]).filter(other),
+        (_, true, _) => SIZES.into_iter().find(|s| *s > now && other(s)),
+        (_, _, true) => SIZES.into_iter().rev().find(|s| *s < now && other(s)),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // A system takes what it uses.
 pub fn window(
     mut contexts: EguiContexts,
@@ -240,10 +268,19 @@ pub fn window(
             page.fresh.done = None;
         }
     }
+    // Ctrl and +, - or 0, as in a browser, change the text size of the
+    // settings, which is kept.
+    if let Some(scale) = keyed_scale(contexts.ctx_mut()?, files.1.ui_scale) {
+        files.1.ui_scale = scale;
+        files.0.save_settings(&files.1);
+    }
     // The size of the text: given at the start, and again when it changes.
     let scale = files.1.ui_scale.clamp(1.0, 2.0);
     if page.scale != Some(scale) {
-        contexts.ctx_mut()?.set_zoom_factor(scale);
+        let ctx = contexts.ctx_mut()?;
+        // Its own keys would change the size without the settings.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(scale);
         page.scale = Some(scale);
     }
     if !show.settings {
@@ -402,7 +439,7 @@ fn look(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
     changed |= settings.graphics != graphics;
     ui.label("Text size").on_hover_text(TEXT_SIZE);
     ui.horizontal_wrapped(|ui| {
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0f32] {
+        for scale in SIZES {
             let chosen = (settings.ui_scale - scale).abs() < 0.01;
             let text = format!("{:.0}%", scale * 100.0);
             let button = ui.add(egui::Button::selectable(chosen, text));
@@ -457,6 +494,7 @@ fn camera(ui: &mut egui::Ui, settings: &mut Settings) -> bool {
         settings.zoom_speed,
     ] == [1.0; 3];
     let button = ui.add_enabled(!normal, egui::Button::new("Normal speeds"));
+    let button = button.on_disabled_hover_text(NORMAL_ALREADY);
     if button.on_hover_text(SPEEDS).clicked() {
         settings.turn_speed = 1.0;
         settings.move_speed = 1.0;
@@ -847,7 +885,8 @@ fn fresh(ui: &mut egui::Ui, library: &Library, what: &mut Fresh, blocked: Option
     let mut go = false;
     ui.horizontal(|ui| {
         let button = egui::Button::new("Move everything and start again");
-        go = ui.add_enabled(sure, button).clicked();
+        let button = ui.add_enabled(sure, button);
+        go = button.on_disabled_hover_text(RESET_FIRST).clicked();
         if ui.button("Cancel").clicked() {
             what.asking = None;
         }

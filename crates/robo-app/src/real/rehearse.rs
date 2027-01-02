@@ -3,10 +3,15 @@
 
 use super::{RUNS, RealWindow, check, step};
 use crate::session::Session;
+use crate::theme::orange;
 use crate::{Options, restart};
 use bevy::prelude::Mut;
 use bevy_egui::egui;
 use std::sync::atomic::Ordering;
+
+/// Why a test that passed counts no more.
+const CHANGED: &str = "The mission, the robot or the scene changed since the test passed: test \
+                       it again.";
 
 pub(super) fn rehearse(
     ui: &mut egui::Ui,
@@ -14,14 +19,16 @@ pub(super) fn rehearse(
     session: &mut Session,
     options: &mut Mut<'_, Options>,
 ) {
-    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
-    step(ui, 1, "Test the mission in the simulation", passed);
+    step(ui, 1, "Test the mission in the simulation", this.passed);
+    if this.test_passed() && !this.passed && this.testing.is_none() {
+        ui.colored_label(orange(), CHANGED);
+    }
     let stops = session.mission.len();
     if stops == 0 {
         ui.label(if session.is_arm() {
             "Move the tool somewhere first, in the panel on the left."
         } else {
-            "Ctrl+click on the floor, Cmd+click on a Mac. With Shift too, it adds more stops."
+            "Turn on Click to send (G) and click on the floor. Shift+click adds more stops."
         });
     } else {
         let places = if stops == 1 { "stop" } else { "stops" };
@@ -58,6 +65,7 @@ pub(super) fn rehearse(
             }
             if ui
                 .add_enabled(stops > 0, egui::Button::new("Show it"))
+                .on_disabled_hover_text("Give the robot a goal first.")
                 .clicked()
             {
                 options.replay = None;

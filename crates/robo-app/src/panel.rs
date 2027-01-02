@@ -13,8 +13,7 @@ use crate::session::Session;
 use crate::shop::Shop;
 use crate::theme::{blue, green, orange, red, rgb, set_theme, themed};
 use crate::update::{self, Updater};
-use crate::view::{ADD_STOP, AIM, SEND};
-use crate::view::{Pace, Shapes};
+use crate::view::{Pace, Shapes, ZOOM_DRAG};
 use crate::voice::{self, Voice};
 use crate::{Options, Show, restart};
 use bevy::prelude::*;
@@ -137,7 +136,8 @@ pub fn panel(
     let mut route = Mut::from(route);
     let messages = &mut *messages;
     messages.note(session.notice.as_deref());
-    let unsaved = programs.unsaved() || editor.unsaved();
+    let unsaved = projects.unsaved(&programs, &editor, &route);
+    let unsaved = unsaved.iter().any(|u| u.0);
     if projects.is_changed() || unsaved != messages.unsaved || messages.title.is_empty() {
         messages.title = project_title(projects.name().as_deref(), unsaved);
         messages.unsaved = unsaved;
@@ -370,13 +370,14 @@ pub fn panel(
     if show.welcome {
         let mut open = true;
         let mut start = None;
+        let there = messages.recent.there(&files.1.recent);
         egui::Window::new("Welcome to Robo-Sim")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(middle)
-            .show(ctx, |ui| start = welcome(ui, &files.1.recent));
+            .show(ctx, |ui| start = welcome(ui, &files.1.recent, there));
         let chosen = start.is_some();
         match start {
             Some(Start::Try(robot, scene)) => {
@@ -432,7 +433,8 @@ enum Start {
 }
 
 /// The first steps, on the first start and from the Help menu.
-fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
+/// `there`: whether each recent pair still has both files.
+fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)], there: &[bool]) -> Option<Start> {
     ui.set_max_width(460.0);
     let mut start = None;
     ui.label(RichText::new("What would you like to do?").strong());
@@ -440,8 +442,8 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
     let tasks = [
         (
             "Drive a robot",
-            "A wheeled robot in a warehouse. Hold the arrows of the Drive pad, or Ctrl+click \
-             on the floor (Cmd+click on a Mac) to send it there.",
+            "A wheeled robot in a warehouse. Hold the arrows of the Drive pad, or turn on \
+             Click to send in the toolbar and click on the floor to send it there.",
             Start::Try("amr", "warehouse"),
         ),
         (
@@ -485,9 +487,8 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
         });
         ui.add_space(2.0);
     }
-    let recent: Vec<_> = (recent.iter())
-        .filter(|(r, s)| r.exists() && s.exists())
-        .collect();
+    let pairs = recent.iter().zip(there);
+    let recent: Vec<_> = pairs.filter(|p| *p.1).map(|p| p.0).collect();
     if !recent.is_empty() {
         ui.add_space(6.0);
         ui.label(RichText::new("Recent").strong());
@@ -509,9 +510,12 @@ fn welcome(ui: &mut egui::Ui, recent: &[(PathBuf, PathBuf)]) -> Option<Start> {
     start
 }
 
-const TIPS: &str = "Drag to turn the view, with Shift to move it, and scroll to zoom. Ctrl+K \
-                    finds any action by a word, such as map or pose. Help > User guide \
-                    explains everything, and Help > Welcome shows this again.";
+const TIPS: &str = concat!(
+    "Drag to turn the view, with Shift to move it, and scroll to zoom. ",
+    ctrl!("K"),
+    " finds any action by a word, such as map or pose. Help > User guide explains \
+     everything, and Help > Welcome shows this again."
+);
 
 /// Simulates this robot in this scene, and remembers them as recent. When
 /// the scene has changes, or the simulation does not start, it says why and
@@ -723,6 +727,7 @@ fn hint(response: egui::Response, why_not: Option<&str>, hover: &str) -> egui::R
 /// the pointer on it shows why.
 fn item(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str, hover: &str) -> bool {
     let button = egui::Button::new(text).shortcut_text(key);
+    // No reason needed: hint() shows why_not.
     let item = ui.add_enabled(why_not.is_none(), button);
     let clicked = hint(item, why_not, hover).clicked();
     if clicked {
@@ -733,6 +738,7 @@ fn item(ui: &mut egui::Ui, why_not: Option<&str>, text: &str, key: &str, hover: 
 
 /// A menu entry that is on or off, as a check box. The menu stays open.
 fn check(ui: &mut egui::Ui, why_not: Option<&str>, mut on: bool, text: &str, hover: &str) -> bool {
+    // No reason needed: hint() shows why_not.
     let boxed = ui.add_enabled(why_not.is_none(), egui::Checkbox::new(&mut on, text));
     hint(boxed, why_not, hover).clicked()
 }
@@ -748,6 +754,7 @@ fn choice(
     hover: &str,
 ) -> bool {
     let button = egui::Button::selectable(on, text).shortcut_text(key);
+    // No reason needed: hint() shows why_not.
     let item = ui.add_enabled(why_not.is_none(), button);
     let clicked = hint(item, why_not, hover).clicked();
     if clicked {
@@ -1087,11 +1094,14 @@ fn shortcuts(ui: &mut egui::Ui) {
     // A row without a key is a heading.
     let keys = [
         ("Space", "Stop the robot"),
+        ("Esc", "End Click to send, Mark spots or a drag"),
         ("Arrow keys, W A S D", "Drive it by hand"),
         ("Q, E", "Step sideways, if it can"),
-        (SEND, "Send it there"),
-        (AIM, "Send it there, to face the way dragged"),
-        (ADD_STOP, "Add another stop"),
+        ("G", "Click to send, on or off"),
+        ("Click, with it on", "Send the robot there"),
+        ("Drag, with it on", "Send it, facing the way dragged"),
+        ("Shift+click, with it on", "Add another stop"),
+        ("Shift, when putting it", "It is not told where it is"),
         ("P", "Pause or continue"),
         (".", "One small step while paused"),
         ("R, F5", "Start again"),
@@ -1101,17 +1111,37 @@ fn shortcuts(ui: &mut egui::Ui) {
         ("Wheel", "Zoom"),
         ("Left drag", "Turn the view"),
         ("Shift+left drag", "Move the view"),
+        (ZOOM_DRAG, "Zoom"),
         ("Double-click", "Show the whole scene again"),
-        ("Ctrl+K", "Find an action by a word"),
-        ("Ctrl+O", "Open a project"),
-        ("Ctrl+S", "Save the project"),
-        ("Ctrl+,", "Settings"),
+        (ctrl!("K"), "Find an action by a word"),
+        (ctrl!("O"), "Open a project"),
+        (ctrl!("S"), "Save the project"),
+        (ctrl!(","), "Settings"),
+        (ctrl!("+, -, 0"), "Bigger, smaller or usual text"),
         ("F1", "The user guide"),
+        ("Enter, Esc", "Yes or no, when the app asks"),
+        ("Right-click in a text box", "Cut, copy, paste and undo"),
         ("", "In the scene editor"),
         ("R", "Turn the chosen thing"),
-        ("Ctrl+D", "Copy it"),
-        ("Delete", "Remove it"),
-        ("Ctrl+Z", "Undo"),
+        (ctrl!("D"), "Copy it"),
+        ("Delete, Backspace", "Remove it"),
+        (ctrl!("Z"), "Undo"),
+        ("", "With Choose sensors open, on a handle"),
+        ("Drag", "Move the sensor over the robot"),
+        ("Shift+drag", "Move it up or down"),
+        ("Alt+drag, right drag", "Turn a camera or range sensor"),
+        ("Esc, while dragging", "Leave it where it was"),
+        ("", "In Move the arm"),
+        ("Shift+click or drag", "Add it as the next step"),
+        ("", "In the Sensors window's pictures"),
+        ("Drag", "Turn the 3D points"),
+        ("Shift+drag, right drag", "Move them"),
+        ("Wheel", "Zoom"),
+        ("Double-click", "Show them as at first"),
+        ("", "Elsewhere"),
+        ("Right-click a spot", "Remove it, on the Route map"),
+        ("Tab, Shift+Tab", "Indent, in the Program window"),
+        ("Up, Down", "Commands typed before, in the Terminal"),
     ];
     egui::Grid::new("keys")
         .num_columns(2)
@@ -1300,13 +1330,14 @@ fn scenes_window(
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         let free = limits.change.is_none();
+        let why_not = limits.change.unwrap_or_default();
         let all = ui.add_enabled(free, egui::Button::new("Tick all"));
-        if all.clicked() {
+        if all.on_disabled_hover_text(why_not).clicked() {
             let all = own.iter().filter(|f| f.as_path() != in_use);
             state.ticked = all.map(|f| f.to_path_buf()).collect();
         }
         let none = ui.add_enabled(free, egui::Button::new("Tick none"));
-        if none.clicked() {
+        if none.on_disabled_hover_text(why_not).clicked() {
             state.ticked.clear();
         }
         let text = match state.ticked.len() {
@@ -1620,7 +1651,7 @@ fn tools(
         true => "moves the tool",
         false => "sends it",
     };
-    ui.weak(format!("{SEND} on the floor {what} there. {MORE_KEYS}"));
+    ui.weak(format!("{CLICK_TO_SEND} {what} there. {MORE_KEYS}"));
 }
 
 /// An arm robot's tool goal: where Go sends the tool, and the height that
@@ -1776,7 +1807,12 @@ const MORE_KEYS: &str = "The buttons over the 3D view pause, start again and mov
 /// How long the hint on sending the robot stays, after a plain click.
 const HINT_TIME: Duration = Duration::from_secs(3);
 
-const CLICK_HINT: &str = "on the floor sends the robot there. A drag turns the view.";
+const CLICK_HINT: &str = "To send the robot with a click, turn on ⌖ Click to send in the \
+                          toolbar, or press G. A drag turns the view.";
+
+/// How a click sends the robot, before what it does.
+const CLICK_TO_SEND: &str = "With ⌖ Click to send on, in the toolbar or with G, a click on the \
+                             floor";
 
 /// After a click on the floor that sent nothing, a hint in the corner of the
 /// 3D view on how to send the robot. It lets the mouse through.
@@ -1792,7 +1828,7 @@ fn click_hint(ctx: &egui::Context, show: &Show) {
         .interactable(false)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.label(format!("{SEND} {CLICK_HINT}"));
+                ui.label(CLICK_HINT);
             });
         });
     ctx.request_repaint_after(HINT_TIME.saturating_sub(at.elapsed()));
@@ -1824,6 +1860,8 @@ fn close_menus_on_view(ctx: &egui::Context) {
 const NOTICE_TIME: Duration = Duration::from_secs(5);
 const UNDO_TIME: Duration = Duration::from_secs(10);
 const FADE: Duration = Duration::from_secs(1);
+/// How often the recent robots and scenes are looked for again.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 const UNDO: &str = "Bring the deleted scenes back, with their maps";
 
 /// What the panel keeps from frame to frame: when the notice came, what
@@ -1840,6 +1878,31 @@ pub struct Messages {
     unsaved: bool,
     /// The scenes window's search, ticks and renaming.
     scenes: ScenesWindow,
+    recent: Recent,
+}
+
+/// Which recent robots and scenes still have both files, for Welcome. They
+/// are looked at once a second, not in every frame.
+#[derive(Default)]
+struct Recent {
+    /// The recent pairs as they were looked at, when, and which are there.
+    of: Vec<(PathBuf, PathBuf)>,
+    looked: Option<Instant>,
+    there: Vec<bool>,
+}
+
+impl Recent {
+    /// Whether each pair of `recent` is there.
+    fn there(&mut self, recent: &[(PathBuf, PathBuf)]) -> &[bool] {
+        let lately = self.looked.is_some_and(|t| t.elapsed() < LOOK_AGAIN);
+        if !lately || self.of != recent {
+            self.looked = Some(Instant::now());
+            self.of = recent.to_vec();
+            let there = |(r, s): &(PathBuf, PathBuf)| r.exists() && s.exists();
+            self.there = recent.iter().map(there).collect();
+        }
+        &self.there
+    }
 }
 
 impl Messages {
@@ -2368,6 +2431,54 @@ fn tidy(v: f64, places: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Rust files in `folder`, and in the folders in it.
+    fn rust_files(folder: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    /// Every button or field that can be greyed out says why when the
+    /// pointer rests on it, new ones too: `on_disabled_hover_text` comes a
+    /// few lines after it is added, unless a comment just before, starting
+    /// with "No reason needed:", says why it needs none.
+    #[test]
+    fn every_greyed_out_button_says_why() {
+        // Put together, so that this line is not found itself.
+        const ADD: &str = concat!("add_", "enabled(");
+        const NEAR: usize = 8;
+        const WHY: [&str; 2] = ["on_disabled_hover_text", "on_disabled_hover_ui"];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let files = rust_files(&src);
+        assert!(files.len() > 50, "{}", src.display());
+        let mut missing = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            for (n, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//") || !line.contains(ADD) {
+                    continue;
+                }
+                let before = &lines[n.saturating_sub(1)..=n];
+                if before.iter().any(|l| l.contains("// No reason needed:")) {
+                    continue;
+                }
+                let after = &lines[n..lines.len().min(n + NEAR)];
+                if !after.iter().any(|l| WHY.iter().any(|w| l.contains(w))) {
+                    missing.push(format!("{}:{}", file.display(), n + 1));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "greyed out without a reason: {missing:?}");
+    }
 
     #[test]
     fn the_title_shows_unsaved_changes() {

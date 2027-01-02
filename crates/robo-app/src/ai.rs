@@ -48,6 +48,9 @@ const SERVICE: &str = "Who answers. Services on the internet need a key from the
                        computer.";
 const MODEL: &str = "Leave it empty for the service's own choice, shown in grey.";
 const LIST: &str = "Asks the service which models it has, to choose one.";
+const BUSY: &str = "Wait until the AI is done with what it does now.";
+const KEY_FIRST: &str = "Paste a key first.";
+const PULL_FIRST: &str = "Enter a model's name first, and wait until the AI is done.";
 const BASE_URL: &str = "Where the service answers. Leave it empty for the address shown in \
                         grey.";
 const KEY_PLAIN: &str = "A key entered here is saved as plain text in ai-keys.toml in the data \
@@ -545,6 +548,7 @@ impl Ai {
             text_menu::menu(&field, true);
             changed |= field.changed();
             let button = ui.add_enabled(!busy, egui::Button::new("List models"));
+            let button = button.on_disabled_hover_text(BUSY);
             list = button.on_hover_text(LIST).clicked();
         });
         if !self.models.is_empty() {
@@ -601,7 +605,8 @@ impl Ai {
                     .desired_width(220.0);
                 text_menu::secret(&ui.add(field).on_hover_text(KEY_PLAIN));
                 let can = !self.key.trim().is_empty();
-                if ui.add_enabled(can, egui::Button::new("Save")).clicked() {
+                let button = ui.add_enabled(can, egui::Button::new("Save"));
+                if button.on_disabled_hover_text(KEY_FIRST).clicked() {
                     save = Some(true);
                 }
                 if saved && ui.button("Forget").on_hover_text(FORGET).clicked() {
@@ -641,6 +646,7 @@ impl Ai {
                 text_menu::menu(&ui.add(field).on_hover_text(HUGGING_FACE), true);
                 let can = !busy && !self.pull.trim().is_empty();
                 let button = ui.add_enabled(can, egui::Button::new("Download"));
+                let button = button.on_disabled_hover_text(PULL_FIRST);
                 pull = button.on_hover_text(PULL).clicked();
             });
             ui.horizontal_wrapped(|ui| {
@@ -707,7 +713,8 @@ impl Ai {
         let mut stop = false;
         ui.horizontal(|ui| {
             let busy = self.job.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Ask")).clicked() {
+            let button = ui.add_enabled(!busy, egui::Button::new("Ask"));
+            if button.on_disabled_hover_text(BUSY).clicked() {
                 ask = true;
             }
             if let Some(job) = &self.job {

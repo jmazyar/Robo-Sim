@@ -26,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PREFIX: &str = "@mission ";
 /// Where the mission program keeps what it has seen, in the data folder.
 const MEMORY_FILE: &str = "memory.json";
+const NOTHING_KEPT: &str = "Nothing is remembered yet, or a mission runs now.";
 
 /// Missions to start from.
 const EXAMPLES: [&str; 4] = [
@@ -617,6 +618,7 @@ impl Missions {
                     ui.add(on_map).on_hover_text(ON_MAP);
                     let can = !now.mine && !self.memory.is_empty();
                     let forget = ui.add_enabled(can, egui::Button::new("Forget"));
+                    let forget = forget.on_disabled_hover_text(NOTHING_KEPT);
                     if forget.on_hover_text(FORGET).clicked() {
                         todo = Some(Todo::Forget);
                     }

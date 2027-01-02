@@ -23,6 +23,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Where AI chat apps reach the app, through `python/robosim_mcp.py`.
 pub const CHAT_PORT: u16 = 47447;
+/// The file in the data folder that holds the chat port's token while chat
+/// apps are welcome: `python/robosim_mcp.py` reads it, and shows the token
+/// first, as a program does.
+pub const CHAT_TOKEN: &str = "chat-token";
 /// The answer to a second chat app, while one is connected.
 const CHAT_BUSY: &str = "{\"ok\": false, \"error\": \"Another AI chat uses Robo-Sim now. \
                          Disconnect it in AI settings.\"}";
@@ -40,8 +44,6 @@ const TAKEN_BACK: &str = "Chat apps may no longer drive the real robots: the cha
 const STOPPED_BY_HAND: &str = "A robot that the chat moved was stopped or taken over, so chat \
                                apps may no longer drive the real robots. Turn the switch on \
                                again to let them.";
-/// What a chat app asks to move a robot, or its tool, by `"do"`.
-const MOVING: &str = "go drive joints grip tool_on tool_off use_tool sit stand pose other_arm";
 /// How long a chat app that moved real robots may ask nothing, and wait for
 /// no step, before they stop.
 const QUIET: Duration = Duration::from_millis(1500);
@@ -74,9 +76,10 @@ pub(super) struct Link {
     /// The program closed its connection.
     closed: Arc<AtomicBool>,
     /// The secret that the program sends first, as `{"token": "..."}`, so
-    /// that only the program that the app started drives the robot. None
-    /// on the chat port, whose apps know none.
-    token: Option<String>,
+    /// that only the program that the app started, or a chat app that read
+    /// [`CHAT_TOKEN`], drives the robot. Anything else, such as a web page
+    /// that sends an HTTP request, is turned away on its first line.
+    token: String,
     /// The connection that showed the token first, until it is taken.
     shown: Arc<Mutex<Option<TcpStream>>>,
     /// Whether a connection showed the token: later ones are turned away.
@@ -113,15 +116,14 @@ impl Link {
     /// Listens on any free port, for a program that drives the simulation
     /// of `session`. The program shows [`Link::token`] first.
     pub(super) fn new(guest: Guest, session: &Session) -> std::io::Result<Self> {
-        let mut link = Self::at(guest, 0, session)?;
-        link.token = Some(new_token(link.port()?));
-        Ok(link)
+        Self::at(guest, 0, session)
     }
 
-    /// Listens on `port`, or on any free one for 0.
+    /// Listens on `port`, or on any free one for 0, with a new token.
     fn at(guest: Guest, port: u16, session: &Session) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", port))?;
         listener.set_nonblocking(true)?;
+        let token = new_token(listener.local_addr()?.port());
         let mut link = Self {
             listener,
             stream: None,
@@ -129,7 +131,7 @@ impl Link {
             guest,
             until: None,
             closed: Arc::default(),
-            token: None,
+            token,
             shown: Arc::default(),
             chosen: Arc::default(),
             generation: session.generation,
@@ -258,31 +260,19 @@ impl Link {
         Ok(self.listener.local_addr()?.port())
     }
 
-    /// The secret that the program sends first, if one is asked for.
-    pub(super) fn token(&self) -> Option<&str> {
-        self.token.as_deref()
+    /// The secret that the program sends first.
+    pub(super) fn token(&self) -> &str {
+        &self.token
     }
 
-    /// Takes the program's connection, once it comes. With a token, each
-    /// connection shows it on a thread of its own, and the first that does
-    /// is the program's: one that does not is closed, and the app goes on
+    /// Takes the program's connection, once it comes. Each connection shows
+    /// the token on a thread of its own, and the first that does is the
+    /// program's: one that does not is closed, and the app goes on
     /// listening.
     fn accept(&mut self) {
-        let Some(token) = &self.token else {
-            let Ok((stream, _)) = self.listener.accept() else {
-                return;
-            };
-            if let (Ok(()), Ok(reader)) = (stream.set_nonblocking(false), stream.try_clone()) {
-                self.closed.store(false, Ordering::Relaxed);
-                let (lines, closed) = (Arc::clone(&self.lines), Arc::clone(&self.closed));
-                std::thread::spawn(move || listen(BufReader::new(reader), &lines, &closed));
-                self.stream = Some(stream);
-            }
-            return;
-        };
         while let Ok((stream, _)) = self.listener.accept() {
             let welcome = Welcome {
-                token: token.clone(),
+                token: self.token.clone(),
                 lines: Arc::clone(&self.lines),
                 closed: Arc::clone(&self.closed),
                 shown: Arc::clone(&self.shown),
@@ -620,8 +610,8 @@ fn shows_token(line: &str, token: &str) -> bool {
     given.len() == token.len() && differ == 0
 }
 
-/// Whether `line` only shows a token: a program started by the app sends
-/// one first, also to the chat port, which asks for none.
+/// Whether `line` only shows a token: a program sends one first, which
+/// [`Welcome::check`] took, and may send it again.
 fn only_token(line: &str) -> bool {
     if !line.contains("\"token\"") {
         return false;
@@ -797,6 +787,10 @@ impl Chats {
         let Ok(link) = Link::at(guest, CHAT_PORT, session) else {
             bail!("Port {CHAT_PORT} is in use: is Robo-Sim open twice?");
         };
+        let file = folder.join(CHAT_TOKEN);
+        if let Err(e) = write_secret(&file, link.token()) {
+            bail!("Could not write {}: {e}", file.display());
+        }
         self.link = Some(link);
         self.folder = folder.to_path_buf();
         self.said.clear();
@@ -808,7 +802,10 @@ impl Chats {
         if self.connected() {
             session.stop_all();
         }
-        self.link = None;
+        // Its token is of no use any more.
+        if self.link.take().is_some() {
+            let _ = std::fs::remove_file(self.folder.join(CHAT_TOKEN));
+        }
         self.moved.clear();
         // Chat apps drive the real robots again only once the switch is on.
         self.leave.take_back();
@@ -839,6 +836,8 @@ pub fn serve_chats(
     // A chat app that left: the robot stops, and the next one is welcome.
     if link.stream.is_some() && link.closed.load(Ordering::Relaxed) {
         link.stream = None;
+        // The next one that shows the token is welcome.
+        link.chosen.store(false, Ordering::Relaxed);
         link.until = None;
         link.exporting = None;
         locked(&link.lines).clear();
@@ -1002,13 +1001,36 @@ fn watch_real(
     false
 }
 
-/// Whether `line` asks a robot to move, or its tool to work.
+/// Whether `line` asks a robot to move, its arms, its head or its tool to
+/// work, or its lights to change: as robo-serve counts it.
 fn moves(line: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    let what = value.get("do").and_then(Value::as_str);
-    MOVING.split(' ').any(|m| Some(m) == what)
+    robo_models::serve::gives_work(line)
+}
+
+/// Writes the `token` to `path`, where only the user may read it on systems
+/// whose files say so; elsewhere, as the user's own data folder is.
+fn write_secret(path: &Path, token: &str) -> std::io::Result<()> {
+    let temp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&temp);
+    let written = write_private(&temp, token);
+    let written = written.and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// Writes `text` to a new file at `path`, which only the user may read on
+/// systems whose files say so.
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -1102,7 +1124,7 @@ mod tests {
         let mut guest = Guest::new(session.cfg_of(0).clone(), scene.clone())?;
         guest.add_robot("amr", session.cfg_of(1).clone())?;
         let mut link = Link::new(guest, &session)?;
-        let token = link.token().unwrap_or_default().to_owned();
+        let token = link.token().to_owned();
         let mut program = connect(&link, Some(&token))?;
         let (link, session, program) = (&mut link, &mut session, &mut program);
 
@@ -1149,7 +1171,7 @@ mod tests {
         let mut session = Session::simulate(&root.join("robots/amr.toml"), &scene)?;
         let guest = Guest::new(session.cfg_of(0).clone(), scene)?;
         let mut link = Link::new(guest, &session)?;
-        let token = link.token().unwrap_or_default().to_owned();
+        let token = link.token().to_owned();
         assert_eq!(token.len(), 32);
         // Without the token, or with another, the app goes on listening.
         let _silent = connect(&link, None)?;
@@ -1193,7 +1215,7 @@ mod tests {
         let mut session = Session::simulate(&root.join("robots/amr.toml"), &scene)?;
         let guest = Guest::new(session.cfg_of(0).clone(), scene)?;
         let mut link = Link::new(guest, &session)?;
-        let token = link.token().unwrap_or_default().to_owned();
+        let token = link.token().to_owned();
         let mut program = connect(&link, Some(&token))?;
         assert_eq!(link.driven(0), None);
         let drive = r#"{"do": "drive", "linear": [0.2, 0.0, 0.0], "turn": 0.0}"#;
@@ -1209,12 +1231,54 @@ mod tests {
     }
 
     #[test]
+    fn a_web_page_is_turned_away() -> anyhow::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scene = Scene::load(root.join("scenes/empty.toml"))?;
+        let session = Session::simulate(&root.join("robots/amr.toml"), &scene)?;
+        let guest = Guest::new(session.cfg_of(0).clone(), scene)?;
+        let mut link = Link::new(guest, &session)?;
+        // What a browser sends first: its connection ends at once.
+        let mut page = TcpStream::connect(("127.0.0.1", link.port()?))?;
+        let request = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n{\"do\": \"state\"}\n";
+        page.write_all(request.as_bytes())?;
+        assert!(!taken(&mut link));
+        let mut gone = String::new();
+        let read = BufReader::new(page).read_line(&mut gone);
+        assert!(matches!(read, Ok(0) | Err(_)), "{gone}");
+        assert!(locked(&link.lines).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_token_is_written_for_the_user() -> anyhow::Result<()> {
+        let name = format!("robo-chat-token-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join(CHAT_TOKEN);
+        write_secret(&file, "old")?;
+        write_secret(&file, "0123")?;
+        assert_eq!(std::fs::read_to_string(&file)?, "0123");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file)?.permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+        }
+        std::fs::remove_dir_all(&folder)?;
+        Ok(())
+    }
+
+    #[test]
     fn what_moves_a_robot_is_known() {
         assert!(moves(
             r#"{"do": "drive", "linear": [0.1, 0, 0], "turn": 0}"#
         ));
         assert!(moves(r#"{"do": "go", "to": [1, 1, 0], "robot": "amr"}"#));
         assert!(moves(r#"{"do": "tool_on"}"#));
+        assert!(moves(r#"{"do": "body", "name": "wave"}"#));
+        assert!(moves(r#"{"do": "pan_tilt", "pan": 10, "tilt": 0}"#));
+        assert!(moves(r#"{"do": "look_at", "at": [1, 0, 0]}"#));
+        assert!(moves(r#"{"do": "light", "on": true}"#));
         assert!(!moves(r#"{"do": "state"}"#));
         assert!(!moves(r#"{"do": "stop"}"#));
         assert!(!moves(r#"{"do": "step", "seconds": 1}"#));

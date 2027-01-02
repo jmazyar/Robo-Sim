@@ -6,6 +6,12 @@
 pip install "git+https://github.com/jmazyar/Robo-Sim#subdirectory=python"
 ```
 
+That is the newest, from the main branch. Use the same version as your app: for the app of release v1.2.3, install the module of that release:
+
+```sh
+pip install "git+https://github.com/jmazyar/Robo-Sim@v1.2.3#subdirectory=python"
+```
+
 Or copy `robosim.py` beside your program. It finds the app by itself in the folder of `robosim.py`, the folder above it, or the folder you run the program from: `robo-sim` on Linux, `robo-sim-windows-x64.exe` (or `-arm64.exe`) on Windows, `Robo-Sim.app` on macOS, also in Applications. It finds `robo-serve` from the robot tools the same way, and both in `PATH`. Anywhere else, tell it where the app is, either way:
 
 - with `program=`, as below, or
@@ -129,7 +135,7 @@ if __name__ == "__main__":
     robosim.main(task)
 ```
 
-`robot.see()` finds things in the camera's picture, with their distance and position, and `robot.go_to(thing)` goes there. `robot.camera()` gives the picture itself. `robosim.main(task)` runs `task` in a simulation, or on the real robot with `--real ADDRESS`, so one file serves both. `--robot`, `--scene`, `--speed`, `--seed`, and `--time-limit` change the rest. [AI](ai.md) explains detectors, names in scenes, and programs written from a task in plain language.
+`robot.see()` finds things in the camera's picture, with their distance and position, and `robot.go_to(thing)` goes there. `robot.camera()` gives the picture itself. `robosim.main(task)` runs `task` in a simulation, or on the real robot with `--real ADDRESS`, so one file serves both. `--robot`, `--scene`, `--speed`, `--seed`, and `--time-limit` change the rest, and `--confirm` lets a robot found without an address move. [AI](ai.md) explains detectors, names in scenes, and programs written from a task in plain language.
 
 A robot can have [several sensors of one kind](add-a-robot.md#several-sensors-of-one-kind), such as a front and a rear camera. `robot.sensors` lists them all, each with its `kind` (`camera`, `thermal`, `lidar`, `lidar_3d`, or `range`), its `name`, and whether it is `connected`. Name one to use it: `robot.camera("rear")`, `robot.thermal("front")`, `robot.lidar("back")`, `robot.range("left")`, and `robot.see(camera="rear")`. Without a name, they use the first one of the kind, as on a robot with only one. A picture's `name` says which camera took it.
 
@@ -240,6 +246,8 @@ with robosim.Connection("turtlebot3_burger", "tcp/192.168.1.20:7447", speed=0.3)
 ```
 
 With `scene="warehouse"`, the program also knows that scene's places, for `go_to`, and its zones to keep out of, at their positions on the robot's map. `--scene` with `--real` does the same.
+
+Without an address, `Connection` uses the first robot that answers on the local network and prints which one. It does not move unless you pass `confirm=True`, or `--confirm` with `--real`. With an address, it talks only to that robot.
 
 It connects the way the app does, so it works with every robot that the app can drive: ROS 2 robots through the Zenoh bridge, Unitree, Universal Robots, PX4 drones, and robots with an adapter. The robot file says which. The address is the one that you enter in the app, and [Run on a real robot](real-robots.md) says what to start on the robot's side.
 

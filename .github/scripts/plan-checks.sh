@@ -2,6 +2,8 @@
 # Decides which parts of the Check workflow run, and prints them as outputs:
 #   lint, linux, windows, suites, screenshots   true or false
 #   scripts       true to test the workflow's own scripts (test-plan-checks.sh)
+#                 and that the Python files are valid, also for Python 3.8
+#   platforms     true to check that the code builds for macOS and Windows
 #   robots        robots of catalog/ by name, "all", or nothing
 #   connections   tests in dev/tests by name, or nothing
 # Started by hand, it takes what was ticked. After a push, it looks at the
@@ -10,8 +12,8 @@
 #
 # Environment: EVENT (the GitHub event), LAST (the commit of the last passed
 # check, if known), BEFORE (the commit before the push), and for a start by
-# hand LINT, LINUX, WINDOWS, SUITES, SCREENSHOTS, ROBOTS and CONNECTIONS as
-# ticked.
+# hand LINT, LINUX, WINDOWS, SUITES, SCREENSHOTS, PLATFORMS, ROBOTS and
+# CONNECTIONS as ticked.
 # FILES, one per line, stands in for the changed files when testing this:
 # .github/scripts/test-plan-checks.sh does.
 set -euo pipefail
@@ -30,6 +32,7 @@ if [[ "$EVENT" == workflow_dispatch ]]; then
   echo "screenshots=$SCREENSHOTS"
   # Quick, and about the workflow itself: with formatting and Clippy.
   echo "scripts=$LINT"
+  echo "platforms=${PLATFORMS:-false}"
   # Names may be separated by spaces or commas.
   echo "robots=$(tr ',' ' ' <<< "$ROBOTS" | xargs)"
   case $CONNECTIONS in
@@ -40,18 +43,29 @@ if [[ "$EVENT" == workflow_dispatch ]]; then
   exit 0
 fi
 
+# Without anything to compare with, the main checks run, rather than too few.
+main_checks=false
 if [[ -n "${FILES:-}" ]]; then
   changed=$FILES
 elif [[ -n "${LAST:-}" ]] && git merge-base --is-ancestor "$LAST" HEAD 2> /dev/null; then
   changed=$(git diff --name-only "$LAST" HEAD)
+elif [[ -n "${LAST:-}" ]] && base=$(git merge-base "$LAST" HEAD 2> /dev/null); then
+  # History was rewritten since the last passed check, such as by a rebase:
+  # everything since where the two part.
+  changed=$(git diff --name-only "$base" HEAD)
 elif [[ -n "${BEFORE//0/}" ]] && git cat-file -e "$BEFORE^{commit}" 2> /dev/null; then
   changed=$(git diff --name-only "$BEFORE" HEAD)
 else
-  # A new branch, or history that was rewritten: the last commit.
-  changed=$(git diff --name-only HEAD^ HEAD)
+  # A new branch, or history that was rewritten and nothing left to compare
+  # with: the last commit, for the connection tests and robots it needs.
+  changed=$(git diff --name-only HEAD^ HEAD 2> /dev/null || true)
+  main_checks=true
 fi
 
-lint=false linux=false windows=false suites=false scripts=false
+lint=false linux=false windows=false suites=false scripts=false platforms=false
+if [[ "$main_checks" == true ]]; then
+  lint=true linux=true suites=true
+fi
 robots=() tests=()
 add_test() {
   local name
@@ -78,7 +92,11 @@ while IFS= read -r file; do
       linux=true
       ;;
     # Built into the app: a file that is gone or renamed breaks the build.
-    python/* | examples/* | assets/*)
+    # Python files are also checked for Python 3.8, with the scripts.
+    python/* | examples/*)
+      lint=true scripts=true
+      ;;
+    assets/*)
       lint=true
       ;;
     # Settings for the compiler, some for Windows only.
@@ -124,6 +142,11 @@ while IFS= read -r file; do
     examples/wander.py | examples/fetch.py | examples/patrol.py | examples/follow.py) add_test python ;;
     examples/map_room.py | examples/pick_place.py | examples/voice.py | python/*) add_test python ;;
   esac
+  case $file in
+    # The app and the connections, which have code for each system, and the
+    # libraries and compiler settings: do they build for macOS and Windows?
+    crates/robo-app/* | crates/robo-link/* | Cargo.toml | Cargo.lock | .cargo/*) platforms=true ;;
+  esac
 done <<< "$changed"
 
 echo "lint=$lint"
@@ -132,5 +155,6 @@ echo "windows=$windows"
 echo "suites=$suites"
 echo "screenshots=false"
 echo "scripts=$scripts"
+echo "platforms=$platforms"
 echo "robots=${robots[*]}"
 echo "connections=${tests[*]}"

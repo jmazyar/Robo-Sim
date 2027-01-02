@@ -24,10 +24,11 @@ use egui::{Color32, RichText};
 use robo_msgs::RobotConfig;
 use robo_sim::suite::{Expect, Pass, Report, Suite, Vary};
 use robo_sim::{Faults, MOST_ROBOTS};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use connect::{choose_another, choose_robot, connect};
 use drive::drive;
@@ -36,6 +37,8 @@ use rehearse::rehearse;
 use senses::readings;
 
 const RUNS: u64 = 20;
+/// How often a file that the window shows something of is looked at again.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 const STOP_HELP: &str = "Stops the robot at once: driving, the mission and the arm. Space does \
                          the same.";
@@ -60,6 +63,90 @@ struct Testing {
     suite: Suite,
     finished: Arc<AtomicU64>,
     done: Mutex<Receiver<anyhow::Result<Report>>>,
+}
+
+/// What a mission test was of: the chosen robot's steps, its robot file,
+/// and the scene file with when it was last changed. A passed test counts
+/// only while these are still what is chosen.
+#[derive(Debug, PartialEq)]
+struct TestedOf {
+    /// The steps, as written out: robo-sim's steps do not compare.
+    mission: String,
+    robot: PathBuf,
+    scene: PathBuf,
+    scene_changed: Option<SystemTime>,
+}
+
+impl TestedOf {
+    /// What is chosen now, with the scene file as last changed at
+    /// `scene_changed`.
+    fn now(session: &Session, options: &Options, scene_changed: Option<SystemTime>) -> Self {
+        let robot = session.real_file_of(session.chosen());
+        Self {
+            mission: format!("{:?}", session.mission),
+            robot: robot.unwrap_or(&options.robot).to_path_buf(),
+            scene: options.scene.clone(),
+            scene_changed,
+        }
+    }
+}
+
+/// When a file was last changed, if it is there.
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// When a file was last changed, looked at once a second, not in every
+/// frame.
+#[derive(Default)]
+struct Changed {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    at: Option<Instant>,
+}
+
+impl Changed {
+    /// When `path` was last changed, as last looked.
+    fn of(&mut self, path: &Path) -> Option<SystemTime> {
+        let lately = self.at.is_some_and(|t| t.elapsed() < LOOK_AGAIN);
+        if !lately || self.path != path {
+            path.clone_into(&mut self.path);
+            self.modified = modified(path);
+            self.at = Some(Instant::now());
+        }
+        self.modified
+    }
+}
+
+/// Where the chosen robot's map of the scene is saved, and whether it is
+/// there: looked at again once a second, or when the scene, the chosen
+/// robot or the session changes, not in every frame.
+#[derive(Default)]
+struct MapFile {
+    scene: PathBuf,
+    chosen: usize,
+    generation: u32,
+    file: PathBuf,
+    exists: bool,
+    at: Option<Instant>,
+}
+
+impl MapFile {
+    /// Whether the map is there, looked at again if need be.
+    fn exists(&mut self, session: &Session, options: &Options) -> bool {
+        let same = self.scene == options.scene
+            && self.chosen == session.chosen()
+            && self.generation == session.generation;
+        let lately = self.at.is_some_and(|t| t.elapsed() < LOOK_AGAIN);
+        if !(same && lately) {
+            options.scene.clone_into(&mut self.scene);
+            (self.chosen, self.generation) = (session.chosen(), session.generation);
+            self.file = options.map_file_for(session);
+            self.exists = self.file.exists();
+            self.at = Some(Instant::now());
+        }
+        self.exists
+    }
 }
 
 /// A movement to try, and where the robot was before it.
@@ -88,6 +175,15 @@ pub struct RealWindow {
     page: usize,
     testing: Option<Testing>,
     tested: Option<(Suite, anyhow::Result<Report>)>,
+    /// What the last test, running or done, was of.
+    tested_of: Option<TestedOf>,
+    /// Whether the last test passed, and was of what is chosen now, as
+    /// checked in this frame: see [`RealWindow::check_passed`].
+    passed: bool,
+    /// The scene file, as last looked at, to see whether it changed.
+    scene_file: Changed,
+    /// The chosen robot's map of the scene, for the Drive page.
+    map: MapFile,
     /// The movement, and where it began: x, y and heading.
     tried: Option<(Try, [f64; 3])>,
     /// The last try and how far it went: metres or rad in the direction asked.
@@ -121,6 +217,10 @@ impl RealWindow {
             page: 0,
             testing: None,
             tested: None,
+            tested_of: None,
+            passed: false,
+            scene_file: Changed::default(),
+            map: MapFile::default(),
             tried: None,
             result: None,
             camera: PictureView::default(),
@@ -224,6 +324,8 @@ impl RealWindow {
             let _ = send.send(job.run_all(1, workers, &count));
         });
         self.tested = None;
+        let scene_changed = modified(&options.scene);
+        self.tested_of = Some(TestedOf::now(session, options, scene_changed));
         self.testing = Some(Testing {
             suite,
             finished,
@@ -241,6 +343,25 @@ impl RealWindow {
             _ => Err(anyhow::anyhow!("The test stopped unexpectedly.")),
         };
         self.tested = self.testing.take().map(|t| (t.suite, result));
+    }
+
+    /// Whether the last test passed, whatever it was of.
+    fn test_passed(&self) -> bool {
+        matches!(&self.tested, Some((_, Ok(r))) if r.passed)
+    }
+
+    /// Checks whether the last test passed and was of the mission, the
+    /// robot and the scene chosen now: a change to any of them, such as
+    /// another stop, or changes to the scene not saved yet, asks for a new
+    /// test.
+    fn check_passed(&mut self, session: &Session, options: &Options) {
+        self.passed = false;
+        if !self.test_passed() || options.edited.is_some() {
+            return;
+        }
+        let scene_changed = self.scene_file.of(&options.scene);
+        let now = TestedOf::now(session, options, scene_changed);
+        self.passed = self.tested_of.as_ref() == Some(&now);
     }
 }
 
@@ -267,11 +388,12 @@ pub fn window(
     }
     // The options count as changed only in a frame that writes them.
     let mut options = Mut::from(options);
+    this.check_passed(&session, &options);
     let ctx = contexts.ctx_mut()?;
     let real = session.real_robot();
     let live = real.is_some_and(|r| r.silence.is_some_and(|s| s < 1.0));
     let driving = real.is_some_and(|r| r.driving);
-    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    let passed = this.passed;
     // Without a real robot, there is nothing to connect another one beside.
     if !session.is_real() && this.another.is_some() {
         this.another = None;
@@ -347,10 +469,9 @@ pub fn window(
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(this.page > 0, egui::Button::new("Back"))
-                    .clicked()
-                {
+                // No reason needed: the first page has none before it.
+                let back = ui.add_enabled(this.page > 0, egui::Button::new("Back"));
+                if back.clicked() {
                     this.page -= 1;
                 }
                 if let Some(next) = pages.get(this.page + 1)
@@ -404,5 +525,25 @@ pub fn several(ui: &mut egui::Ui, session: &Session, real: &mut RealWindow) {
         if button.clicked() {
             real.connect_another();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_looked_at_again_when_it_is_another() {
+        let name = format!("robo-real-changed-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("scene.toml");
+        std::fs::write(&file, "name = \"a\"\n").unwrap();
+        let mut changed = Changed::default();
+        assert!(changed.of(&file).is_some());
+        // Another file, which is not there, is looked at at once.
+        assert_eq!(changed.of(&folder.join("none.toml")), None);
+        assert_eq!(changed.of(&file), modified(&file));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

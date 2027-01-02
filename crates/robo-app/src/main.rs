@@ -1,6 +1,20 @@
 // No console window beside the app on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// A shortcut with Ctrl, as the app writes it: with Cmd on a Mac.
+#[cfg(target_os = "macos")]
+macro_rules! ctrl {
+    ($key:literal) => {
+        concat!("Cmd+", $key)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! ctrl {
+    ($key:literal) => {
+        concat!("Ctrl+", $key)
+    };
+}
+
 mod ai;
 mod arm;
 mod body;
@@ -330,8 +344,7 @@ pub struct Show {
     typing: bool,
     /// The buttons over the 3D view, from View > Toolbar.
     toolbar: bool,
-    /// A plain click on the floor sends the robot, as Ctrl+click does: from
-    /// the toolbar.
+    /// A plain click on the floor sends the robot: from the toolbar, or G.
     click_to_send: bool,
     /// What each sensor covers, drawn in the 3D view, from View > Sensor
     /// coverage or the toolbar. Opening Choose sensors turns it on.
@@ -694,13 +707,25 @@ fn advance(
     }
 }
 
+/// Why G sends nothing, while the app only watches a real robot.
+const G_WATCHES: &str = "Click to send is off: the app only watches the real robot. Choose Let \
+                         it drive on the Drive page of the real robot window first.";
+
 fn keys(
     mut session: ResMut<Session>,
     mut show: ResMut<Show>,
+    mut route: ResMut<route::Route>,
     editor: Res<Editor>,
     keys: Res<ButtonInput<KeyCode>>,
     egui: Res<EguiWantsInput>,
+    mut was_real: Local<bool>,
 ) {
+    // From the simulation to a real robot, or back, a click sends nothing
+    // until Click to send is chosen again.
+    if session.is_real() != *was_real {
+        *was_real = session.is_real();
+        show.click_to_send = false;
+    }
     // Stopping works even while a button has the keyboard, but in a text box
     // Space is a space. With several real robots, it stops them all.
     if keys.just_pressed(KeyCode::Space) && !show.typing {
@@ -712,6 +737,15 @@ fn keys(
     }
     if keys.just_pressed(KeyCode::KeyF) {
         show.follow = !show.follow;
+    }
+    // Click to send, as in the toolbar: where the robot can be sent.
+    if keys.just_pressed(KeyCode::KeyG) {
+        if session.can_move() {
+            show.click_to_send = !show.click_to_send;
+            route.marking &= !show.click_to_send;
+        } else {
+            session.notice = Some(G_WATCHES.into());
+        }
     }
     if session.is_real() {
         return;
@@ -820,10 +854,13 @@ fn shortcuts(
     session: Res<Session>,
     editor: Res<Editor>,
     mut palette: ResMut<palette::Palette>,
+    mut route: ResMut<route::Route>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     let focused = ctx.memory(|m| m.focused());
     let typing = focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+    // Esc in a text box may have left it already: it was for the box.
+    let was_typing = show.typing;
     if show.typing != typing {
         show.typing = typing;
     }
@@ -846,7 +883,7 @@ fn shortcuts(
         show.settings = true;
         dock::bring_to_front(ctx, "Settings");
     }
-    if typing {
+    if typing || was_typing {
         return Ok(());
     }
     let pressed = |key| ctx.input(|i| i.key_pressed(key));
@@ -857,11 +894,16 @@ fn shortcuts(
     if pressed(egui::Key::F5) && !session.is_real() && !editor.open {
         show.restart = true;
     }
+    // One thing at a time, what the mouse does first.
     if pressed(egui::Key::Escape) {
         if options.place_robot {
             options.place_robot = false;
+        } else if options.add_robot.is_some() {
+            options.add_robot = None;
         } else if show.click_to_send {
             show.click_to_send = false;
+        } else if route.marking {
+            route.marking = false;
         } else if show.about {
             show.about = false;
         } else if show.keys {
@@ -883,6 +925,7 @@ fn ask(
     editor: Res<Editor>,
     files: Res<panel::Files>,
     mut exit: MessageWriter<AppExit>,
+    (projects, route): (Res<projects::Projects>, Res<route::Route>),
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     if show.restart {
@@ -897,12 +940,13 @@ fn ask(
     if !show.quit {
         return Ok(());
     }
-    let Some(lost) = unsaved(programs.unsaved(), editor.unsaved()) else {
+    let unsaved = projects.unsaved(&programs, &editor, &route);
+    let Some(lost) = projects::lost(&unsaved) else {
         show.quit = false;
         exit.write(AppExit::Success);
         return Ok(());
     };
-    if let Some(yes) = question(ctx, "Quit Robo-Sim?", lost, "Quit", "Cancel") {
+    if let Some(yes) = question(ctx, "Quit Robo-Sim?", &lost, "Quit", "Cancel") {
         show.quit = false;
         if yes {
             // The program's changes are kept in a file of their own.
@@ -911,16 +955,6 @@ fn ask(
         }
     }
     Ok(())
-}
-
-/// What is not saved and is lost on quitting, if anything.
-fn unsaved(program: bool, scene: bool) -> Option<&'static str> {
-    match (program, scene) {
-        (true, true) => Some("The program and the scene have changes that are not saved."),
-        (true, false) => Some("The program has changes that are not saved."),
-        (false, true) => Some("The scene has changes that are not saved."),
-        (false, false) => None,
-    }
 }
 
 /// A small question in the middle of the window, with a button to say yes and
@@ -1046,13 +1080,5 @@ mod tests {
         assert_eq!(start_with(Some("x".into()), "arm6", &robots, "amr"), "x");
         assert_eq!(start_with(None, "gone", &robots, "amr"), "amr");
         assert_eq!(start_with(None, "", &robots, "amr"), "amr");
-    }
-
-    #[test]
-    fn quitting_tells_what_is_not_saved() {
-        assert_eq!(unsaved(false, false), None);
-        assert!(unsaved(true, false).is_some_and(|t| t.contains("program")));
-        assert!(unsaved(false, true).is_some_and(|t| t.contains("scene")));
-        assert!(unsaved(true, true).is_some_and(|t| t.contains("program and the scene")));
     }
 }

@@ -57,8 +57,8 @@ pub(super) fn drive(
             "Goals then lead to the same places as in the simulation. Without this, positions count from the robot's own origin. Each robot connected beside the first stands a metre to the left of the one before, or where the scene's robot of its number starts.",
         );
     }
-    let map_file = o.map_file_for(session);
-    let has_map = !session.is_arm() && map_file.exists();
+    // Looked at once a second, not in every frame.
+    let has_map = !session.is_arm() && this.map.exists(session, options);
     if session.is_arm() {
         who_moves_the_arm(ui, this, session, options);
     } else {
@@ -120,6 +120,7 @@ pub(super) fn drive(
         });
         let speed = f64::from(options.real_speed) / 100.0;
         let find = use_map && options.find && can_find;
+        let map_file = this.map.file.clone();
         let result = scene.and_then(|s| {
             let map = use_map.then(|| GridMap::load(&map_file)).transpose()?;
             session.drive(&s, speed, options.at_start, map, find)
@@ -161,7 +162,8 @@ fn arm_controls(ui: &mut egui::Ui, open: &mut bool) {
 
 const NO_STOPS: &str = "Give the robot a goal first.";
 const TEST_FIRST: &str = "Test the mission first, on page 1, before connecting. It was not \
-                          tested yet, or the test failed.";
+                          tested yet, the test failed, or the mission, the robot or the scene \
+                          changed since.";
 const WRONG_WAY: &str = "The last try by hand measured the wrong way. Fix that on the robot \
                          first.";
 const RUN_ANYWAY: &str = "Runs it without a passed test, after asking.";
@@ -170,7 +172,7 @@ const RUN_ANYWAY: &str = "Runs it without a passed test, after asking.";
 /// after asking.
 fn run_mission(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) {
     let stops = session.mission.len();
-    let passed = matches!(&this.tested, Some((_, Ok(r))) if r.passed);
+    let passed = this.passed;
     let wrong = this.result.is_some_and(|(what, way)| wrong_way(what, way));
     let why = match (stops, wrong) {
         (0, _) => NO_STOPS,
@@ -196,9 +198,9 @@ fn run_mission(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session) 
         ui.label(if session.is_arm() {
             "or move the tool with the panel."
         } else if session.cfg.carried_arm().is_some() {
-            "or Ctrl+click on the floor, or move the arm."
+            "or use Click to send (G), or move the arm."
         } else {
-            "or Ctrl+click on the floor."
+            "or use Click to send (G)."
         });
     });
     if !this.ask_run || stops == 0 {
@@ -391,6 +393,7 @@ fn slam_tools(ui: &mut egui::Ui, this: &mut RealWindow, session: &mut Session, s
         }
         let can = !named || !this.map_name.trim().is_empty();
         let save = ui.add_enabled(can, egui::Button::new("Save on the robot"));
+        let save = save.on_disabled_hover_text("Give the map a name first.");
         if save.on_hover_text(SAVE_ON_ROBOT).clicked() {
             order = Some(SlamOrder::Save(this.map_name.trim().to_owned()));
         }

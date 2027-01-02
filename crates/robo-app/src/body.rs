@@ -53,6 +53,8 @@ const SAVE: &str = "Keep the joint angles set now under a name, in the robot's f
                     step can then take this pose.";
 const SAME_AS_REST: &str = "Turn a joint first: this is the pose the model rests in";
 const WAITS: &str = "It moves once the app drives the robot.";
+const AT_REST: &str = "No joint is moved: they are at rest already.";
+const HOME_UNFIT: &str = "The home pose in the robot's file needs an angle for each joint.";
 const PAUSED: &str = "The simulation is paused: the model's joints turn, but the arm moves only \
                       once it runs again.";
 const BOTH_ABOUT: &str = "One name for the model's pose and the arm's: a route's step that takes \
@@ -742,6 +744,7 @@ fn body_part(
             }
         });
     let rest_button = ui.add_enabled(!angles.is_empty(), egui::Button::new("Rest"));
+    let rest_button = rest_button.on_disabled_hover_text(AT_REST);
     if rest_button.on_hover_text(REST).clicked() {
         angles.clear();
         order = Some(Order::Hold);
@@ -1006,6 +1009,7 @@ fn arm_part(
     }
     let fits = arm.home.len() == chain.limits.len();
     let home = ui.add_enabled(fits, egui::Button::new("Home"));
+    let home = home.on_disabled_hover_text(HOME_UNFIT);
     if home.on_hover_text(HOME).clicked() {
         asked.arm_angles = None;
         order = Some(Order::ArmHome);
@@ -1096,6 +1100,7 @@ fn other_arm_part(
     }
     let fits = arm.home.len() == chain.limits.len();
     let home = ui.add_enabled(fits, egui::Button::new("Home"));
+    let home = home.on_disabled_hover_text(HOME_UNFIT);
     if home.on_hover_text(HOME).clicked() {
         *angles = None;
         order = Some(Order::OtherHome(which));

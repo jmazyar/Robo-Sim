@@ -131,17 +131,14 @@ fn click_to_add(
     camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
     window: Single<&Window, With<PrimaryWindow>>,
     mut buttons: ResMut<ButtonInput<MouseButton>>,
-    (keys, egui, mut files): (
-        Res<ButtonInput<KeyCode>>,
-        Res<EguiWantsInput>,
-        ResMut<Files>,
-    ),
+    (egui, mut files): (Res<EguiWantsInput>, ResMut<Files>),
 ) {
     if options.add_robot.is_none() {
         return;
     }
     let why_not = cannot_add(&session, &options, editor.open);
-    if keys.just_pressed(KeyCode::Escape) || why_not.is_some() {
+    // Esc ends it too, in the app's shortcuts.
+    if why_not.is_some() {
         options.add_robot = None;
         return;
     }

@@ -4,6 +4,7 @@
 //! the data folder's projects folder unless another one is chosen.
 
 use crate::browse::{self, Browser};
+use crate::editor::Editor;
 use crate::files::write_atomic;
 use crate::panel::{Files, use_pair};
 use crate::programs::Programs;
@@ -273,6 +274,19 @@ impl SavedStep {
 }
 
 const EXTENSION: &str = "robosim";
+const OPEN_ANYWAY: &str = "They are lost when another project opens.";
+
+/// What can have changes that are not saved, by name, and whether it has.
+pub type Unsaved = [(bool, &'static str); 5];
+
+/// Changes that windows keep until they are saved: they tell them here.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Edits {
+    /// In the Robot properties window, to this robot or others.
+    pub properties: bool,
+    /// A light, a head or such that is open to change in the Mount window.
+    pub mount: bool,
+}
 
 #[derive(Resource, Default)]
 pub struct Projects {
@@ -280,6 +294,10 @@ pub struct Projects {
     browser: Option<(Browser, bool)>,
     /// The project open now, if one is.
     file: Option<PathBuf>,
+    /// The project to open once the question whether to lose what is not
+    /// saved is answered.
+    opening: Option<PathBuf>,
+    pub edits: Edits,
 }
 
 impl Projects {
@@ -287,9 +305,33 @@ impl Projects {
     pub fn name(&self) -> Option<String> {
         self.file.as_deref().map(crate::library::id)
     }
+
+    /// What has changes that are not saved: they are lost on quitting or on
+    /// opening another project. Cheap enough for every frame.
+    pub fn unsaved(&self, programs: &Programs, editor: &Editor, route: &Route) -> Unsaved {
+        [
+            (programs.unsaved(), "the program"),
+            (editor.unsaved(), "the scene"),
+            (self.edits.properties, "the robot's properties"),
+            (route.unsaved(), "the route"),
+            (self.edits.mount, "a device in the Mount window"),
+        ]
+    }
+}
+
+/// Says what has changes that are not saved, if anything.
+pub fn lost(unsaved: &Unsaved) -> Option<String> {
+    let names: Vec<&str> = unsaved.iter().filter(|u| u.0).map(|u| u.1).collect();
+    let (last, rest) = names.split_last()?;
+    let list = match rest.is_empty() {
+        true => (*last).to_owned(),
+        false => format!("{} and {last}", rest.join(", ")),
+    };
+    Some(format!("Changes to {list} are not saved."))
 }
 
 /// Opens and saves projects, as the File menu asks, with a file browser.
+/// Asks first when opening another one loses changes that are not saved.
 #[allow(clippy::too_many_arguments)] // a system, which gets what it needs
 pub fn window(
     mut contexts: EguiContexts,
@@ -299,12 +341,37 @@ pub fn window(
     mut options: ResMut<Options>,
     mut files: ResMut<Files>,
     mut programs: ResMut<Programs>,
-    mut route: ResMut<Route>,
+    (mut route, editor): (ResMut<Route>, Res<Editor>),
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     // Nothing to do in most frames. Read first, so that the projects count as
     // changed only when they change: the title bar is written again then.
-    if show.project.is_none() && projects.browser.is_none() {
+    if show.project.is_none() && projects.browser.is_none() && projects.opening.is_none() {
+        return Ok(());
+    }
+    if let Some(file) = projects.opening.clone() {
+        let unsaved = projects.unsaved(&programs, &editor, &route);
+        let answer = match lost(&unsaved) {
+            Some(text) => confirm(ctx, &text),
+            // Saved meanwhile: nothing is lost.
+            None => Some(true),
+        };
+        let Some(yes) = answer else {
+            return Ok(());
+        };
+        projects.opening = None;
+        if yes {
+            open(
+                &file,
+                &mut projects,
+                &mut session,
+                &mut options,
+                &mut files,
+                &mut programs,
+                &mut route,
+            );
+            files.0.save_settings(&files.1);
+        }
         return Ok(());
     }
     let data = files.0.folder().to_owned();
@@ -317,6 +384,9 @@ pub fn window(
                     route: &route,
                 };
                 let saved = save(&file, &now, &mut files, &mut programs);
+                if saved.is_ok() {
+                    route.mark_saved();
+                }
                 report(saved, &file, &mut session, "saved");
             }
             _ => projects.browser = Some(browser(ask, &projects, &data, &files)),
@@ -327,7 +397,7 @@ pub fn window(
         return Ok(());
     };
     let saving = *saving;
-    let mut open = true;
+    let mut open_now = true;
     let (mut picked, mut cancel) = (None, false);
     let title = if saving {
         "Save project"
@@ -335,7 +405,7 @@ pub fn window(
         "Open project"
     };
     egui::Window::new(title)
-        .open(&mut open)
+        .open(&mut open_now)
         .default_size([560.0, 420.0])
         .collapsible(false)
         .show(ctx, |ui| {
@@ -343,7 +413,7 @@ pub fn window(
             cancel = ui.button("Cancel").clicked();
         });
     let Some(file) = picked else {
-        if cancel || !open {
+        if cancel || !open_now {
             projects.browser = None;
         }
         return Ok(());
@@ -352,6 +422,7 @@ pub fn window(
     if let Some(folder) = file.parent() {
         browse::remember(&mut files.1.recent_folders, folder.to_owned());
     }
+    let unsaved = projects.unsaved(&programs, &editor, &route);
     if saving {
         let now = Now {
             options: &options,
@@ -361,32 +432,77 @@ pub fn window(
         let saved = save(&file, &now, &mut files, &mut programs);
         if saved.is_ok() {
             projects.file = Some(file.clone());
+            route.mark_saved();
         }
         report(saved, &file, &mut session, "saved");
+    } else if unsaved.iter().any(|u| u.0) {
+        projects.opening = Some(file);
     } else {
-        let opened = open_project(
+        open(
             &file,
+            &mut projects,
             &mut session,
             &mut options,
             &mut files,
             &mut programs,
             &mut route,
         );
-        if opened.is_ok() {
-            projects.file = Some(file.clone());
-        }
-        let left_out = opened.as_ref().map_or(0, |n| *n);
-        report(opened.map(|_| ()), &file, &mut session, "opened");
-        if left_out > 0 {
-            let text = format!(
-                "The project is opened. {left_out} of its old steps moved an arm's tool to a \
-                 point, which a route does not do: they were left out."
-            );
-            session.notice = Some(text);
-        }
     }
     files.0.save_settings(&files.1);
     Ok(())
+}
+
+/// Opens the project in `file`, and tells how it went.
+fn open(
+    file: &Path,
+    projects: &mut Projects,
+    session: &mut Session,
+    options: &mut Options,
+    files: &mut Files,
+    programs: &mut Programs,
+    route: &mut Route,
+) {
+    let opened = open_project(file, session, options, files, programs, route);
+    if opened.is_ok() {
+        projects.file = Some(file.to_owned());
+    }
+    let left_out = opened.as_ref().map_or(0, |n| *n);
+    report(opened.map(|_| ()), file, session, "opened");
+    if left_out > 0 {
+        let text = format!(
+            "The project is opened. {left_out} of its old steps moved an arm's tool to a \
+             point, which a route does not do: they were left out."
+        );
+        session.notice = Some(text);
+    }
+}
+
+/// Asks whether to open another project although `text` tells what is not
+/// saved. Returns the answer, once given: Esc says no.
+fn confirm(ctx: &egui::Context, text: &str) -> Option<bool> {
+    let mut answer = None;
+    egui::Window::new("Open another project?")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.set_max_width(320.0);
+            ui.label(text);
+            ui.label(OPEN_ANYWAY);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Open").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        answer = Some(false);
+    }
+    answer
 }
 
 /// The browser for `ask`: in the open project's folder, or in projects.
@@ -531,6 +647,27 @@ fn inside(path: &Path, data: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quitting_tells_what_is_not_saved() {
+        let mut unsaved: Unsaved = [
+            (false, "the program"),
+            (false, "the scene"),
+            (false, "the route"),
+            (false, "a device"),
+            (false, "the robot"),
+        ];
+        assert_eq!(lost(&unsaved), None);
+        unsaved[0].0 = true;
+        assert_eq!(
+            lost(&unsaved).as_deref(),
+            Some("Changes to the program are not saved.")
+        );
+        unsaved[2].0 = true;
+        unsaved[3].0 = true;
+        let all = lost(&unsaved).unwrap_or_default();
+        assert!(all.contains("the program, the route and a device are"));
+    }
 
     #[test]
     fn a_project_reads_as_it_was_written() -> anyhow::Result<()> {

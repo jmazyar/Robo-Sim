@@ -32,16 +32,21 @@ linux=false
 windows=false
 suites=false
 scripts=false
+platforms=false
 robots=
 connections="
 plan "crates/robo-sim/src/lib.rs" "lint=true
 linux=true
 suites=true
-windows=false"
+windows=false
+platforms=false"
 plan "crates/robo-app/src/main.rs" "lint=true
 linux=true
 suites=false
+platforms=true
 connections="
+plan "crates/robo-link/src/ros.rs" "platforms=true
+connections=ros2"
 plan "Cargo.lock" "windows=true
 connections=ros2"
 plan "crates/robo-link/src/json.rs" "connections=json serial"
@@ -52,7 +57,10 @@ plan "crates/robo-models/src/import/urdf.rs
 catalog/abb_irb120.toml" "robots=all"
 plan "python/robosim.py" "lint=true
 linux=false
+scripts=true
+platforms=false
 connections=python"
+plan "python/helpers/bag.py" "scripts=true"
 plan "examples/adapter.py" "connections=json serial"
 plan "examples/arduino_robot/arduino_robot.ino" "connections=serial"
 plan "examples/wander.py" "connections=python"
@@ -66,10 +74,18 @@ scripts=true"
 
 # By hand: what was ticked.
 got=$(EVENT=workflow_dispatch LINT=true LINUX=false WINDOWS=false SUITES=true \
-  SCREENSHOTS=false ROBOTS="unitree_go2, abb_irb120" CONNECTIONS=python \
+  SCREENSHOTS=false PLATFORMS=true ROBOTS="unitree_go2, abb_irb120" CONNECTIONS=python \
   bash .github/scripts/plan-checks.sh)
-for line in lint=true linux=false scripts=true "robots=unitree_go2 abb_irb120" connections=python; do
+for line in lint=true linux=false scripts=true platforms=true "robots=unitree_go2 abb_irb120" connections=python; do
   grep -qxF -- "$line" <<< "$got" || { echo "By hand: expected $line, got: $got"; failed=1; }
+done
+
+# History rewritten, with neither the last passed check nor the commit before
+# the push to compare with: the main checks run, rather than too few.
+got=$(env -u FILES EVENT=push LAST=0123456789abcdef0123456789abcdef01234567 \
+  BEFORE=0000000000000000000000000000000000000000 bash .github/scripts/plan-checks.sh)
+for line in lint=true linux=true suites=true; do
+  grep -qxF -- "$line" <<< "$got" || { echo "Nothing to compare with: expected $line, got: $got"; failed=1; }
 done
 
 # show-failures.sh: one note per failed test, also from logs with Windows line

@@ -388,29 +388,29 @@ jobs:
           retention-days: ${{ needs.plan.outputs.release == 'true' && 1 || 7 }}
 
   # The README pictures, from the code being released, while the platforms
-  # build. They are saved as a commit of their own on the branch; a failure
-  # here does not hold the release back.
+  # build. They are saved as a commit of their own on the branch once the
+  # release is out; a failure here does not hold the release back.
   screenshots:
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    permissions:
-      # To save new screenshots.
-      contents: write
     steps:
       - uses: actions/checkout@v5
-        with:
-          # To put the screenshots on top of commits pushed during the run.
-          fetch-depth: 0
-      # What the Check's builds left, so that little is compiled again. Only
-      # read: the release does not change what the Check keeps.
+      - name: This month
+        id: month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+      # What the Check's builds left, so that little is compiled again, or
+      # from an older month. Only read: the release does not change what the
+      # Check keeps.
       - uses: actions/cache/restore@v5
         with:
           path: |
             .cache/cargo/registry
             target
-          key: docker-${{ hashFiles('Cargo.lock', 'dev/Dockerfile') }}-false-16
-          restore-keys: docker-
+          key: docker-${{ steps.month.outputs.month }}-${{ hashFiles('Cargo.lock', 'dev/Dockerfile') }}-false-16
+          restore-keys: |
+            docker-${{ steps.month.outputs.month }}-
+            docker-
       - name: Screenshots
         run: |
           # Built as light as the Check builds: the pictures do not need the
@@ -422,10 +422,27 @@ jobs:
         with:
           name: screenshots
           path: docs/screenshots/
-      # Pushes made with this run's token start no new runs. A build without a
-      # release only keeps them on the run's page.
+
+  # The new screenshots, committed only when the release was published. A
+  # build without a release only keeps them on the run's page.
+  save-screenshots:
+    needs: [plan, screenshots, release]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      # To save new screenshots.
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # To put the screenshots on top of commits pushed during the run.
+          fetch-depth: 0
+      - uses: actions/download-artifact@v7
+        with:
+          name: screenshots
+          path: docs/screenshots
+      # Pushes made with this run's token start no new runs.
       - name: Save the screenshots
-        if: needs.plan.outputs.release == 'true'
         env:
           BRANCH: ${{ github.ref_name }}
           # Signed as whoever started the run, with GitHub's no-reply address.

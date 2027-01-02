@@ -41,6 +41,16 @@ const SLAM_ANSWER: Duration = Duration::from_secs(30);
 const NO_SPEAKER: &str = "This robot has no speaker: its topic is speech in [topics].";
 /// A direct command counts for this long. Hold the button to keep moving.
 const MANUAL: f64 = 0.3;
+/// How close, in metres, something may come ahead of the robot's front
+/// before a direct command no longer drives it forward. It slows down over
+/// as far again before that.
+const CLEAR_AHEAD: f64 = 0.35;
+/// Said then.
+const BLOCKED: &str = "Something is close ahead, so the robot does not drive forward: turn or \
+                       back away.";
+/// How often Nav2 is told its speed limit again while it drives, in
+/// seconds: so that it hears it also when it starts after the app.
+const LIMIT_EVERY: f64 = 1.0;
 /// The brain's map, which is large, is shown again at most this often.
 const MAP_EVERY: f64 = 0.5;
 /// How long a walking robot takes to sit down or to stand up, in seconds,
@@ -314,6 +324,12 @@ impl Driver {
             sinking: None,
             manual: None,
             limits: None,
+            full: limits::of(&cfg.kind),
+            share: 1.0,
+            limited_at: f64::NEG_INFINITY,
+            outline: None,
+            room: f64::INFINITY,
+            blocked: false,
             moving: false,
             heard_at: None,
             holds: false,
@@ -512,8 +528,24 @@ struct Work {
     /// which the brain needs to aim the arm.
     sinking: Option<Sinking>,
     manual: Option<(Twist, f64)>,
-    /// The fastest it may go each way when moved directly. None: not at all.
+    /// The fastest it may go each way, by the brain or directly. None: not
+    /// at all.
     limits: Option<limits::Limits>,
+    /// The same as its robot file says, before the app slowed it down.
+    full: Option<limits::Limits>,
+    /// The share of its full speed that it may go, from 0 to 1, which Nav2
+    /// is told when it drives, and when it was told last, on the clock of
+    /// `start`.
+    share: f64,
+    limited_at: f64,
+    /// The robot's outline around its first lidar, to check the way of a
+    /// direct command. None: it has no lidar on its body, or does not drive.
+    outline: Option<Outline>,
+    /// How much room there was ahead of the robot's front at the newest
+    /// scan, in metres, and whether a direct command was kept from driving
+    /// forward then.
+    room: f64,
+    blocked: bool,
     /// Whether the last velocity was not zero.
     moving: bool,
     /// When anything was last heard from the robot, on the clock of
@@ -575,6 +607,9 @@ impl Work {
             }
             if arrived.contains(&true) {
                 self.heard_at = Some(now);
+            }
+            if let (Some(outline), Some(scan)) = (&self.outline, &seen.scan) {
+                self.room = outline.room(scan);
             }
             let new_frames = self.take_frames(tick);
             if self.position == Position::Tf {
@@ -663,9 +698,15 @@ impl Work {
                 }
                 if let Some((twist, at)) = self.manual {
                     if now - at < MANUAL && self.brain.state() != State::NoSensors {
-                        command = Some(Command::Velocity(twist));
+                        command = Some(Command::Velocity(self.guarded(twist)));
                     } else {
-                        self.manual = None;
+                        (self.manual, self.blocked) = (None, false);
+                    }
+                }
+                if self.nav2_drives && now - self.limited_at >= LIMIT_EVERY {
+                    self.limited_at = now;
+                    if let Err(e) = self.robot.limit_speed(self.share) {
+                        error = Some(format!("{e:#}"));
                     }
                 }
                 // An arm may have been planning for a while.
@@ -675,7 +716,8 @@ impl Work {
                     Next::End => return self.halt(hold),
                 }
                 command = self.posture_first(command, now, &mut error);
-                if let Some(command) = command {
+                // Whoever thought of it, a velocity keeps to the limits.
+                if let Some(command) = command.map(|c| kept(c, self.limits)) {
                     if let Command::Velocity(t) = &command {
                         self.moving = *t != Twist::default();
                     }
@@ -764,6 +806,10 @@ impl Work {
                                 brain.find_position();
                             }
                             self.limits = limits::of(&cfg.kind);
+                            self.share = share_of(self.limits, self.full);
+                            self.limited_at = f64::NEG_INFINITY;
+                            self.outline = Outline::of(&cfg);
+                            (self.room, self.blocked) = (f64::INFINITY, false);
                             self.brain = brain;
                             // The new brain needs the robot's map again.
                             if let Some((_, used)) = &mut self.robot_map {
@@ -1252,6 +1298,18 @@ impl Work {
             .collect();
     }
 
+    /// `twist`, a direct command, with its forward part slowed down as
+    /// something comes close ahead, by the newest scan. Says so once when it
+    /// keeps the robot from driving forward.
+    fn guarded(&mut self, twist: Twist) -> Twist {
+        let (twist, blocked) = ahead(twist, self.room);
+        if blocked && !self.blocked {
+            crate::lock(&self.shared).report.notice = Some(BLOCKED.into());
+        }
+        self.blocked = blocked;
+        twist
+    }
+
     /// Whether nothing was heard from the robot for a while, or ever.
     fn unheard(&self, now: f64) -> bool {
         self.heard_at.is_none_or(|t| now - t > UNHEARD)
@@ -1548,6 +1606,87 @@ impl Roles {
     }
 }
 
+/// The robot's outline around its first lidar, to check the way ahead of a
+/// direct command, in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Outline {
+    /// How far its front is ahead of its centre, and its sides to each side.
+    front: f64,
+    side: f64,
+    /// Where the lidar sits: ahead of the centre, and to the left.
+    lidar: [f64; 2],
+}
+
+impl Outline {
+    /// For a robot that drives, with a lidar on its body. None otherwise.
+    fn of(cfg: &RobotConfig) -> Option<Self> {
+        let [length, width] = match &cfg.kind {
+            RobotKind::Mobile(m) => [m.size[0], m.size[1]],
+            RobotKind::Legged(l) => [l.size[0], l.size[1]],
+            RobotKind::Drone(d) => [2.0 * d.radius(); 2],
+            RobotKind::Arm(_) => return None,
+        };
+        let lidar = cfg.lidar().filter(|l| l.on.is_none())?;
+        Some(Self {
+            front: length / 2.0,
+            side: width / 2.0,
+            lidar: [lidar.position[0], lidar.position[1]],
+        })
+    }
+
+    /// How much room `scan` leaves ahead of the front, within the robot's
+    /// width. Infinite if nothing is in the way. What it sees within the
+    /// outline, such as a part of the robot, does not count.
+    fn room(&self, scan: &robo_msgs::LaserScan) -> f64 {
+        let [x0, y0] = self.lidar;
+        let mut room = f64::INFINITY;
+        for [x, y] in scan.hits() {
+            let [x, y] = [x + x0, y + y0];
+            if x > self.front && y.abs() <= self.side {
+                room = room.min(x - self.front);
+            }
+        }
+        room
+    }
+}
+
+/// `twist` with its forward part slowed down for `room` ahead of the
+/// robot's front, in metres: to nothing within `CLEAR_AHEAD`, and not at
+/// all from twice that. True if that kept it from driving forward.
+fn ahead(mut twist: Twist, room: f64) -> (Twist, bool) {
+    let share = ((room - CLEAR_AHEAD) / CLEAR_AHEAD).clamp(0.0, 1.0);
+    let forward = twist.linear[0] > 0.0;
+    if forward {
+        twist.linear[0] *= share;
+    }
+    (twist, forward && share <= 0.0)
+}
+
+/// `command` as it may go to the robot: a velocity within `most`, each way,
+/// or standing still if a part of it is not a number, or without limits.
+/// Other commands go as they are.
+fn kept(command: Command, most: Option<limits::Limits>) -> Command {
+    let Command::Velocity(twist) = command else {
+        return command;
+    };
+    let mut parts = twist.linear.iter().chain(&twist.angular);
+    let numbers = parts.all(|v| v.is_finite());
+    let twist = match most {
+        Some(most) if numbers => most.clamp(&twist),
+        _ => Twist::default(),
+    };
+    Command::Velocity(twist)
+}
+
+/// The share of its full speed that a robot may go within the limits
+/// `slow`, when its full limits are `full`: of its speed ahead, from 0 to 1.
+fn share_of(slow: Option<limits::Limits>, full: Option<limits::Limits>) -> f64 {
+    match (slow, full) {
+        (Some(s), Some(f)) if f.ahead > 0.0 => (s.ahead / f.ahead).min(1.0),
+        _ => 1.0,
+    }
+}
+
 /// What is sent while Nav2 drives: Nav2 sends the velocities, except for
 /// those by hand, which come later, and one stop after them. The commands
 /// for an arm that the robot carries still go.
@@ -1679,6 +1818,81 @@ mod tests {
         // And not for ever.
         let late = posture_reached(false, Some(true), POSTURE_TIMEOUT);
         assert!(late.is_err_and(|why| why.contains("stood up within 10 s")));
+    }
+
+    #[test]
+    fn a_direct_command_does_not_drive_into_what_is_ahead() {
+        let outline = Outline {
+            front: 0.35,
+            side: 0.25,
+            lidar: [0.1, 0.0],
+        };
+        // A ray straight ahead, and one to the left, from the lidar.
+        let scan = |range: f32| robo_msgs::LaserScan {
+            angle_increment: std::f32::consts::FRAC_PI_2,
+            angle_max: std::f32::consts::FRAC_PI_2,
+            range_min: 0.05,
+            range_max: 10.0,
+            ranges: vec![range, 0.1],
+            ..Default::default()
+        };
+        // What is beside the robot, within its outline, does not count.
+        assert!((outline.room(&scan(1.0)) - 0.75).abs() < 1e-6);
+        assert_eq!(outline.room(&scan(f32::INFINITY)), f64::INFINITY);
+        let forward = Twist {
+            linear: [0.5, 0.0, 0.0],
+            angular: [0.0, 0.0, 0.4],
+        };
+        assert_eq!(ahead(forward, 0.75), (forward, false));
+        let (slower, blocked) = ahead(forward, 0.525);
+        assert!((slower.linear[0] - 0.25).abs() < 1e-9 && !blocked);
+        let (stopped, blocked) = ahead(forward, 0.2);
+        assert_eq!(stopped.linear[0], 0.0);
+        assert_eq!(stopped.angular[2], 0.4);
+        assert!(blocked);
+        // It may always back away.
+        let back = Twist {
+            linear: [-0.5, 0.0, 0.0],
+            ..forward
+        };
+        assert_eq!(ahead(back, 0.0), (back, false));
+    }
+
+    #[test]
+    fn every_velocity_keeps_to_the_limits() {
+        let most = limits::Limits {
+            ahead: 0.5,
+            turn: 1.0,
+            aside: 0.0,
+            climb: 0.0,
+        };
+        let fast = Twist {
+            linear: [2.0, 0.3, 0.0],
+            angular: [0.0, 0.0, -3.0],
+        };
+        let within = Twist {
+            linear: [0.5, 0.0, 0.0],
+            angular: [0.0, 0.0, -1.0],
+        };
+        let velocity = Command::Velocity;
+        assert_eq!(kept(velocity(fast), Some(most)), velocity(within));
+        // What is not a number stops it altogether, as does having no limits.
+        let broken = Twist {
+            angular: [0.0, 0.0, f64::NAN],
+            ..within
+        };
+        let still = velocity(Twist::default());
+        assert_eq!(kept(velocity(broken), Some(most)), still);
+        assert_eq!(kept(velocity(within), None), still);
+        let grip = Command::Gripper(true);
+        assert_eq!(kept(grip.clone(), None), grip);
+        // Nav2 is told the share of the full speed that the app allows.
+        let slow = limits::Limits {
+            ahead: 0.125,
+            ..most
+        };
+        assert_eq!(share_of(Some(slow), Some(most)), 0.25);
+        assert_eq!(share_of(Some(most), None), 1.0);
     }
 
     #[test]

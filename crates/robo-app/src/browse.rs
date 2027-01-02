@@ -12,6 +12,8 @@ pub const RECENT: usize = 8;
 
 const PATH: &str = "The folder shown. Type or paste a folder or a file here, and press Enter.";
 const UP: &str = "Go to the folder that this one is in";
+const TOP_FOLDER: &str = "This is the top folder.";
+const NAME_FIRST: &str = "Enter a file name first.";
 const HIDDEN: &str = "Also show the files and folders whose names start with a dot. They are \
                       usually hidden.";
 const FILTER: &str = "Shows only the names that contain this";
@@ -153,6 +155,7 @@ impl Browser {
         ui.horizontal(|ui| {
             let up = self.folder.parent().map(Path::to_owned);
             let button = ui.add_enabled(up.is_some(), egui::Button::new("Up"));
+            let button = button.on_disabled_hover_text(TOP_FOLDER);
             if button.on_hover_text(UP).clicked() {
                 go = up;
             }
@@ -262,7 +265,8 @@ impl Browser {
                 ui.label("File name").on_hover_text(NAME);
                 let field = egui::TextEdit::singleline(name).desired_width(200.0);
                 text_menu::menu(&ui.add(field).on_hover_text(NAME), true);
-                save = ui.add_enabled(can, egui::Button::new("Save")).clicked();
+                let button = ui.add_enabled(can, egui::Button::new("Save"));
+                save = button.on_disabled_hover_text(NAME_FIRST).clicked();
             });
             if file.is_file() {
                 ui.weak("A file with this name is here already. Save replaces it.");
