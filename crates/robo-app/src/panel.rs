@@ -2477,7 +2477,10 @@ mod tests {
                 }
             }
         }
-        assert!(missing.is_empty(), "greyed out without a reason: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "greyed out without a reason: {missing:?}"
+        );
     }
 
     #[test]
